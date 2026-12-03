@@ -13,7 +13,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from rl.config import EvalConfig
-from rl.eval import run_gauntlet
+from rl.eval import calibrate_gauntlet_anchors, run_gauntlet
 
 
 def _lower_process_priority() -> None:
@@ -26,7 +26,12 @@ def _lower_process_priority() -> None:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="agudo2 Isolated Gauntlet Evaluation Worker")
-    p.add_argument("--bundle", type=str, required=True, help="Path to checkpoint bundle directory")
+    p.add_argument("--bundle", type=str, default=None, help="Path to checkpoint bundle directory")
+    p.add_argument(
+        "--calibrate-anchors",
+        action="store_true",
+        help="Run round-robin calibration tournament across Gauntlet anchors first",
+    )
     p.add_argument("--ledger-dir", type=str, default="runs/gauntlet_ledger")
     p.add_argument("--pool-id", type=str, default="p1-gauntlet-1v1")
     p.add_argument("--regulation-seconds", type=float, default=300.0)
@@ -42,6 +47,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     _lower_process_priority()
     args = parse_args()
+    if not args.calibrate_anchors and not args.bundle:
+        raise SystemExit("Specify --bundle <path> and/or --calibrate-anchors")
     cfg = EvalConfig(
         ledger_dir=args.ledger_dir,
         pool_id=args.pool_id,
@@ -51,13 +58,23 @@ def main() -> None:
         collision_meshes_dir=str(REPO_ROOT / "assets"),
         device=args.device,
     )
-    report = run_gauntlet(
-        args.bundle,
-        cfg,
-        repo_root=REPO_ROOT,
-        include_external=not args.no_external,
-        anchor_names=args.anchors,
-    )
+    report: dict = {}
+    if args.calibrate_anchors:
+        cal = calibrate_gauntlet_anchors(
+            cfg,
+            repo_root=REPO_ROOT,
+            include_external=not args.no_external,
+            anchor_names=args.anchors,
+        )
+        report = cal
+    if args.bundle:
+        report = run_gauntlet(
+            args.bundle,
+            cfg,
+            repo_root=REPO_ROOT,
+            include_external=not args.no_external,
+            anchor_names=args.anchors,
+        )
     print(json.dumps(report, indent=2, sort_keys=True))
     if args.json_out:
         out_p = Path(args.json_out)

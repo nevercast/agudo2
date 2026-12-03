@@ -17,7 +17,7 @@ from .domain import (
     tournament_id,
 )
 from .ledger import GauntletLedger
-from .runner import run_gauntlet, run_match_1v1
+from .runner import calibrate_gauntlet_anchors, run_gauntlet, run_match_1v1
 
 __all__ = [
     "Candidate",
@@ -32,6 +32,7 @@ __all__ = [
     "NextoBot",
     "anchor_policy_hash",
     "build_default_gauntlet_anchors",
+    "calibrate_gauntlet_anchors",
     "fit_bradley_terry",
     "paired_games",
     "run_gauntlet",

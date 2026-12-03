@@ -13,6 +13,7 @@ from rl.eval import (
     GoalLineCamperBot,
     LondonBot,
     NextoBot,
+    calibrate_gauntlet_anchors,
     run_gauntlet,
     run_match_1v1,
 )
@@ -101,10 +102,17 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
     assert report["ratings"]["cheese_goal_camper"]["elo"] == pytest.approx(1000.0)
     assert report["elo_lower_95"] <= report["elo"] <= report["elo_upper_95"]
 
-    # Verify SQLite ledger persistence & crash-safe online backup snapshot
+    # Verify anchor round-robin calibration + SQLite ledger persistence & snapshot
+    cal = calibrate_gauntlet_anchors(
+        cfg,
+        repo_root=REPO_ROOT,
+        include_external=False,  # fast 3-cheese round-robin (3 pairs * 2 sides = 6 games)
+    )
+    assert cal["games_played"] == 6
+
     snap_dir = tmp_path / "ledger_snap"
     with GauntletLedger(ledger_dir, pool_id="smoke-gauntlet") as ledger:
-        assert len(ledger.all_games()) == 10
+        assert len(ledger.all_games()) == 16
         assert len(ledger.all_candidates()) == 6
         manifest = ledger.export_snapshot(snap_dir)
         assert (snap_dir / manifest["file"]).is_file()

@@ -17,6 +17,7 @@ from rl.eval.domain import (
     anchor_policy_hash,
     fit_bradley_terry,
     paired_games,
+    round_robin_pairs,
     tournament_id,
 )
 from rl.eval.ledger import GauntletLedger
@@ -240,4 +241,131 @@ def run_gauntlet(
         "ratings": {
             combined_cands_map[h].name: r for h, r in ratings.items() if h in combined_cands_map
         },
+    }
+
+
+def calibrate_gauntlet_anchors(
+    cfg: EvalConfig,
+    *,
+    repo_root: str | Path = ".",
+    include_external: bool = True,
+    anchor_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run a round-robin calibration tournament among all Gauntlet anchors.
+
+    Populates anchor-vs-anchor edges in the SQLite ledger so Bradley-Terry Elo ratings
+    separate external benchmarks (Nexto, London) and cheese bots onto a connected scale
+    before evaluating training checkpoints.
+    """
+    t0 = time.perf_counter()
+    all_anchors = build_default_gauntlet_anchors(
+        repo_root=repo_root,
+        include_external=include_external,
+        device=cfg.device,
+    )
+    if anchor_names is not None:
+        all_anchors = {k: v for k, v in all_anchors.items() if k in anchor_names}
+    if len(all_anchors) < 2:
+        raise ValueError("Need at least 2 Gauntlet anchors to calibrate")
+
+    policies_by_hash: dict[str, EvalPolicy] = {}
+    anchor_candidates: list[Candidate] = []
+    for name, (bot, kind) in sorted(all_anchors.items()):
+        h = anchor_policy_hash(name)
+        policies_by_hash[h] = bot
+        anchor_candidates.append(
+            Candidate(
+                policy_hash=h,
+                name=name,
+                step=0,
+                source_run_id="gauntlet-anchor",
+                kind=kind,
+                anchor=True,
+            )
+        )
+
+    fixtures: list[dict[str, Any]] = []
+    for left, right in round_robin_pairs(anchor_candidates):
+        fixtures.extend(
+            paired_games(
+                left,
+                right,
+                tournament_seed=cfg.tournament_seed,
+                seed_pairs=cfg.seed_pairs,
+            )
+        )
+
+    games_played: list[dict[str, Any]] = []
+    for fx in fixtures:
+        blue_pol = policies_by_hash[fx["blue_policy_hash"]]
+        orange_pol = policies_by_hash[fx["orange_policy_hash"]]
+        res = run_match_1v1(
+            blue_pol,
+            orange_pol,
+            seed=fx["seed"],
+            regulation_seconds=cfg.regulation_seconds,
+            tick_skip=cfg.tick_skip,
+            action_delay=cfg.action_delay,
+            collision_meshes_dir=cfg.collision_meshes_dir,
+        )
+        if fx["side"] == 0:
+            left_goals, right_goals = res["blue_goals"], res["orange_goals"]
+        else:
+            left_goals, right_goals = res["orange_goals"], res["blue_goals"]
+        left_score = 0.5 if left_goals == right_goals else float(left_goals > right_goals)
+        games_played.append(
+            {
+                **fx,
+                "left_goals": left_goals,
+                "right_goals": right_goals,
+                "left_score": left_score,
+                "draw": left_goals == right_goals,
+                "duration_seconds": res["duration_seconds"],
+                "termination": res["termination"],
+            }
+        )
+
+    wall_seconds = time.perf_counter() - t0
+    anchor_hash = next(
+        (c.policy_hash for c in anchor_candidates if c.name == "cheese_goal_camper"),
+        anchor_candidates[0].policy_hash,
+    )
+
+    with GauntletLedger(cfg.ledger_dir, pool_id=cfg.pool_id) as ledger:
+        ordinal = ledger.next_tournament_ordinal()
+        t_id = tournament_id(cfg.pool_id, ordinal, anchor_candidates)
+        prior_games = ledger.all_games()
+        prior_cands = ledger.all_candidates()
+        combined_map = {c.policy_hash: c for c in [*prior_cands, *anchor_candidates]}
+        ratings = fit_bradley_terry(
+            list(combined_map.values()),
+            [*prior_games, *games_played],
+            anchor_hash=anchor_hash,
+        )
+        spec = {
+            "pool_id": cfg.pool_id,
+            "tournament_id": t_id,
+            "kind": "anchor_calibration",
+            "regulation_seconds": cfg.regulation_seconds,
+            "seed_pairs": cfg.seed_pairs,
+            "tournament_seed": cfg.tournament_seed,
+            "anchors": [c.to_dict() for c in anchor_candidates],
+        }
+        ledger.record_tournament(
+            tournament_id=t_id,
+            ordinal=ordinal,
+            candidates=anchor_candidates,
+            spec=spec,
+            games=games_played,
+            ratings=ratings,
+            anchor_hash=anchor_hash,
+            wall_seconds=wall_seconds,
+        )
+
+    return {
+        "tournament_id": t_id,
+        "kind": "anchor_calibration",
+        "games_played": len(games_played),
+        "wall_seconds": wall_seconds,
+        "ratings": {combined_map[h].name: r for h, r in ratings.items() if h in combined_map},
     }

@@ -60,11 +60,18 @@ def test_entity_tx_decoupled_and_variable_lineup() -> None:
         gathered_legal = action_mask.gather(1, actions.long().unsqueeze(-1)).squeeze(-1)
         assert (gathered_legal == 1).all()
 
+    e_mask = torch.ones(batch, ENTITY_COUNT, dtype=torch.uint8)
+    # Verify boost-pad cross-attention responds to pad state changes while dynamic tokens stay fixed
+    e_pad_alt = entities.clone()
+    e_pad_alt[:, 8:, 7] = 1.0 - e_pad_alt[:, 8:, 7]  # flip boost pad active flags
+    logits_base = model.actor_logits(entities, e_mask, action_mask)
+    logits_alt = model.actor_logits(e_pad_alt, e_mask, action_mask)
+    assert (logits_base - logits_alt).abs().max().item() > 1e-4
+
     # Verify BF16 trunk + FP32 head interoperability (used on RTX 4090 CUDA Graph path)
     model_bf16 = ActorCriticEntityTx(cfg)
     model_bf16.actor_trunk = model_bf16.actor_trunk.to(dtype=torch.bfloat16)
     model_bf16.critic_trunk = model_bf16.critic_trunk.to(dtype=torch.bfloat16)
-    e_mask = torch.ones(batch, ENTITY_COUNT, dtype=torch.uint8)
     logits_bf16 = model_bf16.actor_logits(entities.to(torch.bfloat16), e_mask, action_mask)
     vs_bf16, vh_bf16 = model_bf16.critic_values(entities.to(torch.bfloat16), e_mask)
     assert logits_bf16.dtype == torch.float32 and torch.isfinite(logits_bf16).all()

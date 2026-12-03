@@ -66,25 +66,18 @@ class PPOLearner:
         self.actor_optimizer = torch.optim.AdamW(self.actor_params, lr=cfg.actor_lr, **opt_kwargs)
         self.critic_optimizer = torch.optim.AdamW(self.critic_params, lr=cfg.critic_lr, **opt_kwargs)
 
-        self._actor_fwd = self._raw_actor_fwd
-        self._critic_fwd = self._raw_critic_fwd
+        self._actor_loss_fn = self._raw_actor_loss
+        self._critic_loss_fn = self._raw_critic_loss
+        self._critic_eval_fn = self._raw_critic_fwd
         if cfg.compile_learner and self.is_cuda:
-            self._actor_fwd = torch.compile(self._raw_actor_fwd)
-            self._critic_fwd = torch.compile(self._raw_critic_fwd)
+            self._actor_loss_fn = torch.compile(self._raw_actor_loss)
+            self._critic_loss_fn = torch.compile(self._raw_critic_loss)
+            self._critic_eval_fn = torch.compile(self._raw_critic_fwd)
 
     def _autocast(self):
         if self.use_bf16:
             return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
         return contextlib.nullcontext()
-
-    def _raw_actor_fwd(
-        self,
-        entities: torch.Tensor,
-        entity_mask: torch.Tensor,
-        action_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        with self._autocast():
-            return self.model.actor_logits(entities, entity_mask, action_mask)
 
     def _raw_critic_fwd(
         self,
@@ -93,6 +86,53 @@ class PPOLearner:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with self._autocast():
             return self.model.critic_values(entities, entity_mask)
+
+    def _raw_critic_loss(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        tgt_sparse: torch.Tensor,
+        tgt_shape: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        with self._autocast():
+            v_s, v_h = self.model.critic_values(entities, entity_mask)
+        loss_vs = F.mse_loss(v_s, tgt_sparse)
+        loss_vh = F.mse_loss(v_h, tgt_shape)
+        total = self.cfg.v_sparse_coef * loss_vs + self.cfg.v_shape_coef * loss_vh
+        return total, loss_vs.detach(), loss_vh.detach()
+
+    def _raw_actor_loss(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        actions: torch.Tensor,
+        old_log_probs: torch.Tensor,
+        advantages: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        with self._autocast():
+            logits = self.model.actor_logits(entities, entity_mask, action_mask)
+        log_probs_all = F.log_softmax(logits, dim=-1)
+        new_lp = log_probs_all.gather(1, actions.long().unsqueeze(-1)).squeeze(-1)
+
+        legal = action_mask.bool()
+        probs = log_probs_all.exp()
+        entropy = -torch.where(legal, probs * log_probs_all, torch.zeros_like(probs)).sum(
+            dim=-1
+        ).mean()
+
+        log_ratio = (new_lp - old_log_probs).clamp(-20.0, 20.0)
+        ratio = log_ratio.exp()
+        clip_eps = self.cfg.clip_range
+        pg1 = ratio * advantages
+        pg2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * advantages
+        pg_loss = -torch.min(pg1, pg2).mean()
+        actor_loss = pg_loss - self.cfg.ent_coef * entropy
+
+        with torch.no_grad():
+            approx_kl = ((ratio - 1.0) - log_ratio).mean()
+            clip_frac = ((ratio - 1.0).abs() > clip_eps).float().mean()
+        return actor_loss, pg_loss.detach(), entropy.detach(), approx_kl, clip_frac
 
     def shape_lambda_at(self, timesteps: int) -> float:
         if self.cfg.shape_lambda_anneal_steps <= 0:
@@ -114,7 +154,7 @@ class PPOLearner:
         out = torch.empty((n, 2), dtype=torch.float32, device=self.device)
         for start in range(0, n, batch_size):
             end = min(start + batch_size, n)
-            vs, vh = self._critic_fwd(entities[start:end], entity_mask[start:end])
+            vs, vh = self._critic_eval_fn(entities[start:end], entity_mask[start:end])
             out[start:end, 0] = vs
             out[start:end, 1] = vh
         return out
@@ -198,24 +238,23 @@ class PPOLearner:
         flat_tgt_sparse = targets_2ch[..., 0].reshape(n_total)
         flat_tgt_shape = targets_2ch[..., 1].reshape(n_total)
 
-        # 3) Minibatch PPO epochs (GPU-side shuffle, independent actor & critic updates)
+        # 3) Minibatch PPO epochs (GPU-side shuffle, fused compiled losses, zero mid-epoch host sync)
         mb_size = min(self.cfg.minibatch_size, n_total)
-        clip_eps = self.cfg.clip_range
         kl_stop_threshold = 1.5 * self.cfg.target_kl if self.cfg.target_kl > 0 else 0.0
 
-        sum_pg_loss = 0.0
-        sum_entropy = 0.0
-        sum_kl = 0.0
-        sum_clip_frac = 0.0
-        sum_vs_loss = 0.0
-        sum_vh_loss = 0.0
+        sum_pg_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_entropy = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_kl = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_clip_frac = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_vs_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_vh_loss = torch.zeros((), dtype=torch.float32, device=self.device)
         actor_updates = 0
         critic_updates = 0
         actor_stopped = False
 
         for _epoch in range(self.cfg.epochs):
             perm = torch.randperm(n_total, device=self.device)
-            epoch_kl_sum = 0.0
+            epoch_kl_sum = torch.zeros((), dtype=torch.float32, device=self.device)
             epoch_actor_steps = 0
 
             for start in range(0, n_total, mb_size):
@@ -225,69 +264,49 @@ class PPOLearner:
 
                 # --- Critic update (independent trunk + optimizer; always completes) ---
                 self.critic_optimizer.zero_grad(set_to_none=True)
-                v_s, v_h = self._critic_fwd(mb_ent, mb_emask)
-                loss_vs = F.mse_loss(v_s, flat_tgt_sparse[idx])
-                loss_vh = F.mse_loss(v_h, flat_tgt_shape[idx])
-                critic_loss = self.cfg.v_sparse_coef * loss_vs + self.cfg.v_shape_coef * loss_vh
+                critic_loss, loss_vs, loss_vh = self._critic_loss_fn(
+                    mb_ent, mb_emask, flat_tgt_sparse[idx], flat_tgt_shape[idx]
+                )
                 critic_loss.backward()
                 if self.cfg.max_grad_norm > 0:
                     torch.nn.utils.clip_grad_norm_(self.critic_params, self.cfg.max_grad_norm)
                 self.critic_optimizer.step()
 
-                sum_vs_loss += float(loss_vs.item())
-                sum_vh_loss += float(loss_vh.item())
+                sum_vs_loss += loss_vs
+                sum_vh_loss += loss_vh
                 critic_updates += 1
 
                 # --- Actor update (independent trunk + optimizer; respects KL early-stop) ---
                 if actor_stopped:
                     continue
 
-                mb_amask = flat_amask[idx]
-                mb_act = flat_actions[idx].long()
-                mb_old_lp = flat_old_lp[idx]
-                mb_adv = pol_adv[idx]
-
                 self.actor_optimizer.zero_grad(set_to_none=True)
-                logits = self._actor_fwd(mb_ent, mb_emask, mb_amask)
-                log_probs_all = F.log_softmax(logits, dim=-1)
-                new_lp = log_probs_all.gather(1, mb_act.unsqueeze(-1)).squeeze(-1)
-
-                # Safe masked entropy (avoids 0 * -inf = NaN on illegal actions)
-                legal = mb_amask.bool()
-                probs = log_probs_all.exp()
-                entropy = -torch.where(legal, probs * log_probs_all, torch.zeros_like(probs)).sum(
-                    dim=-1
-                ).mean()
-
-                log_ratio = (new_lp - mb_old_lp).clamp(-20.0, 20.0)
-                ratio = log_ratio.exp()
-                with torch.no_grad():
-                    approx_kl = ((ratio - 1.0) - log_ratio).mean()
-                    clip_frac = ((ratio - 1.0).abs() > clip_eps).float().mean()
-
-                pg1 = ratio * mb_adv
-                pg2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
-                pg_loss = -torch.min(pg1, pg2).mean()
-                actor_loss = pg_loss - self.cfg.ent_coef * entropy
+                actor_loss, pg_loss, entropy, approx_kl, clip_frac = self._actor_loss_fn(
+                    mb_ent,
+                    mb_emask,
+                    flat_amask[idx],
+                    flat_actions[idx],
+                    flat_old_lp[idx],
+                    pol_adv[idx],
+                )
                 actor_loss.backward()
                 if self.cfg.max_grad_norm > 0:
                     torch.nn.utils.clip_grad_norm_(self.actor_params, self.cfg.max_grad_norm)
                 self.actor_optimizer.step()
 
-                kl_val = float(approx_kl.item())
-                sum_pg_loss += float(pg_loss.item())
-                sum_entropy += float(entropy.item())
-                sum_kl += kl_val
-                sum_clip_frac += float(clip_frac.item())
+                sum_pg_loss += pg_loss
+                sum_entropy += entropy
+                sum_kl += approx_kl
+                sum_clip_frac += clip_frac
                 actor_updates += 1
-                epoch_kl_sum += kl_val
+                epoch_kl_sum += approx_kl
                 epoch_actor_steps += 1
 
             if (
                 not actor_stopped
                 and kl_stop_threshold > 0.0
                 and epoch_actor_steps > 0
-                and (epoch_kl_sum / epoch_actor_steps) > kl_stop_threshold
+                and (epoch_kl_sum.item() / epoch_actor_steps) > kl_stop_threshold
             ):
                 actor_stopped = True
 
@@ -295,13 +314,13 @@ class PPOLearner:
         denom_c = max(critic_updates, 1)
 
         metrics: dict[str, float] = {
-            "ppo/policy_loss": sum_pg_loss / denom_a,
-            "ppo/entropy": sum_entropy / denom_a,
-            "ppo/approx_kl": sum_kl / denom_a,
-            "ppo/clip_fraction": sum_clip_frac / denom_a,
+            "ppo/policy_loss": float(sum_pg_loss.item()) / denom_a,
+            "ppo/entropy": float(sum_entropy.item()) / denom_a,
+            "ppo/approx_kl": float(sum_kl.item()) / denom_a,
+            "ppo/clip_fraction": float(sum_clip_frac.item()) / denom_a,
             "ppo/kl_early_stopped": 1.0 if actor_stopped else 0.0,
-            "ppo/v_sparse_loss": sum_vs_loss / denom_c,
-            "ppo/v_shape_loss": sum_vh_loss / denom_c,
+            "ppo/v_sparse_loss": float(sum_vs_loss.item()) / denom_c,
+            "ppo/v_shape_loss": float(sum_vh_loss.item()) / denom_c,
             "ppo/ev_sparse": ev_sparse,
             "ppo/ev_shape": ev_shape,
             "ppo/shape_lambda": shape_lambda,
