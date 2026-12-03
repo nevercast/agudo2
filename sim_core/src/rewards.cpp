@@ -39,9 +39,12 @@ void ArenaRewardState::reset(
     const RocketSim::BallState& ball,
     const RewardConfig& cfg) {
     first_touch_awarded = false;
+    prev_ball_vel = ball.vel;
     for (int i = 0; i < num_players; ++i) {
         prev_dist_pot[i] = target_distance_potential(cars[i].pos, ball.pos, cfg.normalization_distance);
         prev_prog_pot[i] = ball_progress_potential(teams[i], ball.pos);
+        prev_boost[i] = cars[i].boost;
+        prev_demoed[i] = cars[i].isDemoed;
     }
 }
 
@@ -70,6 +73,7 @@ void ArenaRewardState::compute(
 
     const bool absorbing = (terminal_code == TERMINAL_NORMAL);
     const RocketSim::Team scorer = goal_scored ? scoring_team_from_ball(ball.pos) : RocketSim::Team::BLUE;
+    const float ball_dv = (ball.vel - prev_ball_vel).Length();
 
     for (int i = 0; i < num_players; ++i) {
         float r_sparse = 0.f;
@@ -92,9 +96,25 @@ void ArenaRewardState::compute(
         if (i == first_touch_idx) {
             r_shape += cfg.first_touch_weight;
         }
-        if (touched_step[i] && cfg.touch_weight != 0.f) {
-            r_shape += cfg.touch_weight;
+        if (touched_step[i]) {
+            if (cfg.touch_weight != 0.f) {
+                r_shape += cfg.touch_weight;
+            }
+            if (cfg.touch_accel_weight != 0.f) {
+                r_shape += cfg.touch_accel_weight * std::clamp(ball_dv / 2000.f, 0.f, 1.5f);
+            }
+            if (cfg.aerial_touch_weight != 0.f && ball.pos.z > 150.f) {
+                r_shape += cfg.aerial_touch_weight * std::clamp((ball.pos.z - 150.f) / 850.f, 0.f, 1.f);
+            }
         }
+        if (cfg.boost_pickup_weight != 0.f && !absorbing && !cars[i].isDemoed && !prev_demoed[i]) {
+            const float d_boost = cars[i].boost - prev_boost[i];
+            if (d_boost > 1.f) {
+                r_shape += cfg.boost_pickup_weight * std::clamp(d_boost * 0.01f, 0.f, 1.f);
+            }
+        }
+        prev_boost[i] = cars[i].boost;
+        prev_demoed[i] = cars[i].isDemoed;
         if (cfg.vel_to_ball_weight != 0.f || cfg.face_ball_weight != 0.f) {
             const RocketSim::Vec to_ball = ball.pos - cars[i].pos;
             const float dist = to_ball.Length();
@@ -124,6 +144,7 @@ void ArenaRewardState::compute(
         out_rewards_2ch[i * 2 + 0] = r_sparse;
         out_rewards_2ch[i * 2 + 1] = r_shape;
     }
+    prev_ball_vel = ball.vel;
 }
 
 }  // namespace agudo

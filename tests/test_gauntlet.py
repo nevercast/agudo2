@@ -99,6 +99,8 @@ def test_atba_goal_shooter_scores_goals() -> None:
     )
     assert res["blue_goals"] >= 2
     assert res["blue_goals"] > res["orange_goals"]
+    assert res["blue_kickoff_goals"] + res["blue_open_play_goals"] == res["blue_goals"]
+    assert res["orange_kickoff_goals"] + res["orange_open_play_goals"] == res["orange_goals"]
 
 
 def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
@@ -133,6 +135,11 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
     assert 0.0 <= report["worst_case_winrate"] <= 1.0
     assert report["ratings"]["cheese_atba_shooter"]["elo"] == pytest.approx(1000.0)
     assert report["elo_lower_95"] <= report["elo"] <= report["elo_upper_95"]
+    gb = report["goal_breakdown"]
+    assert gb["kickoff_window_seconds"] == pytest.approx(10.0)
+    ov = gb["overall"]
+    assert ov["kickoff_goals_for"] + ov["open_play_goals_for"] == ov["goals_for"]
+    assert ov["kickoff_goals_against"] + ov["open_play_goals_against"] == ov["goals_against"]
 
     # Verify anchor round-robin calibration + SQLite ledger persistence & snapshot
     cal = calibrate_gauntlet_anchors(

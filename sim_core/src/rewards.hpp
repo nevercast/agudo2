@@ -23,6 +23,9 @@ struct RewardConfig {
     float vel_to_ball_weight = 0.0f;      // Channel 1 (r_shape): car velocity toward ball (annealed -> 0)
     float vel_ball_to_goal_weight = 0.0f; // Channel 1 (r_shape): ball velocity toward opp goal (annealed -> 0)
     float face_ball_weight = 0.0f;        // Channel 1 (r_shape): car nose alignment to ball (annealed -> 0)
+    float touch_accel_weight = 0.0f;      // Channel 1 (r_shape): |dv_ball|/2000 on touch (power-shots/flips)
+    float aerial_touch_weight = 0.0f;     // Channel 1 (r_shape): clamp((ball_z-150)/850, 0, 1) on touch
+    float boost_pickup_weight = 0.0f;     // Channel 1 (r_shape): positive boost pickup delta / 100
     float normalization_distance = 12000.0f;
     float potential_gamma = 0.99f;
 };
@@ -43,6 +46,9 @@ float ball_progress_potential(
 struct ArenaRewardState {
     float prev_dist_pot[MAX_CARS]{};
     float prev_prog_pot[MAX_CARS]{};
+    float prev_boost[MAX_CARS]{};
+    bool prev_demoed[MAX_CARS]{};
+    RocketSim::Vec prev_ball_vel{};
     bool first_touch_awarded = false;
 
     void reset(

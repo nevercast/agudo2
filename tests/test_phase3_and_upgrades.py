@@ -337,3 +337,45 @@ def test_policy_zoo_winrate_aware_eviction_and_disk_cleanup(tmp_path: Path) -> N
     assert e_new.entry_id in zoo.entries and new_dir.is_dir()
     assert e_easy.entry_id not in zoo.entries
     assert not easy_dir.exists()
+
+
+def test_soften_action_logits_scales_resumed_head_and_infer_actor(tmp_path: Path) -> None:
+    m_cfg = ModelConfig(d_model=16, n_heads=2, n_layers=1, ffn_dim=32, use_bf16=False)
+    out_dir = tmp_path / "soften_run"
+    model = ActorCriticEntityTx(m_cfg)
+    with torch.no_grad():
+        model.actor_head.logits.weight.fill_(2.0)
+        model.actor_head.logits.bias.fill_(-4.0)
+    save_checkpoint_bundle(
+        out_dir / "checkpoints" / "step_000000001000",
+        model,
+        step=1000,
+        iteration=5,
+        run_name="soften-test",
+    )
+
+    cfg = TrainConfig(
+        output_dir=str(out_dir),
+        resume=True,
+        total_timesteps=2000,
+        checkpoint_interval_iters=0,
+        log_interval_iters=0,
+        sim=SimConfig(num_arenas_per_group=2, num_groups=2, num_threads_per_group=1),
+        model=m_cfg,
+        ppo=PPOConfig(
+            steps_per_rollout=2,
+            minibatch_size=8,
+            epochs=1,
+            use_bf16=False,
+            compile_learner=False,
+            use_cuda_graph=False,
+            async_learner=True,
+            plasticity_log_interval=0,
+            soften_action_logits=2.0,
+        ),
+    )
+    runner = AsyncPPORunner(cfg, device_override="cpu")
+    assert torch.allclose(runner.learner.model.actor_head.logits.weight, torch.full_like(model.actor_head.logits.weight, 1.0))
+    assert torch.allclose(runner.learner.model.actor_head.logits.bias, torch.full_like(model.actor_head.logits.bias, -2.0))
+    assert torch.allclose(runner.infer_actor.actor_head.logits.weight, torch.full_like(model.actor_head.logits.weight, 1.0))
+    assert torch.allclose(runner.infer_actor.actor_head.logits.bias, torch.full_like(model.actor_head.logits.bias, -2.0))

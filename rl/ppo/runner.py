@@ -365,6 +365,20 @@ class AsyncPPORunner:
                     self.learner.actor_optimizer.load_state_dict(train_state["actor_optimizer"])
                 if train_state.get("critic_optimizer"):
                     self.learner.critic_optimizer.load_state_dict(train_state["critic_optimizer"])
+            soften_temp = float(cfg.ppo.soften_action_logits)
+            if soften_temp > 1.0:
+                with torch.no_grad():
+                    self.learner.model.actor_head.logits.weight.div_(soften_temp)
+                    self.learner.model.actor_head.logits.bias.div_(soften_temp)
+                for p in self.learner.model.actor_head.logits.parameters():
+                    st = self.learner.actor_optimizer.state.get(p)
+                    if st and "exp_avg" in st:
+                        st["exp_avg"].zero_()
+                print(
+                    f"[INIT] Softened resumed actor_head.logits by temperature={soften_temp:.2f} "
+                    f"(cleared head exp_avg)",
+                    flush=True,
+                )
         else:
             model = ActorCriticEntityTx(cfg.model)
             self.learner = PPOLearner(

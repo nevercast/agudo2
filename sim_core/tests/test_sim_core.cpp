@@ -230,6 +230,56 @@ void test_pbrs_boundaries() {
     require_near(r_first[1] - r_second[1], cfg.first_touch_weight, 1e-5f,
                  "first touch did not latch after first event");
 
+    // 5) Outcome-based mechanic scaffolds (touch_accel, aerial_touch, boost_pickup): channel 1 only.
+    {
+        RewardConfig mcfg{};
+        mcfg.goal_weight = 1.0f;
+        mcfg.first_touch_weight = 0.0f;
+        mcfg.target_distance_weight = 0.0f;
+        mcfg.ball_progress_weight = 0.0f;
+        mcfg.touch_accel_weight = 0.4f;
+        mcfg.aerial_touch_weight = 0.6f;
+        mcfg.boost_pickup_weight = 0.2f;
+
+        RocketSim::CarState mcars[2]{};
+        mcars[0].pos = RocketSim::Vec(0.f, -500.f, 17.f);
+        mcars[1].pos = RocketSim::Vec(0.f, 500.f, 17.f);
+        mcars[0].boost = 20.f;
+        mcars[1].boost = 100.f;
+        RocketSim::BallState mball{};
+        mball.pos = RocketSim::Vec(0.f, 0.f, 93.f);
+        mball.vel = RocketSim::Vec(0.f, 0.f, 0.f);
+
+        ArenaRewardState mst{};
+        mst.reset(2, mcars, teams, mball, mcfg);
+
+        // Step A: ground touch with |dv_ball|=1000 + boost pickup 20->100 for car 0; boost spend 100->60 for car 1.
+        mball.vel = RocketSim::Vec(0.f, 1000.f, 0.f);
+        mcars[0].boost = 100.f;
+        mcars[1].boost = 60.f;
+        bool t0[2] = {true, false};
+        float mr[4]{};
+        mst.compute(2, mcars, teams, t0, mball, false, TERMINAL_NOT_TERMINAL, mcfg, mr);
+        require_near(mr[0], 0.f, 1e-6f, "mechanic scaffolds leaked into r_sparse");
+        // car 0: touch_accel = 0.4 * (1000/2000) = 0.20, aerial = 0 (z=93<=150), boost = 0.2 * 0.8 = 0.16 => 0.36
+        require_near(mr[1], 0.36f, 1e-5f, "ground touch_accel + boost_pickup mismatch");
+        require_near(mr[3], 0.f, 1e-5f, "boost consumption must not grant boost_pickup");
+
+        // Step B: aerial touch at z=575 ((575-150)/850 = 0.5) with |dv_ball|=0; car 1 gets demoed.
+        mball.pos = RocketSim::Vec(0.f, 0.f, 575.f);
+        mcars[1].isDemoed = true;
+        mcars[1].boost = 0.f;
+        mst.compute(2, mcars, teams, t0, mball, false, TERMINAL_NOT_TERMINAL, mcfg, mr);
+        require_near(mr[1], 0.30f, 1e-5f, "aerial_touch reward mismatch at z=575");
+
+        // Step C: car 1 respawns with 33.3 boost (prev_demoed == true -> must NOT trigger boost_pickup!)
+        mcars[1].isDemoed = false;
+        mcars[1].boost = 33.333f;
+        bool tnone[2] = {false, false};
+        mst.compute(2, mcars, teams, tnone, mball, false, TERMINAL_NOT_TERMINAL, mcfg, mr);
+        require_near(mr[3], 0.f, 1e-5f, "demo respawn boost refill must not trigger boost_pickup");
+    }
+
     std::cout << "[PASS] test_pbrs_boundaries\n";
 }
 

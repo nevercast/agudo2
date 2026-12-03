@@ -17,6 +17,9 @@ class RewardConfig:
     vel_to_ball_weight: float = 0.05      # Car velocity toward ball (channel 1, annealed -> 0)
     vel_ball_to_goal_weight: float = 0.20 # Ball velocity toward opp goal (channel 1, annealed -> 0)
     face_ball_weight: float = 0.01        # Nose alignment to ball (channel 1, annealed -> 0)
+    touch_accel_weight: float = 0.0       # |dv_ball|/2000 on touch (channel 1, unlocks power-shots/flips)
+    aerial_touch_weight: float = 0.0      # clamp((ball_z-150)/850, 0, 1) on touch (channel 1, unlocks aerials)
+    boost_pickup_weight: float = 0.0      # Positive boost pickup delta/100 (channel 1, unlocks pad routing)
     normalization_distance: float = 12000.0
     potential_gamma: float = 0.99
 
@@ -86,6 +89,7 @@ class PPOConfig:
     prioritize_learn_stream: bool = False # If True: learn_stream=-1 (high), infer_stream=0 (normal)
     plasticity_log_interval: int = 10     # Log SVD effective rank & dormant neurons every N iters
     min_steady_sps: float = 0.0           # Low-SPS watchdog: abort if SPS < threshold for 3 iters after iter 5 (0=off)
+    soften_action_logits: float = 1.0     # One-time temperature (>1.0) to divide actor_head.logits on resume
 
 
 @dataclass

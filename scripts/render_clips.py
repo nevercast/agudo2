@@ -308,14 +308,15 @@ class _BroadcastRenderer:
         draw.text((ex0 + 6, ey0 + 3), "ELEVATION (Y vs Z)", fill=(160, 180, 200), font=self.f_sm)
 
         def map_yz(y: float, z: float) -> tuple[float, float]:
-            px = ex0 + ((y + FIELD_Y) / (2.0 * FIELD_Y)) * ew
+            # Match 3D broadcast orientation: Orange (+Y) on LEFT, Blue (-Y) on RIGHT
+            px = ex0 + ((FIELD_Y - y) / (2.0 * FIELD_Y)) * ew
             py = ey0 + eh - (max(0.0, min(FIELD_Z, z)) / FIELD_Z) * (eh - 18) - 4
             return px, py
 
-        # Crossbar height guide
+        # Crossbar height guide (Orange left, Blue right)
         _, gz_y = map_yz(0.0, GOAL_H)
-        draw.line([(ex0, gz_y), (ex0 + 18, gz_y)], fill=(60, 150, 255), width=2)
-        draw.line([(ex0 + ew - 18, gz_y), (ex0 + ew, gz_y)], fill=(255, 145, 50), width=2)
+        draw.line([(ex0, gz_y), (ex0 + 18, gz_y)], fill=(255, 145, 50), width=2)
+        draw.line([(ex0 + ew - 18, gz_y), (ex0 + ew, gz_y)], fill=(60, 150, 255), width=2)
         eb_x, eb_y = map_yz(by, bz)
         draw.ellipse((eb_x - 5, eb_y - 5, eb_x + 5, eb_y + 5), fill=(250, 250, 255))
         for idx, col in [(0, (65, 165, 255)), (1, (255, 145, 50))]:
@@ -349,15 +350,18 @@ class _BroadcastRenderer:
         draw.line([(872, 60), (872, 628)], fill=(50, 68, 90), width=2)
         self._draw_topdown_and_elevation(draw, state, trail)
 
-        # 3) Top scoreboard HUD
+        # 3) Top scoreboard HUD (matches 3D broadcast view: ORANGE on LEFT, BLUE on RIGHT)
         draw.rectangle((0, 0, self.w, 60), fill=(16, 22, 34))
         draw.line([(0, 60), (self.w, 60)], fill=(60, 80, 105), width=2)
-        draw.text((24, 16), f"BLUE: {self.blue_name}", fill=(95, 180, 255), font=self.f_med)
+        draw.text((24, 16), f"ORANGE: {self.orange_name}", fill=(255, 165, 80), font=self.f_med)
         mins = int(clock_s) // 60
         secs = int(clock_s) % 60
-        score_txt = f"{blue_goals}  -  {orange_goals}    [{mins:02d}:{secs:02d}]"
-        draw.text((495, 13), score_txt, fill=(245, 248, 255), font=self.f_big)
-        draw.text((895, 16), f"ORANGE: {self.orange_name}", fill=(255, 165, 80), font=self.f_med)
+        # Color-coded score matching left=ORANGE, right=BLUE
+        draw.text((480, 13), f"{orange_goals}", fill=(255, 165, 80), font=self.f_big)
+        draw.text((512, 13), "-", fill=(220, 225, 235), font=self.f_big)
+        draw.text((536, 13), f"{blue_goals}", fill=(95, 180, 255), font=self.f_big)
+        draw.text((590, 13), f"[{mins:02d}:{secs:02d}]", fill=(245, 248, 255), font=self.f_big)
+        draw.text((895, 16), f"BLUE: {self.blue_name}", fill=(95, 180, 255), font=self.f_med)
 
         # 4) Bottom telemetry bar
         draw.rectangle((0, 628, self.w, self.h), fill=(16, 22, 34))

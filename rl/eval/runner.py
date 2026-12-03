@@ -37,6 +37,7 @@ def run_match_1v1(
     tick_skip: int = 8,
     action_delay: int = 7,
     collision_meshes_dir: str | Path = "assets",
+    kickoff_window_seconds: float = 10.0,
 ) -> dict[str, Any]:
     """Run one deterministic 1v1 regulation match in RocketSim via sim_core."""
     grp, buf = make_sim_group(
@@ -56,8 +57,14 @@ def run_match_1v1(
     orange_policy.reset()
 
     total_steps = max(1, int(round(regulation_seconds * 120.0 / tick_skip)))
+    step_dt = float(tick_skip) / 120.0
     blue_goals = 0
     orange_goals = 0
+    blue_kickoff_goals = 0
+    orange_kickoff_goals = 0
+    blue_open_play_goals = 0
+    orange_open_play_goals = 0
+    steps_since_kickoff = 0
 
     for _ in range(total_steps):
         state = grp.get_arena_state(0)
@@ -70,19 +77,35 @@ def run_match_1v1(
         grp.sync()
         grp.step_second_half_async()
         grp.sync()
+        steps_since_kickoff += 1
 
         if int(buf.terminals[0].item()) == TERMINAL_NORMAL:
             r_blue_sparse = float(buf.rewards[0, 0].item())
+            is_kickoff_goal = (steps_since_kickoff * step_dt) <= kickoff_window_seconds
             if r_blue_sparse > 0.0:
                 blue_goals += 1
+                if is_kickoff_goal:
+                    blue_kickoff_goals += 1
+                else:
+                    blue_open_play_goals += 1
             elif r_blue_sparse < 0.0:
                 orange_goals += 1
+                if is_kickoff_goal:
+                    orange_kickoff_goals += 1
+                else:
+                    orange_open_play_goals += 1
+            steps_since_kickoff = 0
             blue_policy.reset()
             orange_policy.reset()
 
     return {
         "blue_goals": blue_goals,
         "orange_goals": orange_goals,
+        "blue_kickoff_goals": blue_kickoff_goals,
+        "orange_kickoff_goals": orange_kickoff_goals,
+        "blue_open_play_goals": blue_open_play_goals,
+        "orange_open_play_goals": orange_open_play_goals,
+        "kickoff_window_seconds": float(kickoff_window_seconds),
         "duration_seconds": float(regulation_seconds),
         "termination": "regulation",
     }
@@ -126,8 +149,12 @@ def _run_fixtures_chunk(payload: dict[str, Any]) -> list[tuple[int, dict[str, An
         )
         if fx["side"] == 0:
             left_goals, right_goals = res["blue_goals"], res["orange_goals"]
+            left_ko, right_ko = res["blue_kickoff_goals"], res["orange_kickoff_goals"]
+            left_op, right_op = res["blue_open_play_goals"], res["orange_open_play_goals"]
         else:
             left_goals, right_goals = res["orange_goals"], res["blue_goals"]
+            left_ko, right_ko = res["orange_kickoff_goals"], res["blue_kickoff_goals"]
+            left_op, right_op = res["orange_open_play_goals"], res["blue_open_play_goals"]
         left_score = 0.5 if left_goals == right_goals else float(left_goals > right_goals)
         out.append(
             (
@@ -136,6 +163,10 @@ def _run_fixtures_chunk(payload: dict[str, Any]) -> list[tuple[int, dict[str, An
                     **fx,
                     "left_goals": left_goals,
                     "right_goals": right_goals,
+                    "left_kickoff_goals": left_ko,
+                    "right_kickoff_goals": right_ko,
+                    "left_open_play_goals": left_op,
+                    "right_open_play_goals": right_op,
                     "left_score": left_score,
                     "draw": left_goals == right_goals,
                     "duration_seconds": res["duration_seconds"],
@@ -172,14 +203,22 @@ def _execute_fixtures(
             )
             if fx["side"] == 0:
                 left_goals, right_goals = res["blue_goals"], res["orange_goals"]
+                left_ko, right_ko = res["blue_kickoff_goals"], res["orange_kickoff_goals"]
+                left_op, right_op = res["blue_open_play_goals"], res["orange_open_play_goals"]
             else:
                 left_goals, right_goals = res["orange_goals"], res["blue_goals"]
+                left_ko, right_ko = res["orange_kickoff_goals"], res["blue_kickoff_goals"]
+                left_op, right_op = res["orange_open_play_goals"], res["blue_open_play_goals"]
             left_score = 0.5 if left_goals == right_goals else float(left_goals > right_goals)
             records.append(
                 {
                     **fx,
                     "left_goals": left_goals,
                     "right_goals": right_goals,
+                    "left_kickoff_goals": left_ko,
+                    "right_kickoff_goals": right_ko,
+                    "left_open_play_goals": left_op,
+                    "right_open_play_goals": right_op,
                     "left_score": left_score,
                     "draw": left_goals == right_goals,
                     "duration_seconds": res["duration_seconds"],
@@ -293,10 +332,42 @@ def run_gauntlet(
         candidate_bundle_dir=candidate_bundle_dir,
     )
     per_opp_scores: dict[str, list[float]] = {opp.name: [] for opp in anchor_candidates}
+    per_opp_goals: dict[str, dict[str, int]] = {
+        opp.name: {
+            "goals_for": 0,
+            "goals_against": 0,
+            "kickoff_goals_for": 0,
+            "open_play_goals_for": 0,
+            "kickoff_goals_against": 0,
+            "open_play_goals_against": 0,
+        }
+        for opp in anchor_candidates
+    }
+    overall_goals = {
+        "goals_for": 0,
+        "goals_against": 0,
+        "kickoff_goals_for": 0,
+        "open_play_goals_for": 0,
+        "kickoff_goals_against": 0,
+        "open_play_goals_against": 0,
+    }
     name_by_hash = {c.policy_hash: c.name for c in all_candidates}
     for record in games_played:
         opp_name = name_by_hash[record["right_policy_hash"]]
         per_opp_scores[opp_name].append(float(record["left_score"]))
+        gf = int(record["left_goals"])
+        ga = int(record["right_goals"])
+        kof = int(record.get("left_kickoff_goals", 0))
+        opf = int(record.get("left_open_play_goals", 0))
+        koa = int(record.get("right_kickoff_goals", 0))
+        opa = int(record.get("right_open_play_goals", 0))
+        for bucket in (per_opp_goals[opp_name], overall_goals):
+            bucket["goals_for"] += gf
+            bucket["goals_against"] += ga
+            bucket["kickoff_goals_for"] += kof
+            bucket["open_play_goals_for"] += opf
+            bucket["kickoff_goals_against"] += koa
+            bucket["open_play_goals_against"] += opa
 
     wall_seconds = time.perf_counter() - t0
 
@@ -346,6 +417,15 @@ def run_gauntlet(
     worst_case_wr = min(winrates.values()) if winrates else 0.0
     cand_rating = ratings[candidate.policy_hash]
 
+    def _with_rates(bucket: dict[str, int]) -> dict[str, Any]:
+        gf = bucket["goals_for"]
+        ga = bucket["goals_against"]
+        return {
+            **bucket,
+            "kickoff_goal_rate_for": (bucket["kickoff_goals_for"] / gf) if gf > 0 else 0.0,
+            "kickoff_goal_rate_against": (bucket["kickoff_goals_against"] / ga) if ga > 0 else 0.0,
+        }
+
     return {
         "tournament_id": t_id,
         "candidate": candidate.to_dict(),
@@ -354,6 +434,11 @@ def run_gauntlet(
         "elo_upper_95": cand_rating["upper_95"],
         "worst_case_winrate": worst_case_wr,
         "per_opponent_winrate": winrates,
+        "goal_breakdown": {
+            "kickoff_window_seconds": 10.0,
+            "overall": _with_rates(overall_goals),
+            "per_opponent": {opp: _with_rates(b) for opp, b in per_opp_goals.items()},
+        },
         "games_played": len(games_played),
         "wall_seconds": wall_seconds,
         "ratings": {
