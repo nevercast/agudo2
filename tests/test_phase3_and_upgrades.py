@@ -215,7 +215,7 @@ def test_policy_zoo_pfsp_sampling_and_persistence(tmp_path: Path) -> None:
 def test_phase3_league_router_and_runner_end_to_end(tmp_path: Path, team_size: int) -> None:
     p3_cfg = load_train_config("configs/p3_league_1v1.yaml")
     assert p3_cfg.league.enabled is True
-    assert p3_cfg.league.mirror_fraction == pytest.approx(0.50)
+    assert p3_cfg.league.mirror_fraction == pytest.approx(0.80)
 
     m_cfg = ModelConfig(d_model=32, n_heads=2, n_layers=1, ffn_dim=64, use_bf16=False)
     seed_bundle = tmp_path / "seed_opp"
@@ -300,3 +300,40 @@ def test_low_sps_watchdog_trips_after_warmup(tmp_path: Path) -> None:
     runner = AsyncPPORunner(cfg, device_override="cpu")
     with pytest.raises(RuntimeError, match="Low-SPS watchdog tripped"):
         runner.run(max_iterations=12)
+
+
+def test_policy_zoo_winrate_aware_eviction_and_disk_cleanup(tmp_path: Path) -> None:
+    m_cfg = ModelConfig(d_model=16, n_heads=2, n_layers=1, ffn_dim=32, use_bf16=False)
+    zoo_dir = tmp_path / "zoo"
+    zoo = PolicyZoo(zoo_dir, max_size=3, ema_alpha=0.5)
+
+    # External seed bundle (must never be evicted or deleted)
+    ext_seed = tmp_path / "external_seed"
+    save_checkpoint_bundle(ext_seed, ActorCriticEntityTx(m_cfg), step=10, iteration=1, run_name="seed")
+    e_seed = zoo.register_bundle(ext_seed, kind="seed", added_iter=0)
+
+    # Hard older historical snapshot (inside zoo_dir)
+    hard_dir = zoo_dir / "snap_hard"
+    save_checkpoint_bundle(hard_dir, ActorCriticEntityTx(m_cfg), step=100, iteration=10, run_name="run")
+    e_hard = zoo.register_bundle(hard_dir, kind="historical", added_iter=10)
+    for _ in range(12):
+        zoo.record_goal_event(e_hard.entry_id, main_scored=False)  # hard: main loses
+
+    # Easy newer historical snapshot (inside zoo_dir) -> should be evicted BEFORE hard older one!
+    easy_dir = zoo_dir / "snap_easy"
+    save_checkpoint_bundle(easy_dir, ActorCriticEntityTx(m_cfg), step=200, iteration=20, run_name="run")
+    e_easy = zoo.register_bundle(easy_dir, kind="historical", added_iter=20)
+    for _ in range(12):
+        zoo.record_goal_event(e_easy.entry_id, main_scored=True)  # dominated: main wins ~100%
+
+    # Adding 4th entry exceeds max_size=3 -> must evict e_easy and delete easy_dir on disk
+    new_dir = zoo_dir / "snap_new"
+    save_checkpoint_bundle(new_dir, ActorCriticEntityTx(m_cfg), step=300, iteration=30, run_name="run")
+    e_new = zoo.register_bundle(new_dir, kind="historical", added_iter=30)
+
+    assert len(zoo) == 3
+    assert e_seed.entry_id in zoo.entries and ext_seed.is_dir()
+    assert e_hard.entry_id in zoo.entries and hard_dir.is_dir()
+    assert e_new.entry_id in zoo.entries and new_dir.is_dir()
+    assert e_easy.entry_id not in zoo.entries
+    assert not easy_dir.exists()

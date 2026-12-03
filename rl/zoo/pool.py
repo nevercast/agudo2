@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -78,6 +79,7 @@ class PolicyZoo:
         *,
         kind: str = "historical",
         added_iter: int = 0,
+        protected_ids: set[str] | None = None,
     ) -> ZooEntry:
         bdir = Path(bundle_dir).resolve()
         meta_path = bdir / "meta.json"
@@ -98,19 +100,50 @@ class PolicyZoo:
             ema_winrate=0.5,
         )
         self.entries[entry_id] = entry
-        self._prune()
+        self._prune(protected_ids=protected_ids)
         self.save()
         return entry
 
-    def _prune(self) -> None:
+    def _prune(
+        self,
+        *,
+        protected_ids: set[str] | None = None,
+        min_eval_goals: int = 10,
+        easy_winrate_threshold: float = 0.80,
+    ) -> list[str]:
+        """Evict excess historical snapshots, preferring easiest/dominated ones first.
+
+        Never prunes non-historical entries (seed/exploiter/milestone) or currently
+        protected IDs. Deletes evicted snapshot directories only if they reside inside
+        `self.zoo_dir` so external seed bundles are never touched.
+        """
         if len(self.entries) <= self.max_size:
-            return
-        # Never prune seed/exploiter entries first; prune oldest/easiest historical snapshots
-        historical = [e for e in self.entries.values() if e.kind == "historical"]
-        historical.sort(key=lambda e: (e.added_iter, e.step))
-        while len(self.entries) > self.max_size and historical:
-            victim = historical.pop(0)
+            return []
+        prot = protected_ids or set()
+        evictable = [
+            e
+            for e in self.entries.values()
+            if e.kind == "historical" and e.entry_id not in prot
+        ]
+        # Priority 0: evaluated & dominated (highest ema_winrate first, then oldest)
+        # Priority 1: remaining historical snapshots (oldest first)
+        def _evict_key(e: ZooEntry) -> tuple[int, float, int, int]:
+            total_goals = int(e.goals_for) + int(e.goals_against)
+            is_dominated = total_goals >= min_eval_goals and float(e.ema_winrate) >= easy_winrate_threshold
+            if is_dominated:
+                return (0, -float(e.ema_winrate), int(e.added_iter), int(e.step))
+            return (1, 0.0, int(e.added_iter), int(e.step))
+
+        evictable.sort(key=_evict_key)
+        evicted: list[str] = []
+        while len(self.entries) > self.max_size and evictable:
+            victim = evictable.pop(0)
             self.entries.pop(victim.entry_id, None)
+            evicted.append(victim.entry_id)
+            vpath = Path(victim.bundle_path).resolve()
+            if vpath.is_dir() and vpath != self.zoo_dir and vpath.is_relative_to(self.zoo_dir):
+                shutil.rmtree(vpath, ignore_errors=True)
+        return evicted
 
     def pfsp_weights(self, *, mode: str = "hard", power: float = 2.0) -> dict[str, float]:
         if not self.entries:

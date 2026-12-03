@@ -385,9 +385,18 @@ class AsyncPPORunner:
         for p in self.infer_actor.parameters():
             p.requires_grad_(False)
 
-        # Explicit stream priorities: infer (-1 high) vs learn (0 normal)
-        self.infer_stream = torch.cuda.Stream(device=self.device, priority=-1) if self.is_cuda else None
-        self.learn_stream = torch.cuda.Stream(device=self.device, priority=0) if self.is_cuda else None
+        # Explicit CUDA stream priorities: default infer (-1 high) vs learn (0 normal),
+        # or swapped if cfg.ppo.prioritize_learn_stream is True.
+        if self.is_cuda:
+            if cfg.ppo.prioritize_learn_stream:
+                self.infer_stream = torch.cuda.Stream(device=self.device, priority=0)
+                self.learn_stream = torch.cuda.Stream(device=self.device, priority=-1)
+            else:
+                self.infer_stream = torch.cuda.Stream(device=self.device, priority=-1)
+                self.learn_stream = torch.cuda.Stream(device=self.device, priority=0)
+        else:
+            self.infer_stream = None
+            self.learn_stream = None
 
         # Ping-pong VRAM RolloutSlots
         self.rollout_slots = [
@@ -629,7 +638,13 @@ class AsyncPPORunner:
                 iteration=completed_iter,
                 run_name=self.cfg.run_name,
             )
-            self.zoo.register_bundle(snap_dir, kind="historical", added_iter=completed_iter)
+            active_ids = {op.entry.entry_id for op in self.router.active_opponents}
+            self.zoo.register_bundle(
+                snap_dir,
+                kind="historical",
+                added_iter=completed_iter,
+                protected_ids=active_ids,
+            )
             promoted = True
         if len(self.zoo) > 0 and (
             promoted
@@ -737,6 +752,14 @@ class AsyncPPORunner:
             self._record_metrics(row)
 
             if self.cfg.log_interval_iters > 0 and (p_iter % self.cfg.log_interval_iters == 0):
+                plast_str = ""
+                if "plasticity/actor_effective_rank" in row:
+                    plast_str = (
+                        f" | plast a_rk={row['plasticity/actor_effective_rank']:.1f} "
+                        f"a_drm={row['plasticity/actor_dormant_frac']:.2f} "
+                        f"c_rk={row['plasticity/critic_effective_rank']:.1f} "
+                        f"c_drm={row['plasticity/critic_dormant_frac']:.2f}"
+                    )
                 print(
                     f"[iter {p_iter:5d} | steps {p_ts:10,d}] "
                     f"sps={row['perf/overall_sps']:8,.0f} "
@@ -745,6 +768,7 @@ class AsyncPPORunner:
                     f"gpm={row['ppo/goals_per_min']:.2f} kl={row['ppo/approx_kl']:.4f} "
                     f"ent={row['ppo/entropy']:.2f} ec={row['ppo/ent_coef']:.4f} "
                     f"lam={row['ppo/shape_lambda']:.2f} g_s={row['ppo/gamma_sparse']:.4f}"
+                    f"{plast_str}"
                 )
 
             if self.cfg.checkpoint_interval_iters > 0 and (

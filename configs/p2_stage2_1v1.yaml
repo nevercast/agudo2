@@ -91,11 +91,11 @@ curriculum:
 league:
   enabled: true
   zoo_dir: null
-  mirror_fraction: 0.50
+  mirror_fraction: 0.80
   pfsp_mode: hard
   pfsp_power: 2.0
   max_active_opponents: 4
-  snapshot_add_interval_iters: 25
-  opponent_refresh_iters: 5
+  snapshot_add_interval_iters: 100
+  opponent_refresh_iters: 10
   seed_bundles: []
-  max_zoo_size: 64
+  max_zoo_size: 48

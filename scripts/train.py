@@ -28,6 +28,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--no-cuda-graph", action="store_true")
     p.add_argument("--sync-learner", action="store_true", help="Disable 1-lag async learner overlap")
+    p.add_argument(
+        "--prioritize-learn-stream",
+        action="store_true",
+        help="Give learn_stream high CUDA priority (-1) and infer_stream normal (0)",
+    )
     # Phase 2 curriculum & annealing overrides
     p.add_argument("--snapshot-bank", type=str, default=None, help="Path to mined AG2BANK1 snapshot bank")
     p.add_argument("--kickoff-weight", type=float, default=None)
@@ -77,6 +82,8 @@ def main() -> None:
         cfg.ppo.use_cuda_graph = False
     if args.sync_learner:
         cfg.ppo.async_learner = False
+    if args.prioritize_learn_stream:
+        cfg.ppo.prioritize_learn_stream = True
     if args.snapshot_bank is not None:
         cfg.curriculum.snapshot_bank_path = args.snapshot_bank
     if args.kickoff_weight is not None:
