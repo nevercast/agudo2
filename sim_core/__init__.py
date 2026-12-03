@@ -19,6 +19,11 @@ TERMINAL_TRUNCATED: int = _sim_core.TERMINAL_TRUNCATED
 SNAPSHOT_BYTES: int = _sim_core.SNAPSHOT_BYTES
 
 init_rocketsim = _sim_core.init_rocketsim
+mirror_snapshot = _sim_core.mirror_snapshot
+swap_snapshot_teams = _sim_core.swap_snapshot_teams
+fill_obs_from_snapshot = _sim_core.fill_obs_from_snapshot
+snapshot_summary = _sim_core.snapshot_summary
+build_snapshot_from_state = _sim_core.build_snapshot_from_state
 RewardConfig = _sim_core.RewardConfig
 SimConfig = _sim_core.SimConfig
 GroupBufferPointers = _sim_core.GroupBufferPointers
@@ -110,6 +115,17 @@ def make_sim_group(
     return group, buffers
 
 
+def obs_from_snapshot(
+    snapshot: ArenaSnapshot,
+    ego_idx: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute canonical EntityObs ([42, 24] f32, [42] u8) from a POD ArenaSnapshot."""
+    entities = torch.empty((ENTITY_COUNT, ENTITY_DIM), dtype=torch.float32)
+    mask = torch.empty((ENTITY_COUNT,), dtype=torch.uint8)
+    fill_obs_from_snapshot(snapshot, ego_idx, entities.data_ptr(), mask.data_ptr())
+    return entities, mask
+
+
 __all__ = [
     "ArenaSnapshot",
     "ENTITY_COUNT",
@@ -126,6 +142,12 @@ __all__ = [
     "TERMINAL_NORMAL",
     "TERMINAL_NOT_TERMINAL",
     "TERMINAL_TRUNCATED",
+    "build_snapshot_from_state",
+    "fill_obs_from_snapshot",
     "init_rocketsim",
     "make_sim_group",
+    "mirror_snapshot",
+    "obs_from_snapshot",
+    "snapshot_summary",
+    "swap_snapshot_teams",
 ]

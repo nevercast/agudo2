@@ -143,6 +143,20 @@ class PPOLearner:
             + frac * (self.cfg.shape_lambda_end - self.cfg.shape_lambda_start)
         )
 
+    def gamma_sparse_at(self, timesteps: int) -> float:
+        g_start = float(
+            self.cfg.gamma_sparse
+            if self.cfg.gamma_sparse_start is None
+            else self.cfg.gamma_sparse_start
+        )
+        g_end = float(
+            g_start if self.cfg.gamma_sparse_end is None else self.cfg.gamma_sparse_end
+        )
+        if self.cfg.gamma_sparse_anneal_steps <= 0:
+            return g_start
+        frac = min(1.0, max(0.0, timesteps / float(self.cfg.gamma_sparse_anneal_steps)))
+        return float(g_start + frac * (g_end - g_start))
+
     @torch.no_grad()
     def _eval_critic_batched(
         self,
@@ -165,6 +179,7 @@ class PPOLearner:
         *,
         timesteps: int = 0,
         shape_lambda_override: float | None = None,
+        gamma_sparse_override: float | None = None,
         compute_plasticity: bool = False,
     ) -> dict[str, float]:
         t0 = time.perf_counter()
@@ -210,12 +225,17 @@ class PPOLearner:
             has_bootstrap[bt, bp] = True
 
         # 2) Decoupled 2-head GAE
+        cur_gamma_sparse = (
+            float(gamma_sparse_override)
+            if gamma_sparse_override is not None
+            else self.gamma_sparse_at(timesteps)
+        )
         advantages_2ch, targets_2ch = compute_two_head_gae(
             slot.rewards,
             slot.terminals,
             values,
             bootstrap_values,
-            gamma_sparse=self.cfg.gamma_sparse,
+            gamma_sparse=cur_gamma_sparse,
             gamma_shape=self.cfg.gamma_shape,
             gae_lambda=self.cfg.gae_lambda,
             has_bootstrap=has_bootstrap,
@@ -324,6 +344,7 @@ class PPOLearner:
             "ppo/ev_sparse": ev_sparse,
             "ppo/ev_shape": ev_shape,
             "ppo/shape_lambda": shape_lambda,
+            "ppo/gamma_sparse": cur_gamma_sparse,
             "ppo/reward_sparse_mean": float(slot.rewards[..., 0].mean().item()),
             "ppo/reward_shape_mean": float(slot.rewards[..., 1].mean().item()),
             "ppo/boot_count": float(slot.boot_count),

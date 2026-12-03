@@ -15,7 +15,7 @@ from rl.ppo import AsyncPPORunner
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="agudo2 Phase 1 Async Overlapped PPO Trainer")
+    p = argparse.ArgumentParser(description="agudo2 Async Overlapped PPO Trainer (Phase 1 & 2)")
     p.add_argument("--config", type=str, default=str(REPO_ROOT / "configs" / "p1_train_1v1.yaml"))
     p.add_argument("--output-dir", type=str, default=None)
     p.add_argument("--total-timesteps", type=int, default=None)
@@ -28,6 +28,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--no-cuda-graph", action="store_true")
     p.add_argument("--sync-learner", action="store_true", help="Disable 1-lag async learner overlap")
+    # Phase 2 curriculum & annealing overrides
+    p.add_argument("--snapshot-bank", type=str, default=None, help="Path to mined AG2BANK1 snapshot bank")
+    p.add_argument("--kickoff-weight", type=float, default=None)
+    p.add_argument("--procedural-weight", type=float, default=None)
+    p.add_argument("--snapshot-weight", type=float, default=None)
+    p.add_argument("--subgame-max-seconds", type=float, default=None)
+    p.add_argument("--shape-lambda-start", type=float, default=None)
+    p.add_argument("--shape-lambda-end", type=float, default=None)
+    p.add_argument("--shape-lambda-anneal-steps", type=int, default=None)
+    p.add_argument("--gamma-sparse-start", type=float, default=None)
+    p.add_argument("--gamma-sparse-end", type=float, default=None)
+    p.add_argument("--gamma-sparse-anneal-steps", type=int, default=None)
     return p.parse_args()
 
 
@@ -52,12 +64,36 @@ def main() -> None:
         cfg.ppo.use_cuda_graph = False
     if args.sync_learner:
         cfg.ppo.async_learner = False
+    if args.snapshot_bank is not None:
+        cfg.curriculum.snapshot_bank_path = args.snapshot_bank
+    if args.kickoff_weight is not None:
+        cfg.curriculum.kickoff_weight = args.kickoff_weight
+    if args.procedural_weight is not None:
+        cfg.curriculum.procedural_weight = args.procedural_weight
+    if args.snapshot_weight is not None:
+        cfg.curriculum.snapshot_weight = args.snapshot_weight
+    if args.subgame_max_seconds is not None:
+        cfg.curriculum.subgame_max_episode_seconds = args.subgame_max_seconds
+    if args.shape_lambda_start is not None:
+        cfg.ppo.shape_lambda_start = args.shape_lambda_start
+    if args.shape_lambda_end is not None:
+        cfg.ppo.shape_lambda_end = args.shape_lambda_end
+    if args.shape_lambda_anneal_steps is not None:
+        cfg.ppo.shape_lambda_anneal_steps = args.shape_lambda_anneal_steps
+    if args.gamma_sparse_start is not None:
+        cfg.ppo.gamma_sparse_start = args.gamma_sparse_start
+    if args.gamma_sparse_end is not None:
+        cfg.ppo.gamma_sparse_end = args.gamma_sparse_end
+    if args.gamma_sparse_anneal_steps is not None:
+        cfg.ppo.gamma_sparse_anneal_steps = args.gamma_sparse_anneal_steps
 
     runner = AsyncPPORunner(cfg, device_override=args.device)
+    w_k, w_p, w_s = runner.curriculum_weights
     print(
         f"Starting agudo2 training | run={cfg.run_name} | device={runner.device} | "
         f"team_size={cfg.sim.team_size} | total_players={runner.total_players} | "
         f"steps/iter={runner.timesteps_per_iter:,} | vram_slots={2 * runner.rollout_slots[0].vram_bytes() / 1e6:.1f} MB | "
+        f"setter=[kick={w_k:.2f},proc={w_p:.2f},snap={w_s:.2f}] bank={runner.curriculum_snapshot_count} | "
         f"resumed_step={runner.timesteps:,}"
     )
     runner.run(max_iterations=args.max_iters)

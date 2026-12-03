@@ -52,6 +52,9 @@ class PPOConfig:
     minibatch_size: int = 8192
     epochs: int = 2
     gamma_sparse: float = 0.995
+    gamma_sparse_start: float | None = None  # Phase 2 annealing start (defaults to gamma_sparse)
+    gamma_sparse_end: float | None = None    # Phase 2 annealing end (e.g. 0.99 -> 0.995+)
+    gamma_sparse_anneal_steps: int = 0
     gamma_shape: float = 0.99             # Must match sim.reward.potential_gamma for exact PBRS
     gae_lambda: float = 0.95
     shape_lambda_start: float = 1.0       # Policy mixing weight lambda(t) on A_shape
@@ -77,6 +80,16 @@ class PPOConfig:
 
 
 @dataclass
+class CurriculumConfig:
+    snapshot_bank_path: str | None = None
+    kickoff_weight: float = 1.0           # Permanent kickoff floor (>= 0.20) when mixed curriculum is active
+    procedural_weight: float = 0.0
+    snapshot_weight: float = 0.0
+    min_kickoff_floor: float = 0.20       # SACL Nash requirement: never drop kickoff weight below 20%
+    subgame_max_episode_seconds: float | None = None  # E.g. 12.0s play-through cap (strictly TRUNCATED)
+
+
+@dataclass
 class TrainConfig:
     run_name: str = "agudo2-p1-1v1"
     output_dir: str = "runs/agudo2-p1-1v1"
@@ -89,6 +102,7 @@ class TrainConfig:
     sim: SimConfig = field(default_factory=SimConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
+    curriculum: CurriculumConfig = field(default_factory=CurriculumConfig)
 
 
 @dataclass
@@ -122,6 +136,7 @@ _NESTED_MAP: dict[str, type] = {
     "sim": SimConfig,
     "model": ModelConfig,
     "ppo": PPOConfig,
+    "curriculum": CurriculumConfig,
 }
 
 

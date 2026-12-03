@@ -125,6 +125,122 @@ NB_MODULE(_sim_core, m) {
           nb::arg("silent") = true,
           nb::call_guard<nb::gil_scoped_release>());
 
+    m.def("mirror_snapshot", [](const ArenaSnapshot& snap) {
+        return mirror_snapshot_left_right(snap, get_default_soccar_pad_symmetry());
+    }, nb::arg("snapshot"));
+
+    m.def("swap_snapshot_teams", [](const ArenaSnapshot& snap) {
+        return swap_snapshot_teams(snap, get_default_soccar_pad_symmetry());
+    }, nb::arg("snapshot"));
+
+    m.def("fill_obs_from_snapshot", [](const ArenaSnapshot& snap,
+                                       int ego_idx,
+                                       uintptr_t out_entities_ptr,
+                                       uintptr_t out_mask_ptr) {
+        const int n_players = static_cast<int>(snap.num_blue) + snap.num_orange;
+        if (ego_idx < 0 || ego_idx >= n_players) {
+            throw std::out_of_range("fill_obs_from_snapshot: ego_idx out of range");
+        }
+        build_entity_obs_from_snapshot(
+            snap,
+            ego_idx,
+            get_default_soccar_pad_symmetry(),
+            ptr_from_addr<float>(out_entities_ptr),
+            ptr_from_addr<uint8_t>(out_mask_ptr));
+    }, nb::arg("snapshot"), nb::arg("ego_idx"), nb::arg("out_entities_ptr"), nb::arg("out_mask_ptr"));
+
+    m.def("snapshot_summary", [](const ArenaSnapshot& snap) {
+        nb::dict d;
+        d["num_blue"] = static_cast<int>(snap.num_blue);
+        d["num_orange"] = static_cast<int>(snap.num_orange);
+        d["tick_count"] = snap.tick_count;
+        d["ball_pos"] = nb::make_tuple(snap.ball.pos.x, snap.ball.pos.y, snap.ball.pos.z);
+        d["ball_vel"] = nb::make_tuple(snap.ball.vel.x, snap.ball.vel.y, snap.ball.vel.z);
+        nb::list car_pos;
+        const int n = static_cast<int>(snap.num_blue) + snap.num_orange;
+        for (int i = 0; i < n; ++i) {
+            car_pos.append(nb::make_tuple(snap.cars[i].pos.x, snap.cars[i].pos.y, snap.cars[i].pos.z));
+        }
+        d["car_pos"] = car_pos;
+        return d;
+    }, nb::arg("snapshot"));
+
+    m.def("build_snapshot_from_state", [](int num_blue,
+                                          int num_orange,
+                                          uint64_t tick_count,
+                                          nb::tuple ball_pos,
+                                          nb::tuple ball_vel,
+                                          nb::tuple ball_ang_vel,
+                                          nb::list cars,
+                                          nb::list boost_pads) {
+        if (num_blue < 1 || num_blue > 3 || num_orange < 1 || num_orange > 3) {
+            throw std::invalid_argument("build_snapshot_from_state: team sizes must be 1..3");
+        }
+        if (static_cast<int>(cars.size()) != num_blue + num_orange) {
+            throw std::invalid_argument("build_snapshot_from_state: cars length mismatch");
+        }
+        ArenaSnapshot snap;
+        std::memset(&snap, 0, sizeof(snap));
+        snap.version = 1;
+        snap.num_blue = static_cast<uint8_t>(num_blue);
+        snap.num_orange = static_cast<uint8_t>(num_orange);
+        snap.tick_count = tick_count;
+
+        auto parse_vec = [](const nb::tuple& t) -> Vec3Pod {
+            return Vec3Pod{nb::cast<float>(t[0]), nb::cast<float>(t[1]), nb::cast<float>(t[2])};
+        };
+        snap.ball.pos = parse_vec(ball_pos);
+        snap.ball.vel = parse_vec(ball_vel);
+        snap.ball.ang_vel = parse_vec(ball_ang_vel);
+        snap.ball.rot_mat = Mat3Pod{Vec3Pod{1, 0, 0}, Vec3Pod{0, 1, 0}, Vec3Pod{0, 0, 1}};
+
+        for (std::size_t i = 0; i < cars.size(); ++i) {
+            nb::dict cd = nb::cast<nb::dict>(cars[i]);
+            CarSnapshot& dst = snap.cars[i];
+            dst.team = static_cast<uint8_t>(nb::cast<int>(cd["team"]));
+            dst.active = 1;
+            dst.pos = parse_vec(nb::cast<nb::tuple>(cd["pos"]));
+            dst.vel = parse_vec(nb::cast<nb::tuple>(cd["vel"]));
+            dst.ang_vel = parse_vec(nb::cast<nb::tuple>(cd["ang_vel"]));
+            if (cd.contains("forward") && cd.contains("right") && cd.contains("up")) {
+                dst.rot_mat.forward = parse_vec(nb::cast<nb::tuple>(cd["forward"]));
+                dst.rot_mat.right = parse_vec(nb::cast<nb::tuple>(cd["right"]));
+                dst.rot_mat.up = parse_vec(nb::cast<nb::tuple>(cd["up"]));
+            } else {
+                const float yaw = cd.contains("yaw") ? nb::cast<float>(cd["yaw"]) : 0.f;
+                const float pitch = cd.contains("pitch") ? nb::cast<float>(cd["pitch"]) : 0.f;
+                const float roll = cd.contains("roll") ? nb::cast<float>(cd["roll"]) : 0.f;
+                const auto rm = RocketSim::Angle(yaw, pitch, roll).ToRotMat();
+                dst.rot_mat.forward = Vec3Pod{rm.forward.x, rm.forward.y, rm.forward.z};
+                dst.rot_mat.right = Vec3Pod{rm.right.x, rm.right.y, rm.right.z};
+                dst.rot_mat.up = Vec3Pod{rm.up.x, rm.up.y, rm.up.z};
+            }
+            dst.boost = cd.contains("boost") ? nb::cast<float>(cd["boost"]) : 33.333333f;
+            dst.is_on_ground = (!cd.contains("is_on_ground") || nb::cast<bool>(cd["is_on_ground"])) ? 1 : 0;
+            dst.has_jumped = (cd.contains("has_jumped") && nb::cast<bool>(cd["has_jumped"])) ? 1 : 0;
+            dst.has_double_jumped = (cd.contains("has_double_jumped") && nb::cast<bool>(cd["has_double_jumped"])) ? 1 : 0;
+            dst.has_flipped = (cd.contains("has_flipped") && nb::cast<bool>(cd["has_flipped"])) ? 1 : 0;
+            dst.is_demoed = (cd.contains("is_demoed") && nb::cast<bool>(cd["is_demoed"])) ? 1 : 0;
+            dst.demo_respawn_timer = cd.contains("demo_respawn_timer") ? nb::cast<float>(cd["demo_respawn_timer"]) : 0.f;
+            dst.is_supersonic = (cd.contains("is_supersonic") && nb::cast<bool>(cd["is_supersonic"])) ? 1 : 0;
+        }
+
+        // Default all 34 pads active unless explicit list of (is_active, cooldown) supplied
+        for (int k = 0; k < NUM_BOOST_PADS; ++k) {
+            snap.boost_pads[k].is_active = 1;
+            snap.boost_pads[k].cooldown = 0.f;
+        }
+        const std::size_t n_pads = std::min<std::size_t>(boost_pads.size(), NUM_BOOST_PADS);
+        for (std::size_t k = 0; k < n_pads; ++k) {
+            nb::tuple pt = nb::cast<nb::tuple>(boost_pads[k]);
+            snap.boost_pads[k].is_active = nb::cast<bool>(pt[0]) ? 1 : 0;
+            snap.boost_pads[k].cooldown = nb::cast<float>(pt[1]);
+        }
+        return snap;
+    }, nb::arg("num_blue"), nb::arg("num_orange"), nb::arg("tick_count"),
+       nb::arg("ball_pos"), nb::arg("ball_vel"), nb::arg("ball_ang_vel"),
+       nb::arg("cars"), nb::arg("boost_pads") = nb::list());
+
     nb::class_<RewardConfig>(m, "RewardConfig")
         .def(nb::init<>())
         .def_rw("goal_weight", &RewardConfig::goal_weight)

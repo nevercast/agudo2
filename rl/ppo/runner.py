@@ -12,6 +12,7 @@ from typing import Any
 import torch
 
 from rl.config import TrainConfig, save_config
+from rl.curriculum.dataset import load_snapshot_bank
 from rl.models import ActorCriticEntityTx, sample_masked_gumbel_max
 from rl.ppo.buffer import RolloutSlot
 from rl.ppo.learner import PPOLearner
@@ -21,7 +22,56 @@ from rl.zoo.bundle import (
     load_checkpoint_bundle,
     save_checkpoint_bundle,
 )
-from sim_core import GroupBuffers, make_sim_group
+from sim_core import ArenaSnapshot, GroupBuffers, make_sim_group
+
+
+def _resolve_curriculum(
+    cfg: TrainConfig,
+) -> tuple[list[float], list[ArenaSnapshot], dict[str, Any]]:
+    """Validate mixed state-setter weights, enforce permanent >=20% kickoff floor, and load snapshot bank."""
+    cc = cfg.curriculum
+    raw_weights = [float(cc.kickoff_weight), float(cc.procedural_weight), float(cc.snapshot_weight)]
+    if any(w < 0.0 for w in raw_weights):
+        raise ValueError(f"curriculum setter weights must be non-negative, got {raw_weights}")
+    total_w = sum(raw_weights)
+    if total_w <= 0.0:
+        raise ValueError(f"curriculum setter weights must sum to > 0, got {raw_weights}")
+    norm_w = [w / total_w for w in raw_weights]
+    w_kick, w_proc, w_snap = norm_w
+
+    mixed_active = (w_proc > 0.0) or (w_snap > 0.0)
+    if mixed_active:
+        min_floor = max(0.20, float(cc.min_kickoff_floor))
+        if w_kick < min_floor - 1e-6:
+            raise ValueError(
+                f"Mixed curriculum violates permanent kickoff floor: normalized kickoff_weight={w_kick:.3f} "
+                f"< required min_kickoff_floor={min_floor:.2f}. Keep kickoff >= 20% to preserve "
+                "the full-game Nash equilibrium."
+            )
+
+    snapshots: list[ArenaSnapshot] = []
+    bank_meta: dict[str, Any] = {}
+    if cc.snapshot_bank_path:
+        snapshots, bank_meta = load_snapshot_bank(cc.snapshot_bank_path)
+        if not snapshots:
+            raise ValueError(f"Loaded snapshot bank is empty: {cc.snapshot_bank_path}")
+        matching = [
+            s
+            for s in snapshots
+            if s.num_blue == cfg.sim.team_size and s.num_orange == cfg.sim.team_size
+        ]
+        if not matching:
+            raise ValueError(
+                f"Snapshot bank {cc.snapshot_bank_path} has 0 snapshots matching "
+                f"team_size={cfg.sim.team_size}"
+            )
+        snapshots = matching
+    elif w_snap > 0.0:
+        raise ValueError(
+            "curriculum.snapshot_weight > 0 requires curriculum.snapshot_bank_path to be set"
+        )
+
+    return norm_w, snapshots, bank_meta
 
 
 def _detect_cgroup_cpus() -> int:
@@ -187,6 +237,19 @@ class AsyncPPORunner:
                 f"sim.reward.potential_gamma ({cfg.sim.reward.potential_gamma})"
             )
 
+        # Validate mixed curriculum state-setter & load mined snapshot bank (Phase 2)
+        self.curriculum_weights, curriculum_snapshots, self.curriculum_bank_meta = (
+            _resolve_curriculum(cfg)
+        )
+        self.curriculum_snapshot_count = len(curriculum_snapshots)
+        w_kick, w_proc, w_snap = self.curriculum_weights
+        mixed_active = (w_proc > 0.0) or (w_snap > 0.0)
+        effective_max_ep_seconds = (
+            float(cfg.curriculum.subgame_max_episode_seconds)
+            if (mixed_active and cfg.curriculum.subgame_max_episode_seconds is not None)
+            else float(cfg.sim.max_episode_seconds)
+        )
+
         # Initialize SimGroups
         self.num_groups = cfg.sim.num_groups
         assert self.num_groups >= 1
@@ -208,13 +271,17 @@ class AsyncPPORunner:
                 tick_skip=cfg.sim.tick_skip,
                 action_delay=cfg.sim.action_delay,
                 no_touch_seconds=cfg.sim.no_touch_seconds,
-                max_episode_seconds=cfg.sim.max_episode_seconds,
+                max_episode_seconds=effective_max_ep_seconds,
                 collision_meshes_dir=cfg.sim.collision_meshes_dir,
                 pin_threads=cfg.sim.pin_threads,
                 thread_affinity_offset=g * threads_per_group,
                 light_mem_weight=cfg.sim.light_mem_weight,
                 pin_memory=self.is_cuda,
             )
+            if curriculum_snapshots:
+                grp.push_snapshots(curriculum_snapshots)
+            if mixed_active:
+                grp.set_setter_weights(self.curriculum_weights)
             grp.reset_all()
             self.groups.append(grp)
             self.cpu_buffers.append(buf)
@@ -511,7 +578,8 @@ class AsyncPPORunner:
                     f"(col={row['perf/collect_sps']:8,.0f}, lrn={row['perf/consume_sps']:8,.0f}) | "
                     f"ev_s={row['ppo/ev_sparse']:+.3f} ev_h={row['ppo/ev_shape']:+.3f} | "
                     f"kl={row['ppo/approx_kl']:.4f} clip={row['ppo/clip_fraction']:.3f} "
-                    f"ent={row['ppo/entropy']:.2f} lam={row['ppo/shape_lambda']:.2f}"
+                    f"ent={row['ppo/entropy']:.2f} lam={row['ppo/shape_lambda']:.2f} "
+                    f"g_s={row['ppo/gamma_sparse']:.4f}"
                 )
 
             if self.cfg.checkpoint_interval_iters > 0 and (

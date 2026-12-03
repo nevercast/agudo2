@@ -93,17 +93,17 @@ int find_nearest_pad(
 
 }  // namespace
 
-const BoostPadSymmetry& get_soccar_pad_symmetry(const RocketSim::Arena& arena) {
+const BoostPadSymmetry& get_default_soccar_pad_symmetry() {
     static std::once_flag init_flag;
     static BoostPadSymmetry sym;
     std::call_once(init_flag, [&]() {
-        const auto& pads = arena._boostPads;
-        if (pads.size() != NUM_BOOST_PADS) {
-            throw std::runtime_error("Expected 34 boost pads in Soccar arena");
-        }
+        using namespace RocketSim::RLConst::BoostPads;
+        static_assert(LOCS_AMOUNT_BIG + LOCS_AMOUNT_SMALL_SOCCAR == NUM_BOOST_PADS);
         for (int i = 0; i < NUM_BOOST_PADS; ++i) {
-            sym.positions[i] = to_pod(pads[i]->config.pos);
-            sym.is_big[i] = pads[i]->config.isBig ? 1 : 0;
+            const bool big = i < LOCS_AMOUNT_BIG;
+            const RocketSim::Vec p = big ? LOCS_BIG_SOCCAR[i] : LOCS_SMALL_SOCCAR[i - LOCS_AMOUNT_BIG];
+            sym.positions[i] = Vec3Pod{p.x, p.y, p.z};
+            sym.is_big[i] = big ? 1 : 0;
         }
         for (int i = 0; i < NUM_BOOST_PADS; ++i) {
             const auto& p = sym.positions[i];
@@ -112,6 +112,11 @@ const BoostPadSymmetry& get_soccar_pad_symmetry(const RocketSim::Arena& arena) {
         }
     });
     return sym;
+}
+
+const BoostPadSymmetry& get_soccar_pad_symmetry(const RocketSim::Arena& arena) {
+    (void)arena;
+    return get_default_soccar_pad_symmetry();
 }
 
 ArenaSnapshot capture_snapshot(

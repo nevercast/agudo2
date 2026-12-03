@@ -136,6 +136,9 @@ struct BoostPadSymmetry {
 // Computes exact nearest-pad symmetry maps directly from a Soccar Arena's pads.
 const BoostPadSymmetry& get_soccar_pad_symmetry(const RocketSim::Arena& arena);
 
+// Lazily initializes and returns the canonical Soccar 34-pad symmetry table (from RocketSim RLConst).
+const BoostPadSymmetry& get_default_soccar_pad_symmetry();
+
 // Capture full lossless snapshot from an Arena (ordered_cars: Blue[0..nb-1], Orange[0..no-1]).
 ArenaSnapshot capture_snapshot(
     RocketSim::Arena& arena,
