@@ -215,7 +215,7 @@ def test_policy_zoo_pfsp_sampling_and_persistence(tmp_path: Path) -> None:
 def test_phase3_league_router_and_runner_end_to_end(tmp_path: Path, team_size: int) -> None:
     p3_cfg = load_train_config("configs/p3_league_1v1.yaml")
     assert p3_cfg.league.enabled is True
-    assert p3_cfg.league.mirror_fraction == pytest.approx(0.80)
+    assert p3_cfg.league.mirror_fraction == pytest.approx(0.65)
 
     m_cfg = ModelConfig(d_model=32, n_heads=2, n_layers=1, ffn_dim=64, use_bf16=False)
     seed_bundle = tmp_path / "seed_opp"

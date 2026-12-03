@@ -9,6 +9,7 @@ from .bots import (
     LondonBot,
     NectoBot,
     NextoBot,
+    TensorBot,
     build_default_gauntlet_anchors,
 )
 from .domain import (
@@ -36,6 +37,7 @@ __all__ = [
     "LondonBot",
     "NectoBot",
     "NextoBot",
+    "TensorBot",
     "anchor_policy_hash",
     "build_default_gauntlet_anchors",
     "calibrate_gauntlet_anchors",

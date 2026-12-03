@@ -16,6 +16,7 @@ from rl.eval import (
     LondonBot,
     NectoBot,
     NextoBot,
+    TensorBot,
     calibrate_gauntlet_anchors,
     run_gauntlet,
     run_match_1v1,
@@ -47,6 +48,7 @@ def test_all_gauntlet_bots_produce_valid_actions_on_rocketsim() -> None:
         DemoChaserBot(),
         NectoBot(REPO_ROOT / "third_party_bots" / "necto" / "necto-model.pt"),
         ElementBot(REPO_ROOT / "third_party_bots" / "element" / "model.p"),
+        TensorBot(REPO_ROOT / "third_party_bots" / "tensorbot"),
         NextoBot(REPO_ROOT / "third_party_bots" / "nexto" / "nexto-model.pt"),
         LondonBot(REPO_ROOT / "third_party_bots" / "redd"),
     ]
@@ -119,12 +121,10 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
     )
     report = run_gauntlet(bundle_dir, cfg, repo_root=REPO_ROOT, include_external=True)
 
-    assert report["games_played"] == 16  # 8 anchors * 2 side-swapped games
+    assert report["games_played"] == 12  # 6 active anchors * 2 side-swapped games
     assert set(report["per_opponent_winrate"].keys()) == {
         "cheese_atba_shooter",
-        "cheese_delayed_kickoff",
-        "cheese_goal_camper",
-        "cheese_demo_chaser",
+        "external_tensorbot",
         "external_necto",
         "external_element",
         "external_nexto",
@@ -138,14 +138,15 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
     cal = calibrate_gauntlet_anchors(
         cfg,
         repo_root=REPO_ROOT,
-        include_external=False,  # fast 4-cheese round-robin (6 pairs * 2 sides = 12 games)
+        include_external=True,
+        anchor_names=["cheese_atba_shooter", "external_tensorbot"],
     )
-    assert cal["games_played"] == 12
+    assert cal["games_played"] == 2
 
     snap_dir = tmp_path / "ledger_snap"
     with GauntletLedger(ledger_dir, pool_id="smoke-gauntlet") as ledger:
-        assert len(ledger.all_games()) == 28
-        assert len(ledger.all_candidates()) == 9
+        assert len(ledger.all_games()) == 14
+        assert len(ledger.all_candidates()) == 7
         manifest = ledger.export_snapshot(snap_dir)
         assert (snap_dir / manifest["file"]).is_file()
         assert len(manifest["sha256"]) == 64
@@ -165,8 +166,9 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
         bundle_dir,
         cfg_par,
         repo_root=REPO_ROOT,
-        include_external=False,
+        include_external=True,
+        anchor_names=["cheese_atba_shooter", "external_tensorbot"],
     )
-    assert report_par["games_played"] == 8
+    assert report_par["games_played"] == 4
     for opp, wr in report_par["per_opponent_winrate"].items():
         assert wr == pytest.approx(report["per_opponent_winrate"][opp])

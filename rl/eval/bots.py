@@ -943,21 +943,169 @@ class ElementBot:
         )
 
 
+# ---------------------------------------------------------------------------
+# 7) External Benchmark Bot: TensorBot (TorchScript blue/orange 24-dim obs)
+# ---------------------------------------------------------------------------
+class TensorBot:
+    """Standalone PyTorch adapter for TensorBot-v5 (RLBot botpack r-59) over RocketSim states."""
+
+    name = "external_tensorbot"
+
+    def __init__(
+        self,
+        model_dir: str | Path = "third_party_bots/tensorbot",
+        *,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        self.device = torch.device(device)
+        root = Path(model_dir)
+        self.blue_model = torch.jit.load(str(root / "blueTorchModel.pt"), map_location=self.device)
+        self.orange_model = torch.jit.load(str(root / "orangeTorchModel.pt"), map_location=self.device)
+        self.blue_model.eval()
+        self.orange_model.eval()
+        self._kickoff_touched = False
+        self._kickoff_steer = 0.0
+
+    def reset(self) -> None:
+        self._kickoff_touched = False
+        self._kickoff_steer = 0.0
+
+    @staticmethod
+    def _rotmat_to_euler(
+        fwd: tuple[float, float, float],
+        right: tuple[float, float, float],
+        up: tuple[float, float, float],
+    ) -> tuple[float, float, float]:
+        # UE3 / RLBot convention: pitch = asin(fwd.z), yaw = atan2(fwd.y, fwd.x), roll = atan2(-right.z, up.z)
+        pitch = math.asin(max(-1.0, min(1.0, float(fwd[2]))))
+        yaw = math.atan2(float(fwd[1]), float(fwd[0]))
+        roll = math.atan2(-float(right[2]), float(up[2]))
+        return pitch, yaw, roll
+
+    def build_obs_24(self, arena_state: dict[str, Any], player_idx: int) -> np.ndarray:
+        car = arena_state["cars"][player_idx]
+        ball = arena_state["ball"]
+        team = float(car["team"])
+        cx, cy, cz = car["pos"]
+        vx, vy, vz = car["vel"]
+        ax, ay, az = car["ang_vel"]
+        bx, by, bz = ball["pos"]
+        bvx, bvy, bvz = ball["vel"]
+        pitch, yaw, roll = self._rotmat_to_euler(car["forward"], car["right"], car["up"])
+        is_supersonic = 1.0 if (vx * vx + vy * vy + vz * vz) >= (2200.0 * 2200.0) else 0.0
+
+        return np.array(
+            [
+                team,
+                cx / 4096.0,
+                cy / 5120.0,
+                cz / 2044.0,
+                pitch / (math.pi / 2.0),
+                yaw / math.pi,
+                roll / math.pi,
+                vx / 2300.0,
+                vy / 2300.0,
+                vz / 2300.0,
+                ax / 5.5,
+                ay / 5.5,
+                az / 5.5,
+                1.0 if car["is_on_ground"] else 0.0,
+                is_supersonic,
+                1.0 if car["has_jumped"] else 0.0,
+                1.0 if car["has_double_jumped"] else 0.0,
+                float(car["boost"]) / 100.0,
+                bx / 4096.0,
+                by / 5120.0,
+                bz / 2044.0,
+                bvx / 6000.0,
+                bvy / 6000.0,
+                bvz / 6000.0,
+            ],
+            dtype=np.float32,
+        )
+
+    @torch.no_grad()
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        car = arena_state["cars"][player_idx]
+        ball = arena_state["ball"]
+        bx, by, _ = ball["pos"]
+        bvx, bvy, bvz = ball["vel"]
+        if not self._kickoff_touched:
+            if abs(bx) > 5.0 or abs(by) > 5.0 or (bvx * bvx + bvy * bvy + bvz * bvz) > 25.0:
+                self._kickoff_touched = True
+
+        if not self._kickoff_touched:
+            cx, cy, _ = car["pos"]
+            _, yaw, _ = self._rotmat_to_euler(car["forward"], car["right"], car["up"])
+            car_angle = (math.degrees(math.atan2(cy - by, cx - bx)) + 360.0) % 360.0
+            ori = (((math.degrees(yaw) + 360.0) % 360.0) + 180.0) % 360.0
+            angle_diff = ori - car_angle
+            if abs(angle_diff) > 4.0:
+                if angle_diff < 1.0:
+                    self._kickoff_steer = 0.3
+                elif angle_diff > 1.0:
+                    self._kickoff_steer = -0.3
+            steer_disc = 1.0 if self._kickoff_steer > 0.15 else (-1.0 if self._kickoff_steer < -0.15 else 0.0)
+            ctrl8 = np.array([1.0, steer_disc, 0.0, steer_disc, 0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+            return _controls8_to_action90_idx(
+                ctrl8,
+                is_on_ground=bool(car["is_on_ground"]),
+                action_mask=action_mask,
+            )
+
+        obs_np = self.build_obs_24(arena_state, player_idx)
+        x = torch.from_numpy(obs_np).unsqueeze(0).to(self.device)
+        model = self.blue_model if int(car["team"]) == 0 else self.orange_model
+        steer_t, euler_t, jump_t, boost_t = model(x)
+        def _snap(v: float, deadzone: float = 0.25) -> float:
+            if v > deadzone:
+                return 1.0
+            if v < -deadzone:
+                return -1.0
+            return 0.0
+
+        th = _snap(float(torch.clamp(steer_t[0, 0], -1.0, 1.0).item()))
+        st = _snap(float(torch.clamp(steer_t[0, 1], -1.0, 1.0).item()))
+        pi = _snap(float(torch.clamp(euler_t[0, 0], -1.0, 1.0).item()))
+        ya = _snap(float(torch.clamp(euler_t[0, 1], -1.0, 1.0).item()))
+        ro = _snap(float(torch.clamp(euler_t[0, 2], -1.0, 1.0).item()))
+        ju = 1.0 if float(jump_t[0, 0].item()) > 0.5 else 0.0
+        bo = 1.0 if float(boost_t[0, 0].item()) > 0.5 else 0.0
+        ctrl8 = np.array([th, st, pi, ya, ro, ju, bo, 0.0], dtype=np.float32)
+        return _controls8_to_action90_idx(
+            ctrl8,
+            is_on_ground=bool(car["is_on_ground"]),
+            action_mask=action_mask,
+        )
+
+
 def build_default_gauntlet_anchors(
     repo_root: str | Path = ".",
     *,
     include_external: bool = True,
     device: str = "cpu",
 ) -> dict[str, tuple[EvalPolicy, str]]:
-    """Return mapping of anchor_name -> (EvalPolicy instance, kind)."""
+    """Return mapping of anchor_name -> (EvalPolicy instance, kind).
+
+    Active ladder: ATBA Goal Shooter (1000.0 Elo pin) -> TensorBot -> Element -> Necto -> Nexto -> London.
+    Obsolete low-tier cheese bots (DelayedKickoff, GoalCamper, DemoChaser) remain importable but are
+    excluded from the default Gauntlet pool once surpassed at 100% winrate.
+    """
     root = Path(repo_root)
     anchors: dict[str, tuple[EvalPolicy, str]] = {
         "cheese_atba_shooter": (ATBAGoalShooterBot(), "cheese"),
-        "cheese_delayed_kickoff": (DelayedKickoffBot(), "cheese"),
-        "cheese_goal_camper": (GoalLineCamperBot(), "cheese"),
-        "cheese_demo_chaser": (DemoChaserBot(), "cheese"),
     }
     if include_external:
+        tb_dir = root / "third_party_bots" / "tensorbot"
+        if (tb_dir / "blueTorchModel.pt").is_file() and (tb_dir / "orangeTorchModel.pt").is_file():
+            anchors["external_tensorbot"] = (TensorBot(tb_dir, device=device), "external")
         necto_pt = root / "third_party_bots" / "necto" / "necto-model.pt"
         if necto_pt.is_file():
             anchors["external_necto"] = (NectoBot(necto_pt, device=device), "external")
