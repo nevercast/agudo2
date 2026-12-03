@@ -308,7 +308,7 @@ class LondonBot:
 
     def __init__(
         self,
-        rlbot_dir: str | Path = "third_party_bots/redd/runner/rlbot",
+        rlbot_dir: str | Path = "third_party_bots/redd",
         *,
         device: str | torch.device = "cpu",
     ) -> None:
@@ -591,7 +591,7 @@ def build_default_gauntlet_anchors(
         nexto_pt = root / "third_party_bots" / "nexto" / "nexto-model.pt"
         if nexto_pt.is_file():
             anchors["external_nexto"] = (NextoBot(nexto_pt, device=device), "external")
-        london_dir = root / "third_party_bots" / "redd" / "runner" / "rlbot"
+        london_dir = root / "third_party_bots" / "redd"
         if (london_dir / "shared_head.lt").is_file() and (london_dir / "policy.lt").is_file():
             anchors["external_london"] = (LondonBot(london_dir, device=device), "external")
     return anchors

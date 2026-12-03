@@ -41,7 +41,7 @@ def test_all_gauntlet_bots_produce_valid_actions_on_rocketsim() -> None:
         GoalLineCamperBot(),
         DemoChaserBot(),
         NextoBot(REPO_ROOT / "third_party_bots" / "nexto" / "nexto-model.pt"),
-        LondonBot(REPO_ROOT / "third_party_bots" / "redd" / "runner" / "rlbot"),
+        LondonBot(REPO_ROOT / "third_party_bots" / "redd"),
     ]
     for bot in bots:
         bot.reset()
@@ -58,7 +58,7 @@ def test_all_gauntlet_bots_produce_valid_actions_on_rocketsim() -> None:
 
 def test_match_1v1_determinism_with_external_bots() -> None:
     """London vs Nexto short match is deterministic under identical seed."""
-    london = LondonBot(REPO_ROOT / "third_party_bots" / "redd" / "runner" / "rlbot")
+    london = LondonBot(REPO_ROOT / "third_party_bots" / "redd")
     nexto = NextoBot(REPO_ROOT / "third_party_bots" / "nexto" / "nexto-model.pt")
     r1 = run_match_1v1(
         london, nexto, seed=555, regulation_seconds=4.0, collision_meshes_dir=ASSETS_DIR
