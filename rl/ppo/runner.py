@@ -475,17 +475,20 @@ class AsyncPPORunner:
         )
 
         pending_future: concurrent.futures.Future[dict[str, float]] | None = None
-        pending_iter_info: tuple[int, int, dict[str, float], float] | None = None
+        pending_iter_info: tuple[int, int, dict[str, float]] | None = None
         start_wall = time.perf_counter()
+        last_finalize_wall = start_wall
         iters_done = 0
 
         def _finalize_pending() -> None:
-            nonlocal pending_future, pending_iter_info
+            nonlocal pending_future, pending_iter_info, last_finalize_wall
             if pending_future is None or pending_iter_info is None:
                 return
             learn_metrics = pending_future.result()
-            p_iter, p_ts, col_metrics, iter_t0 = pending_iter_info
-            iter_wall = time.perf_counter() - iter_t0
+            p_iter, p_ts, col_metrics = pending_iter_info
+            now = time.perf_counter()
+            iter_wall = now - last_finalize_wall
+            last_finalize_wall = now
             self._sync_actor_weights_to_infer()
 
             row: dict[str, float] = {
@@ -554,7 +557,7 @@ class AsyncPPORunner:
                         do_plast,
                         lam_override,
                     )
-                    pending_iter_info = (self.iteration, self.timesteps, col_metrics, iter_t0)
+                    pending_iter_info = (self.iteration, self.timesteps, col_metrics)
                 else:
                     learn_metrics = self._run_learner_on_slot(
                         slot_idx, self.timesteps, do_plast, lam_override

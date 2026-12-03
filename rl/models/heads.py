@@ -14,9 +14,10 @@ class MaskedCategoricalHead(nn.Module):
 
     def forward(self, features: torch.Tensor, action_mask: torch.Tensor) -> torch.Tensor:
         # Compute masked logits in fp32 for numerical stability in log_softmax / Gumbel-max.
-        raw = self.logits(features.to(self.logits.weight.dtype)).float()
-        legal = action_mask.bool()
-        return raw.masked_fill(~legal, NEG_INF_MASK_VALUE)
+        with torch.amp.autocast(device_type=features.device.type, enabled=False):
+            raw = self.logits(features.to(self.logits.weight.dtype)).float()
+            legal = action_mask.bool()
+            return raw.masked_fill(~legal, NEG_INF_MASK_VALUE)
 
 
 def sample_masked_gumbel_max(
@@ -49,5 +50,6 @@ class TwoHeadCritic(nn.Module):
         self.v_shape = nn.Linear(d_model, 1)
 
     def forward(self, features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        f32 = features.float()
-        return self.v_sparse(f32).squeeze(-1), self.v_shape(f32).squeeze(-1)
+        with torch.amp.autocast(device_type=features.device.type, enabled=False):
+            f32 = features.float()
+            return self.v_sparse(f32).squeeze(-1), self.v_shape(f32).squeeze(-1)

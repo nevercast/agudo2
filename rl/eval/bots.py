@@ -459,7 +459,10 @@ class NextoBot:
         *,
         device: str | torch.device = "cpu",
     ) -> None:
-        self.device = torch.device(device)
+        # Nexto's traced TorchScript graph hardcodes `torch.device("cpu")` on internal
+        # action-embedding constants, so it must always execute on CPU (also fastest at B=1).
+        del device
+        self.device = torch.device("cpu")
         self.actor = torch.jit.load(str(model_path), map_location=self.device)
         self.actor.eval()
         self._prev_action = np.zeros(8, dtype=np.float32)

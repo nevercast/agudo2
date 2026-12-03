@@ -25,7 +25,7 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if hasattr(F, "rms_norm"):
-            return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
+            return F.rms_norm(x, (x.shape[-1],), self.weight.to(x.dtype), self.eps)
         x_f = x.float()
         normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (normed * self.weight.float()).to(x.dtype)
@@ -105,7 +105,8 @@ class EntityTxTrunk(nn.Module):
     def forward(self, entities: torch.Tensor, entity_mask: torch.Tensor) -> torch.Tensor:
         # entities: [B, E, D_e], entity_mask: [B, E] (uint8 or bool; 1=valid, 0=pad)
         valid = entity_mask.bool()
-        x = self.in_proj(entities) + self.type_emb(self.token_type_ids).unsqueeze(0)
+        x = self.in_proj(entities)
+        x = x + self.type_emb(self.token_type_ids).to(x.dtype).unsqueeze(0)
         x = x * valid.unsqueeze(-1).to(x.dtype)
 
         # Additive key padding bias in input dtype [B, 1, 1, E] (34% faster SDPA than bool mask on Ada/4090)
