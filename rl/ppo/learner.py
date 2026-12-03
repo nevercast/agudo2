@@ -86,7 +86,6 @@ class PPOLearner:
             self._actor_loss_fn = torch.compile(self._raw_actor_loss)
             self._critic_loss_fn = torch.compile(self._raw_critic_loss)
             self._critic_eval_fn = torch.compile(self._raw_critic_fwd)
-            self._gae_fn = torch.compile(compute_two_head_gae)
 
     def _autocast(self):
         if self.use_bf16:

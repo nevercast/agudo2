@@ -11,9 +11,12 @@ import yaml
 class RewardConfig:
     goal_weight: float = 1.0
     first_touch_weight: float = 0.25
-    touch_weight: float = 0.25            # Per-touch shaping bonus (channel 1, annealed -> 0)
+    touch_weight: float = 0.30            # Per-touch shaping bonus (channel 1, annealed -> 0)
     target_distance_weight: float = 0.50  # Boundary-aware PBRS (channel 1)
     ball_progress_weight: float = 1.50    # Boundary-aware PBRS (channel 1)
+    vel_to_ball_weight: float = 0.05      # Car velocity toward ball (channel 1, annealed -> 0)
+    vel_ball_to_goal_weight: float = 0.20 # Ball velocity toward opp goal (channel 1, annealed -> 0)
+    face_ball_weight: float = 0.01        # Nose alignment to ball (channel 1, annealed -> 0)
     normalization_distance: float = 12000.0
     potential_gamma: float = 0.99
 
@@ -81,6 +84,7 @@ class PPOConfig:
     use_cuda_graph: bool = True
     async_learner: bool = True            # 1-iteration-lag overlapped learner thread/stream
     plasticity_log_interval: int = 10     # Log SVD effective rank & dormant neurons every N iters
+    min_steady_sps: float = 0.0           # Low-SPS watchdog: abort if SPS < threshold for 3 iters after iter 5 (0=off)
 
 
 @dataclass

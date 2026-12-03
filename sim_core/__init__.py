@@ -115,6 +115,9 @@ def make_sim_group(
         cfg.reward.touch_weight = float(getattr(reward_cfg, "touch_weight", 0.0))
         cfg.reward.target_distance_weight = float(reward_cfg.target_distance_weight)
         cfg.reward.ball_progress_weight = float(reward_cfg.ball_progress_weight)
+        cfg.reward.vel_to_ball_weight = float(getattr(reward_cfg, "vel_to_ball_weight", 0.0))
+        cfg.reward.vel_ball_to_goal_weight = float(getattr(reward_cfg, "vel_ball_to_goal_weight", 0.0))
+        cfg.reward.face_ball_weight = float(getattr(reward_cfg, "face_ball_weight", 0.0))
         cfg.reward.normalization_distance = float(reward_cfg.normalization_distance)
         cfg.reward.potential_gamma = float(reward_cfg.potential_gamma)
 

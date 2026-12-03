@@ -248,6 +248,9 @@ NB_MODULE(_sim_core, m) {
         .def_rw("touch_weight", &RewardConfig::touch_weight)
         .def_rw("target_distance_weight", &RewardConfig::target_distance_weight)
         .def_rw("ball_progress_weight", &RewardConfig::ball_progress_weight)
+        .def_rw("vel_to_ball_weight", &RewardConfig::vel_to_ball_weight)
+        .def_rw("vel_ball_to_goal_weight", &RewardConfig::vel_ball_to_goal_weight)
+        .def_rw("face_ball_weight", &RewardConfig::face_ball_weight)
         .def_rw("normalization_distance", &RewardConfig::normalization_distance)
         .def_rw("potential_gamma", &RewardConfig::potential_gamma);
 

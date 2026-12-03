@@ -20,6 +20,9 @@ struct RewardConfig {
     float touch_weight = 0.0f;            // Channel 1 (r_shape): per-touch bonus (annealed -> 0)
     float target_distance_weight = 0.05f; // Channel 1 (r_shape): boundary-aware PBRS
     float ball_progress_weight = 0.10f;   // Channel 1 (r_shape): boundary-aware PBRS
+    float vel_to_ball_weight = 0.0f;      // Channel 1 (r_shape): car velocity toward ball (annealed -> 0)
+    float vel_ball_to_goal_weight = 0.0f; // Channel 1 (r_shape): ball velocity toward opp goal (annealed -> 0)
+    float face_ball_weight = 0.0f;        // Channel 1 (r_shape): car nose alignment to ball (annealed -> 0)
     float normalization_distance = 12000.0f;
     float potential_gamma = 0.99f;
 };

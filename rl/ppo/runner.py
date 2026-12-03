@@ -692,6 +692,25 @@ class AsyncPPORunner:
         start_wall = time.perf_counter()
         last_finalize_wall = start_wall
         iters_done = 0
+        finalized_in_session = 0
+        low_sps_streak = 0
+
+        def _check_sps_watchdog(iter_num: int, overall_sps: float) -> None:
+            nonlocal finalized_in_session, low_sps_streak
+            finalized_in_session += 1
+            min_sps = float(self.cfg.ppo.min_steady_sps)
+            if min_sps <= 0.0 or finalized_in_session <= 5:
+                return
+            if overall_sps < min_sps:
+                low_sps_streak += 1
+                if low_sps_streak >= 3:
+                    raise RuntimeError(
+                        f"Low-SPS watchdog tripped at iter {iter_num}: "
+                        f"overall_sps={overall_sps:,.0f} < min_steady_sps={min_sps:,.0f} "
+                        "for 3 consecutive iterations (check for torch.compile recompilation or CPU starvation)."
+                    )
+            else:
+                low_sps_streak = 0
 
         def _finalize_pending() -> None:
             nonlocal pending_future, pending_iter_info, last_finalize_wall
@@ -735,6 +754,7 @@ class AsyncPPORunner:
                 print(f"  -> saved checkpoint step={meta.step:,} hash={meta.policy_hash[:12]}")
 
             self._maybe_update_league(p_iter, p_ts)
+            _check_sps_watchdog(p_iter, row["perf/overall_sps"])
 
             pending_future = None
             pending_iter_info = None
@@ -807,6 +827,7 @@ class AsyncPPORunner:
                     ):
                         self.save_checkpoint()
                     self._maybe_update_league(self.iteration, self.timesteps)
+                    _check_sps_watchdog(self.iteration, row["perf/overall_sps"])
 
             # Drain final 1-lag async update
             _finalize_pending()

@@ -430,8 +430,8 @@ void test_snapshot_roundtrip_and_symmetry() {
     build_entity_obs_from_snapshot(mirrored, 0, pad_sym, obs_mir, mask_mir);
 
     // Check ego, teammates, opponents car tokens under X-mirror:
-    // X-odd indices: pos.x(0), rel.x(3), vel.x(6), fwd.x(9), up.x(12), ang.y(16), ang.z(17)
-    const std::array<int, 7> car_odd_dims = {0, 3, 6, 9, 12, 16, 17};
+    // X-odd indices: pos.x(0), ego_local_right(4), vel.x(6), fwd.x(9), up.x(12), ang.y(16), ang.z(17)
+    const std::array<int, 7> car_odd_dims = {0, 4, 6, 9, 12, 16, 17};
     for (int e : {0, 2, 4, 5}) {
         require(mask_orig[e] == 1 && mask_mir[e] == 1, "2v2 car token mask missing");
         for (int d = 0; d < ENTITY_DIM; ++d) {

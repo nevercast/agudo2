@@ -15,7 +15,7 @@ from rl.config import ModelConfig
 from rl.models import ActorCriticEntityTx
 
 BUNDLE_SCHEMA_VERSION = 1
-OBS_SCHEMA_VERSION = "EntityObs-42x24-v1"
+OBS_SCHEMA_VERSION = "EntityObs-42x24-v2"
 ACTION_SCHEMA_VERSION = "DefaultAction90V2"
 ARCH_NAME = "ActorCriticEntityTx-v2"
 

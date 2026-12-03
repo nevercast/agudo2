@@ -39,10 +39,26 @@ inline float length(const Vec3f& v) {
     return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
 }
 
+inline float dot3(const Vec3f& a, const Vec3f& b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+inline Vec3f to_ego_local(
+    const Vec3f& v,
+    const Vec3f& ego_fwd,
+    const Vec3f& ego_right,
+    const Vec3f& ego_up) {
+    return Vec3f{dot3(v, ego_fwd), dot3(v, ego_right), dot3(v, ego_up)};
+}
+
 inline void write_car_token(
     float* dst,
     const RocketSim::CarState& cs,
     const Vec3f& ego_pos,
+    const Vec3f& ego_fwd,
+    const Vec3f& ego_right,
+    const Vec3f& ego_up,
+    bool is_ego,
     bool flip_xy) {
     const Vec3f pos = canon_vec(cs.pos, flip_xy);
     const Vec3f rel = sub(pos, ego_pos);
@@ -55,9 +71,19 @@ inline void write_car_token(
     dst[1] = pos.y * kInvBackWallY;
     dst[2] = pos.z * kInvCeilingZ;
 
-    dst[3] = rel.x * kInvSideWallX;
-    dst[4] = rel.y * kInvBackWallY;
-    dst[5] = rel.z * kInvCeilingZ;
+    if (is_ego) {
+        // Ego car-local velocity (forward, lateral skid, vertical)
+        const Vec3f v_loc = to_ego_local(vel, ego_fwd, ego_right, ego_up);
+        dst[3] = v_loc.x * kInvCarMaxSpeed;
+        dst[4] = v_loc.y * kInvCarMaxSpeed;
+        dst[5] = v_loc.z * kInvCarMaxSpeed;
+    } else {
+        // Other car position in ego cockpit frame (fwd, right, up)
+        const Vec3f rel_loc = to_ego_local(rel, ego_fwd, ego_right, ego_up);
+        dst[3] = rel_loc.x * kInvSideWallX;
+        dst[4] = rel_loc.y * kInvSideWallX;
+        dst[5] = rel_loc.z * kInvCeilingZ;
+    }
 
     dst[6] = vel.x * kInvCarMaxSpeed;
     dst[7] = vel.y * kInvCarMaxSpeed;
@@ -103,9 +129,14 @@ void build_entity_obs_for_player(
     const RocketSim::CarState& ego = car_states[ego_idx];
     const Vec3f ego_pos = canon_vec(ego.pos, flip_xy);
     const Vec3f ego_vel = canon_vec(ego.vel, flip_xy);
+    const Vec3f ego_fwd = canon_vec(ego.rotMat.forward, flip_xy);
+    const Vec3f ego_right = canon_vec(ego.rotMat.right, flip_xy);
+    const Vec3f ego_up = canon_vec(ego.rotMat.up, flip_xy);
 
     // Slot 0: Ego car
-    write_car_token(out_entities + SLOT_EGO * ENTITY_DIM, ego, ego_pos, flip_xy);
+    write_car_token(
+        out_entities + SLOT_EGO * ENTITY_DIM,
+        ego, ego_pos, ego_fwd, ego_right, ego_up, true, flip_xy);
     out_mask[SLOT_EGO] = 1;
 
     // Slot 1: Ball
@@ -114,10 +145,13 @@ void build_entity_obs_for_player(
     const Vec3f ball_ang = canon_vec(ball_state.angVel, flip_xy);
     const Vec3f ball_rel_pos = sub(ball_pos, ego_pos);
     const Vec3f ball_rel_vel = sub(ball_vel, ego_vel);
+    const Vec3f ball_loc_pos = to_ego_local(ball_rel_pos, ego_fwd, ego_right, ego_up);
+    const Vec3f ball_loc_vel = to_ego_local(ball_rel_vel, ego_fwd, ego_right, ego_up);
+    const float ball_dist = length(ball_rel_pos);
+    const float inv_ball_dist = 1.f / (ball_dist + 1e-3f);
     const Vec3f opp_goal{0.f, kBackWallY, kGoalCenterZ};
     const Vec3f own_goal{0.f, -kBackWallY, kGoalCenterZ};
     const Vec3f ball_to_opp = sub(opp_goal, ball_pos);
-    const Vec3f ball_to_own = sub(own_goal, ball_pos);
 
     {
         float* dst = out_entities + SLOT_BALL * ENTITY_DIM;
@@ -125,17 +159,19 @@ void build_entity_obs_for_player(
         dst[1] = ball_pos.y * kInvBackWallY;
         dst[2] = ball_pos.z * kInvCeilingZ;
 
-        dst[3] = ball_rel_pos.x * kInvSideWallX;
-        dst[4] = ball_rel_pos.y * kInvBackWallY;
-        dst[5] = ball_rel_pos.z * kInvCeilingZ;
+        // Ego cockpit-local ball offset (forward, right/steer+1, up)
+        dst[3] = ball_loc_pos.x * kInvSideWallX;
+        dst[4] = ball_loc_pos.y * kInvSideWallX;
+        dst[5] = ball_loc_pos.z * kInvCeilingZ;
 
         dst[6] = ball_vel.x * kInvCarMaxSpeed;
         dst[7] = ball_vel.y * kInvCarMaxSpeed;
         dst[8] = ball_vel.z * kInvCarMaxSpeed;
 
-        dst[9] = ball_rel_vel.x * kInvCarMaxSpeed;
-        dst[10] = ball_rel_vel.y * kInvCarMaxSpeed;
-        dst[11] = ball_rel_vel.z * kInvCarMaxSpeed;
+        // Ego cockpit-local relative ball velocity
+        dst[9] = ball_loc_vel.x * kInvCarMaxSpeed;
+        dst[10] = ball_loc_vel.y * kInvCarMaxSpeed;
+        dst[11] = ball_loc_vel.z * kInvCarMaxSpeed;
 
         dst[12] = ball_ang.x * kInvBallMaxAngVel;
         dst[13] = ball_ang.y * kInvBallMaxAngVel;
@@ -145,12 +181,13 @@ void build_entity_obs_for_player(
         dst[16] = ball_to_opp.y * kInvBackWallY;
         dst[17] = ball_to_opp.z * kInvCeilingZ;
 
-        dst[18] = ball_to_own.x * kInvSideWallX;
-        dst[19] = ball_to_own.y * kInvBackWallY;
-        dst[20] = ball_to_own.z * kInvCeilingZ;
+        // Direct unit direction to ball in ego cockpit frame: (fwd_dot, right_dot, up_dot) in [-1, 1]
+        dst[18] = ball_loc_pos.x * inv_ball_dist;
+        dst[19] = ball_loc_pos.y * inv_ball_dist;
+        dst[20] = ball_loc_pos.z * inv_ball_dist;
 
         dst[21] = length(ball_vel) * kInvBallMaxSpeed;
-        dst[22] = length(ball_rel_pos) * kInvFieldDiag;
+        dst[22] = ball_dist * kInvFieldDiag;
         dst[23] = 1.f;
         out_mask[SLOT_BALL] = 1;
     }
@@ -163,14 +200,18 @@ void build_entity_obs_for_player(
         if (car_teams[i] == ego_team) {
             if (tm_count < MAX_TEAMMATES) {
                 const int slot = SLOT_TEAMMATES_START + tm_count;
-                write_car_token(out_entities + slot * ENTITY_DIM, car_states[i], ego_pos, flip_xy);
+                write_car_token(
+                    out_entities + slot * ENTITY_DIM,
+                    car_states[i], ego_pos, ego_fwd, ego_right, ego_up, false, flip_xy);
                 out_mask[slot] = 1;
                 ++tm_count;
             }
         } else {
             if (opp_count < MAX_OPPONENTS) {
                 const int slot = SLOT_OPPONENTS_START + opp_count;
-                write_car_token(out_entities + slot * ENTITY_DIM, car_states[i], ego_pos, flip_xy);
+                write_car_token(
+                    out_entities + slot * ENTITY_DIM,
+                    car_states[i], ego_pos, ego_fwd, ego_right, ego_up, false, flip_xy);
                 out_mask[slot] = 1;
                 ++opp_count;
             }
@@ -180,16 +221,16 @@ void build_entity_obs_for_player(
     // Slot 7: Global / Ego mechanics context token
     {
         float* dst = out_entities + SLOT_CONTEXT * ENTITY_DIM;
-        const Vec3f ego_to_opp = sub(opp_goal, ego_pos);
-        const Vec3f ego_to_own = sub(own_goal, ego_pos);
+        const Vec3f ego_to_opp_loc = to_ego_local(sub(opp_goal, ego_pos), ego_fwd, ego_right, ego_up);
+        const Vec3f ego_to_own_loc = to_ego_local(sub(own_goal, ego_pos), ego_fwd, ego_right, ego_up);
 
-        dst[0] = ego_to_opp.x * kInvSideWallX;
-        dst[1] = ego_to_opp.y * kInvBackWallY;
-        dst[2] = ego_to_opp.z * kInvCeilingZ;
+        dst[0] = ego_to_opp_loc.x * kInvBackWallY;
+        dst[1] = ego_to_opp_loc.y * kInvBackWallY;
+        dst[2] = ego_to_opp_loc.z * kInvCeilingZ;
 
-        dst[3] = ego_to_own.x * kInvSideWallX;
-        dst[4] = ego_to_own.y * kInvBackWallY;
-        dst[5] = ego_to_own.z * kInvCeilingZ;
+        dst[3] = ego_to_own_loc.x * kInvBackWallY;
+        dst[4] = ego_to_own_loc.y * kInvBackWallY;
+        dst[5] = ego_to_own_loc.z * kInvCeilingZ;
 
         dst[6] = static_cast<float>(tm_count) * 0.5f;
         dst[7] = static_cast<float>(opp_count) / 3.0f;
@@ -226,9 +267,10 @@ void build_entity_obs_for_player(
         dst[1] = pad_pos.y * kInvBackWallY;
         dst[2] = pad_pos.z * kInvCeilingZ;
 
-        dst[3] = pad_rel.x * kInvSideWallX;
-        dst[4] = pad_rel.y * kInvBackWallY;
-        dst[5] = pad_rel.z * kInvCeilingZ;
+        const Vec3f pad_loc = to_ego_local(pad_rel, ego_fwd, ego_right, ego_up);
+        dst[3] = pad_loc.x * kInvSideWallX;
+        dst[4] = pad_loc.y * kInvSideWallX;
+        dst[5] = pad_loc.z * kInvCeilingZ;
 
         dst[6] = pad_sym.is_big[phys_idx] ? 1.f : 0.f;
         dst[7] = ps.isActive ? 1.f : 0.f;

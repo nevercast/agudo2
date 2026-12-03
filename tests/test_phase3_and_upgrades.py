@@ -273,3 +273,30 @@ def test_phase3_league_router_and_runner_end_to_end(tmp_path: Path, team_size: i
     assert len(runner.zoo) == 3
     assert hist[-1]["league/zoo_size"] >= 2.0
     assert hist[-1]["league/active_opponents"] >= 1.0
+
+
+def test_low_sps_watchdog_trips_after_warmup(tmp_path: Path) -> None:
+    m_cfg = ModelConfig(d_model=16, n_heads=2, n_layers=1, ffn_dim=32, use_bf16=False)
+    cfg = TrainConfig(
+        output_dir=str(tmp_path / "watchdog_run"),
+        resume=False,
+        total_timesteps=2048,
+        checkpoint_interval_iters=0,
+        log_interval_iters=0,
+        sim=SimConfig(num_arenas_per_group=2, num_groups=2, num_threads_per_group=1),
+        model=m_cfg,
+        ppo=PPOConfig(
+            steps_per_rollout=2,
+            minibatch_size=8,
+            epochs=1,
+            use_bf16=False,
+            compile_learner=False,
+            use_cuda_graph=False,
+            async_learner=True,
+            plasticity_log_interval=0,
+            min_steady_sps=1e9,
+        ),
+    )
+    runner = AsyncPPORunner(cfg, device_override="cpu")
+    with pytest.raises(RuntimeError, match="Low-SPS watchdog tripped"):
+        runner.run(max_iterations=12)

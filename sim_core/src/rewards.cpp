@@ -1,11 +1,14 @@
 #include "rewards.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace agudo {
 
 namespace {
 constexpr float kBackWallY = 5120.f;
+constexpr float kInvCarMaxSpeed = 1.f / 2300.f;
+constexpr float kInvBallMaxSpeed = 1.f / 6000.f;
 
 inline RocketSim::Team scoring_team_from_ball(const RocketSim::Vec& ball_pos) {
     // Ball in orange net (y > 0) => BLUE scored; ball in blue net (y < 0) => ORANGE scored.
@@ -91,6 +94,31 @@ void ArenaRewardState::compute(
         }
         if (touched_step[i] && cfg.touch_weight != 0.f) {
             r_shape += cfg.touch_weight;
+        }
+        if (cfg.vel_to_ball_weight != 0.f || cfg.face_ball_weight != 0.f) {
+            const RocketSim::Vec to_ball = ball.pos - cars[i].pos;
+            const float dist = to_ball.Length();
+            if (dist > 1e-3f) {
+                const RocketSim::Vec dir = to_ball / dist;
+                if (cfg.vel_to_ball_weight != 0.f) {
+                    const float v_proj = std::clamp(cars[i].vel.Dot(dir) * kInvCarMaxSpeed, -1.f, 1.f);
+                    r_shape += cfg.vel_to_ball_weight * v_proj;
+                }
+                if (cfg.face_ball_weight != 0.f) {
+                    const float f_proj = std::clamp(cars[i].rotMat.forward.Dot(dir), -1.f, 1.f);
+                    r_shape += cfg.face_ball_weight * f_proj;
+                }
+            }
+        }
+        if (cfg.vel_ball_to_goal_weight != 0.f) {
+            const float opp_y = (teams[i] == RocketSim::Team::BLUE) ? kBackWallY : -kBackWallY;
+            const RocketSim::Vec to_goal = RocketSim::Vec(0.f, opp_y, 321.f) - ball.pos;
+            const float g_dist = to_goal.Length();
+            if (g_dist > 1e-3f) {
+                const RocketSim::Vec g_dir = to_goal / g_dist;
+                const float bv_proj = std::clamp(ball.vel.Dot(g_dir) * kInvBallMaxSpeed, -1.f, 1.f);
+                r_shape += cfg.vel_ball_to_goal_weight * bv_proj;
+            }
         }
 
         out_rewards_2ch[i * 2 + 0] = r_sparse;
