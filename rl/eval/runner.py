@@ -1,10 +1,14 @@
 """Isolated deterministic RocketSim Gauntlet runner with paired seeds & side swap."""
 from __future__ import annotations
 
+import concurrent.futures
 import math
+import multiprocessing
 import time
 from pathlib import Path
 from typing import Any
+
+import torch
 
 from rl.config import EvalConfig
 from rl.eval.bots import (
@@ -84,6 +88,137 @@ def run_match_1v1(
     }
 
 
+def _run_fixtures_chunk(payload: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    """Worker entrypoint: execute an indexed slice of fixtures in an isolated process."""
+    torch.set_num_threads(1)
+    device = str(payload["device"])
+    repo_root = Path(payload["repo_root"])
+    include_external = bool(payload["include_external"])
+    anchor_names = payload["anchor_names"]
+    cand_bundle = payload["candidate_bundle_dir"]
+    indexed_fixtures: list[tuple[int, dict[str, Any]]] = payload["indexed_fixtures"]
+
+    all_anchors = build_default_gauntlet_anchors(
+        repo_root=repo_root,
+        include_external=include_external,
+        device=device,
+    )
+    if anchor_names is not None:
+        all_anchors = {k: v for k, v in all_anchors.items() if k in anchor_names}
+
+    policies_by_hash: dict[str, EvalPolicy] = {}
+    for name, (bot, _kind) in all_anchors.items():
+        policies_by_hash[anchor_policy_hash(name)] = bot
+    if cand_bundle is not None:
+        cand_pol = EntityTxPolicy(cand_bundle, device=device, deterministic=True)
+        policies_by_hash[cand_pol.meta.policy_hash] = cand_pol
+
+    out: list[tuple[int, dict[str, Any]]] = []
+    for idx, fx in indexed_fixtures:
+        res = run_match_1v1(
+            policies_by_hash[fx["blue_policy_hash"]],
+            policies_by_hash[fx["orange_policy_hash"]],
+            seed=fx["seed"],
+            regulation_seconds=float(payload["regulation_seconds"]),
+            tick_skip=int(payload["tick_skip"]),
+            action_delay=int(payload["action_delay"]),
+            collision_meshes_dir=payload["collision_meshes_dir"],
+        )
+        if fx["side"] == 0:
+            left_goals, right_goals = res["blue_goals"], res["orange_goals"]
+        else:
+            left_goals, right_goals = res["orange_goals"], res["blue_goals"]
+        left_score = 0.5 if left_goals == right_goals else float(left_goals > right_goals)
+        out.append(
+            (
+                idx,
+                {
+                    **fx,
+                    "left_goals": left_goals,
+                    "right_goals": right_goals,
+                    "left_score": left_score,
+                    "draw": left_goals == right_goals,
+                    "duration_seconds": res["duration_seconds"],
+                    "termination": res["termination"],
+                },
+            )
+        )
+    return out
+
+
+def _execute_fixtures(
+    fixtures: list[dict[str, Any]],
+    *,
+    policies_by_hash: dict[str, EvalPolicy],
+    cfg: EvalConfig,
+    repo_root: str | Path,
+    include_external: bool,
+    anchor_names: list[str] | None,
+    candidate_bundle_dir: str | Path | None,
+) -> list[dict[str, Any]]:
+    """Run all fixtures sequentially (max_workers <= 1) or across spawned worker processes."""
+    n_workers = min(max(1, int(cfg.max_workers)), max(1, len(fixtures)))
+    if n_workers <= 1:
+        records: list[dict[str, Any]] = []
+        for fx in fixtures:
+            res = run_match_1v1(
+                policies_by_hash[fx["blue_policy_hash"]],
+                policies_by_hash[fx["orange_policy_hash"]],
+                seed=fx["seed"],
+                regulation_seconds=cfg.regulation_seconds,
+                tick_skip=cfg.tick_skip,
+                action_delay=cfg.action_delay,
+                collision_meshes_dir=cfg.collision_meshes_dir,
+            )
+            if fx["side"] == 0:
+                left_goals, right_goals = res["blue_goals"], res["orange_goals"]
+            else:
+                left_goals, right_goals = res["orange_goals"], res["blue_goals"]
+            left_score = 0.5 if left_goals == right_goals else float(left_goals > right_goals)
+            records.append(
+                {
+                    **fx,
+                    "left_goals": left_goals,
+                    "right_goals": right_goals,
+                    "left_score": left_score,
+                    "draw": left_goals == right_goals,
+                    "duration_seconds": res["duration_seconds"],
+                    "termination": res["termination"],
+                }
+            )
+        return records
+
+    # Round-robin sharding balances fast cheese matches and heavier external ML matches across workers.
+    buckets: list[list[tuple[int, dict[str, Any]]]] = [[] for _ in range(n_workers)]
+    for idx, fx in enumerate(fixtures):
+        buckets[idx % n_workers].append((idx, fx))
+
+    payloads = [
+        {
+            "device": cfg.device,
+            "repo_root": str(repo_root),
+            "include_external": include_external,
+            "anchor_names": list(anchor_names) if anchor_names is not None else None,
+            "candidate_bundle_dir": str(candidate_bundle_dir) if candidate_bundle_dir is not None else None,
+            "regulation_seconds": cfg.regulation_seconds,
+            "tick_skip": cfg.tick_skip,
+            "action_delay": cfg.action_delay,
+            "collision_meshes_dir": str(cfg.collision_meshes_dir),
+            "indexed_fixtures": bucket,
+        }
+        for bucket in buckets
+        if bucket
+    ]
+
+    ctx = multiprocessing.get_context("spawn")
+    ordered: list[dict[str, Any] | None] = [None] * len(fixtures)
+    with concurrent.futures.ProcessPoolExecutor(max_workers=len(payloads), mp_context=ctx) as ex:
+        for chunk_res in ex.map(_run_fixtures_chunk, payloads):
+            for idx, rec in chunk_res:
+                ordered[idx] = rec
+    return [r for r in ordered if r is not None]
+
+
 def run_gauntlet(
     candidate_bundle_dir: str | Path,
     cfg: EvalConfig,
@@ -148,40 +283,20 @@ def run_gauntlet(
             )
         )
 
-    games_played: list[dict[str, Any]] = []
+    games_played = _execute_fixtures(
+        fixtures,
+        policies_by_hash=policies_by_hash,
+        cfg=cfg,
+        repo_root=repo_root,
+        include_external=include_external,
+        anchor_names=anchor_names,
+        candidate_bundle_dir=candidate_bundle_dir,
+    )
     per_opp_scores: dict[str, list[float]] = {opp.name: [] for opp in anchor_candidates}
     name_by_hash = {c.policy_hash: c.name for c in all_candidates}
-
-    for fx in fixtures:
-        blue_pol = policies_by_hash[fx["blue_policy_hash"]]
-        orange_pol = policies_by_hash[fx["orange_policy_hash"]]
-        res = run_match_1v1(
-            blue_pol,
-            orange_pol,
-            seed=fx["seed"],
-            regulation_seconds=cfg.regulation_seconds,
-            tick_skip=cfg.tick_skip,
-            action_delay=cfg.action_delay,
-            collision_meshes_dir=cfg.collision_meshes_dir,
-        )
-        if fx["side"] == 0:
-            left_goals, right_goals = res["blue_goals"], res["orange_goals"]
-        else:
-            left_goals, right_goals = res["orange_goals"], res["blue_goals"]
-        left_score = 0.5 if left_goals == right_goals else float(left_goals > right_goals)
-
-        record = {
-            **fx,
-            "left_goals": left_goals,
-            "right_goals": right_goals,
-            "left_score": left_score,
-            "draw": left_goals == right_goals,
-            "duration_seconds": res["duration_seconds"],
-            "termination": res["termination"],
-        }
-        games_played.append(record)
-        opp_name = name_by_hash[fx["right_policy_hash"]]
-        per_opp_scores[opp_name].append(left_score)
+    for record in games_played:
+        opp_name = name_by_hash[record["right_policy_hash"]]
+        per_opp_scores[opp_name].append(float(record["left_score"]))
 
     wall_seconds = time.perf_counter() - t0
 
@@ -298,35 +413,15 @@ def calibrate_gauntlet_anchors(
             )
         )
 
-    games_played: list[dict[str, Any]] = []
-    for fx in fixtures:
-        blue_pol = policies_by_hash[fx["blue_policy_hash"]]
-        orange_pol = policies_by_hash[fx["orange_policy_hash"]]
-        res = run_match_1v1(
-            blue_pol,
-            orange_pol,
-            seed=fx["seed"],
-            regulation_seconds=cfg.regulation_seconds,
-            tick_skip=cfg.tick_skip,
-            action_delay=cfg.action_delay,
-            collision_meshes_dir=cfg.collision_meshes_dir,
-        )
-        if fx["side"] == 0:
-            left_goals, right_goals = res["blue_goals"], res["orange_goals"]
-        else:
-            left_goals, right_goals = res["orange_goals"], res["blue_goals"]
-        left_score = 0.5 if left_goals == right_goals else float(left_goals > right_goals)
-        games_played.append(
-            {
-                **fx,
-                "left_goals": left_goals,
-                "right_goals": right_goals,
-                "left_score": left_score,
-                "draw": left_goals == right_goals,
-                "duration_seconds": res["duration_seconds"],
-                "termination": res["termination"],
-            }
-        )
+    games_played = _execute_fixtures(
+        fixtures,
+        policies_by_hash=policies_by_hash,
+        cfg=cfg,
+        repo_root=repo_root,
+        include_external=include_external,
+        anchor_names=anchor_names,
+        candidate_bundle_dir=None,
+    )
 
     wall_seconds = time.perf_counter() - t0
     anchor_hash = next(

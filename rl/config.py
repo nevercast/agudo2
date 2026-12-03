@@ -142,6 +142,7 @@ class EvalConfig:
     action_delay: int = 7
     collision_meshes_dir: str = "assets"
     device: str = "cpu"
+    max_workers: int = 1
 
 
 @dataclass

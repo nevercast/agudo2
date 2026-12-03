@@ -645,6 +645,304 @@ class NextoBot:
         return idx
 
 
+def _controls8_to_action90_idx(
+    ctrl8: np.ndarray,
+    *,
+    is_on_ground: bool,
+    action_mask: torch.Tensor,
+) -> int:
+    """Map an 8-float control vector [th, st, pi, ya, ro, ju, bo, hb] to closest legal Action90 index."""
+    c = np.asarray(ctrl8, dtype=np.float32).reshape(8)
+    mask_np = action_mask.detach().cpu().numpy().astype(bool)
+    if not mask_np.any():
+        return _ACT_COAST
+
+    if is_on_ground and c[5] < 0.5:
+        # Ground driving: match throttle, steer, boost, handbrake (indices 0..26)
+        w = np.array([2.0, 2.0, 0.0, 0.0, 0.0, 5.0, 3.0, 2.0], dtype=np.float32)
+    else:
+        # Jump / aerial: match pitch, yaw, roll, jump, boost, handbrake
+        w = np.array([0.2, 0.2, 2.0, 2.0, 2.0, 5.0, 3.0, 1.0], dtype=np.float32)
+
+    diff = (ACTION_TABLE_90 - c[None, :]) * w[None, :]
+    dists = np.sum(diff * diff, axis=1)
+    dists[~mask_np] = np.inf
+    return int(np.argmin(dists))
+
+
+# ---------------------------------------------------------------------------
+# 5) External Benchmark Bot: Necto (TorchScript Transformer, 5-head controls)
+# ---------------------------------------------------------------------------
+class NectoBot:
+    """Standalone PyTorch adapter for Necto (Rolv-Arild/Necto) directly over RocketSim states."""
+
+    name = "external_necto"
+    _INVERT = np.array([1.0] * 5 + [-1.0, -1.0, 1.0] * 5 + [1.0] * 4, dtype=np.float32)
+    _NORM = np.array([1.0] * 5 + [2300.0] * 6 + [1.0] * 6 + [5.5] * 3 + [1.0] * 4, dtype=np.float32)
+
+    def __init__(
+        self,
+        model_path: str | Path = "third_party_bots/necto/necto-model.pt",
+        *,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        del device
+        self.device = torch.device("cpu")
+        self.actor = torch.jit.load(str(model_path), map_location=self.device)
+        self.actor.eval()
+        self._prev_action = np.zeros(8, dtype=np.float32)
+        self._pad_map: list[int] | None = None
+
+    def reset(self) -> None:
+        self._prev_action.fill(0.0)
+
+    def build_obs(
+        self, arena_state: dict[str, Any], player_idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        cars = arena_state["cars"]
+        ego = cars[player_idx]
+        inv = ego["team"] == 1
+        n_players = len(cars)
+        n_entities = 1 + n_players + 34
+
+        qkv = np.zeros((1, n_entities, 24), dtype=np.float32)
+        mask = np.zeros((1, n_entities), dtype=np.float32)
+
+        # Entity 0: Ball
+        qkv[0, 0, 3] = 1.0  # is_ball
+        qkv[0, 0, 5:8] = arena_state["ball"]["pos"]
+        qkv[0, 0, 8:11] = arena_state["ball"]["vel"]
+        qkv[0, 0, 17:20] = arena_state["ball"]["ang_vel"]
+
+        # Entities 1..n_players: Players (team flags in Blue frame, swapped later if Orange)
+        for i, c in enumerate(cars):
+            n = 1 + i
+            if c["team"] == 0:
+                qkv[0, n, 1] = 1.0
+            else:
+                qkv[0, n, 2] = 1.0
+            qkv[0, n, 5:8] = c["pos"]
+            qkv[0, n, 8:11] = c["vel"]
+            qkv[0, n, 11:14] = c["forward"]
+            qkv[0, n, 14:17] = c["up"]
+            qkv[0, n, 17:20] = c["ang_vel"]
+            qkv[0, n, 20] = float(c["boost"]) / 100.0
+            qkv[0, n, 21] = 0.3 if c["is_demoed"] else 0.0
+            qkv[0, n, 22] = 1.0 if c["is_on_ground"] else 0.0
+            qkv[0, n, 23] = 1.0 if c["has_flip_or_jump"] else 0.0
+
+        # Entities 1+n_players..end: 34 Boost Pads
+        pads = arena_state["boost_pads"]
+        if self._pad_map is None:
+            self._pad_map = _build_pad_index_map(pads)
+        base = 1 + n_players
+        qkv[0, base:, 4] = 1.0  # is_boost
+        qkv[0, base:, 5:8] = COMMON_BOOST_LOCATIONS
+        qkv[0, base:, 20] = 0.12 + 0.88 * (COMMON_BOOST_LOCATIONS[:, 2] > 72.0)
+        qkv[0, base:, 21] = np.array(
+            [
+                0.0 if pads[self._pad_map[k]]["is_active"] else min(float(pads[self._pad_map[k]]["cooldown"]) / 10.0, 1.0)
+                for k in range(34)
+            ],
+            dtype=np.float32,
+        )
+
+        qkv /= self._NORM
+        main_n = 1 + player_idx
+        qkv[0, main_n, 0] = 1.0  # is_main
+        if inv:
+            qkv[0, :, (1, 2)] = qkv[0, :, (2, 1)]
+            qkv *= self._INVERT
+
+        q = np.zeros((1, 1, 32), dtype=np.float32)
+        q[0, 0, :24] = qkv[0, main_n, :]
+        q[0, 0, 24:32] = self._prev_action
+
+        kv = qkv.copy()
+        kv[0, :, 5:11] -= q[0, 0, 5:11]
+        return (
+            torch.from_numpy(q).to(self.device),
+            torch.from_numpy(kv).to(self.device),
+            torch.from_numpy(mask).to(self.device),
+        )
+
+    @torch.no_grad()
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        obs = self.build_obs(arena_state, player_idx)
+        out, _ = self.actor(obs)
+        heads = [int(h.reshape(-1).argmax().item()) for h in out]
+        th = float(heads[0] - 1)
+        st = float(heads[1] - 1)
+        ju = float(heads[2])
+        bo = float(heads[3])
+        hb = float(heads[4])
+        ctrl8 = np.array(
+            [th, st, th, st * (1.0 - hb), st * hb, ju, bo, hb],
+            dtype=np.float32,
+        )
+        self._prev_action = ctrl8
+        ego = arena_state["cars"][player_idx]
+        return _controls8_to_action90_idx(
+            ctrl8,
+            is_on_ground=bool(ego["is_on_ground"]),
+            action_mask=action_mask,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 6) External Benchmark Bot: Element (5-layer 256-MLP, 107-dim CustomObs)
+# ---------------------------------------------------------------------------
+class _ElementActor(nn.Module):
+    def __init__(self, input_dim: int = 107, categoricals: int = 5, bernoullis: int = 3) -> None:
+        super().__init__()
+        self.categoricals = categoricals
+        self.bernoullis = bernoullis
+        self.fc1 = nn.Linear(input_dim, 256)
+        self.fc2 = nn.Linear(256, 256)
+        self.fc3 = nn.Linear(256, 256)
+        self.fc4 = nn.Linear(256, 256)
+        self.fc5 = nn.Linear(256, 256)
+        self.cat_heads = nn.Linear(256, 3 * categoricals)
+        self.ber_heads = nn.Linear(256, 2 * bernoullis)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = torch.relu(self.fc1(x))
+        x = torch.relu(self.fc2(x))
+        x = torch.relu(self.fc3(x))
+        x = torch.relu(self.fc4(x))
+        x = torch.relu(self.fc5(x))
+        cat_logits = self.cat_heads(x).view(-1, self.categoricals, 3)
+        ber_logits = self.ber_heads(x).view(-1, self.bernoullis, 2)
+        return cat_logits, ber_logits
+
+
+class ElementBot:
+    """Standalone PyTorch adapter for Element (RLBot botpack r-59) directly over RocketSim 1v1 states."""
+
+    name = "external_element"
+    _POS_STD = 2300.0
+    _ANG_STD = math.pi
+    _ACTION_TRANS = np.array([-1.0, -1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    def __init__(
+        self,
+        model_path: str | Path = "third_party_bots/element/model.p",
+        *,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        import pickle
+
+        self.device = torch.device(device)
+        self.actor = _ElementActor(input_dim=107, categoricals=5, bernoullis=3)
+        with Path(model_path).open("rb") as f:
+            state_dict = pickle.load(f)
+        self.actor.load_state_dict(state_dict)
+        self.actor.to(self.device).eval()
+        self._prev_action = np.zeros(8, dtype=np.float32)
+        self._pad_map: list[int] | None = None
+
+    def reset(self) -> None:
+        self._prev_action.fill(0.0)
+
+    @staticmethod
+    def _invert_vec(v: tuple[float, float, float], inv: bool) -> np.ndarray:
+        if inv:
+            return np.array([-v[0], -v[1], v[2]], dtype=np.float32)
+        return np.array([v[0], v[1], v[2]], dtype=np.float32)
+
+    def _add_player(
+        self,
+        out: list[float],
+        car: dict[str, Any],
+        inv: bool,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        pos = self._invert_vec(car["pos"], inv)
+        vel = self._invert_vec(car["vel"], inv)
+        ang = self._invert_vec(car["ang_vel"], inv)
+        fwd = self._invert_vec(car["forward"], inv)
+        up = self._invert_vec(car["up"], inv)
+        out.extend(((ball_pos - pos) / self._POS_STD).tolist())
+        out.extend(((ball_vel - vel) / self._POS_STD).tolist())
+        out.extend((pos / self._POS_STD).tolist())
+        out.extend(fwd.tolist())
+        out.extend(up.tolist())
+        out.extend((vel / self._POS_STD).tolist())
+        out.extend((ang / self._ANG_STD).tolist())
+        out.append(float(car["boost"]) / 100.0)
+        out.append(1.0 if car["is_on_ground"] else 0.0)
+        out.append(1.0 if car["has_flip_or_jump"] else 0.0)
+        out.append(1.0 if car["is_demoed"] else 0.0)
+        return pos, vel
+
+    def build_obs_107(self, arena_state: dict[str, Any], player_idx: int) -> np.ndarray:
+        cars = arena_state["cars"]
+        ego = cars[player_idx]
+        inv = ego["team"] == 1
+        pads = arena_state["boost_pads"]
+        if self._pad_map is None:
+            self._pad_map = _build_pad_index_map(pads)
+
+        ball_pos = self._invert_vec(arena_state["ball"]["pos"], inv)
+        ball_vel = self._invert_vec(arena_state["ball"]["vel"], inv)
+        ball_ang = self._invert_vec(arena_state["ball"]["ang_vel"], inv)
+
+        out: list[float] = []
+        out.extend((ball_pos / self._POS_STD).tolist())
+        out.extend((ball_vel / self._POS_STD).tolist())
+        out.extend((ball_ang / self._ANG_STD).tolist())
+        out.extend(self._prev_action.tolist())
+        for i in range(34):
+            cmn_idx = (33 - i) if inv else i
+            out.append(1.0 if pads[self._pad_map[cmn_idx]]["is_active"] else 0.0)
+
+        ego_pos, ego_vel = self._add_player(out, ego, inv, ball_pos, ball_vel)
+        # 1v1 opponent
+        opp = next(c for i, c in enumerate(cars) if i != player_idx)
+        opp_pos, opp_vel = self._add_player(out, opp, inv, ball_pos, ball_vel)
+        out.extend(((opp_pos - ego_pos) / self._POS_STD).tolist())
+        out.extend(((opp_vel - ego_vel) / self._POS_STD).tolist())
+
+        arr = np.asarray(out, dtype=np.float32)
+        if arr.shape != (107,):
+            raise ValueError(f"ElementBot requires 1v1 (107 features), got {arr.shape}")
+        return arr
+
+    @torch.no_grad()
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        obs_np = self.build_obs_107(arena_state, player_idx)
+        x = torch.from_numpy(obs_np).unsqueeze(0).to(self.device)
+        cat_logits, ber_logits = self.actor(x)
+        a_cat = cat_logits.argmax(dim=2).squeeze(0).cpu().numpy().astype(np.float32)
+        a_ber = ber_logits.argmax(dim=2).squeeze(0).cpu().numpy().astype(np.float32)
+        raw8 = np.concatenate([a_cat, a_ber], axis=0) + self._ACTION_TRANS
+        self._prev_action = raw8.copy()
+        ctrl8 = raw8.copy()
+        if ctrl8[5] > 0.0:
+            ctrl8[3] = 0.0  # Element sets yaw=0 when jump>0
+        ego = arena_state["cars"][player_idx]
+        return _controls8_to_action90_idx(
+            ctrl8,
+            is_on_ground=bool(ego["is_on_ground"]),
+            action_mask=action_mask,
+        )
+
+
 def build_default_gauntlet_anchors(
     repo_root: str | Path = ".",
     *,
@@ -660,6 +958,12 @@ def build_default_gauntlet_anchors(
         "cheese_demo_chaser": (DemoChaserBot(), "cheese"),
     }
     if include_external:
+        necto_pt = root / "third_party_bots" / "necto" / "necto-model.pt"
+        if necto_pt.is_file():
+            anchors["external_necto"] = (NectoBot(necto_pt, device=device), "external")
+        element_p = root / "third_party_bots" / "element" / "model.p"
+        if element_p.is_file():
+            anchors["external_element"] = (ElementBot(element_p, device=device), "external")
         nexto_pt = root / "third_party_bots" / "nexto" / "nexto-model.pt"
         if nexto_pt.is_file():
             anchors["external_nexto"] = (NextoBot(nexto_pt, device=device), "external")

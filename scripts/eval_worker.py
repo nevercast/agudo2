@@ -38,6 +38,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed-pairs", type=int, default=2)
     p.add_argument("--seed", type=int, default=20260905)
     p.add_argument("--device", type=str, default="cpu", choices=["cpu", "cuda"])
+    p.add_argument("--workers", type=int, default=1, help="Parallel Gauntlet worker processes")
     p.add_argument("--no-external", action="store_true", help="Skip Nexto/London external bots")
     p.add_argument("--anchors", type=str, nargs="*", default=None, help="Subset of anchor names")
     p.add_argument("--json-out", type=str, default=None, help="Optional path to write JSON report")
@@ -57,6 +58,7 @@ def main() -> None:
         tournament_seed=args.seed,
         collision_meshes_dir=str(REPO_ROOT / "assets"),
         device=args.device,
+        max_workers=max(1, int(args.workers)),
     )
     report: dict = {}
     if args.calibrate_anchors:
