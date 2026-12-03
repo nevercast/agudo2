@@ -39,6 +39,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="One-time temperature (>1.0) to divide resumed actor_head.logits weights & bias",
     )
+    p.add_argument(
+        "--jump-logit-bias-boost",
+        type=float,
+        default=None,
+        help="One-time additive bias boost on Action90V2 jump=1 logits upon resume",
+    )
     # Phase 2 curriculum & annealing overrides
     p.add_argument("--snapshot-bank", type=str, default=None, help="Path to mined AG2BANK1 snapshot bank")
     p.add_argument("--kickoff-weight", type=float, default=None)
@@ -92,6 +98,8 @@ def main() -> None:
         cfg.ppo.prioritize_learn_stream = True
     if args.soften_action_logits is not None:
         cfg.ppo.soften_action_logits = args.soften_action_logits
+    if args.jump_logit_bias_boost is not None:
+        cfg.ppo.jump_logit_bias_boost = args.jump_logit_bias_boost
     if args.snapshot_bank is not None:
         cfg.curriculum.snapshot_bank_path = args.snapshot_bank
     if args.kickoff_weight is not None:

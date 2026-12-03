@@ -28,8 +28,8 @@ sim:
     vel_to_ball_weight: 0.0
     vel_ball_to_goal_weight: 0.0
     face_ball_weight: 0.0
-    touch_accel_weight: 0.35
-    aerial_touch_weight: 0.50
+    touch_accel_weight: 0.40
+    aerial_touch_weight: 1.20
     boost_pickup_weight: 0.15
     normalization_distance: 12000.0
     potential_gamma: 0.99
@@ -59,9 +59,9 @@ ppo:
   shape_lambda_end: 0.50
   shape_lambda_anneal_steps: 0
   clip_range: 0.2
-  ent_coef: 0.008
-  ent_coef_start: 0.008
-  ent_coef_end: 0.008
+  ent_coef: 0.010
+  ent_coef_start: 0.010
+  ent_coef_end: 0.010
   ent_coef_anneal_steps: 0
   v_sparse_coef: 1.0
   v_shape_coef: 1.0
@@ -79,7 +79,8 @@ ppo:
   async_learner: true
   plasticity_log_interval: 10
   min_steady_sps: 35000.0
-  soften_action_logits: 2.0
+  soften_action_logits: 1.0
+  jump_logit_bias_boost: 9.5
 
 curriculum:
   snapshot_bank_path: /workspace/data/kaggle_replays/subgames_1v1.bin

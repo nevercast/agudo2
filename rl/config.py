@@ -90,6 +90,7 @@ class PPOConfig:
     plasticity_log_interval: int = 10     # Log SVD effective rank & dormant neurons every N iters
     min_steady_sps: float = 0.0           # Low-SPS watchdog: abort if SPS < threshold for 3 iters after iter 5 (0=off)
     soften_action_logits: float = 1.0     # One-time temperature (>1.0) to divide actor_head.logits on resume
+    jump_logit_bias_boost: float = 0.0    # One-time additive bias on Action90V2 jump=1 logits on resume
 
 
 @dataclass

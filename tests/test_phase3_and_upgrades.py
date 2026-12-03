@@ -372,10 +372,16 @@ def test_soften_action_logits_scales_resumed_head_and_infer_actor(tmp_path: Path
             async_learner=True,
             plasticity_log_interval=0,
             soften_action_logits=2.0,
+            jump_logit_bias_boost=6.0,
         ),
     )
     runner = AsyncPPORunner(cfg, device_override="cpu")
     assert torch.allclose(runner.learner.model.actor_head.logits.weight, torch.full_like(model.actor_head.logits.weight, 1.0))
-    assert torch.allclose(runner.learner.model.actor_head.logits.bias, torch.full_like(model.actor_head.logits.bias, -2.0))
     assert torch.allclose(runner.infer_actor.actor_head.logits.weight, torch.full_like(model.actor_head.logits.weight, 1.0))
-    assert torch.allclose(runner.infer_actor.actor_head.logits.bias, torch.full_like(model.actor_head.logits.bias, -2.0))
+    # Bias started at -4.0 -> /2.0 = -2.0 -> +6.0 on exactly 18 jump actions = +4.0, rest remain -2.0
+    b_lrn = runner.learner.model.actor_head.logits.bias
+    b_inf = runner.infer_actor.actor_head.logits.bias
+    assert torch.allclose(b_lrn, b_inf)
+    assert int((b_lrn > 0.0).sum().item()) == 18
+    assert torch.allclose(b_lrn[b_lrn > 0.0], torch.full((18,), 4.0))
+    assert torch.allclose(b_lrn[b_lrn <= 0.0], torch.full((72,), -2.0))

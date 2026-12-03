@@ -85,6 +85,32 @@ def _resolve_curriculum(
     return norm_w, snapshots, bank_meta
 
 
+def _action90v2_jump_indices() -> list[int]:
+    """Exact indices in Action90V2 where jump == 1 (18 actions)."""
+    jump_indices: list[int] = []
+    idx = 0
+    for t in (-1, 0, 1):
+        for _s in (-1, 0, 1):
+            for b in (0, 1):
+                for _hb in (0, 1):
+                    if b == 1 and t != 1:
+                        continue
+                    idx += 1
+    for p in (-1, 0, 1):
+        for y in (-1, 0, 1):
+            for r in (-1, 0, 1):
+                for j in (0, 1):
+                    for _b in (0, 1):
+                        if j == 1 and y != 0:
+                            continue
+                        if p == 0 and r == 0 and j == 0:
+                            continue
+                        if j == 1:
+                            jump_indices.append(idx)
+                        idx += 1
+    return jump_indices
+
+
 def _detect_cgroup_cpus() -> int:
     cpu_cnt = os.cpu_count() or 1
     if hasattr(os, "sched_getaffinity"):
@@ -366,17 +392,22 @@ class AsyncPPORunner:
                 if train_state.get("critic_optimizer"):
                     self.learner.critic_optimizer.load_state_dict(train_state["critic_optimizer"])
             soften_temp = float(cfg.ppo.soften_action_logits)
-            if soften_temp > 1.0:
+            jump_boost = float(cfg.ppo.jump_logit_bias_boost)
+            if soften_temp > 1.0 or jump_boost != 0.0:
                 with torch.no_grad():
-                    self.learner.model.actor_head.logits.weight.div_(soften_temp)
-                    self.learner.model.actor_head.logits.bias.div_(soften_temp)
+                    if soften_temp > 1.0:
+                        self.learner.model.actor_head.logits.weight.div_(soften_temp)
+                        self.learner.model.actor_head.logits.bias.div_(soften_temp)
+                    if jump_boost != 0.0:
+                        j_idx = _action90v2_jump_indices()
+                        self.learner.model.actor_head.logits.bias[j_idx] += jump_boost
                 for p in self.learner.model.actor_head.logits.parameters():
                     st = self.learner.actor_optimizer.state.get(p)
                     if st and "exp_avg" in st:
                         st["exp_avg"].zero_()
                 print(
-                    f"[INIT] Softened resumed actor_head.logits by temperature={soften_temp:.2f} "
-                    f"(cleared head exp_avg)",
+                    f"[INIT] Resumed actor_head.logits adjusted: "
+                    f"temp={soften_temp:.2f}, jump_bias_boost={jump_boost:+.2f} (cleared head exp_avg)",
                     flush=True,
                 )
         else:
