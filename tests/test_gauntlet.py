@@ -115,7 +115,7 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
         "external_london",
     }
     assert 0.0 <= report["worst_case_winrate"] <= 1.0
-    assert report["ratings"]["cheese_goal_camper"]["elo"] == pytest.approx(1000.0)
+    assert report["ratings"]["cheese_atba_shooter"]["elo"] == pytest.approx(1000.0)
     assert report["elo_lower_95"] <= report["elo"] <= report["elo_upper_95"]
 
     # Verify anchor round-robin calibration + SQLite ledger persistence & snapshot

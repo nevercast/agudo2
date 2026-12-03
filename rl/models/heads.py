@@ -11,6 +11,8 @@ class MaskedCategoricalHead(nn.Module):
     def __init__(self, d_model: int, num_actions: int = 90) -> None:
         super().__init__()
         self.logits = nn.Linear(d_model, num_actions)
+        nn.init.orthogonal_(self.logits.weight, gain=0.01)
+        nn.init.zeros_(self.logits.bias)
 
     def forward(self, features: torch.Tensor, action_mask: torch.Tensor) -> torch.Tensor:
         # Compute masked logits in fp32 for numerical stability in log_softmax / Gumbel-max.

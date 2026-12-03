@@ -81,10 +81,12 @@ class PPOLearner:
         self._actor_loss_fn = self._raw_actor_loss
         self._critic_loss_fn = self._raw_critic_loss
         self._critic_eval_fn = self._raw_critic_fwd
+        self._gae_fn = compute_two_head_gae
         if cfg.compile_learner and self.is_cuda:
             self._actor_loss_fn = torch.compile(self._raw_actor_loss)
             self._critic_loss_fn = torch.compile(self._raw_critic_loss)
             self._critic_eval_fn = torch.compile(self._raw_critic_fwd)
+            self._gae_fn = torch.compile(compute_two_head_gae)
 
     def _autocast(self):
         if self.use_bf16:
@@ -319,7 +321,7 @@ class PPOLearner:
             if gamma_sparse_override is not None
             else self.gamma_sparse_at(timesteps)
         )
-        advantages_2ch, targets_2ch = compute_two_head_gae(
+        advantages_2ch, targets_2ch = self._gae_fn(
             eff_rewards,
             slot.terminals,
             values,
@@ -327,7 +329,7 @@ class PPOLearner:
             gamma_sparse=cur_gamma_sparse,
             gamma_shape=self.cfg.gamma_shape,
             gae_lambda=self.cfg.gae_lambda,
-            has_bootstrap=has_bootstrap,
+            has_bootstrap=None if (self.cfg.compile_learner and self.is_cuda) else has_bootstrap,
         )
 
         # Optional player filter (Phase 3 Zoo routing: train ONLY on Main Agent slots, never frozen opponents)

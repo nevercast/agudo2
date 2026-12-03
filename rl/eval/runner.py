@@ -185,10 +185,13 @@ def run_gauntlet(
 
     wall_seconds = time.perf_counter() - t0
 
-    # Anchor Elo-400 at cheese_goal_camper = 1000.0 (or first anchor if subset).
+    # Anchor Elo-400 at cheese_atba_shooter = 1000.0 (fallback to cheese_goal_camper or first anchor).
     anchor_hash = next(
-        (c.policy_hash for c in anchor_candidates if c.name == "cheese_goal_camper"),
-        anchor_candidates[0].policy_hash,
+        (c.policy_hash for c in anchor_candidates if c.name == "cheese_atba_shooter"),
+        next(
+            (c.policy_hash for c in anchor_candidates if c.name == "cheese_goal_camper"),
+            anchor_candidates[0].policy_hash,
+        ),
     )
 
     with GauntletLedger(cfg.ledger_dir, pool_id=cfg.pool_id) as ledger:
@@ -327,8 +330,11 @@ def calibrate_gauntlet_anchors(
 
     wall_seconds = time.perf_counter() - t0
     anchor_hash = next(
-        (c.policy_hash for c in anchor_candidates if c.name == "cheese_goal_camper"),
-        anchor_candidates[0].policy_hash,
+        (c.policy_hash for c in anchor_candidates if c.name == "cheese_atba_shooter"),
+        next(
+            (c.policy_hash for c in anchor_candidates if c.name == "cheese_goal_camper"),
+            anchor_candidates[0].policy_hash,
+        ),
     )
 
     with GauntletLedger(cfg.ledger_dir, pool_id=cfg.pool_id) as ledger:

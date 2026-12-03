@@ -41,8 +41,8 @@ model:
 
 ppo:
   steps_per_rollout: 100
-  minibatch_size: 4096
-  epochs: 3
+  minibatch_size: 8192
+  epochs: 2
   gamma_sparse: 0.995
   gamma_sparse_start: 0.990
   gamma_sparse_end: 0.995
