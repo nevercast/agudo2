@@ -16,9 +16,10 @@ enum TerminalCode : int8_t {
 
 struct RewardConfig {
     float goal_weight = 1.0f;             // Channel 0 (r_sparse): goals only
-    float first_touch_weight = 0.25f;     // Channel 1 (r_shape)
-    float target_distance_weight = 0.05f; // Channel 1 (r_shape): PBRS
-    float ball_progress_weight = 0.10f;   // Channel 1 (r_shape): PBRS
+    float first_touch_weight = 0.25f;     // Channel 1 (r_shape): first touch bonus (annealed -> 0)
+    float touch_weight = 0.0f;            // Channel 1 (r_shape): per-touch bonus (annealed -> 0)
+    float target_distance_weight = 0.05f; // Channel 1 (r_shape): boundary-aware PBRS
+    float ball_progress_weight = 0.10f;   // Channel 1 (r_shape): boundary-aware PBRS
     float normalization_distance = 12000.0f;
     float potential_gamma = 0.99f;
 };

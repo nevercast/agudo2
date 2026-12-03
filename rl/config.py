@@ -11,8 +11,9 @@ import yaml
 class RewardConfig:
     goal_weight: float = 1.0
     first_touch_weight: float = 0.25
-    target_distance_weight: float = 0.05
-    ball_progress_weight: float = 0.10
+    touch_weight: float = 0.25            # Per-touch shaping bonus (channel 1, annealed -> 0)
+    target_distance_weight: float = 0.50  # Boundary-aware PBRS (channel 1)
+    ball_progress_weight: float = 1.50    # Boundary-aware PBRS (channel 1)
     normalization_distance: float = 12000.0
     potential_gamma: float = 0.99
 
@@ -90,6 +91,7 @@ class CurriculumConfig:
     snapshot_weight: float = 0.0
     min_kickoff_floor: float = 0.20       # SACL Nash requirement: never drop kickoff weight below 20%
     subgame_max_episode_seconds: float | None = None  # E.g. 12.0s play-through cap (strictly TRUNCATED)
+    max_ball_z: float | None = None                   # Optional Stage-1 ground-only filter (e.g. 300.0 uu)
     phi_replay_pbrs_path: str | None = None           # Optional frozen Phi_replay(s) for learned GPU PBRS
     phi_replay_pbrs_weight: float = 0.0               # Weight on (gamma * Phi_replay(s') - Phi_replay(s))
 

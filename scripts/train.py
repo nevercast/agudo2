@@ -34,6 +34,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--procedural-weight", type=float, default=None)
     p.add_argument("--snapshot-weight", type=float, default=None)
     p.add_argument("--subgame-max-seconds", type=float, default=None)
+    p.add_argument("--max-ball-z", type=float, default=None, help="Filter snapshot bank to ball_z <= Z")
     p.add_argument("--shape-lambda-start", type=float, default=None)
     p.add_argument("--shape-lambda-end", type=float, default=None)
     p.add_argument("--shape-lambda-anneal-steps", type=int, default=None)
@@ -47,6 +48,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--phi-replay-pbrs-weight", type=float, default=None)
     # Phase 3 League / Zoo overrides
     p.add_argument("--league", action="store_true", help="Enable Phase 3 Policy Zoo & PFSP opponent routing")
+    p.add_argument("--no-league", action="store_true", help="Disable Phase 3 Policy Zoo & PFSP routing")
     p.add_argument("--zoo-dir", type=str, default=None)
     p.add_argument("--mirror-fraction", type=float, default=None)
     p.add_argument("--pfsp-mode", type=str, default=None, choices=["hard", "variance", "uniform"])
@@ -85,6 +87,8 @@ def main() -> None:
         cfg.curriculum.snapshot_weight = args.snapshot_weight
     if args.subgame_max_seconds is not None:
         cfg.curriculum.subgame_max_episode_seconds = args.subgame_max_seconds
+    if args.max_ball_z is not None:
+        cfg.curriculum.max_ball_z = args.max_ball_z
     if args.shape_lambda_start is not None:
         cfg.ppo.shape_lambda_start = args.shape_lambda_start
     if args.shape_lambda_end is not None:
@@ -109,6 +113,8 @@ def main() -> None:
         cfg.curriculum.phi_replay_pbrs_weight = args.phi_replay_pbrs_weight
     if args.league:
         cfg.league.enabled = True
+    if args.no_league:
+        cfg.league.enabled = False
     if args.zoo_dir is not None:
         cfg.league.zoo_dir = args.zoo_dir
     if args.mirror_fraction is not None:

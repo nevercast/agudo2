@@ -99,12 +99,26 @@ def combine_advantages(
     normalize: bool = True,
     eps: float = 1e-8,
 ) -> torch.Tensor:
-    """Combine decoupled [A_sparse, A_shape] strictly in the policy objective:
-        A_total = norm(A_sparse + shape_weight * A_shape)
+    """Combine decoupled [A_sparse, A_shape] strictly in the policy objective.
+
+    When `normalize=True` and `shape_weight > 0`, normalizes A_sparse and A_shape
+    independently before mixing so reward-scale differences never drown out A_shape:
+        A_total = norm(norm(A_sparse) + shape_weight * norm(A_shape))
+    When `shape_weight == 0`, returns pure `norm(A_sparse)`.
     """
-    combined = advantages_2ch[..., 0] + float(shape_weight) * advantages_2ch[..., 1]
+    a_s = advantages_2ch[..., 0]
+    a_h = advantages_2ch[..., 1]
+    w = float(shape_weight)
     if not normalize:
-        return combined
-    mean = combined.mean()
-    std = combined.std(unbiased=False)
-    return (combined - mean) / (std + eps)
+        return a_s + w * a_h
+
+    def _safe_norm(x: torch.Tensor) -> torch.Tensor:
+        xm = x - x.mean()
+        sd = xm.std(unbiased=False)
+        return torch.where(sd > 1e-6, xm / (sd + eps), torch.zeros_like(xm))
+
+    if w == 0.0:
+        return _safe_norm(a_s)
+
+    combined = _safe_norm(a_s) + w * _safe_norm(a_h)
+    return _safe_norm(combined)

@@ -245,6 +245,7 @@ NB_MODULE(_sim_core, m) {
         .def(nb::init<>())
         .def_rw("goal_weight", &RewardConfig::goal_weight)
         .def_rw("first_touch_weight", &RewardConfig::first_touch_weight)
+        .def_rw("touch_weight", &RewardConfig::touch_weight)
         .def_rw("target_distance_weight", &RewardConfig::target_distance_weight)
         .def_rw("ball_progress_weight", &RewardConfig::ball_progress_weight)
         .def_rw("normalization_distance", &RewardConfig::normalization_distance)

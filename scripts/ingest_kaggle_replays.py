@@ -46,6 +46,8 @@ from rl.curriculum import (
     train_replay_value_model,
 )
 
+from sim_core import ArenaSnapshot
+
 KAGGLE_DATASET = "rolvarild/high-level-rocket-league-replay-dataset"
 MODE_TO_TEAM_SIZE = {"1v1": 1, "2v2": 2, "3v3": 3}
 
@@ -152,7 +154,7 @@ def _kaggle_download_file(dataset: str, remote_rel_path: str, dest_dir: Path) ->
 
 def _extract_worker(
     args_tuple: tuple[str, str, int, int | None],
-) -> tuple[str, list[StateTrajectory], str | None]:
+) -> tuple[str, list[tuple[int, float, str, list[bytes]]], str | None]:
     path_str, rrrocket_bin, min_steps, expected_ts = args_tuple
     try:
         trajs = extract_from_replay_file(
@@ -161,7 +163,11 @@ def _extract_worker(
             min_segment_steps=min_steps,
             expected_team_size=expected_ts,
         )
-        return path_str, trajs, None
+        raw = [
+            (t.goal_outcome, t.sample_dt, t.source_id, [s.to_bytes() for s in t.snapshots])
+            for t in trajs
+        ]
+        return path_str, raw, None
     except Exception as exc:
         return path_str, [], str(exc)
 
@@ -262,12 +268,20 @@ def main() -> None:
             ok_files = 0
             err_files = 0
             with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as pool:
-                for p_str, segs, err in pool.map(_extract_worker, jobs):
+                for p_str, raw_segs, err in pool.map(_extract_worker, jobs):
                     if err is not None:
                         err_files += 1
                     else:
                         ok_files += 1
-                        trajs.extend(segs)
+                        for outcome, dt, sid, raw_snaps in raw_segs:
+                            trajs.append(
+                                StateTrajectory(
+                                    snapshots=[ArenaSnapshot.from_bytes(b) for b in raw_snaps],
+                                    goal_outcome=outcome,
+                                    sample_dt=dt,
+                                    source_id=sid,
+                                )
+                            )
                         if args.delete_raw_after_extract:
                             Path(p_str).unlink(missing_ok=True)
             save_trajectories(traj_path, trajs)

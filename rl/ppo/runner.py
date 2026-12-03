@@ -25,7 +25,7 @@ from rl.zoo.bundle import (
 )
 from rl.zoo.pool import PolicyZoo
 from rl.zoo.router import ArenaPolicyRouter
-from sim_core import ArenaSnapshot, GroupBuffers, make_sim_group
+from sim_core import ArenaSnapshot, GroupBuffers, make_sim_group, snapshot_summary
 
 
 def _resolve_curriculum(
@@ -68,6 +68,14 @@ def _resolve_curriculum(
                 f"Snapshot bank {cc.snapshot_bank_path} has 0 snapshots matching "
                 f"team_size={cfg.sim.team_size}"
             )
+        if cc.max_ball_z is not None:
+            z_cap = float(cc.max_ball_z)
+            filtered = [s for s in matching if snapshot_summary(s)["ball_pos"][2] <= z_cap]
+            if not filtered:
+                raise ValueError(
+                    f"Snapshot bank {cc.snapshot_bank_path} has 0 snapshots with ball_z <= {z_cap}"
+                )
+            matching = filtered
         snapshots = matching
     elif w_snap > 0.0:
         raise ValueError(
@@ -305,6 +313,7 @@ class AsyncPPORunner:
                 thread_affinity_offset=g * threads_per_group,
                 light_mem_weight=cfg.sim.light_mem_weight,
                 pin_memory=self.is_cuda,
+                reward_cfg=cfg.sim.reward,
             )
             if curriculum_snapshots:
                 grp.push_snapshots(curriculum_snapshots)
@@ -428,6 +437,8 @@ class AsyncPPORunner:
                 max_active_opponents=cfg.league.max_active_opponents,
                 device=self.device,
                 use_bf16=self.use_bf16_infer,
+                use_cuda_graph=cfg.ppo.use_cuda_graph,
+                infer_stream=self.infer_stream,
                 seed=cfg.seed + 777,
             )
             if len(self.zoo) > 0:

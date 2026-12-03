@@ -95,6 +95,7 @@ def make_sim_group(
     thread_affinity_offset: int = 0,
     light_mem_weight: bool = True,
     pin_memory: bool | None = None,
+    reward_cfg=None,
 ) -> tuple[SimGroup, GroupBuffers]:
     cfg = SimConfig()
     cfg.num_arenas = num_arenas
@@ -108,6 +109,14 @@ def make_sim_group(
     cfg.pin_threads = pin_threads
     cfg.thread_affinity_offset = thread_affinity_offset
     cfg.light_mem_weight = light_mem_weight
+    if reward_cfg is not None:
+        cfg.reward.goal_weight = float(reward_cfg.goal_weight)
+        cfg.reward.first_touch_weight = float(reward_cfg.first_touch_weight)
+        cfg.reward.touch_weight = float(getattr(reward_cfg, "touch_weight", 0.0))
+        cfg.reward.target_distance_weight = float(reward_cfg.target_distance_weight)
+        cfg.reward.ball_progress_weight = float(reward_cfg.ball_progress_weight)
+        cfg.reward.normalization_distance = float(reward_cfg.normalization_distance)
+        cfg.reward.potential_gamma = float(reward_cfg.potential_gamma)
 
     group = SimGroup(cfg, base_seed)
     buffers = GroupBuffers.allocate(group.num_players, pin_memory=pin_memory)

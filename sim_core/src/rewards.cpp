@@ -89,6 +89,9 @@ void ArenaRewardState::compute(
         if (i == first_touch_idx) {
             r_shape += cfg.first_touch_weight;
         }
+        if (touched_step[i] && cfg.touch_weight != 0.f) {
+            r_shape += cfg.touch_weight;
+        }
 
         out_rewards_2ch[i * 2 + 0] = r_sparse;
         out_rewards_2ch[i * 2 + 1] = r_shape;
