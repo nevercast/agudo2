@@ -21,9 +21,11 @@ class RolloutSlot:
         *,
         use_bf16_obs: bool = True,
         initial_boot_capacity: int | None = None,
+        action_dim: int = 1,
     ) -> None:
         self.steps = int(steps)
         self.num_players = int(num_players)
+        self.action_dim = int(action_dim)
         self.device = device
         self.is_cuda = device.type == "cuda"
         self.obs_dtype = torch.bfloat16 if (use_bf16_obs and self.is_cuda) else torch.float32
@@ -32,7 +34,8 @@ class RolloutSlot:
         self.entities = torch.empty((t, p, ENTITY_COUNT, ENTITY_DIM), dtype=self.obs_dtype, device=device)
         self.entity_mask = torch.empty((t, p, ENTITY_COUNT), dtype=torch.uint8, device=device)
         self.action_mask = torch.empty((t, p, NUM_ACTIONS), dtype=torch.uint8, device=device)
-        self.actions = torch.empty((t, p), dtype=torch.int32, device=device)
+        act_shape = (t, p) if self.action_dim <= 1 else (t, p, self.action_dim)
+        self.actions = torch.empty(act_shape, dtype=torch.int32, device=device)
         self.log_probs = torch.empty((t, p), dtype=torch.float32, device=device)
         self.rewards = torch.empty((t, p, 2), dtype=torch.float32, device=device)
         self.terminals = torch.empty((t, p), dtype=torch.int8, device=device)

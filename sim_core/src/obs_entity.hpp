@@ -10,7 +10,7 @@
 namespace agudo {
 
 constexpr int ENTITY_COUNT = 42;
-constexpr int ENTITY_DIM = 24;
+constexpr int ENTITY_DIM = 26;
 
 // Token slot indices within [0, 42):
 //   0      : Ego car

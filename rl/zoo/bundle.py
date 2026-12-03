@@ -15,8 +15,14 @@ from rl.config import ModelConfig
 from rl.models import ActorCriticEntityTx
 
 BUNDLE_SCHEMA_VERSION = 1
-OBS_SCHEMA_VERSION = "EntityObs-42x24-v2"
-ACTION_SCHEMA_VERSION = "DefaultAction90V2"
+OBS_SCHEMA_VERSION_V2_24 = "EntityObs-42x24-v2"
+OBS_SCHEMA_VERSION_V2_26 = "EntityObs-42x26-v2"
+OBS_SCHEMA_VERSION = OBS_SCHEMA_VERSION_V2_26
+ALLOWED_OBS_SCHEMAS = {OBS_SCHEMA_VERSION_V2_24, OBS_SCHEMA_VERSION_V2_26}
+ACTION_SCHEMA_90V2 = "DefaultAction90V2"
+ACTION_SCHEMA_FACTORED8 = "Factored8-35555222"
+ACTION_SCHEMA_VERSION = ACTION_SCHEMA_90V2
+ALLOWED_ACTION_SCHEMAS = {ACTION_SCHEMA_90V2, ACTION_SCHEMA_FACTORED8}
 ARCH_NAME = "ActorCriticEntityTx-v2"
 
 
@@ -79,10 +85,20 @@ def save_checkpoint_bundle(
         torch.save(state_cpu, weights_path)
 
         policy_hash = _sha256_file(weights_path)
+        obs_schema = (
+            OBS_SCHEMA_VERSION_V2_26
+            if int(model.cfg.entity_dim) == 26
+            else f"EntityObs-42x{int(model.cfg.entity_dim)}-v2"
+        )
+        act_schema = (
+            ACTION_SCHEMA_FACTORED8
+            if getattr(model.cfg, "action_space", "discrete90") == "factored8"
+            else ACTION_SCHEMA_90V2
+        )
         meta = BundleMeta(
             bundle_schema=BUNDLE_SCHEMA_VERSION,
-            obs_schema=OBS_SCHEMA_VERSION,
-            action_schema=ACTION_SCHEMA_VERSION,
+            obs_schema=obs_schema,
+            action_schema=act_schema,
             arch_name=ARCH_NAME,
             model_config=asdict(model.cfg),
             step=int(step),
@@ -140,9 +156,9 @@ def load_checkpoint_bundle(
     raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if raw_meta.get("bundle_schema") != BUNDLE_SCHEMA_VERSION:
         raise ValueError(f"Unsupported bundle_schema: {raw_meta.get('bundle_schema')}")
-    if raw_meta.get("obs_schema") != OBS_SCHEMA_VERSION:
+    if raw_meta.get("obs_schema") not in ALLOWED_OBS_SCHEMAS:
         raise ValueError(f"Incompatible obs_schema: {raw_meta.get('obs_schema')}")
-    if raw_meta.get("action_schema") != ACTION_SCHEMA_VERSION:
+    if raw_meta.get("action_schema") not in ALLOWED_ACTION_SCHEMAS:
         raise ValueError(f"Incompatible action_schema: {raw_meta.get('action_schema')}")
 
     actual_hash = _sha256_file(weights_path)
@@ -152,7 +168,14 @@ def load_checkpoint_bundle(
         )
 
     meta = BundleMeta(**raw_meta)
-    model_cfg = ModelConfig(**meta.model_config)
+    mc_raw = dict(meta.model_config)
+    # Gen-1 bundles lacked `action_space` -> default to discrete90
+    if "action_space" not in mc_raw:
+        mc_raw["action_space"] = (
+            "factored8" if meta.action_schema == ACTION_SCHEMA_FACTORED8 else "discrete90"
+        )
+    valid_fields = set(ModelConfig.__dataclass_fields__.keys())
+    model_cfg = ModelConfig(**{k: v for k, v in mc_raw.items() if k in valid_fields})
     model = ActorCriticEntityTx(model_cfg)
     state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
     model.load_state_dict(state_dict)

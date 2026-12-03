@@ -445,11 +445,28 @@ void SimGroup::run_second_half_chunk(int worker_id, int start_a, int end_a) {
             splitmix64(slot.arena_seed ^ (slot.step_counter * 0x5354455032ULL)));
 
         for (int i = 0; i < players_per_arena_; ++i) {
-            const int32_t act_idx = buffers_.actions[base_p + i];
-            if (act_idx < 0 || act_idx >= NUM_ACTIONS_90V2) {
-                throw std::out_of_range("SimGroup: action index out of [0, 90) range");
+            if (config_.use_direct_controls) {
+                if (buffers_.controls == nullptr) {
+                    throw std::runtime_error("SimGroup: use_direct_controls=true requires controls buffer");
+                }
+                const float* c = buffers_.controls + static_cast<std::size_t>(base_p + i) * 8;
+                RocketSim::CarControls cc{};
+                cc.throttle = std::clamp(c[0], -1.f, 1.f);
+                cc.steer = std::clamp(c[1], -1.f, 1.f);
+                cc.pitch = std::clamp(c[2], -1.f, 1.f);
+                cc.yaw = std::clamp(c[3], -1.f, 1.f);
+                cc.roll = std::clamp(c[4], -1.f, 1.f);
+                cc.jump = c[5] > 0.5f;
+                cc.boost = c[6] > 0.5f;
+                cc.handbrake = c[7] > 0.5f;
+                slot.ordered_cars[i]->controls = cc;
+            } else {
+                const int32_t act_idx = buffers_.actions[base_p + i];
+                if (act_idx < 0 || act_idx >= NUM_ACTIONS_90V2) {
+                    throw std::out_of_range("SimGroup: action index out of [0, 90) range");
+                }
+                slot.ordered_cars[i]->controls = action_parser.to_controls(act_idx);
             }
-            slot.ordered_cars[i]->controls = action_parser.to_controls(act_idx);
         }
 
         if (rem_ticks > 0) {

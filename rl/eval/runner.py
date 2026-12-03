@@ -15,6 +15,7 @@ from rl.eval.bots import (
     EntityTxPolicy,
     EvalPolicy,
     build_default_gauntlet_anchors,
+    policy_act_controls,
 )
 from rl.eval.domain import (
     Candidate,
@@ -40,6 +41,9 @@ def run_match_1v1(
     kickoff_window_seconds: float = 10.0,
 ) -> dict[str, Any]:
     """Run one deterministic 1v1 regulation match in RocketSim via sim_core."""
+    use_direct = bool(
+        getattr(blue_policy, "is_factored", False) or getattr(orange_policy, "is_factored", False)
+    )
     grp, buf = make_sim_group(
         num_arenas=1,
         team_size=1,
@@ -51,6 +55,7 @@ def run_match_1v1(
         max_episode_seconds=0.0,
         collision_meshes_dir=collision_meshes_dir,
         pin_memory=False,
+        use_direct_controls=use_direct,
     )
     grp.reset_all()
     blue_policy.reset()
@@ -68,10 +73,16 @@ def run_match_1v1(
 
     for _ in range(total_steps):
         state = grp.get_arena_state(0)
-        b_act = blue_policy.act(state, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0])
-        o_act = orange_policy.act(state, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1])
-        buf.actions[0] = b_act
-        buf.actions[1] = o_act
+        if use_direct:
+            c0 = policy_act_controls(blue_policy, state, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0])
+            c1 = policy_act_controls(orange_policy, state, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1])
+            buf.controls[0].copy_(torch.from_numpy(c0))
+            buf.controls[1].copy_(torch.from_numpy(c1))
+        else:
+            b_act = blue_policy.act(state, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0])
+            o_act = orange_policy.act(state, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1])
+            buf.actions[0] = b_act
+            buf.actions[1] = o_act
 
         grp.step_first_half_async()
         grp.sync()

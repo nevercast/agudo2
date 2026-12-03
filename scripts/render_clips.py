@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
 from PIL import Image, ImageDraw, ImageFont
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -26,7 +27,7 @@ from rl.eval import (
     NextoBot,
     TensorBot,
 )
-from rl.eval.bots import ACTION_TABLE_90
+from rl.eval.bots import ACTION_TABLE_90, policy_act_controls
 from sim_core import TERMINAL_NORMAL, make_sim_group
 
 FIELD_X = 4096.0
@@ -37,19 +38,19 @@ GOAL_H = 643.0
 GOAL_DEPTH = 880.0
 
 
-def _decode_action_label(act_idx: int) -> str:
-    c = ACTION_TABLE_90[act_idx]
+def _decode_controls_label(ctrl: Any) -> str:
+    c = [float(x) for x in ctrl]
     parts: list[str] = []
     if c[5] > 0.5:
         parts.append("JUMP/FLIP")
-    if c[0] > 0.5:
+    if c[0] > 0.25:
         parts.append("FWD")
-    elif c[0] < -0.5:
+    elif c[0] < -0.25:
         parts.append("REV")
-    if c[1] > 0.5:
-        parts.append("R")
-    elif c[1] < -0.5:
-        parts.append("L")
+    if c[1] > 0.25:
+        parts.append(f"R({c[1]:.1f})" if c[1] < 0.75 else "R")
+    elif c[1] < -0.25:
+        parts.append(f"L({-c[1]:.1f})" if c[1] > -0.75 else "L")
     if c[6] > 0.5:
         parts.append("BOOST")
     if c[7] > 0.5:
@@ -374,14 +375,14 @@ class _BroadcastRenderer:
         draw.text(
             (20, 638),
             f"BLUE   boost={c0['boost']:5.1f}  spd={v0:4.0f}  z={c0['pos'][2]:4.0f}  "
-            f"{'GND' if c0['is_on_ground'] else 'AIR'}  act={_decode_action_label(act_blue)}",
+            f"{'GND' if c0['is_on_ground'] else 'AIR'}  act={_decode_controls_label(c0['last_controls'])}",
             fill=(110, 195, 255),
             font=self.f_med,
         )
         draw.text(
             (20, 672),
             f"ORANGE boost={c1['boost']:5.1f}  spd={v1:4.0f}  z={c1['pos'][2]:4.0f}  "
-            f"{'GND' if c1['is_on_ground'] else 'AIR'}  act={_decode_action_label(act_orange)}",
+            f"{'GND' if c1['is_on_ground'] else 'AIR'}  act={_decode_controls_label(c1['last_controls'])}",
             fill=(255, 175, 95),
             font=self.f_med,
         )
@@ -471,6 +472,9 @@ def record_and_render_clips(
     orange = _build_policy(orange_spec, device)
     renderer = _BroadcastRenderer(blue.name, orange.name)
 
+    use_direct = bool(
+        getattr(blue, "is_factored", False) or getattr(orange, "is_factored", False)
+    )
     grp, buf = make_sim_group(
         num_arenas=1,
         team_size=1,
@@ -482,6 +486,7 @@ def record_and_render_clips(
         max_episode_seconds=0.0,
         collision_meshes_dir=REPO_ROOT / "assets",
         pin_memory=False,
+        use_direct_controls=use_direct,
     )
     grp.reset_all()
     blue.reset()
@@ -499,10 +504,18 @@ def record_and_render_clips(
 
     for step in range(max_steps):
         st = grp.get_arena_state(0)
-        a0 = blue.act(st, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0])
-        a1 = orange.act(st, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1])
-        buf.actions[0] = a0
-        buf.actions[1] = a1
+        if use_direct:
+            c0 = policy_act_controls(blue, st, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0])
+            c1 = policy_act_controls(orange, st, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1])
+            buf.controls[0].copy_(torch.from_numpy(c0))
+            buf.controls[1].copy_(torch.from_numpy(c1))
+            a0 = 0
+            a1 = 0
+        else:
+            a0 = blue.act(st, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0])
+            a1 = orange.act(st, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1])
+            buf.actions[0] = a0
+            buf.actions[1] = a1
 
         bpos = tuple(float(x) for x in st["ball"]["pos"])
         trail.append(bpos)

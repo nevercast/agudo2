@@ -68,8 +68,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-league", action="store_true", help="Disable Phase 3 Policy Zoo & PFSP routing")
     p.add_argument("--zoo-dir", type=str, default=None)
     p.add_argument("--mirror-fraction", type=float, default=None)
-    p.add_argument("--pfsp-mode", type=str, default=None, choices=["hard", "variance", "uniform"])
+    p.add_argument("--pfsp-mode", type=str, default=None, choices=["hard", "variance", "matchmaking", "uniform"])
     p.add_argument("--seed-bundles", type=str, nargs="*", default=None)
+    p.add_argument("--external-opponents", type=str, nargs="*", default=None)
+    p.add_argument("--external-arena-fraction", type=float, default=None)
+    p.add_argument("--critic-warmup-steps", type=int, default=None)
+    p.add_argument("--kl-prior-bundle", type=str, default=None)
+    p.add_argument("--kl-prior-coef-start", type=float, default=None)
+    p.add_argument("--kl-prior-anneal-steps", type=int, default=None)
     return p.parse_args()
 
 
@@ -146,11 +152,23 @@ def main() -> None:
         cfg.league.pfsp_mode = args.pfsp_mode
     if args.seed_bundles:
         cfg.league.seed_bundles = list(args.seed_bundles)
+    if args.external_opponents is not None:
+        cfg.league.external_opponents = list(args.external_opponents)
+    if args.external_arena_fraction is not None:
+        cfg.league.external_arena_fraction = args.external_arena_fraction
+    if args.critic_warmup_steps is not None:
+        cfg.ppo.critic_warmup_steps = args.critic_warmup_steps
+    if args.kl_prior_bundle is not None:
+        cfg.ppo.kl_prior_bundle = args.kl_prior_bundle
+    if args.kl_prior_coef_start is not None:
+        cfg.ppo.kl_prior_coef_start = args.kl_prior_coef_start
+    if args.kl_prior_anneal_steps is not None:
+        cfg.ppo.kl_prior_anneal_steps = args.kl_prior_anneal_steps
 
     runner = AsyncPPORunner(cfg, device_override=args.device)
     w_k, w_p, w_s = runner.curriculum_weights
     zoo_str = (
-        f"zoo={len(runner.zoo)} active={len(runner.router.active_opponents)} "
+        f"zoo={len(runner.zoo)} active={len(runner.router.active_opponents)}+{len(runner.router.active_external)}ext "
         f"mirror={cfg.league.mirror_fraction:.2f} pfsp={cfg.league.pfsp_mode}"
         if (runner.zoo is not None and runner.router is not None)
         else "zoo=off"

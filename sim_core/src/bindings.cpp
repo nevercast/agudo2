@@ -270,7 +270,8 @@ NB_MODULE(_sim_core, m) {
         .def_rw("collision_meshes_dir", &SimConfig::collision_meshes_dir)
         .def_rw("pin_threads", &SimConfig::pin_threads)
         .def_rw("thread_affinity_offset", &SimConfig::thread_affinity_offset)
-        .def_rw("light_mem_weight", &SimConfig::light_mem_weight);
+        .def_rw("light_mem_weight", &SimConfig::light_mem_weight)
+        .def_rw("use_direct_controls", &SimConfig::use_direct_controls);
 
     nb::class_<GroupBufferPointers>(m, "GroupBufferPointers")
         .def(nb::init<>())
@@ -283,11 +284,13 @@ NB_MODULE(_sim_core, m) {
                             uintptr_t terminals,
                             uintptr_t boot_indices,
                             uintptr_t boot_entities,
-                            uintptr_t boot_entity_mask) {
+                            uintptr_t boot_entity_mask,
+                            uintptr_t controls) {
             self.entities = ptr_from_addr<float>(entities);
             self.entity_mask = ptr_from_addr<uint8_t>(entity_mask);
             self.action_mask = ptr_from_addr<uint8_t>(action_mask);
             self.actions = ptr_from_addr<const int32_t>(actions);
+            self.controls = controls ? ptr_from_addr<const float>(controls) : nullptr;
             self.rewards = ptr_from_addr<float>(rewards);
             self.terminals = ptr_from_addr<int8_t>(terminals);
             self.boot_indices = ptr_from_addr<int32_t>(boot_indices);
@@ -302,7 +305,8 @@ NB_MODULE(_sim_core, m) {
              nb::arg("terminals"),
              nb::arg("boot_indices"),
              nb::arg("boot_entities"),
-             nb::arg("boot_entity_mask"));
+             nb::arg("boot_entity_mask"),
+             nb::arg("controls") = uintptr_t{0});
 
     nb::class_<ArenaSnapshot>(m, "ArenaSnapshot")
         .def(nb::init<>())

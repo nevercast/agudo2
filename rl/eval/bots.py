@@ -9,6 +9,11 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from rl.models import (
+    factored_active_axis_mask,
+    greedy_factored_controls,
+    sample_factored_gumbel_max,
+)
 from rl.zoo.bundle import load_checkpoint_bundle
 from sim_core import NUM_ACTIONS
 
@@ -181,11 +186,40 @@ class EntityTxPolicy:
         self.device = torch.device(device)
         self.model, self.meta, _ = load_checkpoint_bundle(bundle_dir, device=self.device)
         self.model.eval()
+        self.is_factored = bool(getattr(self.model, "is_factored", False))
         self.deterministic = deterministic
         self.name = f"{self.meta.run_name}@step{self.meta.step}"
 
     def reset(self) -> None:
         pass
+
+    @torch.no_grad()
+    def act_controls(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> np.ndarray:
+        """Return native 8-float RocketSim control vector (supports both discrete90 and factored8)."""
+        e = entity_obs.unsqueeze(0).to(self.device)
+        em = entity_mask.unsqueeze(0).to(self.device)
+        am = action_mask.unsqueeze(0).to(self.device)
+        logits = self.model.actor_logits(e, em, am)
+        if self.is_factored:
+            if self.deterministic:
+                _, ctrl = greedy_factored_controls(logits)
+            else:
+                act_m = factored_active_axis_mask(e, am)
+                _, ctrl, _ = sample_factored_gumbel_max(logits, act_m)
+            return ctrl[0].detach().cpu().numpy().astype(np.float32, copy=False)
+        if self.deterministic:
+            idx = int(logits.argmax(dim=-1).item())
+        else:
+            probs = torch.softmax(logits, dim=-1)
+            idx = int(torch.multinomial(probs, 1).item())
+        return ACTION_TABLE_90[idx].copy()
 
     @torch.no_grad()
     def act(
@@ -196,6 +230,11 @@ class EntityTxPolicy:
         entity_mask: torch.Tensor,
         action_mask: torch.Tensor,
     ) -> int:
+        if self.is_factored:
+            ctrl = self.act_controls(arena_state, player_idx, entity_obs, entity_mask, action_mask)
+            # Nearest-neighbor fallback into Action90V2 for legacy 90-index callers
+            diffs = np.abs(ACTION_TABLE_90 - ctrl[None, :]).sum(axis=1)
+            return int(np.argmin(diffs))
         e = entity_obs.unsqueeze(0).to(self.device)
         em = entity_mask.unsqueeze(0).to(self.device)
         am = action_mask.unsqueeze(0).to(self.device)
@@ -204,6 +243,22 @@ class EntityTxPolicy:
             return int(logits.argmax(dim=-1).item())
         probs = torch.softmax(logits, dim=-1)
         return int(torch.multinomial(probs, 1).item())
+
+
+def policy_act_controls(
+    policy: EvalPolicy,
+    arena_state: dict[str, Any],
+    player_idx: int,
+    entity_obs: torch.Tensor,
+    entity_mask: torch.Tensor,
+    action_mask: torch.Tensor,
+) -> np.ndarray:
+    """Universal 8-float control adapter for any EvalPolicy (factored8, discrete90, external bots)."""
+    fn = getattr(policy, "act_controls", None)
+    if callable(fn):
+        return np.asarray(fn(arena_state, player_idx, entity_obs, entity_mask, action_mask), dtype=np.float32)
+    idx = policy.act(arena_state, player_idx, entity_obs, entity_mask, action_mask)
+    return ACTION_TABLE_90[int(idx)].copy()
 
 
 # ---------------------------------------------------------------------------
@@ -459,7 +514,12 @@ class LondonBot:
         out.append(1.0 if car["is_demoed"] else 0.0)
         out.append(1.0 if car["has_jumped"] else 0.0)
 
-    def build_obs_109(self, arena_state: dict[str, Any], player_idx: int) -> np.ndarray:
+    def build_obs_109(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        prev_action: np.ndarray | None = None,
+    ) -> np.ndarray:
         cars = arena_state["cars"]
         ego = cars[player_idx]
         inv = ego["team"] == 1
@@ -475,7 +535,8 @@ class LondonBot:
         out.extend((ball_pos / 5000.0).tolist())
         out.extend((ball_vel / 2300.0).tolist())
         out.extend((ball_ang / 3.0).tolist())
-        out.extend(self._prev_action.tolist())
+        pa = self._prev_action if prev_action is None else prev_action
+        out.extend(pa.tolist())
 
         for i in range(34):
             cmn_idx = (33 - i) if inv else i
@@ -495,6 +556,26 @@ class LondonBot:
         if arr.shape != (109,):
             raise ValueError(f"LondonBot requires 1v1 (109 features), got {arr.shape}")
         return arr
+
+    @torch.no_grad()
+    def act_batch_controls(
+        self,
+        arena_states: list[dict[str, Any]],
+        player_indices: list[int],
+        action_masks: torch.Tensor,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Batched GPU inference -> (action_indices [B] int32, controls [B, 8] float32)."""
+        obs_list = [
+            self.build_obs_109(
+                st, pidx, prev_action=np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
+            )
+            for st, pidx in zip(arena_states, player_indices)
+        ]
+        x = torch.from_numpy(np.stack(obs_list, axis=0)).to(self.device)
+        logits = self.policy(self.shared_head(x)).cpu()
+        masked = logits.masked_fill(~action_masks.cpu().bool(), -1e9)
+        idxs = masked.argmax(dim=-1).numpy().astype(np.int32)
+        return idxs, ACTION_TABLE_90[idxs].copy()
 
     @torch.no_grad()
     def act(
@@ -543,7 +624,10 @@ class NextoBot:
         self._prev_action.fill(0.0)
 
     def build_obs(
-        self, arena_state: dict[str, Any], player_idx: int
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        prev_action: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cars = arena_state["cars"]
         ego = cars[player_idx]
@@ -607,7 +691,7 @@ class NextoBot:
 
         q = np.zeros((1, 1, 32), dtype=np.float32)
         q[0, 0, :24] = kv[0, 0, :]
-        q[0, 0, 24:32] = self._prev_action
+        q[0, 0, 24:32] = self._prev_action if prev_action is None else prev_action
 
         # Ego-relative rotation matching Nexto_V2_ObsBuilder.convert_to_relative
         kv[..., 5:8] -= q[..., 5:8]
@@ -627,6 +711,25 @@ class NextoBot:
             torch.from_numpy(kv).to(self.device),
             torch.from_numpy(m).to(self.device),
         )
+
+    @torch.no_grad()
+    def act_batch_controls(
+        self,
+        arena_states: list[dict[str, Any]],
+        player_indices: list[int],
+        action_masks: torch.Tensor,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        del action_masks
+        qs, kvs, ms = [], [], []
+        for st, pidx in zip(arena_states, player_indices):
+            pa = np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
+            q, kv, m = self.build_obs(st, pidx, prev_action=pa)
+            qs.append(q)
+            kvs.append(kv)
+            ms.append(m)
+        out, _ = self.actor((torch.cat(qs, dim=0), torch.cat(kvs, dim=0), torch.cat(ms, dim=0)))
+        idxs = out.reshape(len(arena_states), -1).argmax(dim=-1).cpu().numpy().astype(np.int32)
+        return idxs, ACTION_TABLE_90[idxs].copy()
 
     @torch.no_grad()
     def act(
@@ -697,7 +800,10 @@ class NectoBot:
         self._prev_action.fill(0.0)
 
     def build_obs(
-        self, arena_state: dict[str, Any], player_idx: int
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        prev_action: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cars = arena_state["cars"]
         ego = cars[player_idx]
@@ -756,7 +862,7 @@ class NectoBot:
 
         q = np.zeros((1, 1, 32), dtype=np.float32)
         q[0, 0, :24] = qkv[0, main_n, :]
-        q[0, 0, 24:32] = self._prev_action
+        q[0, 0, 24:32] = self._prev_action if prev_action is None else prev_action
 
         kv = qkv.copy()
         kv[0, :, 5:11] -= q[0, 0, 5:11]
@@ -765,6 +871,64 @@ class NectoBot:
             torch.from_numpy(kv).to(self.device),
             torch.from_numpy(mask).to(self.device),
         )
+
+    @torch.no_grad()
+    def act_controls(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> np.ndarray:
+        del entity_obs, entity_mask, action_mask
+        obs = self.build_obs(arena_state, player_idx)
+        out, _ = self.actor(obs)
+        heads = [int(h.reshape(-1).argmax().item()) for h in out]
+        th = float(heads[0] - 1)
+        st = float(heads[1] - 1)
+        ju = float(heads[2])
+        bo = float(heads[3])
+        hb = float(heads[4])
+        ctrl8 = np.array([th, st, th, st * (1.0 - hb), st * hb, ju, bo, hb], dtype=np.float32)
+        self._prev_action = ctrl8
+        return ctrl8
+
+    @torch.no_grad()
+    def act_batch_controls(
+        self,
+        arena_states: list[dict[str, Any]],
+        player_indices: list[int],
+        action_masks: torch.Tensor,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        qs, kvs, ms = [], [], []
+        for st, pidx in zip(arena_states, player_indices):
+            pa = np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
+            q, kv, m = self.build_obs(st, pidx, prev_action=pa)
+            qs.append(q)
+            kvs.append(kv)
+            ms.append(m)
+        out, _ = self.actor((torch.cat(qs, dim=0), torch.cat(kvs, dim=0), torch.cat(ms, dim=0)))
+        bsz = len(arena_states)
+        h_arr = [h.reshape(bsz, -1).argmax(dim=-1).cpu().numpy() for h in out]
+        th = (h_arr[0] - 1).astype(np.float32)
+        st_v = (h_arr[1] - 1).astype(np.float32)
+        ju = h_arr[2].astype(np.float32)
+        bo = h_arr[3].astype(np.float32)
+        hb = h_arr[4].astype(np.float32)
+        ctrls = np.stack([th, st_v, th, st_v * (1.0 - hb), st_v * hb, ju, bo, hb], axis=-1)
+        idxs = np.array(
+            [
+                _controls8_to_action90_idx(
+                    ctrls[i],
+                    is_on_ground=bool(arena_states[i]["cars"][player_indices[i]]["is_on_ground"]),
+                    action_mask=action_masks[i],
+                )
+                for i in range(bsz)
+            ],
+            dtype=np.int32,
+        )
+        return idxs, ctrls
 
     @torch.no_grad()
     def act(
@@ -883,7 +1047,12 @@ class ElementBot:
         out.append(1.0 if car["is_demoed"] else 0.0)
         return pos, vel
 
-    def build_obs_107(self, arena_state: dict[str, Any], player_idx: int) -> np.ndarray:
+    def build_obs_107(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        prev_action: np.ndarray | None = None,
+    ) -> np.ndarray:
         cars = arena_state["cars"]
         ego = cars[player_idx]
         inv = ego["team"] == 1
@@ -899,7 +1068,8 @@ class ElementBot:
         out.extend((ball_pos / self._POS_STD).tolist())
         out.extend((ball_vel / self._POS_STD).tolist())
         out.extend((ball_ang / self._ANG_STD).tolist())
-        out.extend(self._prev_action.tolist())
+        pa = self._prev_action if prev_action is None else prev_action
+        out.extend(pa.tolist())
         for i in range(34):
             cmn_idx = (33 - i) if inv else i
             out.append(1.0 if pads[self._pad_map[cmn_idx]]["is_active"] else 0.0)
@@ -915,6 +1085,62 @@ class ElementBot:
         if arr.shape != (107,):
             raise ValueError(f"ElementBot requires 1v1 (107 features), got {arr.shape}")
         return arr
+
+    @torch.no_grad()
+    def act_controls(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> np.ndarray:
+        del entity_obs, entity_mask, action_mask
+        obs_np = self.build_obs_107(arena_state, player_idx)
+        x = torch.from_numpy(obs_np).unsqueeze(0).to(self.device)
+        cat_logits, ber_logits = self.actor(x)
+        a_cat = cat_logits.argmax(dim=2).squeeze(0).cpu().numpy().astype(np.float32)
+        a_ber = ber_logits.argmax(dim=2).squeeze(0).cpu().numpy().astype(np.float32)
+        raw8 = np.concatenate([a_cat, a_ber], axis=0) + self._ACTION_TRANS
+        self._prev_action = raw8.copy()
+        ctrl8 = raw8.copy()
+        if ctrl8[5] > 0.0:
+            ctrl8[3] = 0.0
+        return ctrl8
+
+    @torch.no_grad()
+    def act_batch_controls(
+        self,
+        arena_states: list[dict[str, Any]],
+        player_indices: list[int],
+        action_masks: torch.Tensor,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        obs_list = [
+            self.build_obs_107(
+                st, pidx, prev_action=np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
+            )
+            for st, pidx in zip(arena_states, player_indices)
+        ]
+        x = torch.from_numpy(np.stack(obs_list, axis=0)).to(self.device)
+        cat_logits, ber_logits = self.actor(x)
+        a_cat = cat_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
+        a_ber = ber_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
+        ctrls = np.concatenate([a_cat, a_ber], axis=1) + self._ACTION_TRANS[None, :]
+        jump_mask = ctrls[:, 5] > 0.0
+        ctrls[jump_mask, 3] = 0.0
+        bsz = len(arena_states)
+        idxs = np.array(
+            [
+                _controls8_to_action90_idx(
+                    ctrls[i],
+                    is_on_ground=bool(arena_states[i]["cars"][player_indices[i]]["is_on_ground"]),
+                    action_mask=action_masks[i],
+                )
+                for i in range(bsz)
+            ],
+            dtype=np.int32,
+        )
+        return idxs, ctrls
 
     @torch.no_grad()
     def act(

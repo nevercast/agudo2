@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import shutil
@@ -52,7 +53,7 @@ class PolicyZoo:
         raw = json.loads(self.index_path.read_text(encoding="utf-8"))
         for item in raw.get("entries", []):
             e = ZooEntry(**item)
-            if Path(e.bundle_path).is_dir():
+            if e.kind == "external" or Path(e.bundle_path).is_dir():
                 self.entries[e.entry_id] = e
 
     def save(self) -> None:
@@ -104,6 +105,29 @@ class PolicyZoo:
         self.save()
         return entry
 
+    def register_external(
+        self,
+        bot_name: str,
+        *,
+        initial_winrate: float = 0.25,
+    ) -> ZooEntry:
+        """Register an external RLBot anchor (element|necto|nexto|london) in the PFSP pool."""
+        key = bot_name.strip().lower()
+        entry_id = f"external_{key}"
+        if entry_id in self.entries:
+            return self.entries[entry_id]
+        entry = ZooEntry(
+            entry_id=entry_id,
+            bundle_path=f"external://{key}",
+            kind="external",
+            step=0,
+            added_iter=0,
+            ema_winrate=float(initial_winrate),
+        )
+        self.entries[entry_id] = entry
+        self.save()
+        return entry
+
     def _prune(
         self,
         *,
@@ -145,23 +169,50 @@ class PolicyZoo:
                 shutil.rmtree(vpath, ignore_errors=True)
         return evicted
 
-    def pfsp_weights(self, *, mode: str = "hard", power: float = 2.0) -> dict[str, float]:
-        if not self.entries:
+    def pfsp_weights(
+        self,
+        *,
+        mode: str = "hard",
+        power: float = 2.0,
+        target_winrate: float = 0.40,
+        sigma: float = 0.22,
+        floor: float = 0.03,
+        kind_filter: set[str] | None = None,
+    ) -> dict[str, float]:
+        pool = (
+            {eid: e for eid, e in self.entries.items() if e.kind in kind_filter}
+            if kind_filter is not None
+            else self.entries
+        )
+        if not pool:
             return {}
         raw: dict[str, float] = {}
-        for eid, e in self.entries.items():
+        sig2 = max(float(sigma) ** 2, 1e-6)
+        for eid, e in pool.items():
             w = max(0.0, min(1.0, float(e.ema_winrate)))
+            total_goals = int(e.goals_for) + int(e.goals_against)
+            if e.kind == "cheese" and total_goals >= 20 and w >= 0.98:
+                raw[eid] = 0.0
+                continue
             if mode == "hard":
                 # Focus on opponents that beat or challenge the Main Agent
                 raw[eid] = ((1.0 - w) + 0.05) ** power
             elif mode == "variance":
                 # Focus on ~50/50 matchups with maximum win-rate variance
                 raw[eid] = (w * (1.0 - w) + 0.05) ** power
+            elif mode == "matchmaking":
+                # Gaussian skill-band centered at target_winrate (~0.40) + permanent non-zero floor
+                raw[eid] = float(floor) + math.exp(-((w - float(target_winrate)) ** 2) / (2.0 * sig2))
             elif mode == "uniform":
                 raw[eid] = 1.0
             else:
-                raise ValueError(f"Unknown PFSP mode '{mode}' (expected hard|variance|uniform)")
+                raise ValueError(
+                    f"Unknown PFSP mode '{mode}' (expected hard|variance|matchmaking|uniform)"
+                )
         total = sum(raw.values())
+        if total <= 0.0:
+            n = len(pool)
+            return {eid: 1.0 / n for eid in pool}
         return {eid: val / total for eid, val in raw.items()}
 
     def sample_pfsp(
@@ -170,12 +221,25 @@ class PolicyZoo:
         *,
         mode: str = "hard",
         power: float = 2.0,
+        target_winrate: float = 0.40,
+        sigma: float = 0.22,
+        floor: float = 0.03,
+        kind_filter: set[str] | None = None,
         rng: random.Random | None = None,
     ) -> list[ZooEntry]:
         if not self.entries or k <= 0:
             return []
         r = rng or random
-        weights_map = self.pfsp_weights(mode=mode, power=power)
+        weights_map = self.pfsp_weights(
+            mode=mode,
+            power=power,
+            target_winrate=target_winrate,
+            sigma=sigma,
+            floor=floor,
+            kind_filter=kind_filter,
+        )
+        if not weights_map:
+            return []
         ids = list(weights_map.keys())
         probs = [weights_map[i] for i in ids]
         # Sample without replacement up to available unique entries

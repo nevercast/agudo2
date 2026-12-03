@@ -38,6 +38,7 @@ struct TestBuffers {
     std::vector<uint8_t> entity_mask;
     std::vector<uint8_t> action_mask;
     std::vector<int32_t> actions;
+    std::vector<float> controls;
     std::vector<float> rewards;
     std::vector<int8_t> terminals;
     std::vector<int32_t> boot_indices;
@@ -49,6 +50,7 @@ struct TestBuffers {
           entity_mask(static_cast<std::size_t>(num_players) * ENTITY_COUNT, 0),
           action_mask(static_cast<std::size_t>(num_players) * NUM_ACTIONS_90V2, 0),
           actions(static_cast<std::size_t>(num_players), 0),
+          controls(static_cast<std::size_t>(num_players) * 8, 0.f),
           rewards(static_cast<std::size_t>(num_players) * 2, 0.f),
           terminals(static_cast<std::size_t>(num_players), 0),
           boot_indices(static_cast<std::size_t>(num_players), -1),
@@ -61,6 +63,7 @@ struct TestBuffers {
         p.entity_mask = entity_mask.data();
         p.action_mask = action_mask.data();
         p.actions = actions.data();
+        p.controls = controls.data();
         p.rewards = rewards.data();
         p.terminals = terminals.data();
         p.boot_indices = boot_indices.data();
@@ -265,8 +268,13 @@ void test_pbrs_boundaries() {
         require_near(mr[1], 0.36f, 1e-5f, "ground touch_accel + boost_pickup mismatch");
         require_near(mr[3], 0.f, 1e-5f, "boost consumption must not grant boost_pickup");
 
-        // Step B: aerial touch at z=575 ((575-150)/850 = 0.5) with |dv_ball|=0; car 1 gets demoed.
+        // Step B: aerial touch at z=575 ((575-150)/850 = 0.5) with |dv_ball|=0; must require !isOnGround!
         mball.pos = RocketSim::Vec(0.f, 0.f, 575.f);
+        mcars[0].isOnGround = true;
+        mst.compute(2, mcars, teams, t0, mball, false, TERMINAL_NOT_TERMINAL, mcfg, mr);
+        require_near(mr[1], 0.f, 1e-5f, "aerial_touch must not fire while car is on ground");
+
+        mcars[0].isOnGround = false;
         mcars[1].isDemoed = true;
         mcars[1].boost = 0.f;
         mst.compute(2, mcars, teams, t0, mball, false, TERMINAL_NOT_TERMINAL, mcfg, mr);
@@ -617,6 +625,32 @@ void test_simgroup_determinism_and_truncation() {
         const ArenaSnapshot after = g.capture_snapshot(0);
         require_near(std::abs(after.ball.pos.x), std::abs(cap.ball.pos.x), 1e-3f,
                      "snapshot setter failed to restore snapshot ball");
+        // 4) Direct controls path (factored multi-discrete / continuous controls) + lastControls.jump/hb in SLOT_CONTEXT.
+        SimConfig dcfg = cfg;
+        dcfg.use_direct_controls = true;
+        dcfg.no_touch_seconds = 0.f;
+        SimGroup dg(dcfg, 777ULL);
+        TestBuffers dbuf(dg.num_players());
+        dg.bind_buffers(dbuf.ptrs());
+        dg.reset_all();
+        for (int p = 0; p < dg.num_players(); ++p) {
+            dbuf.controls[p * 8 + 0] = 1.0f;   // throttle
+            dbuf.controls[p * 8 + 1] = -0.5f;  // 5-bin fractional steer
+            dbuf.controls[p * 8 + 5] = 1.0f;   // jump
+            dbuf.controls[p * 8 + 7] = 1.0f;   // handbrake
+        }
+        dg.step_first_half_async();
+        dg.sync();
+        dg.step_second_half_async();
+        dg.sync();
+        // Verify lastControls.jump (dim 24) and lastControls.handbrake (dim 25) in SLOT_CONTEXT (slot 7)
+        const float* ctx0 = dbuf.entities.data() + SLOT_CONTEXT * ENTITY_DIM;
+        require_near(ctx0[19], -0.5f, 1e-5f, "direct controls fractional steer not preserved");
+        require_near(ctx0[24], 1.0f, 1e-5f, "SLOT_CONTEXT[24] lastControls.jump missing");
+        require_near(ctx0[25], 1.0f, 1e-5f, "SLOT_CONTEXT[25] lastControls.handbrake missing");
+        // Verify car[24] hasJumped == 1.0 after pressing jump
+        const float* ego0 = dbuf.entities.data() + SLOT_EGO * ENTITY_DIM;
+        require_near(ego0[24], 1.0f, 1e-5f, "SLOT_EGO[24] hasJumped not set after jump");
     }
 
     std::cout << "[PASS] test_simgroup_determinism_and_truncation\n";

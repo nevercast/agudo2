@@ -107,6 +107,8 @@ inline void write_car_token(
     dst[21] = cs.isDemoed ? 1.f : 0.f;
     dst[22] = cs.demoRespawnTimer / 3.0f;
     dst[23] = cs.isSupersonic ? 1.f : 0.f;
+    dst[24] = cs.hasJumped ? 1.f : 0.f;
+    dst[25] = cs.isFlipping ? 1.f : 0.f;
 }
 
 }  // namespace
@@ -250,6 +252,8 @@ void build_entity_obs_for_player(
         dst[21] = ego.lastControls.yaw;
         dst[22] = ego.lastControls.roll;
         dst[23] = ego.lastControls.boost ? 1.f : 0.f;
+        dst[24] = ego.lastControls.jump ? 1.f : 0.f;
+        dst[25] = ego.lastControls.handbrake ? 1.f : 0.f;
         out_mask[SLOT_CONTEXT] = 1;
     }
 

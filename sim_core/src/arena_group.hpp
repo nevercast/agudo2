@@ -36,25 +36,28 @@ struct SimConfig {
     std::string collision_meshes_dir = "assets";
     bool pin_threads = false;
     int thread_affinity_offset = 0;
-    bool light_mem_weight = true; // Use RocketSim ArenaMemWeightMode::LIGHT for speed & cache footprint
+    bool light_mem_weight = true;   // Use RocketSim ArenaMemWeightMode::LIGHT for speed & cache footprint
+    bool use_direct_controls = false; // If true, read float[P_g, 8] from buffers_.controls instead of Action90V2
 };
 
 // Raw pointers to pinned CPU tensors allocated once by Python.
 // Shapes (P_g = num_arenas * 2 * team_size):
-//   entities         : [P_g, 42, 24] float32
+//   entities         : [P_g, 42, 26] float32
 //   entity_mask      : [P_g, 42]     uint8
 //   action_mask      : [P_g, 90]     uint8
-//   actions          : [P_g]         int32
+//   actions          : [P_g]         int32    (used when use_direct_controls == false)
+//   controls         : [P_g, 8]      float32  (optional; used when use_direct_controls == true)
 //   rewards          : [P_g, 2]      float32
 //   terminals        : [P_g]         int8
 //   boot_indices     : [P_g]         int32
-//   boot_entities    : [P_g, 42, 24] float32
+//   boot_entities    : [P_g, 42, 26] float32
 //   boot_entity_mask : [P_g, 42]     uint8
 struct GroupBufferPointers {
     float* entities = nullptr;
     uint8_t* entity_mask = nullptr;
     uint8_t* action_mask = nullptr;
     const int32_t* actions = nullptr;
+    const float* controls = nullptr;
     float* rewards = nullptr;
     int8_t* terminals = nullptr;
     int32_t* boot_indices = nullptr;
@@ -62,7 +65,7 @@ struct GroupBufferPointers {
     uint8_t* boot_entity_mask = nullptr;
 
     bool is_complete() const {
-        return entities && entity_mask && action_mask && actions &&
+        return entities && entity_mask && action_mask && (actions || controls) &&
                rewards && terminals && boot_indices && boot_entities && boot_entity_mask;
     }
 };

@@ -5,7 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from rl.config import ModelConfig
-from rl.models.heads import MaskedCategoricalHead, TwoHeadCritic
+from rl.models.heads import FactoredActionHead, MaskedCategoricalHead, TwoHeadCritic
 
 # Dynamic token slots [0..7] matching sim_core/src/obs_entity.hpp:
 #   0: Ego, 1: Ball, 2..3: Teammates, 4..6: Opponents, 7: Context
@@ -155,7 +155,9 @@ class EntityTxTrunk(nn.Module):
         self.pool_norm = RMSNorm(cfg.d_model)
 
     def forward(self, entities: torch.Tensor, entity_mask: torch.Tensor) -> torch.Tensor:
-        # entities: [B, 42, 24], entity_mask: [B, 42] (uint8 or bool; 1=valid, 0=pad)
+        # entities: [B, 42, D] where D >= cfg.entity_dim (auto-slices for backward compatibility)
+        if entities.shape[-1] > self.cfg.entity_dim:
+            entities = entities[..., : self.cfg.entity_dim]
         dyn_entities = entities[:, :NUM_DYNAMIC_TOKENS, :]
         dyn_valid = entity_mask[:, :NUM_DYNAMIC_TOKENS].bool()
 
@@ -199,7 +201,11 @@ class ActorCriticEntityTx(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.actor_trunk = EntityTxTrunk(cfg)
-        self.actor_head = MaskedCategoricalHead(cfg.d_model, cfg.num_actions)
+        self.is_factored = cfg.action_space == "factored8"
+        if self.is_factored:
+            self.actor_head: nn.Module = FactoredActionHead(cfg.d_model)
+        else:
+            self.actor_head = MaskedCategoricalHead(cfg.d_model, cfg.num_actions)
 
         self.critic_trunk = EntityTxTrunk(cfg)
         self.critic_head = TwoHeadCritic(cfg.d_model)
@@ -211,6 +217,8 @@ class ActorCriticEntityTx(nn.Module):
         action_mask: torch.Tensor,
     ) -> torch.Tensor:
         features = self.actor_trunk(entities, entity_mask)
+        if self.is_factored:
+            return self.actor_head(features, entities, action_mask)
         return self.actor_head(features, action_mask)
 
     def critic_values(

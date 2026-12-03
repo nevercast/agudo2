@@ -103,7 +103,7 @@ void ArenaRewardState::compute(
             if (cfg.touch_accel_weight != 0.f) {
                 r_shape += cfg.touch_accel_weight * std::clamp(ball_dv / 2000.f, 0.f, 1.5f);
             }
-            if (cfg.aerial_touch_weight != 0.f && ball.pos.z > 150.f) {
+            if (cfg.aerial_touch_weight != 0.f && !cars[i].isOnGround && ball.pos.z > 150.f) {
                 r_shape += cfg.aerial_touch_weight * std::clamp((ball.pos.z - 150.f) / 850.f, 0.f, 1.f);
             }
         }

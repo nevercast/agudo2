@@ -43,8 +43,9 @@ class SimConfig:
 @dataclass
 class ModelConfig:
     entity_count: int = 42
-    entity_dim: int = 24
+    entity_dim: int = 26
     num_actions: int = 90
+    action_space: str = "discrete90"      # discrete90 | factored8
     d_model: int = 256
     n_heads: int = 4
     n_layers: int = 3
@@ -91,6 +92,11 @@ class PPOConfig:
     min_steady_sps: float = 0.0           # Low-SPS watchdog: abort if SPS < threshold for 3 iters after iter 5 (0=off)
     soften_action_logits: float = 1.0     # One-time temperature (>1.0) to divide actor_head.logits on resume
     jump_logit_bias_boost: float = 0.0    # One-time additive bias on Action90V2 jump=1 logits on resume
+    critic_warmup_steps: int = 0          # Freeze actor while critic warms up on-policy (for SL->RL crossover)
+    kl_prior_bundle: str | None = None    # Optional frozen SL checkpoint bundle for KL-to-prior crossover
+    kl_prior_coef_start: float = 0.0      # KL-to-prior weight start (decays to kl_prior_coef_end)
+    kl_prior_coef_end: float = 0.0
+    kl_prior_anneal_steps: int = 0        # Steps after critic_warmup_steps over which kl_prior_coef decays
 
 
 @dataclass
@@ -111,12 +117,18 @@ class LeagueConfig:
     enabled: bool = False
     zoo_dir: str | None = None            # Defaults to <output_dir>/zoo
     mirror_fraction: float = 0.50         # Fraction of arenas in mirror self-play; rest play Zoo PFSP
-    pfsp_mode: str = "hard"               # hard | variance | uniform
+    pfsp_mode: str = "hard"               # hard | variance | uniform | matchmaking
     pfsp_power: float = 2.0
+    pfsp_target_winrate: float = 0.40     # Matchmaking sweet-spot winrate
+    pfsp_sigma: float = 0.22              # Matchmaking Gaussian width
+    pfsp_floor: float = 0.03              # Non-zero anti-forgetting & stretch floor
     max_active_opponents: int = 4         # Max frozen GPU opponent models active simultaneously
     snapshot_add_interval_iters: int = 25 # Promote Main Agent snapshot into Zoo every N iters
     opponent_refresh_iters: int = 5       # Re-sample active Zoo opponents via PFSP every M iters
     seed_bundles: list[str] = field(default_factory=list)
+    external_opponents: list[str] = field(default_factory=list)  # e.g. ["element", "necto", "nexto", "london"]
+    external_arena_fraction: float = 0.08 # Capped arena share for real external bots (e.g. ~40 of 512)
+    max_active_external: int = 2          # Active external bots per refresh cycle
     max_zoo_size: int = 64
 
 

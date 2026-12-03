@@ -1,14 +1,40 @@
 from .diagnostics import dormant_neuron_fraction, effective_feature_rank
 from .entity_tx import ActorCriticEntityTx, EntityTxTrunk, RMSNorm
-from .heads import MaskedCategoricalHead, TwoHeadCritic, sample_masked_gumbel_max
+from .heads import (
+    ACTION90_JUMP_PROBE_IDX,
+    FACTORED_DIMS,
+    FACTORED_OFFSETS,
+    FACTORED_TOTAL_LOGITS,
+    FactoredActionHead,
+    MaskedCategoricalHead,
+    TwoHeadCritic,
+    controls_to_factored_bins,
+    evaluate_factored_actions,
+    factored_active_axis_mask,
+    factored_bins_to_controls,
+    greedy_factored_controls,
+    sample_factored_gumbel_max,
+    sample_masked_gumbel_max,
+)
 
 __all__ = [
+    "ACTION90_JUMP_PROBE_IDX",
     "ActorCriticEntityTx",
     "EntityTxTrunk",
+    "FACTORED_DIMS",
+    "FACTORED_OFFSETS",
+    "FACTORED_TOTAL_LOGITS",
+    "FactoredActionHead",
     "MaskedCategoricalHead",
     "RMSNorm",
     "TwoHeadCritic",
+    "controls_to_factored_bins",
     "dormant_neuron_fraction",
     "effective_feature_rank",
+    "evaluate_factored_actions",
+    "factored_active_axis_mask",
+    "factored_bins_to_controls",
+    "greedy_factored_controls",
+    "sample_factored_gumbel_max",
     "sample_masked_gumbel_max",
 ]

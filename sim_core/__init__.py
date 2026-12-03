@@ -35,14 +35,15 @@ SimGroup = _sim_core.SimGroup
 class GroupBuffers:
     """Zero-copy pinned CPU tensor contract bound once to a C++ SimGroup."""
 
-    entities: torch.Tensor          # [P_g, 42, 24] float32
+    entities: torch.Tensor          # [P_g, 42, 26] float32
     entity_mask: torch.Tensor       # [P_g, 42]     uint8
     action_mask: torch.Tensor       # [P_g, 90]     uint8
     actions: torch.Tensor           # [P_g]         int32
+    controls: torch.Tensor          # [P_g, 8]      float32 (direct controls when enabled)
     rewards: torch.Tensor           # [P_g, 2]      float32
     terminals: torch.Tensor         # [P_g]         int8
     boot_indices: torch.Tensor      # [P_g]         int32
-    boot_entities: torch.Tensor     # [P_g, 42, 24] float32
+    boot_entities: torch.Tensor     # [P_g, 42, 26] float32
     boot_entity_mask: torch.Tensor  # [P_g, 42]     uint8
 
     @classmethod
@@ -58,6 +59,7 @@ class GroupBuffers:
             entity_mask=alloc((num_players, ENTITY_COUNT), torch.uint8),
             action_mask=alloc((num_players, NUM_ACTIONS), torch.uint8),
             actions=alloc((num_players,), torch.int32),
+            controls=alloc((num_players, 8), torch.float32),
             rewards=alloc((num_players, 2), torch.float32),
             terminals=alloc((num_players,), torch.int8),
             boot_indices=alloc((num_players,), torch.int32),
@@ -77,6 +79,7 @@ class GroupBuffers:
             boot_indices=self.boot_indices.data_ptr(),
             boot_entities=self.boot_entities.data_ptr(),
             boot_entity_mask=self.boot_entity_mask.data_ptr(),
+            controls=self.controls.data_ptr(),
         )
         return ptrs
 
@@ -96,6 +99,7 @@ def make_sim_group(
     light_mem_weight: bool = True,
     pin_memory: bool | None = None,
     reward_cfg=None,
+    use_direct_controls: bool = False,
 ) -> tuple[SimGroup, GroupBuffers]:
     cfg = SimConfig()
     cfg.num_arenas = num_arenas
@@ -109,6 +113,7 @@ def make_sim_group(
     cfg.pin_threads = pin_threads
     cfg.thread_affinity_offset = thread_affinity_offset
     cfg.light_mem_weight = light_mem_weight
+    cfg.use_direct_controls = bool(use_direct_controls)
     if reward_cfg is not None:
         cfg.reward.goal_weight = float(reward_cfg.goal_weight)
         cfg.reward.first_touch_weight = float(reward_cfg.first_touch_weight)
