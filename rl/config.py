@@ -61,7 +61,10 @@ class PPOConfig:
     shape_lambda_end: float = 1.0         # Phase 2 anneals -> 0.0; Phase 1 can test drop 1.0 -> 0.0
     shape_lambda_anneal_steps: int = 0
     clip_range: float = 0.2
-    ent_coef: float = 0.015
+    ent_coef: float = 0.006
+    ent_coef_start: float | None = None   # Optional decay start (defaults to ent_coef)
+    ent_coef_end: float | None = None     # Optional decay end (e.g. 0.008 -> 0.002)
+    ent_coef_anneal_steps: int = 0
     v_sparse_coef: float = 1.0
     v_shape_coef: float = 1.0
     actor_lr: float = 1.5e-4
@@ -87,6 +90,22 @@ class CurriculumConfig:
     snapshot_weight: float = 0.0
     min_kickoff_floor: float = 0.20       # SACL Nash requirement: never drop kickoff weight below 20%
     subgame_max_episode_seconds: float | None = None  # E.g. 12.0s play-through cap (strictly TRUNCATED)
+    phi_replay_pbrs_path: str | None = None           # Optional frozen Phi_replay(s) for learned GPU PBRS
+    phi_replay_pbrs_weight: float = 0.0               # Weight on (gamma * Phi_replay(s') - Phi_replay(s))
+
+
+@dataclass
+class LeagueConfig:
+    enabled: bool = False
+    zoo_dir: str | None = None            # Defaults to <output_dir>/zoo
+    mirror_fraction: float = 0.50         # Fraction of arenas in mirror self-play; rest play Zoo PFSP
+    pfsp_mode: str = "hard"               # hard | variance | uniform
+    pfsp_power: float = 2.0
+    max_active_opponents: int = 4         # Max frozen GPU opponent models active simultaneously
+    snapshot_add_interval_iters: int = 25 # Promote Main Agent snapshot into Zoo every N iters
+    opponent_refresh_iters: int = 5       # Re-sample active Zoo opponents via PFSP every M iters
+    seed_bundles: list[str] = field(default_factory=list)
+    max_zoo_size: int = 64
 
 
 @dataclass
@@ -103,6 +122,7 @@ class TrainConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
     curriculum: CurriculumConfig = field(default_factory=CurriculumConfig)
+    league: LeagueConfig = field(default_factory=LeagueConfig)
 
 
 @dataclass
@@ -137,6 +157,7 @@ _NESTED_MAP: dict[str, type] = {
     "model": ModelConfig,
     "ppo": PPOConfig,
     "curriculum": CurriculumConfig,
+    "league": LeagueConfig,
 }
 
 

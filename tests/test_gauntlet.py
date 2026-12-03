@@ -7,6 +7,7 @@ import torch
 
 from rl.config import EvalConfig, ModelConfig
 from rl.eval import (
+    ATBAGoalShooterBot,
     DelayedKickoffBot,
     DemoChaserBot,
     GauntletLedger,
@@ -38,6 +39,7 @@ def test_all_gauntlet_bots_produce_valid_actions_on_rocketsim() -> None:
     state = grp.get_arena_state(0)
 
     bots = [
+        ATBAGoalShooterBot(),
         DelayedKickoffBot(),
         GoalLineCamperBot(),
         DemoChaserBot(),
@@ -70,6 +72,19 @@ def test_match_1v1_determinism_with_external_bots() -> None:
     assert r1 == r2
 
 
+def test_atba_goal_shooter_scores_goals() -> None:
+    """ATBAGoalShooterBot actively aligns behind the ball and scores against passive bots."""
+    res = run_match_1v1(
+        ATBAGoalShooterBot(),
+        GoalLineCamperBot(),
+        seed=42,
+        regulation_seconds=90.0,
+        collision_meshes_dir=ASSETS_DIR,
+    )
+    assert res["blue_goals"] >= 2
+    assert res["blue_goals"] > res["orange_goals"]
+
+
 def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
     # Create a tiny EntityTx checkpoint bundle
     model = ActorCriticEntityTx(
@@ -90,8 +105,9 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
     )
     report = run_gauntlet(bundle_dir, cfg, repo_root=REPO_ROOT, include_external=True)
 
-    assert report["games_played"] == 10  # 5 anchors * 2 side-swapped games
+    assert report["games_played"] == 12  # 6 anchors * 2 side-swapped games
     assert set(report["per_opponent_winrate"].keys()) == {
+        "cheese_atba_shooter",
         "cheese_delayed_kickoff",
         "cheese_goal_camper",
         "cheese_demo_chaser",
@@ -106,14 +122,14 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
     cal = calibrate_gauntlet_anchors(
         cfg,
         repo_root=REPO_ROOT,
-        include_external=False,  # fast 3-cheese round-robin (3 pairs * 2 sides = 6 games)
+        include_external=False,  # fast 4-cheese round-robin (6 pairs * 2 sides = 12 games)
     )
-    assert cal["games_played"] == 6
+    assert cal["games_played"] == 12
 
     snap_dir = tmp_path / "ledger_snap"
     with GauntletLedger(ledger_dir, pool_id="smoke-gauntlet") as ledger:
-        assert len(ledger.all_games()) == 16
-        assert len(ledger.all_candidates()) == 6
+        assert len(ledger.all_games()) == 24
+        assert len(ledger.all_candidates()) == 7
         manifest = ledger.export_snapshot(snap_dir)
         assert (snap_dir / manifest["file"]).is_file()
         assert len(manifest["sha256"]) == 64

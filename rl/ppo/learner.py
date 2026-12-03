@@ -5,6 +5,7 @@ import time
 from typing import Any
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from rl.config import PPOConfig
@@ -42,12 +43,23 @@ class PPOLearner:
         model: ActorCriticEntityTx,
         cfg: PPOConfig,
         device: torch.device,
+        *,
+        phi_replay_model: nn.Module | None = None,
+        phi_replay_weight: float = 0.0,
+        step_dt: float = 8.0 / 120.0,
     ) -> None:
         self.model = model.to(device)
         self.cfg = cfg
         self.device = device
         self.is_cuda = device.type == "cuda"
         self.use_bf16 = bool(cfg.use_bf16 and self.is_cuda)
+        self.step_dt = float(step_dt)
+        self.phi_replay_weight = float(phi_replay_weight)
+        self.phi_replay_model: nn.Module | None = None
+        if phi_replay_model is not None and self.phi_replay_weight > 0.0:
+            self.phi_replay_model = phi_replay_model.to(device).eval()
+            for p in self.phi_replay_model.parameters():
+                p.requires_grad_(False)
 
         self.actor_params = list(self.model.actor_trunk.parameters()) + list(
             self.model.actor_head.parameters()
@@ -109,6 +121,7 @@ class PPOLearner:
         actions: torch.Tensor,
         old_log_probs: torch.Tensor,
         advantages: torch.Tensor,
+        ent_coef: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         with self._autocast():
             logits = self.model.actor_logits(entities, entity_mask, action_mask)
@@ -127,7 +140,7 @@ class PPOLearner:
         pg1 = ratio * advantages
         pg2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * advantages
         pg_loss = -torch.min(pg1, pg2).mean()
-        actor_loss = pg_loss - self.cfg.ent_coef * entropy
+        actor_loss = pg_loss - ent_coef * entropy
 
         with torch.no_grad():
             approx_kl = ((ratio - 1.0) - log_ratio).mean()
@@ -157,6 +170,68 @@ class PPOLearner:
         frac = min(1.0, max(0.0, timesteps / float(self.cfg.gamma_sparse_anneal_steps)))
         return float(g_start + frac * (g_end - g_start))
 
+    def ent_coef_at(self, timesteps: int) -> float:
+        e_start = float(
+            self.cfg.ent_coef if self.cfg.ent_coef_start is None else self.cfg.ent_coef_start
+        )
+        e_end = float(e_start if self.cfg.ent_coef_end is None else self.cfg.ent_coef_end)
+        if self.cfg.ent_coef_anneal_steps <= 0:
+            return e_start
+        frac = min(1.0, max(0.0, timesteps / float(self.cfg.ent_coef_anneal_steps)))
+        return float(e_start + frac * (e_end - e_start))
+
+    @torch.no_grad()
+    def _eval_phi_batched(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        batch_size: int = 4096,
+    ) -> torch.Tensor:
+        assert self.phi_replay_model is not None
+        n = entities.shape[0]
+        out = torch.empty((n,), dtype=torch.float32, device=self.device)
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            with self._autocast():
+                out[start:end] = self.phi_replay_model(
+                    entities[start:end], entity_mask[start:end]
+                ).float()
+        return out
+
+    @torch.no_grad()
+    def _compute_phi_replay_pbrs(
+        self,
+        slot: RolloutSlot,
+        flat_entities: torch.Tensor,
+        flat_emask: torch.Tensor,
+        batch_size: int,
+    ) -> tuple[torch.Tensor, float]:
+        """Boundary-aware GPU PBRS: r_phi = gamma_shape * Phi(s') - Phi(s).
+        NORMAL (goal) zeroes Phi(s'); TRUNCATED & horizon preserve exact bootstrap potential.
+        """
+        t_len, p_len = slot.steps, slot.num_players
+        phi_cur = self._eval_phi_batched(flat_entities, flat_emask, batch_size=batch_size).view(
+            t_len, p_len
+        )
+        phi_next = torch.empty_like(phi_cur)
+        if t_len > 1:
+            phi_next[:-1] = phi_cur[1:]
+        phi_next[-1] = self._eval_phi_batched(
+            slot.horizon_entities, slot.horizon_entity_mask, batch_size=batch_size
+        )
+        if slot.boot_count > 0:
+            n_boot = slot.boot_count
+            phi_boot = self._eval_phi_batched(
+                slot.boot_entities[:n_boot],
+                slot.boot_entity_mask[:n_boot],
+                batch_size=batch_size,
+            )
+            phi_next[slot.boot_t[:n_boot], slot.boot_p[:n_boot]] = phi_boot
+        # NORMAL (goal) strictly zeroes successor potential (Ng et al. boundary-aware PBRS)
+        phi_next = torch.where(slot.terminals == TERMINAL_NORMAL, torch.zeros_like(phi_next), phi_next)
+        r_phi = self.cfg.gamma_shape * phi_next - phi_cur
+        return r_phi, float(phi_cur.mean().item())
+
     @torch.no_grad()
     def _eval_critic_batched(
         self,
@@ -180,6 +255,8 @@ class PPOLearner:
         timesteps: int = 0,
         shape_lambda_override: float | None = None,
         gamma_sparse_override: float | None = None,
+        ent_coef_override: float | None = None,
+        train_player_mask: torch.Tensor | None = None,
         compute_plasticity: bool = False,
     ) -> dict[str, float]:
         t0 = time.perf_counter()
@@ -224,6 +301,18 @@ class PPOLearner:
             bootstrap_values[bt, bp] = boot_vals
             has_bootstrap[bt, bp] = True
 
+        # Optional GPU-side learned Phi_replay(s) boundary-aware PBRS into shaping channel
+        eff_rewards = slot.rewards
+        phi_replay_mean: float | None = None
+        phi_replay_pbrs_std: float | None = None
+        if self.phi_replay_model is not None and self.phi_replay_weight > 0.0:
+            r_phi, phi_replay_mean = self._compute_phi_replay_pbrs(
+                slot, flat_entities, flat_emask, eval_bs
+            )
+            phi_replay_pbrs_std = float(r_phi.std(unbiased=False).item())
+            eff_rewards = slot.rewards.clone()
+            eff_rewards[..., 1] = eff_rewards[..., 1] + self.phi_replay_weight * r_phi
+
         # 2) Decoupled 2-head GAE
         cur_gamma_sparse = (
             float(gamma_sparse_override)
@@ -231,7 +320,7 @@ class PPOLearner:
             else self.gamma_sparse_at(timesteps)
         )
         advantages_2ch, targets_2ch = compute_two_head_gae(
-            slot.rewards,
+            eff_rewards,
             slot.terminals,
             values,
             bootstrap_values,
@@ -241,8 +330,37 @@ class PPOLearner:
             has_bootstrap=has_bootstrap,
         )
 
-        ev_sparse = _explained_variance(values[..., 0].reshape(-1), targets_2ch[..., 0].reshape(-1))
-        ev_shape = _explained_variance(values[..., 1].reshape(-1), targets_2ch[..., 1].reshape(-1))
+        # Optional player filter (Phase 3 Zoo routing: train ONLY on Main Agent slots, never frozen opponents)
+        if train_player_mask is not None:
+            p_mask = train_player_mask.to(device=self.device, dtype=torch.bool)
+            sel_values = values[:, p_mask, :]
+            sel_adv_2ch = advantages_2ch[:, p_mask, :]
+            sel_tgt_2ch = targets_2ch[:, p_mask, :]
+            train_entities = slot.entities[:, p_mask, :, :].reshape(
+                -1, slot.entities.shape[2], slot.entities.shape[3]
+            )
+            train_emask = slot.entity_mask[:, p_mask, :].reshape(-1, slot.entity_mask.shape[2])
+            train_amask = slot.action_mask[:, p_mask, :].reshape(-1, slot.action_mask.shape[2])
+            train_actions = slot.actions[:, p_mask].reshape(-1)
+            train_old_lp = slot.log_probs[:, p_mask].reshape(-1)
+            n_train = train_entities.shape[0]
+        else:
+            sel_values = values
+            sel_adv_2ch = advantages_2ch
+            sel_tgt_2ch = targets_2ch
+            train_entities = flat_entities
+            train_emask = flat_emask
+            train_amask = flat_amask
+            train_actions = flat_actions
+            train_old_lp = flat_old_lp
+            n_train = n_total
+
+        ev_sparse = _explained_variance(
+            sel_values[..., 0].reshape(-1), sel_tgt_2ch[..., 0].reshape(-1)
+        )
+        ev_shape = _explained_variance(
+            sel_values[..., 1].reshape(-1), sel_tgt_2ch[..., 1].reshape(-1)
+        )
 
         shape_lambda = (
             float(shape_lambda_override)
@@ -250,16 +368,23 @@ class PPOLearner:
             else self.shape_lambda_at(timesteps)
         )
         pol_adv = combine_advantages(
-            advantages_2ch,
+            sel_adv_2ch,
             shape_weight=shape_lambda,
             normalize=self.cfg.normalize_advantages,
-        ).reshape(n_total)
+        ).reshape(n_train)
 
-        flat_tgt_sparse = targets_2ch[..., 0].reshape(n_total)
-        flat_tgt_shape = targets_2ch[..., 1].reshape(n_total)
+        flat_tgt_sparse = sel_tgt_2ch[..., 0].reshape(n_train)
+        flat_tgt_shape = sel_tgt_2ch[..., 1].reshape(n_train)
+
+        cur_ent_coef = (
+            float(ent_coef_override)
+            if ent_coef_override is not None
+            else self.ent_coef_at(timesteps)
+        )
+        ent_coef_t = torch.tensor(cur_ent_coef, dtype=torch.float32, device=self.device)
 
         # 3) Minibatch PPO epochs (GPU-side shuffle, fused compiled losses, zero mid-epoch host sync)
-        mb_size = min(self.cfg.minibatch_size, n_total)
+        mb_size = min(self.cfg.minibatch_size, max(n_train, 1))
         kl_stop_threshold = 1.5 * self.cfg.target_kl if self.cfg.target_kl > 0 else 0.0
 
         sum_pg_loss = torch.zeros((), dtype=torch.float32, device=self.device)
@@ -273,14 +398,14 @@ class PPOLearner:
         actor_stopped = False
 
         for _epoch in range(self.cfg.epochs):
-            perm = torch.randperm(n_total, device=self.device)
+            perm = torch.randperm(n_train, device=self.device)
             epoch_kl_sum = torch.zeros((), dtype=torch.float32, device=self.device)
             epoch_actor_steps = 0
 
-            for start in range(0, n_total, mb_size):
+            for start in range(0, n_train, mb_size):
                 idx = perm[start : start + mb_size]
-                mb_ent = flat_entities[idx]
-                mb_emask = flat_emask[idx]
+                mb_ent = train_entities[idx]
+                mb_emask = train_emask[idx]
 
                 # --- Critic update (independent trunk + optimizer; always completes) ---
                 self.critic_optimizer.zero_grad(set_to_none=True)
@@ -304,10 +429,11 @@ class PPOLearner:
                 actor_loss, pg_loss, entropy, approx_kl, clip_frac = self._actor_loss_fn(
                     mb_ent,
                     mb_emask,
-                    flat_amask[idx],
-                    flat_actions[idx],
-                    flat_old_lp[idx],
+                    train_amask[idx],
+                    train_actions[idx],
+                    train_old_lp[idx],
                     pol_adv[idx],
+                    ent_coef_t,
                 )
                 actor_loss.backward()
                 if self.cfg.max_grad_norm > 0:
@@ -333,9 +459,14 @@ class PPOLearner:
         denom_a = max(actor_updates, 1)
         denom_c = max(critic_updates, 1)
 
+        # Exact goals/min per arena (independent of team_size because TERMINAL_NORMAL marks all arena players)
+        goal_step_frac = float((slot.terminals == TERMINAL_NORMAL).float().mean().item())
+        goals_per_min = goal_step_frac * (60.0 / max(self.step_dt, 1e-6))
+
         metrics: dict[str, float] = {
             "ppo/policy_loss": float(sum_pg_loss.item()) / denom_a,
             "ppo/entropy": float(sum_entropy.item()) / denom_a,
+            "ppo/ent_coef": cur_ent_coef,
             "ppo/approx_kl": float(sum_kl.item()) / denom_a,
             "ppo/clip_fraction": float(sum_clip_frac.item()) / denom_a,
             "ppo/kl_early_stopped": 1.0 if actor_stopped else 0.0,
@@ -345,17 +476,21 @@ class PPOLearner:
             "ppo/ev_shape": ev_shape,
             "ppo/shape_lambda": shape_lambda,
             "ppo/gamma_sparse": cur_gamma_sparse,
-            "ppo/reward_sparse_mean": float(slot.rewards[..., 0].mean().item()),
-            "ppo/reward_shape_mean": float(slot.rewards[..., 1].mean().item()),
+            "ppo/goals_per_min": goals_per_min,
+            "ppo/reward_sparse_mean": float(eff_rewards[..., 0].mean().item()),
+            "ppo/reward_shape_mean": float(eff_rewards[..., 1].mean().item()),
             "ppo/boot_count": float(slot.boot_count),
             "ppo/update_ms": (time.perf_counter() - t0) * 1000.0,
         }
+        if phi_replay_mean is not None:
+            metrics["ppo/phi_replay_mean"] = phi_replay_mean
+            metrics["ppo/phi_replay_pbrs_std"] = float(phi_replay_pbrs_std or 0.0)
 
         if compute_plasticity:
             with torch.no_grad(), self._autocast():
-                sample_n = min(512, n_total)
-                s_ent = flat_entities[:sample_n]
-                s_mask = flat_emask[:sample_n]
+                sample_n = min(512, n_train)
+                s_ent = train_entities[:sample_n]
+                s_mask = train_emask[:sample_n]
                 a_feat = self.model.actor_trunk(s_ent, s_mask)
                 c_feat = self.model.critic_trunk(s_ent, s_mask)
                 metrics["plasticity/actor_effective_rank"] = effective_feature_rank(a_feat)

@@ -1,4 +1,5 @@
 from .bots import (
+    ATBAGoalShooterBot,
     DelayedKickoffBot,
     DemoChaserBot,
     EntityTxPolicy,
@@ -20,6 +21,7 @@ from .ledger import GauntletLedger
 from .runner import calibrate_gauntlet_anchors, run_gauntlet, run_match_1v1
 
 __all__ = [
+    "ATBAGoalShooterBot",
     "Candidate",
     "DelayedKickoffBot",
     "DemoChaserBot",

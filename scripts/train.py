@@ -40,6 +40,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gamma-sparse-start", type=float, default=None)
     p.add_argument("--gamma-sparse-end", type=float, default=None)
     p.add_argument("--gamma-sparse-anneal-steps", type=int, default=None)
+    p.add_argument("--ent-coef-start", type=float, default=None)
+    p.add_argument("--ent-coef-end", type=float, default=None)
+    p.add_argument("--ent-coef-anneal-steps", type=int, default=None)
+    p.add_argument("--phi-replay-pbrs", type=str, default=None, help="Frozen phi_replay.pt for GPU PBRS")
+    p.add_argument("--phi-replay-pbrs-weight", type=float, default=None)
+    # Phase 3 League / Zoo overrides
+    p.add_argument("--league", action="store_true", help="Enable Phase 3 Policy Zoo & PFSP opponent routing")
+    p.add_argument("--zoo-dir", type=str, default=None)
+    p.add_argument("--mirror-fraction", type=float, default=None)
+    p.add_argument("--pfsp-mode", type=str, default=None, choices=["hard", "variance", "uniform"])
+    p.add_argument("--seed-bundles", type=str, nargs="*", default=None)
     return p.parse_args()
 
 
@@ -86,15 +97,41 @@ def main() -> None:
         cfg.ppo.gamma_sparse_end = args.gamma_sparse_end
     if args.gamma_sparse_anneal_steps is not None:
         cfg.ppo.gamma_sparse_anneal_steps = args.gamma_sparse_anneal_steps
+    if args.ent_coef_start is not None:
+        cfg.ppo.ent_coef_start = args.ent_coef_start
+    if args.ent_coef_end is not None:
+        cfg.ppo.ent_coef_end = args.ent_coef_end
+    if args.ent_coef_anneal_steps is not None:
+        cfg.ppo.ent_coef_anneal_steps = args.ent_coef_anneal_steps
+    if args.phi_replay_pbrs is not None:
+        cfg.curriculum.phi_replay_pbrs_path = args.phi_replay_pbrs
+    if args.phi_replay_pbrs_weight is not None:
+        cfg.curriculum.phi_replay_pbrs_weight = args.phi_replay_pbrs_weight
+    if args.league:
+        cfg.league.enabled = True
+    if args.zoo_dir is not None:
+        cfg.league.zoo_dir = args.zoo_dir
+    if args.mirror_fraction is not None:
+        cfg.league.mirror_fraction = args.mirror_fraction
+    if args.pfsp_mode is not None:
+        cfg.league.pfsp_mode = args.pfsp_mode
+    if args.seed_bundles:
+        cfg.league.seed_bundles = list(args.seed_bundles)
 
     runner = AsyncPPORunner(cfg, device_override=args.device)
     w_k, w_p, w_s = runner.curriculum_weights
+    zoo_str = (
+        f"zoo={len(runner.zoo)} active={len(runner.router.active_opponents)} "
+        f"mirror={cfg.league.mirror_fraction:.2f} pfsp={cfg.league.pfsp_mode}"
+        if (runner.zoo is not None and runner.router is not None)
+        else "zoo=off"
+    )
     print(
         f"Starting agudo2 training | run={cfg.run_name} | device={runner.device} | "
         f"team_size={cfg.sim.team_size} | total_players={runner.total_players} | "
         f"steps/iter={runner.timesteps_per_iter:,} | vram_slots={2 * runner.rollout_slots[0].vram_bytes() / 1e6:.1f} MB | "
         f"setter=[kick={w_k:.2f},proc={w_p:.2f},snap={w_s:.2f}] bank={runner.curriculum_snapshot_count} | "
-        f"resumed_step={runner.timesteps:,}"
+        f"{zoo_str} | resumed_step={runner.timesteps:,}"
     )
     runner.run(max_iterations=args.max_iters)
 

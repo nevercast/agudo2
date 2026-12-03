@@ -62,10 +62,12 @@ COMMON_BOOST_LOCATIONS: np.ndarray = np.array(
 _ACT_REVERSE = 2
 _ACT_COAST = 8
 _ACT_FWD_LEFT = 12
+_ACT_FWD_LEFT_HB = 13
 _ACT_FWD_LEFT_BOOST = 14
 _ACT_FWD = 16
 _ACT_FWD_BOOST = 18
 _ACT_FWD_RIGHT = 20
+_ACT_FWD_RIGHT_HB = 21
 _ACT_FWD_RIGHT_BOOST = 22
 
 
@@ -142,17 +144,24 @@ def _drive_toward(
 
     fwd_dot = (dx * fx + dy * fy) / dist
     right_dot = (dx * rx + dy * ry) / dist
-    can_boost = use_boost and car["boost"] > 1.0 and fwd_dot > 0.85
+    can_boost = use_boost and car["boost"] > 1.0 and fwd_dot > 0.90
 
-    if fwd_dot < -0.3:
-        # Reverse or turn around sharply
-        steer_act = _ACT_FWD_RIGHT if right_dot >= 0.0 else _ACT_FWD_LEFT
+    if fwd_dot < -0.2:
+        # Sharp powerslide turn around
+        steer_act = _ACT_FWD_RIGHT_HB if right_dot >= 0.0 else _ACT_FWD_LEFT_HB
         return _legal_or_fallback(steer_act, action_mask)
 
-    if right_dot > 0.15:
-        act = _ACT_FWD_RIGHT_BOOST if can_boost else _ACT_FWD_RIGHT
-    elif right_dot < -0.15:
-        act = _ACT_FWD_LEFT_BOOST if can_boost else _ACT_FWD_LEFT
+    sharp_turn = fwd_dot < 0.65 and dist > 250.0
+    if right_dot > 0.12:
+        if sharp_turn:
+            act = _ACT_FWD_RIGHT_HB
+        else:
+            act = _ACT_FWD_RIGHT_BOOST if can_boost else _ACT_FWD_RIGHT
+    elif right_dot < -0.12:
+        if sharp_turn:
+            act = _ACT_FWD_LEFT_HB
+        else:
+            act = _ACT_FWD_LEFT_BOOST if can_boost else _ACT_FWD_LEFT
     else:
         act = _ACT_FWD_BOOST if can_boost else _ACT_FWD
     return _legal_or_fallback(act, action_mask)
@@ -286,6 +295,68 @@ class DemoChaserBot:
         ox, oy, _ = opp["pos"]
         ovx, ovy, _ = opp["vel"]
         return _drive_toward(ego, (ox + 0.15 * ovx, oy + 0.15 * ovy), action_mask, use_boost=True)
+
+
+class ATBAGoalShooterBot:
+    """Cheese bot #4: Always-Towards-Ball-Attack with goal alignment (lines up behind ball and shoots)."""
+
+    name = "cheese_atba_shooter"
+
+    def reset(self) -> None:
+        pass
+
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        car = arena_state["cars"][player_idx]
+        cx, cy, _ = car["pos"]
+        bx, by, _ = arena_state["ball"]["pos"]
+        bvx, bvy, _ = arena_state["ball"]["vel"]
+
+        is_orange = car["team"] == 1
+        opp_goal_y = -5200.0 if is_orange else 5200.0
+
+        dist_raw = math.hypot(bx - cx, by - cy)
+        lead_t = min(0.25, dist_raw / 2500.0)
+        px = max(-3850.0, min(3850.0, bx + bvx * lead_t))
+        py = max(-4950.0, min(4950.0, by + bvy * lead_t))
+
+        # Unit vector from predicted ball -> opponent goal center
+        gx = -px
+        gy = opp_goal_y - py
+        g_norm = math.hypot(gx, gy) + 1e-6
+        ux, uy = gx / g_norm, gy / g_norm
+
+        # Alignment of (car -> ball) with (ball -> opponent goal)
+        cbx, cby = px - cx, py - cy
+        cb_dist = math.hypot(cbx, cby) + 1e-6
+        align = (cbx * ux + cby * uy) / cb_dist
+
+        if align > 0.84:
+            # Well aligned behind ball -> drive/boost cleanly through ball center into goal
+            tx = px - 55.0 * ux
+            ty = py - 55.0 * uy
+            return _drive_toward(car, (tx, ty), action_mask, use_boost=True)
+
+        if align >= 0.10:
+            # Curve behind the ball along the goal line before striking
+            offset = max(220.0, min(750.0, cb_dist * 0.55))
+            tx = max(-3800.0, min(3800.0, px - offset * ux))
+            ty = max(-4850.0, min(4850.0, py - offset * uy))
+            return _drive_toward(car, (tx, ty), action_mask, use_boost=(cb_dist > 1100.0))
+
+        # Wrong side of the ball: arc wide behind it without own-goaling
+        side = 1.0 if cx >= px else -1.0
+        if abs(px + side * 650.0) > 3750.0:
+            side = -side
+        tx = max(-3750.0, min(3750.0, px + side * 650.0))
+        ty = max(-4800.0, min(4800.0, py - 700.0 * uy))
+        return _drive_toward(car, (tx, ty), action_mask, use_boost=(cb_dist > 900.0))
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +654,7 @@ def build_default_gauntlet_anchors(
     """Return mapping of anchor_name -> (EvalPolicy instance, kind)."""
     root = Path(repo_root)
     anchors: dict[str, tuple[EvalPolicy, str]] = {
+        "cheese_atba_shooter": (ATBAGoalShooterBot(), "cheese"),
         "cheese_delayed_kickoff": (DelayedKickoffBot(), "cheese"),
         "cheese_goal_camper": (GoalLineCamperBot(), "cheese"),
         "cheese_demo_chaser": (DemoChaserBot(), "cheese"),

@@ -13,6 +13,7 @@ import torch
 
 from rl.config import TrainConfig, save_config
 from rl.curriculum.dataset import load_snapshot_bank
+from rl.curriculum.value_model import load_replay_value_model
 from rl.models import ActorCriticEntityTx, sample_masked_gumbel_max
 from rl.ppo.buffer import RolloutSlot
 from rl.ppo.learner import PPOLearner
@@ -22,6 +23,8 @@ from rl.zoo.bundle import (
     load_checkpoint_bundle,
     save_checkpoint_bundle,
 )
+from rl.zoo.pool import PolicyZoo
+from rl.zoo.router import ArenaPolicyRouter
 from sim_core import ArenaSnapshot, GroupBuffers, make_sim_group
 
 
@@ -152,8 +155,17 @@ class _CollectorGroupSlot:
         self.infer_stream.synchronize()
 
     @torch.no_grad()
-    def launch_infer(self, rollout_slot: RolloutSlot, t: int, p_start: int, p_end: int) -> None:
-        """Async H2D -> CUDA-graphed inference -> D2H actions -> GPU-to-GPU rollout write."""
+    def launch_infer(
+        self,
+        rollout_slot: RolloutSlot,
+        t: int,
+        p_start: int,
+        p_end: int,
+        *,
+        group_idx: int = 0,
+        router: ArenaPolicyRouter | None = None,
+    ) -> None:
+        """Async H2D -> CUDA-graphed inference -> optional Zoo override -> D2H actions -> rollout write."""
         if self.is_cuda:
             assert self.infer_stream is not None
             with torch.cuda.stream(self.infer_stream):
@@ -164,6 +176,14 @@ class _CollectorGroupSlot:
                     self.graph.replay()
                 else:
                     self._infer_body()
+                if router is not None and router.has_active_opponents:
+                    router.override_group_actions(
+                        group_idx,
+                        self.gpu_entities,
+                        self.gpu_entity_mask,
+                        self.gpu_action_mask,
+                        self.gpu_actions,
+                    )
                 # Copy ONLY int32 actions D2H (log_probs stay in VRAM!)
                 self.cpu_buf.actions.copy_(self.gpu_actions, non_blocking=True)
                 # Write obs + actions + log_probs into active VRAM RolloutSlot
@@ -185,6 +205,14 @@ class _CollectorGroupSlot:
         self.gpu_entity_mask.copy_(self.cpu_buf.entity_mask)
         self.gpu_action_mask.copy_(self.cpu_buf.action_mask)
         self._infer_body()
+        if router is not None and router.has_active_opponents:
+            router.override_group_actions(
+                group_idx,
+                self.gpu_entities,
+                self.gpu_entity_mask,
+                self.gpu_action_mask,
+                self.gpu_actions,
+            )
         self.cpu_buf.actions.copy_(self.gpu_actions)
         rollout_slot.write_obs_and_action(
             t,
@@ -292,6 +320,19 @@ class AsyncPPORunner:
         self.steps_per_rollout = cfg.ppo.steps_per_rollout
         self.timesteps_per_iter = self.steps_per_rollout * self.total_players
 
+        # Optional frozen Phi_replay(s) for GPU-side learned PBRS shaping
+        phi_replay_model = None
+        phi_replay_weight = float(cfg.curriculum.phi_replay_pbrs_weight)
+        if cfg.curriculum.phi_replay_pbrs_path and phi_replay_weight > 0.0:
+            phi_replay_model, _ = load_replay_value_model(
+                cfg.curriculum.phi_replay_pbrs_path, device=self.device
+            )
+        elif phi_replay_weight > 0.0:
+            raise ValueError(
+                "curriculum.phi_replay_pbrs_weight > 0 requires curriculum.phi_replay_pbrs_path"
+            )
+        step_dt = float(cfg.sim.tick_skip) / 120.0
+
         # Build or resume live learner model + optimizers
         self.timesteps = 0
         self.iteration = 0
@@ -302,7 +343,14 @@ class AsyncPPORunner:
             )
             self.timesteps = meta.step
             self.iteration = meta.iteration
-            self.learner = PPOLearner(model, cfg.ppo, self.device)
+            self.learner = PPOLearner(
+                model,
+                cfg.ppo,
+                self.device,
+                phi_replay_model=phi_replay_model,
+                phi_replay_weight=phi_replay_weight,
+                step_dt=step_dt,
+            )
             if train_state:
                 if train_state.get("actor_optimizer"):
                     self.learner.actor_optimizer.load_state_dict(train_state["actor_optimizer"])
@@ -310,7 +358,14 @@ class AsyncPPORunner:
                     self.learner.critic_optimizer.load_state_dict(train_state["critic_optimizer"])
         else:
             model = ActorCriticEntityTx(cfg.model)
-            self.learner = PPOLearner(model, cfg.ppo, self.device)
+            self.learner = PPOLearner(
+                model,
+                cfg.ppo,
+                self.device,
+                phi_replay_model=phi_replay_model,
+                phi_replay_weight=phi_replay_weight,
+                step_dt=step_dt,
+            )
 
         # Frozen inference actor copy (fixed GPU addresses for CUDA-Graph reuse across weight syncs)
         self.use_bf16_infer = bool(cfg.model.use_bf16 and self.is_cuda)
@@ -355,6 +410,32 @@ class AsyncPPORunner:
         # Track in-flight second_half across iterations for zero-bubble ring overlap
         self._second_half_in_flight = [False] * self.num_groups
         self._metrics_path = self.output_dir / "metrics.jsonl"
+        self._slot_train_masks: list[torch.Tensor | None] = [None, None]
+
+        # Phase 3: Policy Zoo + PFSP Per-Arena Opponent Router
+        self.zoo: PolicyZoo | None = None
+        self.router: ArenaPolicyRouter | None = None
+        if cfg.league.enabled:
+            zoo_dir = Path(cfg.league.zoo_dir) if cfg.league.zoo_dir else (self.output_dir / "zoo")
+            self.zoo = PolicyZoo(zoo_dir, max_size=cfg.league.max_zoo_size)
+            for bpath in cfg.league.seed_bundles:
+                self.zoo.register_bundle(bpath, kind="seed", added_iter=self.iteration)
+            self.router = ArenaPolicyRouter(
+                num_groups=self.num_groups,
+                arenas_per_group=cfg.sim.num_arenas_per_group,
+                team_size=cfg.sim.team_size,
+                mirror_fraction=cfg.league.mirror_fraction,
+                max_active_opponents=cfg.league.max_active_opponents,
+                device=self.device,
+                use_bf16=self.use_bf16_infer,
+                seed=cfg.seed + 777,
+            )
+            if len(self.zoo) > 0:
+                self.router.refresh_opponents(
+                    self.zoo,
+                    pfsp_mode=cfg.league.pfsp_mode,
+                    pfsp_power=cfg.league.pfsp_power,
+                )
 
     @torch.no_grad()
     def _sync_actor_weights_to_infer(self) -> None:
@@ -382,6 +463,13 @@ class AsyncPPORunner:
         t0 = time.perf_counter()
         slot = self.rollout_slots[slot_idx]
         slot.reset()
+        self._slot_train_masks[slot_idx] = (
+            self.router.train_player_mask.clone()
+            if (self.router is not None and self.router.has_active_opponents)
+            else None
+        )
+        zoo_goals_for = 0
+        zoo_goals_against = 0
 
         # Drain any prior second_half before starting rollout t = 0
         for g in range(self.num_groups):
@@ -394,6 +482,7 @@ class AsyncPPORunner:
         pending_step_t = [-1] * self.num_groups
 
         def _finish_second_half(g: int) -> None:
+            nonlocal zoo_goals_for, zoo_goals_against
             if not self._second_half_in_flight[g]:
                 return
             boot_count = self.groups[g].sync()
@@ -401,6 +490,10 @@ class AsyncPPORunner:
             prev_t = pending_step_t[g]
             p_start, p_end = self.group_slices[g]
             buf = self.cpu_buffers[g]
+            if self.router is not None and self.router.has_active_opponents and self.zoo is not None:
+                gf, ga = self.router.record_step_goals(g, buf.rewards, buf.terminals, self.zoo)
+                zoo_goals_for += gf
+                zoo_goals_against += ga
             if self.is_cuda:
                 assert self.infer_stream is not None
                 with torch.cuda.stream(self.infer_stream):
@@ -434,7 +527,9 @@ class AsyncPPORunner:
 
                 p_start, p_end = self.group_slices[g]
                 self.groups[g].step_first_half_async()
-                self.group_slots[g].launch_infer(slot, t, p_start, p_end)
+                self.group_slots[g].launch_infer(
+                    slot, t, p_start, p_end, group_idx=g, router=self.router
+                )
                 self.group_slots[g].sync_actions()
                 self.groups[g].sync()
                 self.groups[g].step_second_half_async()
@@ -458,10 +553,18 @@ class AsyncPPORunner:
             self.collect_done_events[slot_idx].record(self.infer_stream)
 
         dt = time.perf_counter() - t0
-        return {
+        out: dict[str, float] = {
             "perf/collect_ms": dt * 1000.0,
             "perf/collect_sps": self.timesteps_per_iter / max(dt, 1e-9),
         }
+        if self.zoo is not None and self.router is not None:
+            z_sum = self.zoo.summary()
+            out["league/zoo_size"] = float(z_sum["zoo_size"])
+            out["league/active_opponents"] = float(len(self.router.active_opponents))
+            out["league/main_winrate_vs_zoo"] = float(z_sum["mean_winrate"])
+            out["league/zoo_goals_for"] = float(zoo_goals_for)
+            out["league/zoo_goals_against"] = float(zoo_goals_against)
+        return out
 
     def _run_learner_on_slot(
         self,
@@ -471,6 +574,7 @@ class AsyncPPORunner:
         shape_lambda_override: float | None = None,
     ) -> dict[str, float]:
         slot = self.rollout_slots[slot_idx]
+        train_mask = self._slot_train_masks[slot_idx]
         if self.is_cuda:
             assert self.learn_stream is not None
             with torch.cuda.stream(self.learn_stream):
@@ -480,6 +584,7 @@ class AsyncPPORunner:
                     slot,
                     timesteps=timesteps,
                     shape_lambda_override=shape_lambda_override,
+                    train_player_mask=train_mask,
                     compute_plasticity=compute_plasticity,
                 )
                 if self.learn_done_event is not None:
@@ -493,8 +598,38 @@ class AsyncPPORunner:
             slot,
             timesteps=timesteps,
             shape_lambda_override=shape_lambda_override,
+            train_player_mask=train_mask,
             compute_plasticity=compute_plasticity,
         )
+
+    def _maybe_update_league(self, completed_iter: int, completed_steps: int) -> None:
+        if self.zoo is None or self.router is None:
+            return
+        lc = self.cfg.league
+        promoted = False
+        if lc.snapshot_add_interval_iters > 0 and (
+            completed_iter % lc.snapshot_add_interval_iters == 0
+        ):
+            snap_dir = self.zoo.zoo_dir / f"snap_step_{completed_steps:012d}"
+            save_checkpoint_bundle(
+                snap_dir,
+                self.learner.model,
+                step=completed_steps,
+                iteration=completed_iter,
+                run_name=self.cfg.run_name,
+            )
+            self.zoo.register_bundle(snap_dir, kind="historical", added_iter=completed_iter)
+            promoted = True
+        if len(self.zoo) > 0 and (
+            promoted
+            or (lc.opponent_refresh_iters > 0 and completed_iter % lc.opponent_refresh_iters == 0)
+        ):
+            self.zoo.save()
+            self.router.refresh_opponents(
+                self.zoo,
+                pfsp_mode=lc.pfsp_mode,
+                pfsp_power=lc.pfsp_power,
+            )
 
     def save_checkpoint(self) -> BundleMeta:
         bundle_dir = self.checkpoints_dir / f"step_{self.timesteps:012d}"
@@ -577,9 +712,9 @@ class AsyncPPORunner:
                     f"sps={row['perf/overall_sps']:8,.0f} "
                     f"(col={row['perf/collect_sps']:8,.0f}, lrn={row['perf/consume_sps']:8,.0f}) | "
                     f"ev_s={row['ppo/ev_sparse']:+.3f} ev_h={row['ppo/ev_shape']:+.3f} | "
-                    f"kl={row['ppo/approx_kl']:.4f} clip={row['ppo/clip_fraction']:.3f} "
-                    f"ent={row['ppo/entropy']:.2f} lam={row['ppo/shape_lambda']:.2f} "
-                    f"g_s={row['ppo/gamma_sparse']:.4f}"
+                    f"gpm={row['ppo/goals_per_min']:.2f} kl={row['ppo/approx_kl']:.4f} "
+                    f"ent={row['ppo/entropy']:.2f} ec={row['ppo/ent_coef']:.4f} "
+                    f"lam={row['ppo/shape_lambda']:.2f} g_s={row['ppo/gamma_sparse']:.4f}"
                 )
 
             if self.cfg.checkpoint_interval_iters > 0 and (
@@ -587,6 +722,8 @@ class AsyncPPORunner:
             ):
                 meta = self.save_checkpoint()
                 print(f"  -> saved checkpoint step={meta.step:,} hash={meta.policy_hash[:12]}")
+
+            self._maybe_update_league(p_iter, p_ts)
 
             pending_future = None
             pending_iter_info = None
@@ -658,6 +795,7 @@ class AsyncPPORunner:
                         self.iteration % self.cfg.checkpoint_interval_iters == 0
                     ):
                         self.save_checkpoint()
+                    self._maybe_update_league(self.iteration, self.timesteps)
 
             # Drain final 1-lag async update
             _finalize_pending()

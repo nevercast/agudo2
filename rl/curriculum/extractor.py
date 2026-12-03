@@ -220,6 +220,7 @@ def extract_from_replay_file(
     *,
     rrrocket_bin: str = "rrrocket",
     min_segment_steps: int = 15,
+    expected_team_size: int | None = None,
 ) -> list[StateTrajectory]:
     """Parse a raw Rocket League `.replay` file into state-only ArenaSnapshot trajectories.
 
@@ -248,7 +249,38 @@ def extract_from_replay_file(
 
     parsed = json.loads(proc.stdout)
     # Extract ball/car rigidbody state snapshots from boxcars network_frames if present.
-    return _extract_boxcars_dict(parsed, source_id=src.stem, min_segment_steps=min_segment_steps)
+    return _extract_boxcars_dict(
+        parsed,
+        source_id=src.stem,
+        min_segment_steps=min_segment_steps,
+        expected_team_size=expected_team_size,
+    )
+
+
+def _quat_to_basis(
+    qx: float, qy: float, qz: float, qw: float
+) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    """Convert unit quaternion (x, y, z, w) to RocketSim (forward, right, up) basis columns."""
+    n = (qx * qx + qy * qy + qz * qz + qw * qw) ** 0.5
+    if n < 1e-8:
+        return (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+    x, y, z, w = qx / n, qy / n, qz / n, qw / n
+    fwd = (
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y + z * w),
+        2.0 * (x * z - y * w),
+    )
+    right = (
+        2.0 * (x * y - z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z + x * w),
+    )
+    up = (
+        2.0 * (x * z + y * w),
+        2.0 * (y * z - x * w),
+        1.0 - 2.0 * (x * x + y * y),
+    )
+    return fwd, right, up
 
 
 def _extract_boxcars_dict(
@@ -256,8 +288,12 @@ def _extract_boxcars_dict(
     *,
     source_id: str,
     min_segment_steps: int,
+    expected_team_size: int | None = None,
 ) -> list[StateTrajectory]:
-    """Minimal state-only rigidbody extractor from boxcars `-n` JSON output."""
+    """State-only rigidbody + PRI/team + boost + quaternion extractor from boxcars `-n` JSON.
+
+    Supports 1v1, 2v2, and 3v3 replays cleanly without any action reconstruction.
+    """
     props = parsed.get("properties", {})
     goals = props.get("Goals", [])
     goal_frames = sorted(
@@ -269,8 +305,11 @@ def _extract_boxcars_dict(
     if not frames:
         return []
 
-    # Map actor_id -> latest ball/car kinematic state
     objects: list[str] = parsed.get("objects", [])
+    team_actors: dict[int, int] = {}         # team_actor_id -> 0 (Blue) | 1 (Orange)
+    pri_team: dict[int, int] = {}            # pri_actor_id -> team
+    car_pri: dict[int, int] = {}             # car_actor_id -> pri_actor_id
+    boost_comp_car: dict[int, int] = {}      # boost_actor_id -> car_actor_id
     ball_actors: set[int] = set()
     car_actors: dict[int, dict[str, Any]] = {}
     ball_state = {"pos": (0.0, 0.0, 92.75), "vel": (0.0, 0.0, 0.0), "ang_vel": (0.0, 0.0, 0.0)}
@@ -281,46 +320,121 @@ def _extract_boxcars_dict(
     last_emit_time = -1.0
     sample_dt = 8.0 / 120.0
 
+    def _obj_name(oid: int) -> str:
+        return objects[oid] if 0 <= oid < len(objects) else ""
+
     for f_idx, frame in enumerate(frames):
         f_time = float(frame.get("time", f_idx / 30.0))
+
         for actor in frame.get("new_actors", []):
             aid = int(actor["actor_id"])
-            obj_name = objects[int(actor["object_id"])] if int(actor["object_id"]) < len(objects) else ""
-            if "Ball_Default" in obj_name or "Ball_TA" in obj_name:
+            oname = _obj_name(int(actor.get("object_id", -1)))
+            if "Teams.Team0" in oname or "Team_Soccar_TA" in oname and "Team0" in oname:
+                team_actors[aid] = 0
+            elif "Teams.Team1" in oname or "Team_Soccar_TA" in oname and "Team1" in oname:
+                team_actors[aid] = 1
+            elif "Ball_Default" in oname or "Ball_TA" in oname:
                 ball_actors.add(aid)
-            elif "Car_Default" in obj_name or "Car_TA" in obj_name:
+            elif "Car_Default" in oname or "Car_TA" in oname:
                 car_actors[aid] = {
-                    "team": len(car_actors) % 2,
+                    "team": -1,
                     "pos": (0.0, 0.0, 17.0),
                     "vel": (0.0, 0.0, 0.0),
                     "ang_vel": (0.0, 0.0, 0.0),
+                    "forward": (1.0, 0.0, 0.0),
+                    "right": (0.0, 1.0, 0.0),
+                    "up": (0.0, 0.0, 1.0),
                     "boost": 33.333333,
+                    "is_on_ground": True,
+                    "is_demoed": False,
                 }
-        for aid in frame.get("deleted_actors", []):
-            ball_actors.discard(int(aid))
-            car_actors.pop(int(aid), None)
+
+        for aid_raw in frame.get("deleted_actors", []):
+            aid = int(aid_raw)
+            ball_actors.discard(aid)
+            car_actors.pop(aid, None)
+            car_pri.pop(aid, None)
+            boost_comp_car.pop(aid, None)
+
         for upd in frame.get("updated_actors", []):
             aid = int(upd["actor_id"])
+            aname = _obj_name(int(upd.get("object_id", -1)))
             attr = upd.get("attribute", {})
-            if "RigidBody" in attr:
+
+            if "TeamIndex" in aname and isinstance(attr, dict) and "Int" in attr:
+                team_actors[aid] = int(attr["Int"])
+            elif aname.endswith(":Team") and isinstance(attr, dict) and "ActiveActor" in attr:
+                t_aid = int(attr["ActiveActor"].get("actor", -1))
+                if t_aid in team_actors:
+                    pri_team[aid] = team_actors[t_aid]
+            elif "PlayerReplicationInfo" in aname and isinstance(attr, dict) and "ActiveActor" in attr:
+                p_aid = int(attr["ActiveActor"].get("actor", -1))
+                if aid in car_actors:
+                    car_pri[aid] = p_aid
+                    if p_aid in pri_team:
+                        car_actors[aid]["team"] = pri_team[p_aid]
+            elif aname.endswith(":Vehicle") and isinstance(attr, dict) and "ActiveActor" in attr:
+                c_aid = int(attr["ActiveActor"].get("actor", -1))
+                if c_aid >= 0:
+                    boost_comp_car[aid] = c_aid
+            elif "ReplicatedBoostAmount" in aname and isinstance(attr, dict) and "Byte" in attr:
+                c_aid = boost_comp_car.get(aid)
+                if c_aid is not None and c_aid in car_actors:
+                    car_actors[c_aid]["boost"] = float(attr["Byte"]) * (100.0 / 255.0)
+            elif "ReplicatedBoost" in aname and isinstance(attr, dict) and "ReplicatedBoost" in attr:
+                c_aid = boost_comp_car.get(aid)
+                if c_aid is not None and c_aid in car_actors:
+                    b_raw = attr["ReplicatedBoost"].get("boost_amount", 85)
+                    car_actors[c_aid]["boost"] = float(b_raw) * (100.0 / 255.0)
+            elif "RigidBody" in attr:
                 rb = attr["RigidBody"]
-                loc = rb.get("location", {})
+                loc = rb.get("location") or {}
                 lin = rb.get("linear_velocity") or {}
                 ang = rb.get("angular_velocity") or {}
+                rot = rb.get("rotation") or {}
                 pos = (float(loc.get("x", 0.0)), float(loc.get("y", 0.0)), float(loc.get("z", 0.0)))
                 vel = (float(lin.get("x", 0.0)), float(lin.get("y", 0.0)), float(lin.get("z", 0.0)))
                 ang_v = (float(ang.get("x", 0.0)), float(ang.get("y", 0.0)), float(ang.get("z", 0.0)))
                 if aid in ball_actors:
                     ball_state = {"pos": pos, "vel": vel, "ang_vel": ang_v}
                 elif aid in car_actors:
-                    car_actors[aid]["pos"] = pos
-                    car_actors[aid]["vel"] = vel
-                    car_actors[aid]["ang_vel"] = ang_v
+                    c = car_actors[aid]
+                    c["pos"] = pos
+                    c["vel"] = vel
+                    c["ang_vel"] = ang_v
+                    c["is_on_ground"] = pos[2] <= 32.0
+                    if rot:
+                        fwd, rgt, up = _quat_to_basis(
+                            float(rot.get("x", 0.0)),
+                            float(rot.get("y", 0.0)),
+                            float(rot.get("z", 0.0)),
+                            float(rot.get("w", 1.0)),
+                        )
+                        c["forward"] = fwd
+                        c["right"] = rgt
+                        c["up"] = up
+
+        # Refresh car teams if PRI resolved after car creation
+        for c_aid, p_aid in car_pri.items():
+            if c_aid in car_actors and p_aid in pri_team:
+                car_actors[c_aid]["team"] = pri_team[p_aid]
 
         if f_time - last_emit_time >= sample_dt - 1e-4:
+            # Assign fallback team for synthetic/minimal test dicts without PRI actors
+            unresolved = [c for c in car_actors.values() if c["team"] not in (0, 1)]
+            if unresolved and not pri_team:
+                for idx_u, c in enumerate(unresolved):
+                    c["team"] = idx_u % 2
+
             blue = [c for c in car_actors.values() if c["team"] == 0]
             orange = [c for c in car_actors.values() if c["team"] == 1]
-            if 1 <= len(blue) <= 3 and 1 <= len(orange) <= 3:
+            same_size = len(blue) == len(orange) and (1 <= len(blue) <= 3)
+            if expected_team_size is not None:
+                same_size = same_size and (len(blue) == expected_team_size)
+
+            # Skip dead post-goal frames where ball is outside goal line
+            in_play = abs(ball_state["pos"][1]) <= 5180.0
+            if same_size and in_play:
                 cur_snaps.append(
                     build_snapshot_from_state(
                         num_blue=len(blue),

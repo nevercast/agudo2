@@ -42,6 +42,7 @@ from rl.curriculum import (
     train_replay_value_model,
 )
 from rl.eval.bots import (
+    ATBAGoalShooterBot,
     DelayedKickoffBot,
     DemoChaserBot,
     EntityTxPolicy,
@@ -59,6 +60,8 @@ def _build_bot(spec: str, device: str) -> EvalPolicy:
         return LondonBot(REPO_ROOT / "third_party_bots" / "redd", device=device)
     if low == "nexto":
         return NextoBot(REPO_ROOT / "third_party_bots" / "nexto" / "nexto-model.pt", device=device)
+    if low == "atba_shooter":
+        return ATBAGoalShooterBot()
     if low == "delayed_kickoff":
         return DelayedKickoffBot()
     if low == "goal_camper":

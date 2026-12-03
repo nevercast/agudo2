@@ -45,14 +45,17 @@ ppo:
   gamma_sparse: 0.995
   gamma_sparse_start: 0.990
   gamma_sparse_end: 0.995
-  gamma_sparse_anneal_steps: 20000000
+  gamma_sparse_anneal_steps: 100000000
   gamma_shape: 0.99
   gae_lambda: 0.95
   shape_lambda_start: 1.0
   shape_lambda_end: 0.0
-  shape_lambda_anneal_steps: 20000000
+  shape_lambda_anneal_steps: 100000000
   clip_range: 0.2
-  ent_coef: 0.015
+  ent_coef: 0.006
+  ent_coef_start: 0.008
+  ent_coef_end: 0.002
+  ent_coef_anneal_steps: 200000000
   v_sparse_coef: 1.0
   v_shape_coef: 1.0
   actor_lr: 0.00015
@@ -76,3 +79,5 @@ curriculum:
   snapshot_weight: 0.50
   min_kickoff_floor: 0.20
   subgame_max_episode_seconds: 12.0
+  phi_replay_pbrs_path: null
+  phi_replay_pbrs_weight: 0.0
