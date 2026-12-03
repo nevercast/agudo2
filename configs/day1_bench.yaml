@@ -1,0 +1,38 @@
+duration_seconds: 60.0
+warmup_steps: 50
+seed: 20260905
+use_cuda_graph: true
+simulate_learner_load: true
+learner_matmul_size: 2048
+learner_matmuls_per_step: 2
+
+sim:
+  num_arenas_per_group: 256
+  num_groups: 2
+  team_size: 1
+  num_threads_per_group: 0
+  tick_skip: 8
+  action_delay: 7
+  no_touch_seconds: 10.0
+  max_episode_seconds: 120.0
+  collision_meshes_dir: assets
+  pin_threads: false
+  light_mem_weight: true
+  reward:
+    goal_weight: 1.0
+    first_touch_weight: 0.25
+    target_distance_weight: 0.05
+    ball_progress_weight: 0.10
+    normalization_distance: 12000.0
+    potential_gamma: 0.99
+
+model:
+  entity_count: 42
+  entity_dim: 24
+  num_actions: 90
+  d_model: 256
+  n_heads: 4
+  n_layers: 3
+  ffn_dim: 768
+  activation: silu
+  use_bf16: true

@@ -1,0 +1,594 @@
+"""Gauntlet policy adapters: EntityTx checkpoints, scripted cheese bots, Nexto, and London/Redd."""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Protocol
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from rl.zoo.bundle import load_checkpoint_bundle
+from sim_core import NUM_ACTIONS
+
+# Exact RLGym / CommonValues 34-pad order used by AdvancedObs (London) and Nexto.
+COMMON_BOOST_LOCATIONS: np.ndarray = np.array(
+    [
+        [0.0, -4240.0, 70.0],
+        [-1792.0, -4184.0, 70.0],
+        [1792.0, -4184.0, 70.0],
+        [-3072.0, -4096.0, 73.0],
+        [3072.0, -4096.0, 73.0],
+        [-940.0, -3308.0, 70.0],
+        [940.0, -3308.0, 70.0],
+        [0.0, -2816.0, 70.0],
+        [-3584.0, -2484.0, 70.0],
+        [3584.0, -2484.0, 70.0],
+        [-1788.0, -2300.0, 70.0],
+        [1788.0, -2300.0, 70.0],
+        [-2048.0, -1036.0, 70.0],
+        [0.0, -1024.0, 70.0],
+        [2048.0, -1036.0, 70.0],
+        [-3584.0, 0.0, 73.0],
+        [-1024.0, 0.0, 70.0],
+        [1024.0, 0.0, 70.0],
+        [3584.0, 0.0, 73.0],
+        [-2048.0, 1036.0, 70.0],
+        [0.0, 1024.0, 70.0],
+        [2048.0, 1036.0, 70.0],
+        [-1788.0, 2300.0, 70.0],
+        [1788.0, 2300.0, 70.0],
+        [-3584.0, 2484.0, 70.0],
+        [3584.0, 2484.0, 70.0],
+        [0.0, 2816.0, 70.0],
+        [-940.0, 3310.0, 70.0],
+        [940.0, 3308.0, 70.0],
+        [-3072.0, 4096.0, 73.0],
+        [3072.0, 4096.0, 73.0],
+        [-1792.0, 4184.0, 70.0],
+        [1792.0, 4184.0, 70.0],
+        [0.0, 4240.0, 70.0],
+    ],
+    dtype=np.float32,
+)
+
+# Ground indices in DefaultAction90V2:
+#   throttle=-1, steer=0, boost=0, hb=0 -> idx 2
+#   throttle= 0, steer=0, boost=0, hb=0 -> idx 8 (coast)
+#   throttle=+1, steer=-1, boost=0/1    -> idx 12 / 14
+#   throttle=+1, steer= 0, boost=0/1    -> idx 16 / 18
+#   throttle=+1, steer=+1, boost=0/1    -> idx 20 / 22
+_ACT_REVERSE = 2
+_ACT_COAST = 8
+_ACT_FWD_LEFT = 12
+_ACT_FWD_LEFT_BOOST = 14
+_ACT_FWD = 16
+_ACT_FWD_BOOST = 18
+_ACT_FWD_RIGHT = 20
+_ACT_FWD_RIGHT_BOOST = 22
+
+
+def _make_action_table_90() -> np.ndarray:
+    rows: list[list[float]] = []
+    for throttle in (-1.0, 0.0, 1.0):
+        for steer in (-1.0, 0.0, 1.0):
+            for boost in (0.0, 1.0):
+                for hb in (0.0, 1.0):
+                    if boost == 1.0 and throttle != 1.0:
+                        continue
+                    rows.append([throttle, steer, 0.0, steer, 0.0, 0.0, boost, hb])
+    for pitch in (-1.0, 0.0, 1.0):
+        for yaw in (-1.0, 0.0, 1.0):
+            for roll in (-1.0, 0.0, 1.0):
+                for jump in (0.0, 1.0):
+                    for boost in (0.0, 1.0):
+                        if jump == 1.0 and yaw != 0.0:
+                            continue
+                        if pitch == 0.0 and roll == 0.0 and jump == 0.0:
+                            continue
+                        hb = 1.0 if (jump == 1.0 and (pitch != 0.0 or yaw != 0.0 or roll != 0.0)) else 0.0
+                        rows.append([boost, yaw, pitch, yaw, roll, jump, boost, hb])
+    arr = np.asarray(rows, dtype=np.float32)
+    assert arr.shape == (NUM_ACTIONS, 8)
+    return arr
+
+
+ACTION_TABLE_90 = _make_action_table_90()
+
+
+class EvalPolicy(Protocol):
+    name: str
+
+    def reset(self) -> None: ...
+
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int: ...
+
+
+def _legal_or_fallback(idx: int, action_mask: torch.Tensor) -> int:
+    if 0 <= idx < NUM_ACTIONS and int(action_mask[idx].item()) != 0:
+        return idx
+    legal = torch.nonzero(action_mask, as_tuple=False)
+    if legal.numel() == 0:
+        return _ACT_COAST
+    return int(legal[0].item())
+
+
+def _drive_toward(
+    car: dict[str, Any],
+    target_xy: tuple[float, float],
+    action_mask: torch.Tensor,
+    *,
+    use_boost: bool = True,
+    stop_dist: float = 0.0,
+) -> int:
+    cx, cy, _ = car["pos"]
+    fx, fy, _ = car["forward"]
+    rx, ry, _ = car["right"]
+    dx = target_xy[0] - cx
+    dy = target_xy[1] - cy
+    dist = math.hypot(dx, dy)
+    if stop_dist > 0.0 and dist < stop_dist:
+        return _legal_or_fallback(_ACT_COAST, action_mask)
+    if dist < 1e-5:
+        return _legal_or_fallback(_ACT_COAST, action_mask)
+
+    fwd_dot = (dx * fx + dy * fy) / dist
+    right_dot = (dx * rx + dy * ry) / dist
+    can_boost = use_boost and car["boost"] > 1.0 and fwd_dot > 0.85
+
+    if fwd_dot < -0.3:
+        # Reverse or turn around sharply
+        steer_act = _ACT_FWD_RIGHT if right_dot >= 0.0 else _ACT_FWD_LEFT
+        return _legal_or_fallback(steer_act, action_mask)
+
+    if right_dot > 0.15:
+        act = _ACT_FWD_RIGHT_BOOST if can_boost else _ACT_FWD_RIGHT
+    elif right_dot < -0.15:
+        act = _ACT_FWD_LEFT_BOOST if can_boost else _ACT_FWD_LEFT
+    else:
+        act = _ACT_FWD_BOOST if can_boost else _ACT_FWD
+    return _legal_or_fallback(act, action_mask)
+
+
+# ---------------------------------------------------------------------------
+# 1) agudo2 EntityTx Checkpoint Policy Adapter
+# ---------------------------------------------------------------------------
+class EntityTxPolicy:
+    def __init__(
+        self,
+        bundle_dir: str | Path,
+        *,
+        device: str | torch.device = "cpu",
+        deterministic: bool = True,
+    ) -> None:
+        self.device = torch.device(device)
+        self.model, self.meta, _ = load_checkpoint_bundle(bundle_dir, device=self.device)
+        self.model.eval()
+        self.deterministic = deterministic
+        self.name = f"{self.meta.run_name}@step{self.meta.step}"
+
+    def reset(self) -> None:
+        pass
+
+    @torch.no_grad()
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        e = entity_obs.unsqueeze(0).to(self.device)
+        em = entity_mask.unsqueeze(0).to(self.device)
+        am = action_mask.unsqueeze(0).to(self.device)
+        logits = self.model.actor_logits(e, em, am)
+        if self.deterministic:
+            return int(logits.argmax(dim=-1).item())
+        probs = torch.softmax(logits, dim=-1)
+        return int(torch.multinomial(probs, 1).item())
+
+
+# ---------------------------------------------------------------------------
+# 2) Scripted Anti-Cheese Gauntlet Bots
+# ---------------------------------------------------------------------------
+class DelayedKickoffBot:
+    """Cheese bot #1: sits AFK/delayed on every kickoff for ~1.8s, then charges the ball."""
+
+    name = "cheese_delayed_kickoff"
+
+    def __init__(self, delay_steps: int = 27) -> None:
+        self.delay_steps = delay_steps
+        self._kickoff_wait = 0
+
+    def reset(self) -> None:
+        self._kickoff_wait = self.delay_steps
+
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        bx, by, _ = arena_state["ball"]["pos"]
+        bvx, bvy, _ = arena_state["ball"]["vel"]
+        # Detect fresh stationary kickoff ball at center
+        if abs(bx) < 1.0 and abs(by) < 1.0 and abs(bvx) < 1.0 and abs(bvy) < 1.0:
+            if self._kickoff_wait > 0:
+                self._kickoff_wait -= 1
+                return _legal_or_fallback(_ACT_COAST, action_mask)
+        else:
+            self._kickoff_wait = self.delay_steps
+
+        car = arena_state["cars"][player_idx]
+        return _drive_toward(car, (bx, by), action_mask, use_boost=True)
+
+
+class GoalLineCamperBot:
+    """Cheese bot #2: camps on own goal line and lunges only when ball enters defensive box."""
+
+    name = "cheese_goal_camper"
+
+    def reset(self) -> None:
+        pass
+
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        car = arena_state["cars"][player_idx]
+        bx, by, _ = arena_state["ball"]["pos"]
+        is_orange = car["team"] == 1
+        goal_y = 4850.0 if is_orange else -4850.0
+        in_box = (by > 2800.0) if is_orange else (by < -2800.0)
+        if in_box:
+            return _drive_toward(car, (bx, by), action_mask, use_boost=True)
+        camp_x = max(-700.0, min(700.0, bx * 0.25))
+        return _drive_toward(car, (camp_x, goal_y), action_mask, use_boost=False, stop_dist=180.0)
+
+
+class DemoChaserBot:
+    """Cheese bot #3: ignores the ball and boosts straight at the opponent car."""
+
+    name = "cheese_demo_chaser"
+
+    def reset(self) -> None:
+        pass
+
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        cars = arena_state["cars"]
+        ego = cars[player_idx]
+        opp = next((c for i, c in enumerate(cars) if i != player_idx and c["team"] != ego["team"]), None)
+        if opp is None or opp["is_demoed"]:
+            bx, by, _ = arena_state["ball"]["pos"]
+            return _drive_toward(ego, (bx, by), action_mask, use_boost=True)
+        ox, oy, _ = opp["pos"]
+        ovx, ovy, _ = opp["vel"]
+        return _drive_toward(ego, (ox + 0.15 * ovx, oy + 0.15 * ovy), action_mask, use_boost=True)
+
+
+# ---------------------------------------------------------------------------
+# 3) External Benchmark Bot: London / Redd (1v1 AdvancedObs-109 + DefaultAction-90)
+# ---------------------------------------------------------------------------
+def _build_pad_index_map(arena_pads: list[dict[str, Any]]) -> list[int]:
+    """Map CommonValues::BOOST_LOCATIONS index [0..33] -> RocketSim boost_pads index."""
+    rs_xy = np.array([[p["pos"][0], p["pos"][1]] for p in arena_pads], dtype=np.float32)
+    mapping: list[int] = []
+    for loc in COMMON_BOOST_LOCATIONS:
+        d2 = (rs_xy[:, 0] - loc[0]) ** 2 + (rs_xy[:, 1] - loc[1]) ** 2
+        mapping.append(int(np.argmin(d2)))
+    return mapping
+
+
+class LondonBot:
+    """Python adapter for Redd's London bot (1v1 AdvancedObs 109 / DefaultAction 90 / GELU)."""
+
+    name = "external_london"
+
+    def __init__(
+        self,
+        rlbot_dir: str | Path = "third_party_bots/redd/runner/rlbot",
+        *,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        self.device = torch.device(device)
+        root = Path(rlbot_dir)
+        sh_jit = torch.jit.load(str(root / "shared_head.lt"), map_location="cpu")
+        pol_jit = torch.jit.load(str(root / "policy.lt"), map_location="cpu")
+
+        self.shared_head = nn.Sequential(
+            nn.Linear(109, 2048),
+            nn.LayerNorm(2048),
+            nn.GELU(),
+            nn.Linear(2048, 1024),
+            nn.LayerNorm(1024),
+            nn.GELU(),
+        )
+        self.policy = nn.Sequential(
+            nn.Linear(1024, 1024),
+            nn.LayerNorm(1024),
+            nn.GELU(),
+            nn.Linear(1024, 1024),
+            nn.LayerNorm(1024),
+            nn.GELU(),
+            nn.Linear(1024, 90),
+        )
+        self.shared_head.load_state_dict(sh_jit.state_dict())
+        self.policy.load_state_dict(pol_jit.state_dict())
+        self.shared_head.to(self.device).eval()
+        self.policy.to(self.device).eval()
+
+        self._prev_action = np.zeros(8, dtype=np.float32)
+        self._pad_map: list[int] | None = None
+
+    def reset(self) -> None:
+        self._prev_action.fill(0.0)
+
+    @staticmethod
+    def _invert_vec(v: tuple[float, float, float], inv: bool) -> np.ndarray:
+        if inv:
+            return np.array([-v[0], -v[1], v[2]], dtype=np.float32)
+        return np.array([v[0], v[1], v[2]], dtype=np.float32)
+
+    def _add_player_obs(
+        self,
+        out: list[float],
+        car: dict[str, Any],
+        inv: bool,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+    ) -> None:
+        pos_coef = 1.0 / 5000.0
+        vel_coef = 1.0 / 2300.0
+        ang_coef = 1.0 / 3.0
+
+        pos = self._invert_vec(car["pos"], inv)
+        vel = self._invert_vec(car["vel"], inv)
+        ang = self._invert_vec(car["ang_vel"], inv)
+        fwd = self._invert_vec(car["forward"], inv)
+        right = self._invert_vec(car["right"], inv)
+        up = self._invert_vec(car["up"], inv)
+
+        # R^T @ v = [dot(v, forward), dot(v, right), dot(v, up)]
+        def dot_rot(vec: np.ndarray) -> list[float]:
+            return [float(np.dot(vec, fwd)), float(np.dot(vec, right)), float(np.dot(vec, up))]
+
+        out.extend((pos * pos_coef).tolist())
+        out.extend(fwd.tolist())
+        out.extend(up.tolist())
+        out.extend((vel * vel_coef).tolist())
+        out.extend((ang * ang_coef).tolist())
+        out.extend([x * ang_coef for x in dot_rot(ang)])
+        out.extend([x * pos_coef for x in dot_rot(ball_pos - pos)])
+        out.extend([x * vel_coef for x in dot_rot(ball_vel - vel)])
+        out.append(float(car["boost"]) / 100.0)
+        out.append(1.0 if car["is_on_ground"] else 0.0)
+        out.append(1.0 if car["has_flip_or_jump"] else 0.0)
+        out.append(1.0 if car["is_demoed"] else 0.0)
+        out.append(1.0 if car["has_jumped"] else 0.0)
+
+    def build_obs_109(self, arena_state: dict[str, Any], player_idx: int) -> np.ndarray:
+        cars = arena_state["cars"]
+        ego = cars[player_idx]
+        inv = ego["team"] == 1
+        pads = arena_state["boost_pads"]
+        if self._pad_map is None:
+            self._pad_map = _build_pad_index_map(pads)
+
+        ball_pos = self._invert_vec(arena_state["ball"]["pos"], inv)
+        ball_vel = self._invert_vec(arena_state["ball"]["vel"], inv)
+        ball_ang = self._invert_vec(arena_state["ball"]["ang_vel"], inv)
+
+        out: list[float] = []
+        out.extend((ball_pos / 5000.0).tolist())
+        out.extend((ball_vel / 2300.0).tolist())
+        out.extend((ball_ang / 3.0).tolist())
+        out.extend(self._prev_action.tolist())
+
+        for i in range(34):
+            cmn_idx = (33 - i) if inv else i
+            p = pads[self._pad_map[cmn_idx]]
+            if p["is_active"]:
+                out.append(1.0)
+            else:
+                out.append(1.0 / (1.0 + float(p["cooldown"])))
+
+        self._add_player_obs(out, ego, inv, ball_pos, ball_vel)
+        # 1v1 opponent
+        for i, other in enumerate(cars):
+            if i != player_idx:
+                self._add_player_obs(out, other, inv, ball_pos, ball_vel)
+
+        arr = np.asarray(out, dtype=np.float32)
+        if arr.shape != (109,):
+            raise ValueError(f"LondonBot requires 1v1 (109 features), got {arr.shape}")
+        return arr
+
+    @torch.no_grad()
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        obs_np = self.build_obs_109(arena_state, player_idx)
+        x = torch.from_numpy(obs_np).unsqueeze(0).to(self.device)
+        logits = self.policy(self.shared_head(x)).squeeze(0).cpu()
+        masked = logits.masked_fill(~action_mask.bool(), -1e9)
+        idx = int(masked.argmax().item())
+        self._prev_action = ACTION_TABLE_90[idx].copy()
+        return idx
+
+
+# ---------------------------------------------------------------------------
+# 4) External Benchmark Bot: Nexto (TorchScript Transformer + 90-action lookup)
+# ---------------------------------------------------------------------------
+class NextoBot:
+    """Standalone PyTorch adapter for Nexto v2 directly over sim_core RocketSim states."""
+
+    name = "external_nexto"
+    _INVERT = np.array([1.0] * 5 + [-1.0, -1.0, 1.0] * 5 + [1.0] * 4, dtype=np.float32)
+    _NORM = np.array([1.0] * 5 + [2300.0] * 6 + [1.0] * 6 + [5.5] * 3 + [1.0] * 4, dtype=np.float32)
+
+    def __init__(
+        self,
+        model_path: str | Path = "third_party_bots/nexto/nexto-model.pt",
+        *,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        self.device = torch.device(device)
+        self.actor = torch.jit.load(str(model_path), map_location=self.device)
+        self.actor.eval()
+        self._prev_action = np.zeros(8, dtype=np.float32)
+        self._pad_map: list[int] | None = None
+
+    def reset(self) -> None:
+        self._prev_action.fill(0.0)
+
+    def build_obs(
+        self, arena_state: dict[str, Any], player_idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        cars = arena_state["cars"]
+        ego = cars[player_idx]
+        ego_team = ego["team"]
+        inv = ego_team == 1
+
+        # Reorder cars: [ego] + teammates + opponents (matching nexto_v2.py)
+        ordered = (
+            [ego]
+            + [c for i, c in enumerate(cars) if i != player_idx and c["team"] == ego_team]
+            + [c for i, c in enumerate(cars) if c["team"] != ego_team]
+        )
+        n_players = len(ordered)
+        n_entities = n_players + 1 + 34
+
+        kv = np.zeros((1, n_entities, 24), dtype=np.float32)
+        m = np.zeros((1, n_entities), dtype=np.float32)
+
+        # Players [0..n_players-1]
+        for i, c in enumerate(ordered):
+            if i == 0:
+                kv[0, i, 0] = 1.0  # IS_SELF
+            elif c["team"] == ego_team:
+                kv[0, i, 1] = 1.0  # IS_MATE
+            else:
+                kv[0, i, 2] = 1.0  # IS_OPP
+            kv[0, i, 5:8] = c["pos"]
+            kv[0, i, 8:11] = c["vel"]
+            kv[0, i, 11:14] = c["forward"]
+            kv[0, i, 14:17] = c["up"]
+            kv[0, i, 17:20] = c["ang_vel"]
+            kv[0, i, 20] = float(c["boost"]) / 100.0
+            kv[0, i, 21] = 1.0 if c["is_demoed"] else 0.0
+            kv[0, i, 22] = 1.0 if c["is_on_ground"] else 0.0
+            kv[0, i, 23] = 1.0 if c["has_flip_or_jump"] else 0.0
+
+        # Ball [n_players]
+        sel_ball = n_players
+        kv[0, sel_ball, 3] = 1.0  # IS_BALL
+        kv[0, sel_ball, 5:8] = arena_state["ball"]["pos"]
+        kv[0, sel_ball, 8:11] = arena_state["ball"]["vel"]
+        kv[0, sel_ball, 17:20] = arena_state["ball"]["ang_vel"]
+
+        # Boost pads [n_players+1 .. n_players+34]
+        pads = arena_state["boost_pads"]
+        if self._pad_map is None:
+            self._pad_map = _build_pad_index_map(pads)
+        sel_boosts = slice(sel_ball + 1, n_entities)
+        kv[0, sel_boosts, 4] = 1.0  # IS_BOOST
+        kv[0, sel_boosts, 5:8] = COMMON_BOOST_LOCATIONS
+        kv[0, sel_boosts, 20] = 0.12 + 0.88 * (COMMON_BOOST_LOCATIONS[:, 2] > 72.0)
+        pad_active = np.array(
+            [1.0 if pads[self._pad_map[k]]["is_active"] else 0.0 for k in range(34)],
+            dtype=np.float32,
+        )
+        kv[0, sel_boosts, 21] = pad_active
+
+        if inv:
+            kv *= self._INVERT
+        kv /= self._NORM
+
+        q = np.zeros((1, 1, 32), dtype=np.float32)
+        q[0, 0, :24] = kv[0, 0, :]
+        q[0, 0, 24:32] = self._prev_action
+
+        # Ego-relative rotation matching Nexto_V2_ObsBuilder.convert_to_relative
+        kv[..., 5:8] -= q[..., 5:8]
+        fwd = q[..., 11:14]
+        theta = np.arctan2(fwd[..., 0], fwd[..., 1])[..., None]
+        ct = np.cos(theta)
+        st = np.sin(theta)
+        xs = kv[..., 5:20:3]
+        ys = kv[..., 6:20:3]
+        nx = ct * xs - st * ys
+        ny = st * xs + ct * ys
+        kv[..., 5:20:3] = nx
+        kv[..., 6:20:3] = ny
+
+        return (
+            torch.from_numpy(q).to(self.device),
+            torch.from_numpy(kv).to(self.device),
+            torch.from_numpy(m).to(self.device),
+        )
+
+    @torch.no_grad()
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        obs = self.build_obs(arena_state, player_idx)
+        out, _ = self.actor(obs)
+        logits = out.reshape(-1).cpu()
+        idx = int(logits.argmax().item())
+        self._prev_action = ACTION_TABLE_90[idx].copy()
+        return idx
+
+
+def build_default_gauntlet_anchors(
+    repo_root: str | Path = ".",
+    *,
+    include_external: bool = True,
+    device: str = "cpu",
+) -> dict[str, tuple[EvalPolicy, str]]:
+    """Return mapping of anchor_name -> (EvalPolicy instance, kind)."""
+    root = Path(repo_root)
+    anchors: dict[str, tuple[EvalPolicy, str]] = {
+        "cheese_delayed_kickoff": (DelayedKickoffBot(), "cheese"),
+        "cheese_goal_camper": (GoalLineCamperBot(), "cheese"),
+        "cheese_demo_chaser": (DemoChaserBot(), "cheese"),
+    }
+    if include_external:
+        nexto_pt = root / "third_party_bots" / "nexto" / "nexto-model.pt"
+        if nexto_pt.is_file():
+            anchors["external_nexto"] = (NextoBot(nexto_pt, device=device), "external")
+        london_dir = root / "third_party_bots" / "redd" / "runner" / "rlbot"
+        if (london_dir / "shared_head.lt").is_file() and (london_dir / "policy.lt").is_file():
+            anchors["external_london"] = (LondonBot(london_dir, device=device), "external")
+    return anchors

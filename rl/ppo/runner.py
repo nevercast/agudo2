@@ -1,0 +1,598 @@
+from __future__ import annotations
+
+import concurrent.futures
+import copy
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from rl.config import TrainConfig, save_config
+from rl.models import ActorCriticEntityTx, sample_masked_gumbel_max
+from rl.ppo.buffer import RolloutSlot
+from rl.ppo.learner import PPOLearner
+from rl.zoo.bundle import (
+    BundleMeta,
+    find_latest_bundle,
+    load_checkpoint_bundle,
+    save_checkpoint_bundle,
+)
+from sim_core import GroupBuffers, make_sim_group
+
+
+def _detect_cgroup_cpus() -> int:
+    cpu_cnt = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        cpu_cnt = min(cpu_cnt, len(os.sched_getaffinity(0)))
+    cgroup_max = Path("/sys/fs/cgroup/cpu.max")
+    if cgroup_max.exists():
+        try:
+            parts = cgroup_max.read_text(encoding="utf-8").strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                quota_cpus = max(1, int(int(parts[0]) // int(parts[1])))
+                cpu_cnt = min(cpu_cnt, quota_cpus)
+        except OSError:
+            pass
+    return max(1, cpu_cnt)
+
+
+class _CollectorGroupSlot:
+    """Static VRAM inference buffers + optional CUDA Graph for one SimGroup."""
+
+    def __init__(
+        self,
+        cpu_buf: GroupBuffers,
+        infer_actor: ActorCriticEntityTx,
+        device: torch.device,
+        *,
+        use_bf16: bool,
+        use_cuda_graph: bool,
+        infer_stream: torch.cuda.Stream | None,
+    ) -> None:
+        self.cpu_buf = cpu_buf
+        self.infer_actor = infer_actor
+        self.device = device
+        self.is_cuda = device.type == "cuda"
+        self.obs_dtype = torch.bfloat16 if (use_bf16 and self.is_cuda) else torch.float32
+        self.infer_stream = infer_stream
+        self.graph: torch.cuda.CUDAGraph | None = None
+
+        p_g, e_cnt, e_dim = cpu_buf.entities.shape
+        n_act = cpu_buf.action_mask.shape[1]
+
+        self.gpu_entities_f32 = torch.empty((p_g, e_cnt, e_dim), dtype=torch.float32, device=device)
+        self.gpu_entities = torch.empty((p_g, e_cnt, e_dim), dtype=self.obs_dtype, device=device)
+        self.gpu_entity_mask = torch.empty((p_g, e_cnt), dtype=torch.uint8, device=device)
+        self.gpu_action_mask = torch.empty((p_g, n_act), dtype=torch.uint8, device=device)
+        self.gpu_actions = torch.empty((p_g,), dtype=torch.int32, device=device)
+        self.gpu_log_probs = torch.empty((p_g,), dtype=torch.float32, device=device)
+
+        self.infer_done_event = torch.cuda.Event() if self.is_cuda else None
+
+        if self.is_cuda and use_cuda_graph:
+            self._capture_graph()
+
+    @torch.no_grad()
+    def _infer_body(self) -> None:
+        self.gpu_entities.copy_(self.gpu_entities_f32.to(self.obs_dtype))
+        logits = self.infer_actor.actor_logits(
+            self.gpu_entities, self.gpu_entity_mask, self.gpu_action_mask
+        )
+        actions, log_probs = sample_masked_gumbel_max(logits)
+        self.gpu_actions.copy_(actions)
+        self.gpu_log_probs.copy_(log_probs)
+
+    def _capture_graph(self) -> None:
+        assert self.infer_stream is not None
+        self.gpu_entities_f32.zero_()
+        self.gpu_entity_mask.fill_(1)
+        self.gpu_action_mask.fill_(1)
+        with torch.cuda.stream(self.infer_stream):
+            for _ in range(3):
+                self._infer_body()
+        self.infer_stream.synchronize()
+
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=self.infer_stream):
+            self._infer_body()
+        self.infer_stream.synchronize()
+
+    @torch.no_grad()
+    def launch_infer(self, rollout_slot: RolloutSlot, t: int, p_start: int, p_end: int) -> None:
+        """Async H2D -> CUDA-graphed inference -> D2H actions -> GPU-to-GPU rollout write."""
+        if self.is_cuda:
+            assert self.infer_stream is not None
+            with torch.cuda.stream(self.infer_stream):
+                self.gpu_entities_f32.copy_(self.cpu_buf.entities, non_blocking=True)
+                self.gpu_entity_mask.copy_(self.cpu_buf.entity_mask, non_blocking=True)
+                self.gpu_action_mask.copy_(self.cpu_buf.action_mask, non_blocking=True)
+                if self.graph is not None:
+                    self.graph.replay()
+                else:
+                    self._infer_body()
+                # Copy ONLY int32 actions D2H (log_probs stay in VRAM!)
+                self.cpu_buf.actions.copy_(self.gpu_actions, non_blocking=True)
+                # Write obs + actions + log_probs into active VRAM RolloutSlot
+                rollout_slot.write_obs_and_action(
+                    t,
+                    p_start,
+                    p_end,
+                    self.gpu_entities,
+                    self.gpu_entity_mask,
+                    self.gpu_action_mask,
+                    self.gpu_actions,
+                    self.gpu_log_probs,
+                )
+                self.infer_done_event.record(self.infer_stream)
+            return
+
+        # CPU fallback
+        self.gpu_entities_f32.copy_(self.cpu_buf.entities)
+        self.gpu_entity_mask.copy_(self.cpu_buf.entity_mask)
+        self.gpu_action_mask.copy_(self.cpu_buf.action_mask)
+        self._infer_body()
+        self.cpu_buf.actions.copy_(self.gpu_actions)
+        rollout_slot.write_obs_and_action(
+            t,
+            p_start,
+            p_end,
+            self.gpu_entities,
+            self.gpu_entity_mask,
+            self.gpu_action_mask,
+            self.gpu_actions,
+            self.gpu_log_probs,
+        )
+
+    def sync_actions(self) -> None:
+        """Event-only sync — NEVER calls torch.cuda.synchronize()."""
+        if self.is_cuda:
+            self.infer_done_event.synchronize()
+
+
+class AsyncPPORunner:
+    """Two-level overlapped trainer:
+    1) Ring-overlapped double-buffered SimGroups + CUDA-graphed high-priority infer_stream.
+    2) 1-iteration-lag async PPOLearner on background thread + lower-priority learn_stream
+       over ping-pong VRAM RolloutSlot[0] / RolloutSlot[1] with frozen GPU-to-GPU actor snapshot.
+    """
+
+    def __init__(self, cfg: TrainConfig, device_override: str | None = None) -> None:
+        self.cfg = cfg
+        if device_override:
+            self.device = torch.device(device_override)
+        else:
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.is_cuda = self.device.type == "cuda"
+        if self.is_cuda:
+            torch.set_float32_matmul_precision("high")
+
+        torch.manual_seed(cfg.seed)
+        if self.is_cuda:
+            torch.cuda.manual_seed_all(cfg.seed)
+
+        self.output_dir = Path(cfg.output_dir).resolve()
+        self.checkpoints_dir = self.output_dir / "checkpoints"
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+        save_config(cfg, self.output_dir / "config.yaml")
+
+        # Validate PBRS gamma contract
+        if abs(cfg.ppo.gamma_shape - cfg.sim.reward.potential_gamma) > 1e-6:
+            raise ValueError(
+                f"ppo.gamma_shape ({cfg.ppo.gamma_shape}) must match "
+                f"sim.reward.potential_gamma ({cfg.sim.reward.potential_gamma})"
+            )
+
+        # Initialize SimGroups
+        self.num_groups = cfg.sim.num_groups
+        assert self.num_groups >= 1
+        threads_per_group = cfg.sim.num_threads_per_group
+        if threads_per_group <= 0:
+            cpu_cnt = _detect_cgroup_cpus()
+            threads_per_group = max(1, min(cfg.sim.num_arenas_per_group, cpu_cnt // self.num_groups))
+
+        self.groups = []
+        self.cpu_buffers: list[GroupBuffers] = []
+        self.group_slices: list[tuple[int, int]] = []
+        p_cursor = 0
+        for g in range(self.num_groups):
+            grp, buf = make_sim_group(
+                num_arenas=cfg.sim.num_arenas_per_group,
+                team_size=cfg.sim.team_size,
+                base_seed=cfg.seed + g * 1_000_003,
+                num_threads=threads_per_group,
+                tick_skip=cfg.sim.tick_skip,
+                action_delay=cfg.sim.action_delay,
+                no_touch_seconds=cfg.sim.no_touch_seconds,
+                max_episode_seconds=cfg.sim.max_episode_seconds,
+                collision_meshes_dir=cfg.sim.collision_meshes_dir,
+                pin_threads=cfg.sim.pin_threads,
+                thread_affinity_offset=g * threads_per_group,
+                light_mem_weight=cfg.sim.light_mem_weight,
+                pin_memory=self.is_cuda,
+            )
+            grp.reset_all()
+            self.groups.append(grp)
+            self.cpu_buffers.append(buf)
+            self.group_slices.append((p_cursor, p_cursor + grp.num_players))
+            p_cursor += grp.num_players
+
+        self.total_players = p_cursor
+        self.steps_per_rollout = cfg.ppo.steps_per_rollout
+        self.timesteps_per_iter = self.steps_per_rollout * self.total_players
+
+        # Build or resume live learner model + optimizers
+        self.timesteps = 0
+        self.iteration = 0
+        latest = find_latest_bundle(self.checkpoints_dir) if cfg.resume else None
+        if latest is not None:
+            model, meta, train_state = load_checkpoint_bundle(
+                latest, device=self.device, load_train_state=True
+            )
+            self.timesteps = meta.step
+            self.iteration = meta.iteration
+            self.learner = PPOLearner(model, cfg.ppo, self.device)
+            if train_state:
+                if train_state.get("actor_optimizer"):
+                    self.learner.actor_optimizer.load_state_dict(train_state["actor_optimizer"])
+                if train_state.get("critic_optimizer"):
+                    self.learner.critic_optimizer.load_state_dict(train_state["critic_optimizer"])
+        else:
+            model = ActorCriticEntityTx(cfg.model)
+            self.learner = PPOLearner(model, cfg.ppo, self.device)
+
+        # Frozen inference actor copy (fixed GPU addresses for CUDA-Graph reuse across weight syncs)
+        self.use_bf16_infer = bool(cfg.model.use_bf16 and self.is_cuda)
+        self.infer_actor = copy.deepcopy(self.learner.model).to(self.device)
+        if self.use_bf16_infer:
+            self.infer_actor.actor_trunk = self.infer_actor.actor_trunk.to(dtype=torch.bfloat16)
+        self.infer_actor.eval()
+        for p in self.infer_actor.parameters():
+            p.requires_grad_(False)
+
+        # Explicit stream priorities: infer (-1 high) vs learn (0 normal)
+        self.infer_stream = torch.cuda.Stream(device=self.device, priority=-1) if self.is_cuda else None
+        self.learn_stream = torch.cuda.Stream(device=self.device, priority=0) if self.is_cuda else None
+
+        # Ping-pong VRAM RolloutSlots
+        self.rollout_slots = [
+            RolloutSlot(
+                steps=self.steps_per_rollout,
+                num_players=self.total_players,
+                device=self.device,
+                use_bf16_obs=cfg.ppo.use_bf16,
+            )
+            for _ in range(2)
+        ]
+        self.collect_done_events = [
+            torch.cuda.Event() if self.is_cuda else None for _ in range(2)
+        ]
+        self.learn_done_event = torch.cuda.Event() if self.is_cuda else None
+
+        self.group_slots = [
+            _CollectorGroupSlot(
+                cpu_buf=self.cpu_buffers[g],
+                infer_actor=self.infer_actor,
+                device=self.device,
+                use_bf16=self.use_bf16_infer,
+                use_cuda_graph=cfg.ppo.use_cuda_graph,
+                infer_stream=self.infer_stream,
+            )
+            for g in range(self.num_groups)
+        ]
+
+        # Track in-flight second_half across iterations for zero-bubble ring overlap
+        self._second_half_in_flight = [False] * self.num_groups
+        self._metrics_path = self.output_dir / "metrics.jsonl"
+
+    @torch.no_grad()
+    def _sync_actor_weights_to_infer(self) -> None:
+        """In-place GPU-to-GPU copy from learner.model -> frozen infer_actor.
+        Preserves parameter tensor addresses so captured CUDA Graphs stay valid!
+        """
+        def _copy_module(src: torch.nn.Module, dst: torch.nn.Module) -> None:
+            for s_p, d_p in zip(src.parameters(), dst.parameters(), strict=True):
+                d_p.copy_(s_p.data.to(d_p.dtype))
+            for s_b, d_b in zip(src.buffers(), dst.buffers(), strict=True):
+                d_b.copy_(s_b.data.to(d_b.dtype))
+
+        if self.is_cuda:
+            assert self.infer_stream is not None
+            with torch.cuda.stream(self.infer_stream):
+                if self.learn_done_event is not None:
+                    self.infer_stream.wait_event(self.learn_done_event)
+                _copy_module(self.learner.model.actor_trunk, self.infer_actor.actor_trunk)
+                _copy_module(self.learner.model.actor_head, self.infer_actor.actor_head)
+        else:
+            _copy_module(self.learner.model.actor_trunk, self.infer_actor.actor_trunk)
+            _copy_module(self.learner.model.actor_head, self.infer_actor.actor_head)
+
+    def _collect_rollout(self, slot_idx: int) -> dict[str, float]:
+        t0 = time.perf_counter()
+        slot = self.rollout_slots[slot_idx]
+        slot.reset()
+
+        # Drain any prior second_half before starting rollout t = 0
+        for g in range(self.num_groups):
+            if self._second_half_in_flight[g]:
+                self.groups[g].sync()
+                self._second_half_in_flight[g] = False
+
+        # Ring-overlapped collection over T steps
+        # Note: step_result for step t is written when group g's second_half completes.
+        pending_step_t = [-1] * self.num_groups
+
+        def _finish_second_half(g: int) -> None:
+            if not self._second_half_in_flight[g]:
+                return
+            boot_count = self.groups[g].sync()
+            self._second_half_in_flight[g] = False
+            prev_t = pending_step_t[g]
+            p_start, p_end = self.group_slices[g]
+            buf = self.cpu_buffers[g]
+            if self.is_cuda:
+                assert self.infer_stream is not None
+                with torch.cuda.stream(self.infer_stream):
+                    slot.write_step_result(
+                        prev_t,
+                        p_start,
+                        p_end,
+                        buf.rewards,
+                        buf.terminals,
+                        boot_count,
+                        buf.boot_indices,
+                        buf.boot_entities,
+                        buf.boot_entity_mask,
+                    )
+            else:
+                slot.write_step_result(
+                    prev_t,
+                    p_start,
+                    p_end,
+                    buf.rewards,
+                    buf.terminals,
+                    boot_count,
+                    buf.boot_indices,
+                    buf.boot_entities,
+                    buf.boot_entity_mask,
+                )
+
+        for t in range(self.steps_per_rollout):
+            for g in range(self.num_groups):
+                _finish_second_half(g)
+
+                p_start, p_end = self.group_slices[g]
+                self.groups[g].step_first_half_async()
+                self.group_slots[g].launch_infer(slot, t, p_start, p_end)
+                self.group_slots[g].sync_actions()
+                self.groups[g].sync()
+                self.groups[g].step_second_half_async()
+                self._second_half_in_flight[g] = True
+                pending_step_t[g] = t
+
+        # Finish final step's second_half for all groups and write horizon bootstrap obs
+        for g in range(self.num_groups):
+            _finish_second_half(g)
+            p_start, p_end = self.group_slices[g]
+            buf = self.cpu_buffers[g]
+            if self.is_cuda:
+                assert self.infer_stream is not None
+                with torch.cuda.stream(self.infer_stream):
+                    slot.write_horizon(p_start, p_end, buf.entities, buf.entity_mask)
+            else:
+                slot.write_horizon(p_start, p_end, buf.entities, buf.entity_mask)
+
+        if self.is_cuda:
+            assert self.infer_stream is not None
+            self.collect_done_events[slot_idx].record(self.infer_stream)
+
+        dt = time.perf_counter() - t0
+        return {
+            "perf/collect_ms": dt * 1000.0,
+            "perf/collect_sps": self.timesteps_per_iter / max(dt, 1e-9),
+        }
+
+    def _run_learner_on_slot(
+        self,
+        slot_idx: int,
+        timesteps: int,
+        compute_plasticity: bool,
+        shape_lambda_override: float | None = None,
+    ) -> dict[str, float]:
+        slot = self.rollout_slots[slot_idx]
+        if self.is_cuda:
+            assert self.learn_stream is not None
+            with torch.cuda.stream(self.learn_stream):
+                if self.collect_done_events[slot_idx] is not None:
+                    self.learn_stream.wait_event(self.collect_done_events[slot_idx])
+                metrics = self.learner.update(
+                    slot,
+                    timesteps=timesteps,
+                    shape_lambda_override=shape_lambda_override,
+                    compute_plasticity=compute_plasticity,
+                )
+                if self.learn_done_event is not None:
+                    self.learn_done_event.record(self.learn_stream)
+            # Event-only sync on learner thread so metrics & update_ms reflect true GPU completion
+            if self.learn_done_event is not None:
+                self.learn_done_event.synchronize()
+            return metrics
+
+        return self.learner.update(
+            slot,
+            timesteps=timesteps,
+            shape_lambda_override=shape_lambda_override,
+            compute_plasticity=compute_plasticity,
+        )
+
+    def save_checkpoint(self) -> BundleMeta:
+        bundle_dir = self.checkpoints_dir / f"step_{self.timesteps:012d}"
+        meta = save_checkpoint_bundle(
+            bundle_dir,
+            self.learner.model,
+            step=self.timesteps,
+            iteration=self.iteration,
+            run_name=self.cfg.run_name,
+            actor_optimizer=self.learner.actor_optimizer,
+            critic_optimizer=self.learner.critic_optimizer,
+        )
+        # Prune old checkpoints beyond keep_last_checkpoints
+        keep = self.cfg.keep_last_checkpoints
+        if keep > 0:
+            dirs = sorted(
+                [
+                    d
+                    for d in self.checkpoints_dir.iterdir()
+                    if d.is_dir() and d.name.startswith("step_")
+                ],
+                key=lambda d: d.name,
+            )
+            for old in dirs[:-keep]:
+                shutil.rmtree(old, ignore_errors=True)
+        return meta
+
+    def _record_metrics(self, row: dict[str, Any]) -> None:
+        with self._metrics_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+
+    def run(
+        self,
+        *,
+        max_iterations: int | None = None,
+        shape_lambda_fn=None,
+    ) -> list[dict[str, float]]:
+        """Run the main overlapped collection <-> 1-lag async learner loop."""
+        history: list[dict[str, float]] = []
+        use_async = bool(self.cfg.ppo.async_learner)
+        executor = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppo-learner")
+            if use_async
+            else None
+        )
+
+        pending_future: concurrent.futures.Future[dict[str, float]] | None = None
+        pending_iter_info: tuple[int, int, dict[str, float], float] | None = None
+        start_wall = time.perf_counter()
+        iters_done = 0
+
+        def _finalize_pending() -> None:
+            nonlocal pending_future, pending_iter_info
+            if pending_future is None or pending_iter_info is None:
+                return
+            learn_metrics = pending_future.result()
+            p_iter, p_ts, col_metrics, iter_t0 = pending_iter_info
+            iter_wall = time.perf_counter() - iter_t0
+            self._sync_actor_weights_to_infer()
+
+            row: dict[str, float] = {
+                "iteration": float(p_iter),
+                "timesteps": float(p_ts),
+                "wall_s": time.perf_counter() - start_wall,
+                "perf/overall_sps": self.timesteps_per_iter / max(iter_wall, 1e-9),
+                "perf/consume_sps": self.timesteps_per_iter
+                / max(learn_metrics["ppo/update_ms"] / 1000.0, 1e-9),
+                **col_metrics,
+                **learn_metrics,
+            }
+            history.append(row)
+            self._record_metrics(row)
+
+            if self.cfg.log_interval_iters > 0 and (p_iter % self.cfg.log_interval_iters == 0):
+                print(
+                    f"[iter {p_iter:5d} | steps {p_ts:10,d}] "
+                    f"sps={row['perf/overall_sps']:8,.0f} "
+                    f"(col={row['perf/collect_sps']:8,.0f}, lrn={row['perf/consume_sps']:8,.0f}) | "
+                    f"ev_s={row['ppo/ev_sparse']:+.3f} ev_h={row['ppo/ev_shape']:+.3f} | "
+                    f"kl={row['ppo/approx_kl']:.4f} clip={row['ppo/clip_fraction']:.3f} "
+                    f"ent={row['ppo/entropy']:.2f} lam={row['ppo/shape_lambda']:.2f}"
+                )
+
+            if self.cfg.checkpoint_interval_iters > 0 and (
+                p_iter % self.cfg.checkpoint_interval_iters == 0
+            ):
+                meta = self.save_checkpoint()
+                print(f"  -> saved checkpoint step={meta.step:,} hash={meta.policy_hash[:12]}")
+
+            pending_future = None
+            pending_iter_info = None
+
+        try:
+            while self.timesteps < self.cfg.total_timesteps:
+                if max_iterations is not None and iters_done >= max_iterations:
+                    break
+
+                iter_t0 = time.perf_counter()
+                slot_idx = self.iteration % 2
+                col_metrics = self._collect_rollout(slot_idx)
+
+                self.iteration += 1
+                self.timesteps += self.timesteps_per_iter
+                iters_done += 1
+
+                # Wait for previous 1-lag learner update before launching next & syncing weights
+                _finalize_pending()
+
+                do_plast = (
+                    self.cfg.ppo.plasticity_log_interval > 0
+                    and (self.iteration % self.cfg.ppo.plasticity_log_interval == 0)
+                )
+                lam_override = (
+                    float(shape_lambda_fn(self.iteration, self.timesteps))
+                    if shape_lambda_fn is not None
+                    else None
+                )
+
+                if executor is not None:
+                    pending_future = executor.submit(
+                        self._run_learner_on_slot,
+                        slot_idx,
+                        self.timesteps,
+                        do_plast,
+                        lam_override,
+                    )
+                    pending_iter_info = (self.iteration, self.timesteps, col_metrics, iter_t0)
+                else:
+                    learn_metrics = self._run_learner_on_slot(
+                        slot_idx, self.timesteps, do_plast, lam_override
+                    )
+                    self._sync_actor_weights_to_infer()
+                    iter_wall = time.perf_counter() - iter_t0
+                    row = {
+                        "iteration": float(self.iteration),
+                        "timesteps": float(self.timesteps),
+                        "wall_s": time.perf_counter() - start_wall,
+                        "perf/overall_sps": self.timesteps_per_iter / max(iter_wall, 1e-9),
+                        "perf/consume_sps": self.timesteps_per_iter
+                        / max(learn_metrics["ppo/update_ms"] / 1000.0, 1e-9),
+                        **col_metrics,
+                        **learn_metrics,
+                    }
+                    history.append(row)
+                    self._record_metrics(row)
+                    if self.cfg.log_interval_iters > 0 and (
+                        self.iteration % self.cfg.log_interval_iters == 0
+                    ):
+                        print(
+                            f"[iter {self.iteration:5d} | steps {self.timesteps:10,d}] "
+                            f"sps={row['perf/overall_sps']:8,.0f} "
+                            f"ev_s={row['ppo/ev_sparse']:+.3f} ev_h={row['ppo/ev_shape']:+.3f} "
+                            f"kl={row['ppo/approx_kl']:.4f} ent={row['ppo/entropy']:.2f} "
+                            f"lam={row['ppo/shape_lambda']:.2f}"
+                        )
+                    if self.cfg.checkpoint_interval_iters > 0 and (
+                        self.iteration % self.cfg.checkpoint_interval_iters == 0
+                    ):
+                        self.save_checkpoint()
+
+            # Drain final 1-lag async update
+            _finalize_pending()
+            self.save_checkpoint()
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True)
+
+        return history

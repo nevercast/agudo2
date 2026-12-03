@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+
+from rl.config import EvalConfig, ModelConfig
+from rl.eval import (
+    DelayedKickoffBot,
+    DemoChaserBot,
+    GauntletLedger,
+    GoalLineCamperBot,
+    LondonBot,
+    NextoBot,
+    run_gauntlet,
+    run_match_1v1,
+)
+from rl.models import ActorCriticEntityTx
+from rl.zoo import save_checkpoint_bundle
+from sim_core import NUM_ACTIONS, make_sim_group
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ASSETS_DIR = REPO_ROOT / "assets"
+
+
+def test_all_gauntlet_bots_produce_valid_actions_on_rocketsim() -> None:
+    grp, buf = make_sim_group(
+        num_arenas=1,
+        team_size=1,
+        base_seed=101,
+        num_threads=1,
+        collision_meshes_dir=ASSETS_DIR,
+        pin_memory=False,
+    )
+    grp.reset_all()
+    state = grp.get_arena_state(0)
+
+    bots = [
+        DelayedKickoffBot(),
+        GoalLineCamperBot(),
+        DemoChaserBot(),
+        NextoBot(REPO_ROOT / "third_party_bots" / "nexto" / "nexto-model.pt"),
+        LondonBot(REPO_ROOT / "third_party_bots" / "redd" / "runner" / "rlbot"),
+    ]
+    for bot in bots:
+        bot.reset()
+        for player_idx in (0, 1):
+            act = bot.act(
+                state,
+                player_idx,
+                buf.entities[player_idx],
+                buf.entity_mask[player_idx],
+                buf.action_mask[player_idx],
+            )
+            assert isinstance(act, int) and 0 <= act < NUM_ACTIONS, f"{bot.name} invalid action {act}"
+
+
+def test_match_1v1_determinism_with_external_bots() -> None:
+    """London vs Nexto short match is deterministic under identical seed."""
+    london = LondonBot(REPO_ROOT / "third_party_bots" / "redd" / "runner" / "rlbot")
+    nexto = NextoBot(REPO_ROOT / "third_party_bots" / "nexto" / "nexto-model.pt")
+    r1 = run_match_1v1(
+        london, nexto, seed=555, regulation_seconds=4.0, collision_meshes_dir=ASSETS_DIR
+    )
+    r2 = run_match_1v1(
+        london, nexto, seed=555, regulation_seconds=4.0, collision_meshes_dir=ASSETS_DIR
+    )
+    assert r1 == r2
+
+
+def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
+    # Create a tiny EntityTx checkpoint bundle
+    model = ActorCriticEntityTx(
+        ModelConfig(d_model=32, n_heads=2, n_layers=1, ffn_dim=64, use_bf16=False)
+    )
+    bundle_dir = tmp_path / "bundle_step_100"
+    save_checkpoint_bundle(bundle_dir, model, step=100, iteration=1, run_name="gauntlet-smoke")
+
+    ledger_dir = tmp_path / "ledger"
+    cfg = EvalConfig(
+        ledger_dir=str(ledger_dir),
+        pool_id="smoke-gauntlet",
+        regulation_seconds=3.0,
+        seed_pairs=1,  # 2 games (side 0 & side 1) per anchor for fast unit test
+        tournament_seed=2026,
+        collision_meshes_dir=str(ASSETS_DIR),
+        device="cpu",
+    )
+    report = run_gauntlet(bundle_dir, cfg, repo_root=REPO_ROOT, include_external=True)
+
+    assert report["games_played"] == 10  # 5 anchors * 2 side-swapped games
+    assert set(report["per_opponent_winrate"].keys()) == {
+        "cheese_delayed_kickoff",
+        "cheese_goal_camper",
+        "cheese_demo_chaser",
+        "external_nexto",
+        "external_london",
+    }
+    assert 0.0 <= report["worst_case_winrate"] <= 1.0
+    assert report["ratings"]["cheese_goal_camper"]["elo"] == pytest.approx(1000.0)
+    assert report["elo_lower_95"] <= report["elo"] <= report["elo_upper_95"]
+
+    # Verify SQLite ledger persistence & crash-safe online backup snapshot
+    snap_dir = tmp_path / "ledger_snap"
+    with GauntletLedger(ledger_dir, pool_id="smoke-gauntlet") as ledger:
+        assert len(ledger.all_games()) == 10
+        assert len(ledger.all_candidates()) == 6
+        manifest = ledger.export_snapshot(snap_dir)
+        assert (snap_dir / manifest["file"]).is_file()
+        assert len(manifest["sha256"]) == 64

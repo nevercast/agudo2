@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+import torch
+
+from sim_core import _sim_core
+
+ENTITY_COUNT: int = _sim_core.ENTITY_COUNT
+ENTITY_DIM: int = _sim_core.ENTITY_DIM
+NUM_ACTIONS: int = _sim_core.NUM_ACTIONS
+MAX_CARS: int = _sim_core.MAX_CARS
+NUM_BOOST_PADS: int = _sim_core.NUM_BOOST_PADS
+TERMINAL_NOT_TERMINAL: int = _sim_core.TERMINAL_NOT_TERMINAL
+TERMINAL_NORMAL: int = _sim_core.TERMINAL_NORMAL
+TERMINAL_TRUNCATED: int = _sim_core.TERMINAL_TRUNCATED
+SNAPSHOT_BYTES: int = _sim_core.SNAPSHOT_BYTES
+
+init_rocketsim = _sim_core.init_rocketsim
+RewardConfig = _sim_core.RewardConfig
+SimConfig = _sim_core.SimConfig
+GroupBufferPointers = _sim_core.GroupBufferPointers
+ArenaSnapshot = _sim_core.ArenaSnapshot
+SimGroup = _sim_core.SimGroup
+
+
+@dataclass
+class GroupBuffers:
+    """Zero-copy pinned CPU tensor contract bound once to a C++ SimGroup."""
+
+    entities: torch.Tensor          # [P_g, 42, 24] float32
+    entity_mask: torch.Tensor       # [P_g, 42]     uint8
+    action_mask: torch.Tensor       # [P_g, 90]     uint8
+    actions: torch.Tensor           # [P_g]         int32
+    rewards: torch.Tensor           # [P_g, 2]      float32
+    terminals: torch.Tensor         # [P_g]         int8
+    boot_indices: torch.Tensor      # [P_g]         int32
+    boot_entities: torch.Tensor     # [P_g, 42, 24] float32
+    boot_entity_mask: torch.Tensor  # [P_g, 42]     uint8
+
+    @classmethod
+    def allocate(cls, num_players: int, pin_memory: bool | None = None) -> "GroupBuffers":
+        if pin_memory is None:
+            pin_memory = torch.cuda.is_available()
+
+        def alloc(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+            return torch.zeros(shape, dtype=dtype, device="cpu", pin_memory=pin_memory)
+
+        return cls(
+            entities=alloc((num_players, ENTITY_COUNT, ENTITY_DIM), torch.float32),
+            entity_mask=alloc((num_players, ENTITY_COUNT), torch.uint8),
+            action_mask=alloc((num_players, NUM_ACTIONS), torch.uint8),
+            actions=alloc((num_players,), torch.int32),
+            rewards=alloc((num_players, 2), torch.float32),
+            terminals=alloc((num_players,), torch.int8),
+            boot_indices=alloc((num_players,), torch.int32),
+            boot_entities=alloc((num_players, ENTITY_COUNT, ENTITY_DIM), torch.float32),
+            boot_entity_mask=alloc((num_players, ENTITY_COUNT), torch.uint8),
+        )
+
+    def to_pointers(self) -> GroupBufferPointers:
+        ptrs = GroupBufferPointers()
+        ptrs.set_ptrs(
+            entities=self.entities.data_ptr(),
+            entity_mask=self.entity_mask.data_ptr(),
+            action_mask=self.action_mask.data_ptr(),
+            actions=self.actions.data_ptr(),
+            rewards=self.rewards.data_ptr(),
+            terminals=self.terminals.data_ptr(),
+            boot_indices=self.boot_indices.data_ptr(),
+            boot_entities=self.boot_entities.data_ptr(),
+            boot_entity_mask=self.boot_entity_mask.data_ptr(),
+        )
+        return ptrs
+
+
+def make_sim_group(
+    num_arenas: int,
+    team_size: int = 1,
+    base_seed: int = 1,
+    num_threads: int = 0,
+    tick_skip: int = 8,
+    action_delay: int = 7,
+    no_touch_seconds: float = 10.0,
+    max_episode_seconds: float = 120.0,
+    collision_meshes_dir: str | Path = "assets",
+    pin_threads: bool = False,
+    thread_affinity_offset: int = 0,
+    light_mem_weight: bool = True,
+    pin_memory: bool | None = None,
+) -> tuple[SimGroup, GroupBuffers]:
+    cfg = SimConfig()
+    cfg.num_arenas = num_arenas
+    cfg.team_size = team_size
+    cfg.num_threads = num_threads
+    cfg.tick_skip = tick_skip
+    cfg.action_delay = action_delay
+    cfg.no_touch_seconds = no_touch_seconds
+    cfg.max_episode_seconds = max_episode_seconds
+    cfg.collision_meshes_dir = str(collision_meshes_dir)
+    cfg.pin_threads = pin_threads
+    cfg.thread_affinity_offset = thread_affinity_offset
+    cfg.light_mem_weight = light_mem_weight
+
+    group = SimGroup(cfg, base_seed)
+    buffers = GroupBuffers.allocate(group.num_players, pin_memory=pin_memory)
+    group.bind_buffers(buffers.to_pointers())
+    return group, buffers
+
+
+__all__ = [
+    "ArenaSnapshot",
+    "ENTITY_COUNT",
+    "ENTITY_DIM",
+    "GroupBufferPointers",
+    "GroupBuffers",
+    "MAX_CARS",
+    "NUM_ACTIONS",
+    "NUM_BOOST_PADS",
+    "RewardConfig",
+    "SNAPSHOT_BYTES",
+    "SimConfig",
+    "SimGroup",
+    "TERMINAL_NORMAL",
+    "TERMINAL_NOT_TERMINAL",
+    "TERMINAL_TRUNCATED",
+    "init_rocketsim",
+    "make_sim_group",
+]

@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+@dataclass
+class RewardConfig:
+    goal_weight: float = 1.0
+    first_touch_weight: float = 0.25
+    target_distance_weight: float = 0.05
+    ball_progress_weight: float = 0.10
+    normalization_distance: float = 12000.0
+    potential_gamma: float = 0.99
+
+
+@dataclass
+class SimConfig:
+    num_arenas_per_group: int = 256
+    num_groups: int = 2
+    team_size: int = 1
+    num_threads_per_group: int = 0
+    tick_skip: int = 8
+    action_delay: int = 7
+    no_touch_seconds: float = 10.0
+    max_episode_seconds: float = 120.0
+    collision_meshes_dir: str = "assets"
+    pin_threads: bool = False
+    light_mem_weight: bool = True
+    reward: RewardConfig = field(default_factory=RewardConfig)
+
+
+@dataclass
+class ModelConfig:
+    entity_count: int = 42
+    entity_dim: int = 24
+    num_actions: int = 90
+    d_model: int = 256
+    n_heads: int = 4
+    n_layers: int = 3
+    ffn_dim: int = 768
+    activation: str = "silu"
+    use_bf16: bool = True
+
+
+@dataclass
+class PPOConfig:
+    steps_per_rollout: int = 100          # T steps per rollout (T * P = 102,400 for P=1024)
+    minibatch_size: int = 8192
+    epochs: int = 2
+    gamma_sparse: float = 0.995
+    gamma_shape: float = 0.99             # Must match sim.reward.potential_gamma for exact PBRS
+    gae_lambda: float = 0.95
+    shape_lambda_start: float = 1.0       # Policy mixing weight lambda(t) on A_shape
+    shape_lambda_end: float = 1.0         # Phase 2 anneals -> 0.0; Phase 1 can test drop 1.0 -> 0.0
+    shape_lambda_anneal_steps: int = 0
+    clip_range: float = 0.2
+    ent_coef: float = 0.015
+    v_sparse_coef: float = 1.0
+    v_shape_coef: float = 1.0
+    actor_lr: float = 1.5e-4
+    critic_lr: float = 2.0e-4
+    adam_eps: float = 1e-8
+    weight_decay: float = 0.0
+    max_grad_norm: float = 0.5
+    target_kl: float = 0.03               # Early-stop PPO epochs if approx_kl > 1.5 * target_kl (0=off)
+    normalize_advantages: bool = True
+    use_bf16: bool = True
+    compile_learner: bool = True
+    compile_actor_infer: bool = False
+    use_cuda_graph: bool = True
+    async_learner: bool = True            # 1-iteration-lag overlapped learner thread/stream
+    plasticity_log_interval: int = 10     # Log SVD effective rank & dormant neurons every N iters
+
+
+@dataclass
+class TrainConfig:
+    run_name: str = "agudo2-p1-1v1"
+    output_dir: str = "runs/agudo2-p1-1v1"
+    seed: int = 20260905
+    total_timesteps: int = 10_000_000
+    log_interval_iters: int = 1
+    checkpoint_interval_iters: int = 25
+    keep_last_checkpoints: int = 5
+    resume: bool = True
+    sim: SimConfig = field(default_factory=SimConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    ppo: PPOConfig = field(default_factory=PPOConfig)
+
+
+@dataclass
+class EvalConfig:
+    ledger_dir: str = "runs/gauntlet_ledger"
+    pool_id: str = "p1-gauntlet-1v1"
+    regulation_seconds: float = 300.0
+    seed_pairs: int = 2                   # 2 paired seeds * 2 sides = 4 games (or 8 if non-sweep)
+    tournament_seed: int = 20260905
+    tick_skip: int = 8
+    action_delay: int = 7
+    collision_meshes_dir: str = "assets"
+    device: str = "cpu"
+
+
+@dataclass
+class BenchConfig:
+    duration_seconds: float = 60.0
+    warmup_steps: int = 50
+    seed: int = 20260905
+    use_cuda_graph: bool = True
+    simulate_learner_load: bool = True
+    learner_matmul_size: int = 2048
+    learner_matmuls_per_step: int = 2
+    sim: SimConfig = field(default_factory=SimConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+
+
+_NESTED_MAP: dict[str, type] = {
+    "reward": RewardConfig,
+    "sim": SimConfig,
+    "model": ModelConfig,
+    "ppo": PPOConfig,
+}
+
+
+def _merge_dataclass(cls: type, data: dict[str, Any]):
+    kwargs: dict[str, Any] = {}
+    for f_name in cls.__dataclass_fields__:
+        if f_name not in data:
+            continue
+        val = data[f_name]
+        if f_name in _NESTED_MAP and isinstance(val, dict):
+            kwargs[f_name] = _merge_dataclass(_NESTED_MAP[f_name], val)
+        else:
+            kwargs[f_name] = val
+    return cls(**kwargs)
+
+
+def load_bench_config(path: str | Path) -> BenchConfig:
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return _merge_dataclass(BenchConfig, raw)
+
+
+def load_train_config(path: str | Path) -> TrainConfig:
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return _merge_dataclass(TrainConfig, raw)
+
+
+def load_eval_config(path: str | Path) -> EvalConfig:
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return _merge_dataclass(EvalConfig, raw)
+
+
+def save_config(cfg: Any, path: str | Path) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(yaml.safe_dump(asdict(cfg), sort_keys=False), encoding="utf-8")

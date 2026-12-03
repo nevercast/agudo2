@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Single resumable CLI entrypoint for agudo2 PPO training (local / RunPod)."""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from rl.config import load_train_config
+from rl.ppo import AsyncPPORunner
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="agudo2 Phase 1 Async Overlapped PPO Trainer")
+    p.add_argument("--config", type=str, default=str(REPO_ROOT / "configs" / "p1_train_1v1.yaml"))
+    p.add_argument("--output-dir", type=str, default=None)
+    p.add_argument("--total-timesteps", type=int, default=None)
+    p.add_argument("--max-iters", type=int, default=None)
+    p.add_argument("--team-size", type=int, default=None, choices=[1, 2, 3])
+    p.add_argument("--arenas-per-group", type=int, default=None)
+    p.add_argument("--steps-per-rollout", type=int, default=None)
+    p.add_argument("--device", type=str, default=None, choices=["cpu", "cuda"])
+    p.add_argument("--no-resume", action="store_true")
+    p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--no-cuda-graph", action="store_true")
+    p.add_argument("--sync-learner", action="store_true", help="Disable 1-lag async learner overlap")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = load_train_config(args.config)
+    if args.output_dir is not None:
+        cfg.output_dir = args.output_dir
+    if args.total_timesteps is not None:
+        cfg.total_timesteps = args.total_timesteps
+    if args.team_size is not None:
+        cfg.sim.team_size = args.team_size
+    if args.arenas_per_group is not None:
+        cfg.sim.num_arenas_per_group = args.arenas_per_group
+    if args.steps_per_rollout is not None:
+        cfg.ppo.steps_per_rollout = args.steps_per_rollout
+    if args.no_resume:
+        cfg.resume = False
+    if args.no_compile:
+        cfg.ppo.compile_learner = False
+    if args.no_cuda_graph:
+        cfg.ppo.use_cuda_graph = False
+    if args.sync_learner:
+        cfg.ppo.async_learner = False
+
+    runner = AsyncPPORunner(cfg, device_override=args.device)
+    print(
+        f"Starting agudo2 training | run={cfg.run_name} | device={runner.device} | "
+        f"team_size={cfg.sim.team_size} | total_players={runner.total_players} | "
+        f"steps/iter={runner.timesteps_per_iter:,} | vram_slots={2 * runner.rollout_slots[0].vram_bytes() / 1e6:.1f} MB | "
+        f"resumed_step={runner.timesteps:,}"
+    )
+    runner.run(max_iterations=args.max_iters)
+
+
+if __name__ == "__main__":
+    main()

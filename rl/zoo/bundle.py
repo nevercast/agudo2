@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from rl.config import ModelConfig
+from rl.models import ActorCriticEntityTx
+
+BUNDLE_SCHEMA_VERSION = 1
+OBS_SCHEMA_VERSION = "EntityObs-42x24-v1"
+ACTION_SCHEMA_VERSION = "DefaultAction90V2"
+ARCH_NAME = "ActorCriticEntityTx"
+
+
+@dataclass(frozen=True)
+class BundleMeta:
+    bundle_schema: int
+    obs_schema: str
+    action_schema: str
+    arch_name: str
+    model_config: dict[str, Any]
+    step: int
+    iteration: int
+    run_name: str
+    policy_hash: str
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sync_dir(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def save_checkpoint_bundle(
+    target_dir: str | Path,
+    model: ActorCriticEntityTx,
+    *,
+    step: int,
+    iteration: int,
+    run_name: str,
+    actor_optimizer: torch.optim.Optimizer | None = None,
+    critic_optimizer: torch.optim.Optimizer | None = None,
+    extra_state: dict[str, Any] | None = None,
+) -> BundleMeta:
+    """Atomically write a self-contained schema-versioned checkpoint bundle.
+
+    Layout inside `<target_dir>`:
+      - `weights.pt`: pure model state_dict (actor + critic, portable across Zoo/Gauntlet)
+      - `meta.json`:  schema versions, ModelConfig, step/iteration, SHA-256 policy_hash
+      - `train_state.pt` (optional): optimizer states & counters for exact training resume
+    """
+    dst = Path(target_dir).resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{dst.name}-", dir=str(dst.parent)))
+    try:
+        weights_path = tmp_dir / "weights.pt"
+        # Save CPU fp32 state dict for deterministic hashing & portability across dtypes/devices.
+        state_cpu = {k: v.detach().cpu().float() for k, v in model.state_dict().items()}
+        torch.save(state_cpu, weights_path)
+
+        policy_hash = _sha256_file(weights_path)
+        meta = BundleMeta(
+            bundle_schema=BUNDLE_SCHEMA_VERSION,
+            obs_schema=OBS_SCHEMA_VERSION,
+            action_schema=ACTION_SCHEMA_VERSION,
+            arch_name=ARCH_NAME,
+            model_config=asdict(model.cfg),
+            step=int(step),
+            iteration=int(iteration),
+            run_name=str(run_name),
+            policy_hash=policy_hash,
+        )
+        meta_path = tmp_dir / "meta.json"
+        meta_path.write_text(
+            json.dumps(asdict(meta), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+        if actor_optimizer is not None or critic_optimizer is not None or extra_state is not None:
+            train_state = {
+                "step": int(step),
+                "iteration": int(iteration),
+                "actor_optimizer": actor_optimizer.state_dict() if actor_optimizer else None,
+                "critic_optimizer": critic_optimizer.state_dict() if critic_optimizer else None,
+                "extra": extra_state or {},
+            }
+            torch.save(train_state, tmp_dir / "train_state.pt")
+
+        if dst.exists():
+            backup = dst.parent / f".old-{dst.name}-{os.getpid()}"
+            if backup.exists():
+                shutil.rmtree(backup)
+            os.replace(dst, backup)
+            try:
+                os.replace(tmp_dir, dst)
+            finally:
+                shutil.rmtree(backup, ignore_errors=True)
+        else:
+            os.replace(tmp_dir, dst)
+        _sync_dir(dst.parent)
+        return meta
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def load_checkpoint_bundle(
+    bundle_dir: str | Path,
+    *,
+    device: str | torch.device = "cpu",
+    load_train_state: bool = False,
+) -> tuple[ActorCriticEntityTx, BundleMeta, dict[str, Any] | None]:
+    """Load and verify a self-contained checkpoint bundle."""
+    src = Path(bundle_dir).resolve()
+    meta_path = src / "meta.json"
+    weights_path = src / "weights.pt"
+    if not meta_path.is_file() or not weights_path.is_file():
+        raise FileNotFoundError(f"Incomplete checkpoint bundle at {src}")
+
+    raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if raw_meta.get("bundle_schema") != BUNDLE_SCHEMA_VERSION:
+        raise ValueError(f"Unsupported bundle_schema: {raw_meta.get('bundle_schema')}")
+    if raw_meta.get("obs_schema") != OBS_SCHEMA_VERSION:
+        raise ValueError(f"Incompatible obs_schema: {raw_meta.get('obs_schema')}")
+    if raw_meta.get("action_schema") != ACTION_SCHEMA_VERSION:
+        raise ValueError(f"Incompatible action_schema: {raw_meta.get('action_schema')}")
+
+    actual_hash = _sha256_file(weights_path)
+    if raw_meta.get("policy_hash") != actual_hash:
+        raise ValueError(
+            f"Bundle checksum mismatch at {src}: expected {raw_meta.get('policy_hash')}, got {actual_hash}"
+        )
+
+    meta = BundleMeta(**raw_meta)
+    model_cfg = ModelConfig(**meta.model_config)
+    model = ActorCriticEntityTx(model_cfg)
+    state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(state_dict)
+    model.to(device)
+
+    train_state: dict[str, Any] | None = None
+    if load_train_state:
+        ts_path = src / "train_state.pt"
+        if ts_path.is_file():
+            train_state = torch.load(ts_path, map_location="cpu", weights_only=False)
+
+    return model, meta, train_state
+
+
+def find_latest_bundle(checkpoints_dir: str | Path) -> Path | None:
+    root = Path(checkpoints_dir)
+    if not root.is_dir():
+        return None
+    candidates: list[tuple[int, Path]] = []
+    for child in root.iterdir():
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        meta_path = child / "meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            candidates.append((int(meta.get("step", -1)), child))
+        except Exception:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1][1]

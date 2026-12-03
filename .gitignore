@@ -1,0 +1,42 @@
+# Build artifacts
+bin/
+build/
+sim_core/build/
+*.pyd
+*.so
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.a
+*.exe
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.pytest-tmp/
+.ruff_cache/
+
+# Archives & data
+agudo-main.zip
+runs/
+checkpoints/
+wandb/
+*.sqlite
+*.db
+
+# Secrets & local tooling
+.env
+.env.*
+!.env.example
+bin/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,243 @@
+"""Isolated deterministic RocketSim Gauntlet runner with paired seeds & side swap."""
+from __future__ import annotations
+
+import math
+import time
+from pathlib import Path
+from typing import Any
+
+from rl.config import EvalConfig
+from rl.eval.bots import (
+    EntityTxPolicy,
+    EvalPolicy,
+    build_default_gauntlet_anchors,
+)
+from rl.eval.domain import (
+    Candidate,
+    anchor_policy_hash,
+    fit_bradley_terry,
+    paired_games,
+    tournament_id,
+)
+from rl.eval.ledger import GauntletLedger
+from sim_core import TERMINAL_NORMAL, make_sim_group
+
+
+def run_match_1v1(
+    blue_policy: EvalPolicy,
+    orange_policy: EvalPolicy,
+    *,
+    seed: int,
+    regulation_seconds: float = 300.0,
+    tick_skip: int = 8,
+    action_delay: int = 7,
+    collision_meshes_dir: str | Path = "assets",
+) -> dict[str, Any]:
+    """Run one deterministic 1v1 regulation match in RocketSim via sim_core."""
+    grp, buf = make_sim_group(
+        num_arenas=1,
+        team_size=1,
+        base_seed=int(seed),
+        num_threads=1,
+        tick_skip=tick_skip,
+        action_delay=action_delay,
+        no_touch_seconds=0.0,
+        max_episode_seconds=0.0,
+        collision_meshes_dir=collision_meshes_dir,
+        pin_memory=False,
+    )
+    grp.reset_all()
+    blue_policy.reset()
+    orange_policy.reset()
+
+    total_steps = max(1, int(round(regulation_seconds * 120.0 / tick_skip)))
+    blue_goals = 0
+    orange_goals = 0
+
+    for _ in range(total_steps):
+        state = grp.get_arena_state(0)
+        b_act = blue_policy.act(state, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0])
+        o_act = orange_policy.act(state, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1])
+        buf.actions[0] = b_act
+        buf.actions[1] = o_act
+
+        grp.step_first_half_async()
+        grp.sync()
+        grp.step_second_half_async()
+        grp.sync()
+
+        if int(buf.terminals[0].item()) == TERMINAL_NORMAL:
+            r_blue_sparse = float(buf.rewards[0, 0].item())
+            if r_blue_sparse > 0.0:
+                blue_goals += 1
+            elif r_blue_sparse < 0.0:
+                orange_goals += 1
+            blue_policy.reset()
+            orange_policy.reset()
+
+    return {
+        "blue_goals": blue_goals,
+        "orange_goals": orange_goals,
+        "duration_seconds": float(regulation_seconds),
+        "termination": "regulation",
+    }
+
+
+def run_gauntlet(
+    candidate_bundle_dir: str | Path,
+    cfg: EvalConfig,
+    *,
+    repo_root: str | Path = ".",
+    include_external: bool = True,
+    anchor_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a checkpoint bundle against the fixed Gauntlet with paired seeds + side swap.
+
+    Persists games & Bradley-Terry Elo ratings transactionally to the SQLite ledger.
+    """
+    t0 = time.perf_counter()
+    cand_policy = EntityTxPolicy(candidate_bundle_dir, device=cfg.device, deterministic=True)
+    cand_meta = cand_policy.meta
+    candidate = Candidate(
+        policy_hash=cand_meta.policy_hash,
+        name=cand_policy.name,
+        step=cand_meta.step,
+        source_run_id=cand_meta.run_name,
+        kind="checkpoint",
+        anchor=False,
+    )
+
+    all_anchors = build_default_gauntlet_anchors(
+        repo_root=repo_root,
+        include_external=include_external,
+        device=cfg.device,
+    )
+    if anchor_names is not None:
+        all_anchors = {k: v for k, v in all_anchors.items() if k in anchor_names}
+    if not all_anchors:
+        raise ValueError("No Gauntlet anchor bots selected")
+
+    policies_by_hash: dict[str, EvalPolicy] = {candidate.policy_hash: cand_policy}
+    anchor_candidates: list[Candidate] = []
+    for name, (bot, kind) in sorted(all_anchors.items()):
+        h = anchor_policy_hash(name)
+        policies_by_hash[h] = bot
+        anchor_candidates.append(
+            Candidate(
+                policy_hash=h,
+                name=name,
+                step=0,
+                source_run_id="gauntlet-anchor",
+                kind=kind,
+                anchor=True,
+            )
+        )
+
+    all_candidates = [candidate, *anchor_candidates]
+
+    # Build paired-seed, side-swapped fixtures: candidate vs. every Gauntlet anchor.
+    fixtures: list[dict[str, Any]] = []
+    for opp in anchor_candidates:
+        fixtures.extend(
+            paired_games(
+                candidate,
+                opp,
+                tournament_seed=cfg.tournament_seed,
+                seed_pairs=cfg.seed_pairs,
+            )
+        )
+
+    games_played: list[dict[str, Any]] = []
+    per_opp_scores: dict[str, list[float]] = {opp.name: [] for opp in anchor_candidates}
+    name_by_hash = {c.policy_hash: c.name for c in all_candidates}
+
+    for fx in fixtures:
+        blue_pol = policies_by_hash[fx["blue_policy_hash"]]
+        orange_pol = policies_by_hash[fx["orange_policy_hash"]]
+        res = run_match_1v1(
+            blue_pol,
+            orange_pol,
+            seed=fx["seed"],
+            regulation_seconds=cfg.regulation_seconds,
+            tick_skip=cfg.tick_skip,
+            action_delay=cfg.action_delay,
+            collision_meshes_dir=cfg.collision_meshes_dir,
+        )
+        if fx["side"] == 0:
+            left_goals, right_goals = res["blue_goals"], res["orange_goals"]
+        else:
+            left_goals, right_goals = res["orange_goals"], res["blue_goals"]
+        left_score = 0.5 if left_goals == right_goals else float(left_goals > right_goals)
+
+        record = {
+            **fx,
+            "left_goals": left_goals,
+            "right_goals": right_goals,
+            "left_score": left_score,
+            "draw": left_goals == right_goals,
+            "duration_seconds": res["duration_seconds"],
+            "termination": res["termination"],
+        }
+        games_played.append(record)
+        opp_name = name_by_hash[fx["right_policy_hash"]]
+        per_opp_scores[opp_name].append(left_score)
+
+    wall_seconds = time.perf_counter() - t0
+
+    # Anchor Elo-400 at cheese_goal_camper = 1000.0 (or first anchor if subset).
+    anchor_hash = next(
+        (c.policy_hash for c in anchor_candidates if c.name == "cheese_goal_camper"),
+        anchor_candidates[0].policy_hash,
+    )
+
+    with GauntletLedger(cfg.ledger_dir, pool_id=cfg.pool_id) as ledger:
+        ordinal = ledger.next_tournament_ordinal()
+        t_id = tournament_id(cfg.pool_id, ordinal, all_candidates)
+        # Fit Bradley-Terry across cumulative ledger evidence + current tournament
+        prior_games = ledger.all_games()
+        prior_cands = ledger.all_candidates()
+        combined_cands_map = {c.policy_hash: c for c in [*prior_cands, *all_candidates]}
+        combined_cands = list(combined_cands_map.values())
+        ratings = fit_bradley_terry(
+            combined_cands,
+            [*prior_games, *games_played],
+            anchor_hash=anchor_hash,
+        )
+        spec = {
+            "pool_id": cfg.pool_id,
+            "tournament_id": t_id,
+            "regulation_seconds": cfg.regulation_seconds,
+            "seed_pairs": cfg.seed_pairs,
+            "tournament_seed": cfg.tournament_seed,
+            "candidate": candidate.to_dict(),
+            "anchors": [c.to_dict() for c in anchor_candidates],
+        }
+        ledger.record_tournament(
+            tournament_id=t_id,
+            ordinal=ordinal,
+            candidates=all_candidates,
+            spec=spec,
+            games=games_played,
+            ratings=ratings,
+            anchor_hash=anchor_hash,
+            wall_seconds=wall_seconds,
+        )
+
+    winrates = {opp: sum(vals) / max(len(vals), 1) for opp, vals in per_opp_scores.items()}
+    worst_case_wr = min(winrates.values()) if winrates else 0.0
+    cand_rating = ratings[candidate.policy_hash]
+
+    return {
+        "tournament_id": t_id,
+        "candidate": candidate.to_dict(),
+        "elo": cand_rating["elo"],
+        "elo_lower_95": cand_rating["lower_95"],
+        "elo_upper_95": cand_rating["upper_95"],
+        "worst_case_winrate": worst_case_wr,
+        "per_opponent_winrate": winrates,
+        "games_played": len(games_played),
+        "wall_seconds": wall_seconds,
+        "ratings": {
+            combined_cands_map[h].name: r for h, r in ratings.items() if h in combined_cands_map
+        },
+    }

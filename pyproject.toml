@@ -1,0 +1,31 @@
+[project]
+name = "agudo2"
+version = "0.1.0"
+description = "Clean-slate Rocket League RL training system: C++20 RocketSim sim_core + pure PyTorch async PPO"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "torch>=2.4",
+]
+
+[project.optional-dependencies]
+build = [
+    "nanobind>=2.2",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "nanobind>=2.2",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
