@@ -328,6 +328,9 @@ class AsyncPPORunner:
         self.is_cuda = self.device.type == "cuda"
         if self.is_cuda:
             torch.set_float32_matmul_precision("high")
+            # Keep PyTorch CPU threadpool small so CPU external bots (Nexto/Necto)
+            # never contend with SimGroup's C++ worker threads.
+            torch.set_num_threads(min(4, max(1, os.cpu_count() or 1)))
 
         torch.manual_seed(cfg.seed)
         if self.is_cuda:

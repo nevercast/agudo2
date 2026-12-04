@@ -79,7 +79,7 @@ ppo:
   use_cuda_graph: true
   async_learner: true
   plasticity_log_interval: 10
-  min_steady_sps: 35000.0
+  min_steady_sps: 30000.0
   critic_warmup_steps: 5000000
   kl_prior_bundle: null
   kl_prior_coef_start: 0.04
@@ -115,6 +115,6 @@ league:
     - necto
     - nexto
     - london
-  external_arena_fraction: 0.04
+  external_arena_fraction: 0.025
   max_active_external: 2
   max_zoo_size: 24
