@@ -27,6 +27,7 @@ param(
     [string]$VolumeName = "agudo2-workspace",
     [int]$SizeGb = 20,
     [int]$ContainerDiskGb = 30,
+    [string[]]$Env = @(),
 
     [string]$SshHost,
     [int]$SshPort = 22,
@@ -133,6 +134,11 @@ switch ($Action) {
         }
         if ($DataCenter) {
             $createArgs += @("--data-center-ids", $DataCenter)
+        }
+        foreach ($ev in $Env) {
+            if ($ev) {
+                $createArgs += @("--env", $ev)
+            }
         }
         Invoke-Runpod $createArgs
     }

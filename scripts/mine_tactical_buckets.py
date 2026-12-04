@@ -29,12 +29,15 @@ import os
 import random
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 import zipfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import requests
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -91,6 +94,135 @@ def _expand_4way(snaps: list[ArenaSnapshot]) -> list[ArenaSnapshot]:
     return out
 
 
+class _AdaptiveRateLimiter:
+    def __init__(self, min_interval_s: float = 0.30) -> None:
+        self._lock = threading.Lock()
+        self._min_interval = min_interval_s
+        self._next_allowed = 0.0
+
+    def wait(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                delay = self._next_allowed - now
+                if delay <= 0.0:
+                    self._next_allowed = now + self._min_interval
+                    return
+            time.sleep(min(delay, 2.0))
+
+    def penalize(self, retry_after_s: float) -> None:
+        with self._lock:
+            self._min_interval = min(2.0, self._min_interval * 1.35)
+            pause = max(retry_after_s, 10.0)
+            self._next_allowed = max(self._next_allowed, time.monotonic() + pause)
+            print(f"  [rate-limit 429] pausing {pause:.1f}s (spacing={self._min_interval:.2f}s/req)", flush=True)
+
+
+def _kaggle_https_url(dataset: str, remote_path: str) -> str:
+    enc = urllib.parse.quote(remote_path, safe="")
+    return f"https://www.kaggle.com/api/v1/datasets/download/{dataset}/{enc}"
+
+
+def _stream_select_replay_paths(
+    dataset: str,
+    mode: str,
+    *,
+    max_replays: int,
+    min_duration_s: float,
+    meta_scan_lines: int,
+    headers: dict[str, str],
+    limiter: _AdaptiveRateLimiter,
+    cached_ids_path: Path | None = None,
+) -> list[str]:
+    if cached_ids_path is not None and cached_ids_path.is_file():
+        cached = json.loads(cached_ids_path.read_text(encoding="utf-8"))
+        if isinstance(cached, list) and len(cached) >= max_replays:
+            print(f"[stream] Loaded {len(cached)} cached replay paths from {cached_ids_path}", flush=True)
+            return [str(x) for x in cached[:max_replays]]
+
+    remote = f"high_level/{mode}/metadata.json"
+    url = _kaggle_https_url(dataset, remote)
+    for attempt in range(6):
+        limiter.wait()
+        try:
+            r = requests.get(url, headers=headers, stream=True, timeout=60)
+            if r.status_code == 429:
+                ra = float(r.headers.get("Retry-After", 15 * (attempt + 1)))
+                r.close()
+                limiter.penalize(ra)
+                continue
+            r.raise_for_status()
+            scored: list[tuple[float, str]] = []
+            seen: set[str] = set()
+            lines_read = 0
+            for raw_line in r.iter_lines(decode_unicode=True):
+                if not raw_line:
+                    continue
+                lines_read += 1
+                try:
+                    obj = json.loads(raw_line)
+                    rid = str(obj.get("id", "")).strip()
+                    dur = float(obj.get("gameplay_duration") or obj.get("duration") or 0.0)
+                    sc = float(obj.get("score") or 0.0)
+                    if rid and rid not in seen and dur >= min_duration_s:
+                        seen.add(rid)
+                        scored.append((sc, rid))
+                except json.JSONDecodeError:
+                    pass
+                if lines_read >= meta_scan_lines:
+                    break
+            r.close()
+            scored.sort(key=lambda x: x[0], reverse=True)
+            selected = [f"high_level/{mode}/{rid}.replay" for _, rid in scored[:max_replays]]
+            print(
+                f"[stream] Scanned {lines_read} rows of {remote} ({len(scored)} >= {int(min_duration_s)}s) "
+                f"-> selected top {len(selected)}",
+                flush=True,
+            )
+            return selected
+        except Exception as exc:
+            print(f"  [warn] metadata stream attempt {attempt + 1}: {exc}", flush=True)
+            time.sleep(5.0 * (attempt + 1))
+    raise RuntimeError(f"Failed to stream {remote} from Kaggle")
+
+
+def _https_download_replay(
+    session: requests.Session,
+    dataset: str,
+    remote_path: str,
+    dest_dir: Path,
+    limiter: _AdaptiveRateLimiter,
+) -> Path | None:
+    fname = Path(remote_path).name
+    target = dest_dir / fname
+    if target.is_file() and target.stat().st_size > 10_000:
+        return target
+    url = _kaggle_https_url(dataset, remote_path)
+    for attempt in range(5):
+        limiter.wait()
+        try:
+            with session.get(url, stream=True, timeout=60) as r:
+                if r.status_code == 429:
+                    ra = float(r.headers.get("Retry-After", 15 * (attempt + 1)))
+                    limiter.penalize(ra)
+                    continue
+                if r.status_code in (500, 502, 503, 504):
+                    time.sleep(4.0 * (attempt + 1))
+                    continue
+                if r.status_code == 404:
+                    return None
+                r.raise_for_status()
+                with target.open("wb") as f:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+            if target.is_file() and target.stat().st_size > 10_000:
+                return target
+        except Exception:
+            time.sleep(3.0 * (attempt + 1))
+    return None
+
+
 def stream_download_and_extract(
     data_dir: Path,
     *,
@@ -103,35 +235,50 @@ def stream_download_and_extract(
     rrrocket_bin: str,
     workers: int,
 ) -> list[StateTrajectory]:
-    """Stream-download top-MMR replays in small batches, extract to trajectories, delete raw immediately."""
+    """Stream-download top-MMR replays via direct HTTPS Bearer token in small batches, extract & delete raw."""
+    tok = os.environ.get("KAGGLE_API_TOKEN", "").strip()
+    if not tok:
+        raise RuntimeError("KAGGLE_API_TOKEN environment variable is required for --stream-kaggle")
+    headers = {"Authorization": f"Bearer {tok}"}
+    limiter = _AdaptiveRateLimiter(min_interval_s=0.30)
+
     mode_dir = data_dir / mode
     raw_dir = mode_dir / "raw_stream"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    meta_file = _kaggle_download_file(dataset, f"{mode}/metadata.json", mode_dir)
-    all_ids = select_top_replays_from_metadata(
-        meta_file,
+
+    # Reuse existing selected_ids.json if present and big enough, otherwise stream metadata.json
+    cached_ids = Path("/workspace/data/kaggle_replays") / mode / "selected_ids.json"
+    all_paths = _stream_select_replay_paths(
+        dataset,
+        mode,
         max_replays=skip_first + target_replays,
         min_duration_s=min_duration_s,
+        meta_scan_lines=max(5000, (skip_first + target_replays) * 8),
+        headers=headers,
+        limiter=limiter,
+        cached_ids_path=cached_ids if (skip_first + target_replays <= 500) else None,
     )
-    selected = all_ids[skip_first : skip_first + target_replays]
-    print(f"[stream] Selected {len(selected)} replays (offset={skip_first}) from {mode}/metadata.json", flush=True)
+    selected = all_paths[skip_first : skip_first + target_replays]
+    print(f"[stream] Streaming {len(selected)} replays (offset={skip_first}) in batches of {batch_size}", flush=True)
 
     team_size = {"1v1": 1, "2v2": 2, "3v3": 3}[mode]
+    session = requests.Session()
+    session.headers.update(headers)
     trajs: list[StateTrajectory] = []
+
     for b_start in range(0, len(selected), batch_size):
-        batch_ids = selected[b_start : b_start + batch_size]
+        batch_paths = selected[b_start : b_start + batch_size]
         files: list[Path] = []
-        for rid in batch_ids:
-            fname = rid if rid.endswith(".replay") else f"{rid}.replay"
-            try:
-                f = _kaggle_download_file(dataset, f"{mode}/{fname}", raw_dir)
-                files.append(f)
-            except subprocess.CalledProcessError as exc:
-                print(f"  [warn] skipped {fname}: {(exc.stderr or '').strip()[:100]}", flush=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as dl_ex:
+            futs = [dl_ex.submit(_https_download_replay, session, dataset, rp, raw_dir, limiter) for rp in batch_paths]
+            for fut in concurrent.futures.as_completed(futs):
+                p = fut.result()
+                if p is not None:
+                    files.append(p)
 
         if not files:
             continue
-        payloads = [(str(f), rrrocket_bin, 8, team_size) for f in files]
+        payloads = [(str(f), rrrocket_bin, 12, team_size) for f in files]
         ok_files = 0
         with concurrent.futures.ProcessPoolExecutor(max_workers=max(1, workers)) as ex:
             for path_str, raw_list, err in ex.map(_extract_worker, payloads):
