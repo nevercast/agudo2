@@ -9,6 +9,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from rl.eval.ripple import RippleActionMode, RippleBot
 from rl.models import (
     factored_active_axis_mask,
     greedy_factored_controls,

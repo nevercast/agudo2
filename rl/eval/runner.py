@@ -6,8 +6,9 @@ import math
 import multiprocessing
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+import numpy as np
 import torch
 
 from rl.config import EvalConfig
@@ -29,6 +30,183 @@ from rl.eval.ledger import GauntletLedger
 from sim_core import TERMINAL_NORMAL, make_sim_group
 
 
+def policy_cadence(
+    policy: EvalPolicy,
+    *,
+    default_tick_skip: int = 8,
+    default_action_delay: int = 7,
+) -> tuple[int, int]:
+    """Return (tick_skip, action_delay) for an EvalPolicy on 120 Hz RocketSim physics."""
+    skip = int(getattr(policy, "native_tick_skip", default_tick_skip))
+    delay = int(getattr(policy, "native_action_delay", default_action_delay))
+    if skip < 1:
+        raise ValueError(f"policy tick_skip must be >= 1, got {skip}")
+    if delay < 0 or delay >= skip:
+        raise ValueError(f"policy action_delay must satisfy 0 <= delay < tick_skip, got delay={delay}, skip={skip}")
+    return skip, delay
+
+
+def run_match_1v1_native_cadence(
+    blue_policy: EvalPolicy,
+    orange_policy: EvalPolicy,
+    *,
+    seed: int,
+    regulation_seconds: float = 300.0,
+    default_tick_skip: int = 8,
+    default_action_delay: int = 7,
+    collision_meshes_dir: str | Path = "assets",
+    kickoff_window_seconds: float = 10.0,
+    open_play_snapshots: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """Run one 1v1 match at 120 Hz RocketSim physics with per-agent native cadence & delay.
+
+    Each agent is queried strictly at its own `native_tick_skip` (e.g. 4 ticks / 30 Hz for
+    Ripple with its internal 200 ms action queue; 8 ticks / 15 Hz with action_delay=7 for
+    London, Agudo, Nexto, Necto, Element). Supports both standard kickoff starts and pure
+    open-play snapshot starts (`open_play_snapshots`).
+    """
+    b_skip, b_delay = policy_cadence(
+        blue_policy, default_tick_skip=default_tick_skip, default_action_delay=default_action_delay
+    )
+    o_skip, o_delay = policy_cadence(
+        orange_policy, default_tick_skip=default_tick_skip, default_action_delay=default_action_delay
+    )
+
+    grp, buf = make_sim_group(
+        num_arenas=1,
+        team_size=1,
+        base_seed=int(seed),
+        num_threads=1,
+        tick_skip=1,
+        action_delay=0,
+        no_touch_seconds=0.0,
+        max_episode_seconds=0.0,
+        collision_meshes_dir=collision_meshes_dir,
+        pin_memory=False,
+        use_direct_controls=True,
+    )
+    if open_play_snapshots:
+        grp.push_snapshots(list(open_play_snapshots))
+        grp.set_setter_weights([0.0, 0.0, 1.0])
+    grp.reset_all()
+    blue_policy.reset()
+    orange_policy.reset()
+
+    total_ticks = max(1, int(round(regulation_seconds * 120.0)))
+    blue_goals = 0
+    orange_goals = 0
+    blue_kickoff_goals = 0
+    orange_kickoff_goals = 0
+    blue_open_play_goals = 0
+    orange_open_play_goals = 0
+    ticks_since_reset = 0
+
+    zero_ctrl = np.zeros(8, dtype=np.float32)
+    active_ctrl = [zero_ctrl.copy(), zero_ctrl.copy()]
+    pending_ctrl: list[np.ndarray | None] = [None, None]
+    apply_at_tick = [-1, -1]
+    buf.controls.zero_()
+
+    blue_decisions = 0
+    orange_decisions = 0
+    is_snapshot_mode = bool(open_play_snapshots)
+
+    for _ in range(total_ticks):
+        need_b = (ticks_since_reset % b_skip) == 0
+        need_o = (ticks_since_reset % o_skip) == 0
+        b_dirty = False
+        o_dirty = False
+        if need_b or need_o:
+            state = grp.get_arena_state(0)
+            if need_b:
+                c0 = policy_act_controls(
+                    blue_policy, state, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0]
+                )
+                blue_decisions += 1
+                if b_delay == 0:
+                    active_ctrl[0] = c0
+                    b_dirty = True
+                else:
+                    pending_ctrl[0] = c0
+                    apply_at_tick[0] = ticks_since_reset + b_delay
+            if need_o:
+                c1 = policy_act_controls(
+                    orange_policy, state, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1]
+                )
+                orange_decisions += 1
+                if o_delay == 0:
+                    active_ctrl[1] = c1
+                    o_dirty = True
+                else:
+                    pending_ctrl[1] = c1
+                    apply_at_tick[1] = ticks_since_reset + o_delay
+
+        if pending_ctrl[0] is not None and ticks_since_reset >= apply_at_tick[0]:
+            active_ctrl[0] = pending_ctrl[0]
+            pending_ctrl[0] = None
+            apply_at_tick[0] = -1
+            b_dirty = True
+        if pending_ctrl[1] is not None and ticks_since_reset >= apply_at_tick[1]:
+            active_ctrl[1] = pending_ctrl[1]
+            pending_ctrl[1] = None
+            apply_at_tick[1] = -1
+            o_dirty = True
+
+        if b_dirty:
+            buf.controls[0].copy_(torch.from_numpy(active_ctrl[0]))
+        if o_dirty:
+            buf.controls[1].copy_(torch.from_numpy(active_ctrl[1]))
+
+        grp.step_first_half_async()
+        grp.sync()
+        grp.step_second_half_async()
+        grp.sync()
+        ticks_since_reset += 1
+
+        if int(buf.terminals[0].item()) == TERMINAL_NORMAL:
+            r_blue_sparse = float(buf.rewards[0, 0].item())
+            is_kickoff_goal = (not is_snapshot_mode) and ((ticks_since_reset / 120.0) <= kickoff_window_seconds)
+            if r_blue_sparse > 0.0:
+                blue_goals += 1
+                if is_kickoff_goal:
+                    blue_kickoff_goals += 1
+                else:
+                    blue_open_play_goals += 1
+            elif r_blue_sparse < 0.0:
+                orange_goals += 1
+                if is_kickoff_goal:
+                    orange_kickoff_goals += 1
+                else:
+                    orange_open_play_goals += 1
+            ticks_since_reset = 0
+            active_ctrl[0] = zero_ctrl.copy()
+            active_ctrl[1] = zero_ctrl.copy()
+            buf.controls.zero_()
+            pending_ctrl[0] = None
+            pending_ctrl[1] = None
+            apply_at_tick[0] = -1
+            apply_at_tick[1] = -1
+            blue_policy.reset()
+            orange_policy.reset()
+
+    return {
+        "blue_goals": blue_goals,
+        "orange_goals": orange_goals,
+        "blue_kickoff_goals": blue_kickoff_goals,
+        "orange_kickoff_goals": orange_kickoff_goals,
+        "blue_open_play_goals": blue_open_play_goals,
+        "orange_open_play_goals": orange_open_play_goals,
+        "kickoff_window_seconds": float(kickoff_window_seconds),
+        "duration_seconds": float(regulation_seconds),
+        "blue_cadence": (b_skip, b_delay),
+        "orange_cadence": (o_skip, o_delay),
+        "blue_decisions": blue_decisions,
+        "orange_decisions": orange_decisions,
+        "start_mode": "open_play_snapshot" if is_snapshot_mode else "kickoff",
+        "termination": "regulation",
+    }
+
+
 def run_match_1v1(
     blue_policy: EvalPolicy,
     orange_policy: EvalPolicy,
@@ -41,6 +219,19 @@ def run_match_1v1(
     kickoff_window_seconds: float = 10.0,
 ) -> dict[str, Any]:
     """Run one deterministic 1v1 regulation match in RocketSim via sim_core."""
+    b_cad = policy_cadence(blue_policy, default_tick_skip=tick_skip, default_action_delay=action_delay)
+    o_cad = policy_cadence(orange_policy, default_tick_skip=tick_skip, default_action_delay=action_delay)
+    if b_cad != (tick_skip, action_delay) or o_cad != (tick_skip, action_delay):
+        return run_match_1v1_native_cadence(
+            blue_policy,
+            orange_policy,
+            seed=seed,
+            regulation_seconds=regulation_seconds,
+            default_tick_skip=tick_skip,
+            default_action_delay=action_delay,
+            collision_meshes_dir=collision_meshes_dir,
+            kickoff_window_seconds=kickoff_window_seconds,
+        )
     use_direct = bool(
         getattr(blue_policy, "is_factored", False) or getattr(orange_policy, "is_factored", False)
     )
