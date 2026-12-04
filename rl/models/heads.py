@@ -208,7 +208,11 @@ def evaluate_factored_actions(
         ent_total = ent_total + act_k * ent_k
         if prior_logits29 is not None:
             prior_lp_k = F.log_softmax(prior_logits29[:, s:e], dim=-1)
-            kl_k = (p_k * (lp_k - prior_lp_k).clamp(-100.0, 100.0)).sum(dim=-1)
+            prior_p_k = prior_lp_k.exp()
+            # Forward KL(pi_prior || pi) = sum_a p_prior(a) * (log p_prior(a) - log pi(a)).
+            # Mass-covering (AlphaStar style): keeps a non-vanishing restoring force on rare
+            # mechanics (jump/flip/handbrake) instead of letting mode-seeking reverse KL drop them.
+            kl_k = (prior_p_k * (prior_lp_k - lp_k).clamp(-100.0, 100.0)).sum(dim=-1)
             kl_total = kl_total + act_k * kl_k
     return lp_total, ent_total, kl_total
 

@@ -60,18 +60,18 @@ ppo:
   shape_lambda_end: 0.0
   shape_lambda_anneal_steps: 0
   clip_range: 0.2
-  ent_coef: 0.004
-  ent_coef_start: 0.004
-  ent_coef_end: 0.004
+  ent_coef: 0.002
+  ent_coef_start: 0.002
+  ent_coef_end: 0.002
   ent_coef_anneal_steps: 0
   v_sparse_coef: 1.0
   v_shape_coef: 1.0
-  actor_lr: 0.00015
+  actor_lr: 0.00003
   critic_lr: 0.0003
   adam_eps: 1.0e-8
   weight_decay: 0.0
   max_grad_norm: 0.5
-  target_kl: 0.03
+  target_kl: 0.025
   normalize_advantages: true
   use_bf16: true
   compile_learner: true
@@ -81,8 +81,9 @@ ppo:
   plasticity_log_interval: 10
   min_steady_sps: 30000.0
   critic_warmup_steps: 5000000
+  actor_lr_warmup_steps: 5000000
   kl_prior_bundle: null
-  kl_prior_coef_start: 0.04
+  kl_prior_coef_start: 0.12
   kl_prior_coef_end: 0.0
   kl_prior_anneal_steps: 20000000
 

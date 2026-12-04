@@ -93,6 +93,7 @@ class PPOConfig:
     soften_action_logits: float = 1.0     # One-time temperature (>1.0) to divide actor_head.logits on resume
     jump_logit_bias_boost: float = 0.0    # One-time additive bias on Action90V2 jump=1 logits on resume
     critic_warmup_steps: int = 0          # Freeze actor while critic warms up on-policy (for SL->RL crossover)
+    actor_lr_warmup_steps: int = 0        # Smooth linear actor LR ramp after critic_warmup_steps (prevents cold-Adam shock)
     kl_prior_bundle: str | None = None    # Optional frozen SL checkpoint bundle for KL-to-prior crossover
     kl_prior_coef_start: float = 0.0      # KL-to-prior weight start (decays to kl_prior_coef_end)
     kl_prior_coef_end: float = 0.0

@@ -80,6 +80,17 @@ def test_factored_head_masking_roundtrip_and_controls() -> None:
     assert torch.allclose(kl_v, torch.zeros_like(kl_v), atol=1e-5)
     assert (ent_v > 0.0).all()
 
+    # Forward KL(pi_prior || pi) mass-covering check: dropping a 4% jump probability toward 0
+    # must incur a large penalty (preventing rare mechanics collapse).
+    prior_l = torch.zeros((1, 29), dtype=torch.float32)
+    prior_l[0, 23] = 3.2   # jump=0 (~96%)
+    prior_l[0, 24] = 0.0   # jump=1 (~4%)
+    cur_l = prior_l.clone()
+    cur_l[0, 24] = -10.0   # jump=1 collapsed toward ~0%
+    one_act = torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
+    _, _, fwd_kl = evaluate_factored_actions(cur_l, torch.zeros((1, 8), dtype=torch.long), one_act, prior_logits29=prior_l)
+    assert fwd_kl.item() > 0.25  # Forward KL >> Reverse KL (~0.04) when dropping a 4% mode!
+
 
 def test_matchmaking_pfsp_curve_and_cheese_retirement(tmp_path: Path) -> None:
     zoo = PolicyZoo(tmp_path / "zoo", max_size=10, ema_alpha=0.5)

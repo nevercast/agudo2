@@ -193,10 +193,11 @@ class PPOLearner:
             entropy = -torch.where(legal, probs * log_probs_all, torch.zeros_like(probs)).sum(
                 dim=-1
             ).mean()
+            prior_p_all = prior_lp_all.exp()
             kl_prior = torch.where(
                 legal,
-                probs * (log_probs_all - prior_lp_all).clamp(-100.0, 100.0),
-                torch.zeros_like(probs),
+                prior_p_all * (prior_lp_all - log_probs_all).clamp(-100.0, 100.0),
+                torch.zeros_like(prior_p_all),
             ).sum(dim=-1).mean()
 
         log_ratio = (new_lp - old_log_probs).clamp(-20.0, 20.0)
@@ -211,6 +212,15 @@ class PPOLearner:
             approx_kl = ((ratio - 1.0) - log_ratio).mean()
             clip_frac = ((ratio - 1.0).abs() > clip_eps).float().mean()
         return actor_loss, pg_loss.detach(), entropy.detach(), approx_kl, clip_frac, kl_prior.detach()
+
+    def actor_lr_at(self, timesteps: int) -> float:
+        base_lr = float(self.cfg.actor_lr)
+        warmup = int(self.cfg.actor_lr_warmup_steps)
+        if warmup <= 0:
+            return base_lr
+        elapsed = max(0, int(timesteps) - int(self.cfg.critic_warmup_steps))
+        scale = min(1.0, max(0.05, elapsed / float(warmup)))
+        return base_lr * scale
 
     def kl_prior_coef_at(self, timesteps: int) -> float:
         if self.kl_prior_model is None or self.cfg.kl_prior_coef_start <= 0.0:
@@ -468,6 +478,10 @@ class PPOLearner:
         )
         ent_coef_t = torch.tensor(cur_ent_coef, dtype=torch.float32, device=self.device)
         actor_frozen = int(timesteps) < int(self.cfg.critic_warmup_steps)
+        cur_actor_lr = 0.0 if actor_frozen else self.actor_lr_at(timesteps)
+        if not actor_frozen and self.cfg.actor_lr_warmup_steps > 0:
+            for pg in self.actor_optimizer.param_groups:
+                pg["lr"] = cur_actor_lr
         cur_kl_prior_coef = 0.0 if actor_frozen else self.kl_prior_coef_at(timesteps)
         kl_prior_coef_t = torch.tensor(cur_kl_prior_coef, dtype=torch.float32, device=self.device)
 
@@ -557,6 +571,16 @@ class PPOLearner:
                 epoch_kl_sum += approx_kl
                 epoch_actor_steps += 1
 
+                # Mid-epoch KL guard (checked every 2 minibatches) so a single epoch
+                # can never blow through target_kl on an SL-warm-started factored policy.
+                if (
+                    kl_stop_threshold > 0.0
+                    and epoch_actor_steps >= 2
+                    and (epoch_actor_steps % 2 == 0)
+                    and (epoch_kl_sum.item() / epoch_actor_steps) > kl_stop_threshold
+                ):
+                    actor_stopped = True
+
             if (
                 not actor_stopped
                 and kl_stop_threshold > 0.0
@@ -579,6 +603,7 @@ class PPOLearner:
             "ppo/approx_kl": float(sum_kl.item()) / denom_a,
             "ppo/kl_prior": float(sum_kl_prior.item()) / denom_a,
             "ppo/kl_prior_coef": cur_kl_prior_coef,
+            "ppo/actor_lr": cur_actor_lr,
             "ppo/actor_frozen": 1.0 if actor_frozen else 0.0,
             "ppo/clip_fraction": float(sum_clip_frac.item()) / denom_a,
             "ppo/kl_early_stopped": 1.0 if (actor_stopped and not actor_frozen) else 0.0,
