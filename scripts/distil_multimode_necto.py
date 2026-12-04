@@ -536,8 +536,11 @@ def main() -> None:
         col_logs[f"{mkey}_ko_only"] = k_logs
 
     # 2) Split clean held-out validation sets per mode (strictly disjoint from training!)
-    train_pools: dict[str, tuple[torch.Tensor, ...]] = {}
+    # Save compact train-slice indices so we never duplicate 13GB+ tensors simultaneously in 31GB RAM.
+    import gc
+
     val_sets: dict[str, tuple[torch.Tensor, ...]] = {}
+    train_indices: dict[str, torch.Tensor] = {}
     for mkey in ("1v1", "2v2", "3v3"):
         e, em, aj, b = _load_shards(mode_shards[mkey])
         g = torch.Generator().manual_seed(777)
@@ -545,26 +548,20 @@ def main() -> None:
         nv = min(args.val_frames_per_mode, max(64, e.shape[0] // 10))
         vi = perm[:nv]
         ti = perm[nv : nv + args.frames_per_mode]
-        val_sets[mkey] = (e[vi], em[vi], aj[vi], b[vi])
-        train_pools[mkey] = (e[ti], em[ti], aj[ti], b[ti])
+        val_sets[mkey] = (e[vi].clone(), em[vi].clone(), aj[vi].clone(), b[vi].clone())
+        train_indices[mkey] = ti
+        del e, em, aj, b
+        gc.collect()
 
-    # Build matched-budget mixed datasets (1/3 each mode = exact same total frames!)
-    third = args.frames_per_mode // 3
-    mixed_setter = tuple(
-        torch.cat([train_pools[m][i][:third] for m in ("1v1", "2v2", "3v3")], dim=0)
-        for i in range(4)
-    )
-    mixed_3x = tuple(
-        torch.cat([train_pools[m][i] for m in ("1v1", "2v2", "3v3")], dim=0)
-        for i in range(4)
-    )
-    ko_loaded = {m: _load_shards(ko_shards[m], max_frames=third, seed=888) for m in ("1v1", "2v2", "3v3")}
-    mixed_ko = tuple(
-        torch.cat([ko_loaded[m][i] for m in ("1v1", "2v2", "3v3")], dim=0)
-        for i in range(4)
-    )
+    def _load_mode_train(mkey: str, limit: int | None = None) -> tuple[torch.Tensor, ...]:
+        e, em, aj, b = _load_shards(mode_shards[mkey])
+        ti = train_indices[mkey][:limit] if limit is not None else train_indices[mkey]
+        out = (e[ti].clone(), em[ti].clone(), aj[ti].clone(), b[ti].clone())
+        del e, em, aj, b
+        gc.collect()
+        return out
 
-    # 3) Train all 6 variants (5 matched-budget 1.2M + 1 full-union 3.6M)
+    # 3) Train all 6 variants lazily (peak RAM <= ~14 GB even at 2M frames/mode!)
     m_cfg = ModelConfig(
         entity_count=ENTITY_COUNT,
         entity_dim=ENTITY_DIM,
@@ -577,18 +574,12 @@ def main() -> None:
         activation="silu",
         use_bf16=(args.device == "cuda"),
     )
-    print("\n=== Training 6 Controlled Multi-Mode Variants ===", flush=True)
-    variants = [
-        ("necto_1v1_only", train_pools["1v1"]),
-        ("necto_2v2_only", train_pools["2v2"]),
-        ("necto_3v3_only", train_pools["3v3"]),
-        ("necto_mixed_123", mixed_setter),
-        ("necto_mixed_ko_only", mixed_ko),
-        ("necto_mixed_3x", mixed_3x),
-    ]
+    print("\n=== Training 6 Controlled Multi-Mode Variants (RAM-lean) ===", flush=True)
+    third = args.frames_per_mode // 3
     train_results: dict[str, dict] = {}
     bundles: dict[str, str] = {}
-    for vname, vdata in variants:
+
+    def _run_one(vname: str, vdata: tuple[torch.Tensor, ...]) -> None:
         bdir = out_dir / "bundles" / vname
         res = train_variant(
             vname, vdata, val_sets, bdir,
@@ -597,6 +588,39 @@ def main() -> None:
         )
         train_results[vname] = res
         bundles[vname] = str(bdir)
+
+    for mkey in ("1v1", "2v2", "3v3"):
+        vd = _load_mode_train(mkey)
+        _run_one(f"necto_{mkey}_only", vd)
+        del vd
+        gc.collect()
+
+    # Matched-budget mixed (1/3 each mode = frames_per_mode total) with SSL replay setters
+    parts = [_load_mode_train(m, limit=third) for m in ("1v1", "2v2", "3v3")]
+    vd_mix = tuple(torch.cat([p[i] for p in parts], dim=0) for i in range(4))
+    del parts
+    gc.collect()
+    _run_one("necto_mixed_123", vd_mix)
+    del vd_mix
+    gc.collect()
+
+    # Matched-budget mixed (1/3 each mode = frames_per_mode total) kickoff-only (no replay setters)
+    ko_parts = [_load_shards(ko_shards[m], max_frames=third, seed=888) for m in ("1v1", "2v2", "3v3")]
+    vd_ko = tuple(torch.cat([p[i] for p in ko_parts], dim=0) for i in range(4))
+    del ko_parts
+    gc.collect()
+    _run_one("necto_mixed_ko_only", vd_ko)
+    del vd_ko
+    gc.collect()
+
+    # Full-union mixed (3x total frames = frames_per_mode per mode) — pure cross-mode transfer test
+    full_parts = [_load_mode_train(m) for m in ("1v1", "2v2", "3v3")]
+    vd_3x = tuple(torch.cat([p[i] for p in full_parts], dim=0) for i in range(4))
+    del full_parts
+    gc.collect()
+    _run_one("necto_mixed_3x", vd_3x)
+    del vd_3x
+    gc.collect()
 
     # 4) RocketSim NvN Match Evaluation Matrix (1v1, 2v2, 3v3)!
     print("\n=== Running 1v1 / 2v2 / 3v3 RocketSim Match Matrix ===", flush=True)
