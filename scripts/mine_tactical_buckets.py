@@ -329,6 +329,7 @@ def mine_buckets_and_stats_dataset(
         "wall_play": [],
         "supersonic_transition": [],
         "close_inflection": [],
+        "reverse_ladder": [],
     }
     stats_ent: list[torch.Tensor] = []
     stats_em: list[torch.Tensor] = []
@@ -441,6 +442,34 @@ def mine_buckets_and_stats_dataset(
                 score = 1.0 + (abs(by[t]) / 5120.0)
                 bucket_cands["close_inflection"].append((score, snaps[spawn_t]))
                 last_taken["close_inflection"] = t
+
+        # 5) Reverse-Curriculum Ladder: 0.5s .. 5.0s (in 0.5s steps) back from the final
+        # decisive touch/shot before an SSL goal (contestable at every horizon!).
+        if traj.goal_outcome != 0 and n >= int(round(2.0 * hz)):
+            bvel = ent0[:, 1, 6:9].numpy() * 2300.0
+            bdv = np.linalg.norm(np.diff(bvel, axis=0), axis=-1)
+            # Find last significant ball velocity impulse (>250 uu/s) in the final 4s before goal
+            search_lo = max(1, n - int(round(4.0 * hz)))
+            search_hi = max(search_lo + 1, n - max(1, int(round(0.3 * hz))))
+            seg_dv = bdv[search_lo - 1 : search_hi - 1]
+            if len(seg_dv) > 0 and float(seg_dv.max()) > 250.0:
+                # Pick last frame with strong touch impulse
+                hits = np.where(seg_dv > 250.0)[0]
+                anchor_t = search_lo + int(hits[-1])
+            else:
+                anchor_t = max(1, n - int(round(1.0 * hz)))
+
+            # Score event by aerial/speed richness of the play leading into anchor_t
+            ev_lo = max(0, anchor_t - int(round(3.0 * hz)))
+            ev_score = (
+                float(bz[ev_lo : anchor_t + 1].max()) * 0.001
+                + float(max_car_z[ev_lo : anchor_t + 1].max()) * 0.001
+                + float(any_sup[ev_lo : anchor_t + 1].mean())
+            )
+            for h_s in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0):
+                sp_t = anchor_t - int(round(h_s * hz))
+                if sp_t >= 0 and abs(by[sp_t]) <= 4950.0:
+                    bucket_cands["reverse_ladder"].append((ev_score, snaps[sp_t]))
 
         # Collect SSL statistics training samples (stride 3 to keep frames decorrelated)
         if stats_count < collect_stats_samples and n > k_2s + 2:
