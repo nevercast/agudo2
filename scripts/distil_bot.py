@@ -446,12 +446,15 @@ def verify_clone(
     h2h_pairs: int = 8,
 ) -> dict[str, Any]:
     clone_pol = EntityTxPolicy(clone_bundle, device=device, deterministic=True)
+    clone_stoch = EntityTxPolicy(clone_bundle, device=device, deterministic=False)
     teacher_pol = _build_teacher(teacher_spec, REPO_ROOT, device)
 
-    # 1) 120s telemetry Clone vs Teacher directly
+    # 1) 120s telemetry Clone vs Teacher directly (both deterministic argmax & live-Zoo stochastic!)
     c_tel, t_tel = _measure_telemetry(clone_pol, teacher_pol, seconds=120.0, seed=2026)
+    c_tel_st, t_tel_st = _measure_telemetry(clone_stoch, teacher_pol, seconds=120.0, seed=2026)
     res: dict[str, Any] = {
         "clone_vs_teacher_120s": {"clone": c_tel, "teacher": t_tel},
+        "clone_stoch_vs_teacher_120s": {"clone_stoch": c_tel_st, "teacher": t_tel_st},
     }
 
     # 2) Side-swapped H2H Clone vs verify_opp (e.g. gen2_100m) + Clone vs Teacher
