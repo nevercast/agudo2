@@ -444,17 +444,16 @@ class ArenaPolicyRouter:
                     ctrls = self._action_table_90_gpu.index_select(0, acts.long())
                 gpu_controls.index_copy_(0, idx, ctrls)
 
-    @torch.no_grad()
-    def compute_external_overrides(
+    def capture_external_states(
         self,
         group_idx: int,
         sim_group: Any,
         cpu_action_mask: torch.Tensor,
-    ) -> list[tuple[list[int], np.ndarray, np.ndarray]]:
-        """Run batched inference for active external RLBot opponents while sim_group is synced."""
+    ) -> list[tuple[Any, list[int], list[dict[str, Any]], list[int], torch.Tensor]]:
+        """Fast (~0.1ms) state snapshot for external-bot arenas while sim_group is synced."""
         if not self.active_external:
             return []
-        overrides: list[tuple[list[int], np.ndarray, np.ndarray]] = []
+        captured = []
         for ext in self.active_external:
             assigns = ext.group_assignments[group_idx]
             if not assigns:
@@ -462,8 +461,25 @@ class ArenaPolicyRouter:
             states = [sim_group.get_arena_state(a) for (a, _, _) in assigns]
             local_ps = [lp for (_, lp, _) in assigns]
             flat_ps = [fp for (_, _, fp) in assigns]
-            amasks = cpu_action_mask[flat_ps]
-            idxs, ctrls = ext.bot.act_batch_controls(states, local_ps, amasks)
+            amasks = cpu_action_mask[flat_ps].clone()
+            captured.append((ext.bot, flat_ps, states, local_ps, amasks))
+        return captured
+
+    @torch.no_grad()
+    def infer_external_overrides(
+        self,
+        captured: list[tuple[Any, list[int], list[dict[str, Any]], list[int], torch.Tensor]],
+        *,
+        use_direct_controls: bool,
+    ) -> list[tuple[list[int], np.ndarray, np.ndarray]]:
+        """Run batched external bot forward passes (overlapped with RocketSim first-half & GPU infer!)."""
+        if not captured:
+            return []
+        overrides: list[tuple[list[int], np.ndarray, np.ndarray]] = []
+        for bot, flat_ps, states, local_ps, amasks in captured:
+            idxs, ctrls = bot.act_batch_controls(
+                states, local_ps, amasks, need_action90=not use_direct_controls
+            )
             overrides.append((flat_ps, idxs, ctrls))
         return overrides
 

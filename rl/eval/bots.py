@@ -563,8 +563,10 @@ class LondonBot:
         arena_states: list[dict[str, Any]],
         player_indices: list[int],
         action_masks: torch.Tensor,
+        *,
+        need_action90: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Batched GPU inference -> (action_indices [B] int32, controls [B, 8] float32)."""
+        del need_action90
         obs_list = [
             self.build_obs_109(
                 st, pidx, prev_action=np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
@@ -718,8 +720,10 @@ class NextoBot:
         arena_states: list[dict[str, Any]],
         player_indices: list[int],
         action_masks: torch.Tensor,
+        *,
+        need_action90: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
-        del action_masks
+        del action_masks, need_action90
         qs, kvs, ms = [], [], []
         for st, pidx in zip(arena_states, player_indices):
             pa = np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
@@ -900,6 +904,8 @@ class NectoBot:
         arena_states: list[dict[str, Any]],
         player_indices: list[int],
         action_masks: torch.Tensor,
+        *,
+        need_action90: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
         qs, kvs, ms = [], [], []
         for st, pidx in zip(arena_states, player_indices):
@@ -917,6 +923,8 @@ class NectoBot:
         bo = h_arr[3].astype(np.float32)
         hb = h_arr[4].astype(np.float32)
         ctrls = np.stack([th, st_v, th, st_v * (1.0 - hb), st_v * hb, ju, bo, hb], axis=-1)
+        if not need_action90:
+            return np.zeros((bsz,), dtype=np.int32), ctrls
         idxs = np.array(
             [
                 _controls8_to_action90_idx(
@@ -1114,6 +1122,8 @@ class ElementBot:
         arena_states: list[dict[str, Any]],
         player_indices: list[int],
         action_masks: torch.Tensor,
+        *,
+        need_action90: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
         obs_list = [
             self.build_obs_107(
@@ -1129,6 +1139,8 @@ class ElementBot:
         jump_mask = ctrls[:, 5] > 0.0
         ctrls[jump_mask, 3] = 0.0
         bsz = len(arena_states)
+        if not need_action90:
+            return np.zeros((bsz,), dtype=np.int32), ctrls
         idxs = np.array(
             [
                 _controls8_to_action90_idx(

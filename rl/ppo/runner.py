@@ -661,8 +661,8 @@ class AsyncPPORunner:
                 _finish_second_half(g)
 
                 p_start, p_end = self.group_slices[g]
-                ext_ov = (
-                    self.router.compute_external_overrides(
+                ext_cap = (
+                    self.router.capture_external_states(
                         g, self.groups[g], self.cpu_buffers[g].action_mask
                     )
                     if (self.router is not None and self.router.has_active_external)
@@ -671,6 +671,14 @@ class AsyncPPORunner:
                 self.groups[g].step_first_half_async()
                 self.group_slots[g].launch_infer(
                     slot, t, p_start, p_end, group_idx=g, router=self.router
+                )
+                # Overlap batched external-bot inference with RocketSim first-half & GPU infer!
+                ext_ov = (
+                    self.router.infer_external_overrides(
+                        ext_cap, use_direct_controls=self.is_factored
+                    )
+                    if (ext_cap and self.router is not None)
+                    else []
                 )
                 self.group_slots[g].sync_actions()
                 if ext_ov and self.router is not None:

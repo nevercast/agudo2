@@ -115,6 +115,6 @@ league:
     - necto
     - nexto
     - london
-  external_arena_fraction: 0.08
+  external_arena_fraction: 0.04
   max_active_external: 2
   max_zoo_size: 24
