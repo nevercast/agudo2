@@ -33,14 +33,28 @@ from rl.zoo.router import ArenaPolicyRouter
 from sim_core import ArenaSnapshot, GroupBuffers, make_sim_group, snapshot_summary
 
 
-def _resolve_curriculum(
+def _resolve_curriculum_for_group(
     cfg: TrainConfig,
+    *,
+    team_size: int,
+    bank_path: str | None,
+    kickoff_weight_override: float | None = None,
 ) -> tuple[list[float], list[ArenaSnapshot], dict[str, Any]]:
-    """Validate mixed state-setter weights, enforce permanent >=20% kickoff floor, and load snapshot bank."""
+    """Validate and resolve per-group setter weights + optional mined snapshot bank."""
     cc = cfg.curriculum
-    raw_weights = [float(cc.kickoff_weight), float(cc.procedural_weight), float(cc.snapshot_weight)]
+    if kickoff_weight_override is not None:
+        wk = float(kickoff_weight_override)
+        wp = float(cc.procedural_weight)
+        ws = max(0.0, 1.0 - wk - wp) if bank_path else 0.0
+        raw_weights = [wk, wp, ws]
+    else:
+        raw_weights = [
+            float(cc.kickoff_weight),
+            float(cc.procedural_weight),
+            float(cc.snapshot_weight),
+        ]
     if any(w < 0.0 for w in raw_weights):
-        raise ValueError(f"curriculum setter weights must be non-negative, got {raw_weights}")
+        raise ValueError(f"curriculum setter weights must be >= 0, got {raw_weights}")
     total_w = sum(raw_weights)
     if total_w <= 0.0:
         raise ValueError(f"curriculum setter weights must sum to > 0, got {raw_weights}")
@@ -59,26 +73,23 @@ def _resolve_curriculum(
 
     snapshots: list[ArenaSnapshot] = []
     bank_meta: dict[str, Any] = {}
-    if cc.snapshot_bank_path:
-        snapshots, bank_meta = load_snapshot_bank(cc.snapshot_bank_path)
+    if bank_path:
+        snapshots, bank_meta = load_snapshot_bank(bank_path)
         if not snapshots:
-            raise ValueError(f"Loaded snapshot bank is empty: {cc.snapshot_bank_path}")
+            raise ValueError(f"Loaded snapshot bank is empty: {bank_path}")
         matching = [
-            s
-            for s in snapshots
-            if s.num_blue == cfg.sim.team_size and s.num_orange == cfg.sim.team_size
+            s for s in snapshots if s.num_blue == team_size and s.num_orange == team_size
         ]
         if not matching:
             raise ValueError(
-                f"Snapshot bank {cc.snapshot_bank_path} has 0 snapshots matching "
-                f"team_size={cfg.sim.team_size}"
+                f"Snapshot bank {bank_path} has 0 snapshots matching team_size={team_size}"
             )
         if cc.max_ball_z is not None:
             z_cap = float(cc.max_ball_z)
             filtered = [s for s in matching if snapshot_summary(s)["ball_pos"][2] <= z_cap]
             if not filtered:
                 raise ValueError(
-                    f"Snapshot bank {cc.snapshot_bank_path} has 0 snapshots with ball_z <= {z_cap}"
+                    f"Snapshot bank {bank_path} has 0 snapshots with ball_z <= {z_cap}"
                 )
             matching = filtered
         snapshots = matching
@@ -88,6 +99,14 @@ def _resolve_curriculum(
         )
 
     return norm_w, snapshots, bank_meta
+
+
+def _resolve_curriculum(cfg: TrainConfig) -> tuple[list[float], list[ArenaSnapshot], dict[str, Any]]:
+    return _resolve_curriculum_for_group(
+        cfg,
+        team_size=cfg.sim.team_size,
+        bank_path=cfg.curriculum.snapshot_bank_path,
+    )
 
 
 def _action90v2_jump_indices() -> list[int]:
@@ -349,42 +368,95 @@ class AsyncPPORunner:
                 f"sim.reward.potential_gamma ({cfg.sim.reward.potential_gamma})"
             )
 
-        # Validate mixed curriculum state-setter & load mined snapshot bank (Phase 2)
-        self.curriculum_weights, curriculum_snapshots, self.curriculum_bank_meta = (
-            _resolve_curriculum(cfg)
-        )
-        self.curriculum_snapshot_count = len(curriculum_snapshots)
-        w_kick, w_proc, w_snap = self.curriculum_weights
-        mixed_active = (w_proc > 0.0) or (w_snap > 0.0)
-        effective_max_ep_seconds = (
-            float(cfg.curriculum.subgame_max_episode_seconds)
-            if (mixed_active and cfg.curriculum.subgame_max_episode_seconds is not None)
-            else float(cfg.sim.max_episode_seconds)
-        )
-
-        # Initialize SimGroups
+        # Resolve per-group team sizes & arena counts (supports multi-mode e.g. [1, 2, 3])
         self.is_factored = cfg.model.action_space == "factored8"
-        self.num_groups = cfg.sim.num_groups
+        if cfg.sim.group_team_sizes is not None:
+            self.group_team_sizes = [int(ts) for ts in cfg.sim.group_team_sizes]
+            self.num_groups = len(self.group_team_sizes)
+        else:
+            self.num_groups = int(cfg.sim.num_groups)
+            self.group_team_sizes = [int(cfg.sim.team_size)] * self.num_groups
         assert self.num_groups >= 1
+
+        if cfg.sim.group_num_arenas is not None:
+            self.group_num_arenas = [int(a) for a in cfg.sim.group_num_arenas]
+            if len(self.group_num_arenas) != self.num_groups:
+                raise ValueError(
+                    f"sim.group_num_arenas length ({len(self.group_num_arenas)}) != num_groups ({self.num_groups})"
+                )
+        else:
+            self.group_num_arenas = [int(cfg.sim.num_arenas_per_group)] * self.num_groups
+
+        # Resolve per-group mixed curriculum state-setter & snapshot banks
+        group_banks = (
+            list(cfg.curriculum.group_snapshot_banks)
+            if cfg.curriculum.group_snapshot_banks is not None
+            else [cfg.curriculum.snapshot_bank_path] * self.num_groups
+        )
+        if len(group_banks) != self.num_groups:
+            raise ValueError(
+                f"curriculum.group_snapshot_banks length ({len(group_banks)}) != num_groups ({self.num_groups})"
+            )
+        group_ko = (
+            list(cfg.curriculum.group_kickoff_weights)
+            if cfg.curriculum.group_kickoff_weights is not None
+            else [None] * self.num_groups
+        )
+        if len(group_ko) != self.num_groups:
+            raise ValueError(
+                f"curriculum.group_kickoff_weights length ({len(group_ko)}) != num_groups ({self.num_groups})"
+            )
+
+        group_curricula = [
+            _resolve_curriculum_for_group(
+                cfg,
+                team_size=self.group_team_sizes[g],
+                bank_path=group_banks[g],
+                kickoff_weight_override=group_ko[g],
+            )
+            for g in range(self.num_groups)
+        ]
+        self.curriculum_weights = group_curricula[0][0]
+        if cfg.curriculum.group_snapshot_banks is None:
+            self.curriculum_snapshot_count = len(group_curricula[0][1])
+        else:
+            seen_banks: set[tuple[str | None, int]] = set()
+            snap_cnt = 0
+            for g in range(self.num_groups):
+                key = (group_banks[g], self.group_team_sizes[g])
+                if key not in seen_banks:
+                    seen_banks.add(key)
+                    snap_cnt += len(group_curricula[g][1])
+            self.curriculum_snapshot_count = snap_cnt
+        self.curriculum_bank_meta = group_curricula[0][2]
+
         threads_per_group = cfg.sim.num_threads_per_group
         if threads_per_group <= 0:
             cpu_cnt = _detect_cgroup_cpus()
-            threads_per_group = max(1, min(cfg.sim.num_arenas_per_group, cpu_cnt // self.num_groups))
+            threads_per_group = max(1, min(min(self.group_num_arenas), cpu_cnt // self.num_groups))
 
         self.groups = []
         self.cpu_buffers: list[GroupBuffers] = []
         self.group_slices: list[tuple[int, int]] = []
         p_cursor = 0
         for g in range(self.num_groups):
+            g_weights, g_snaps, _ = group_curricula[g]
+            w_kick, w_proc, w_snap = g_weights
+            mixed_active = (w_proc > 0.0) or (w_snap > 0.0)
+            eff_max_ep_s = (
+                float(cfg.curriculum.subgame_max_episode_seconds)
+                if (mixed_active and cfg.curriculum.subgame_max_episode_seconds is not None)
+                else float(cfg.sim.max_episode_seconds)
+            )
             grp, buf = make_sim_group(
-                num_arenas=cfg.sim.num_arenas_per_group,
-                team_size=cfg.sim.team_size,
+                num_arenas=self.group_num_arenas[g],
+                team_size=self.group_team_sizes[g],
                 base_seed=cfg.seed + g * 1_000_003,
                 num_threads=threads_per_group,
                 tick_skip=cfg.sim.tick_skip,
                 action_delay=cfg.sim.action_delay,
                 no_touch_seconds=cfg.sim.no_touch_seconds,
-                max_episode_seconds=effective_max_ep_seconds,
+                max_episode_seconds=eff_max_ep_s,
                 collision_meshes_dir=cfg.sim.collision_meshes_dir,
                 pin_threads=cfg.sim.pin_threads,
                 thread_affinity_offset=g * threads_per_group,
@@ -393,10 +465,10 @@ class AsyncPPORunner:
                 reward_cfg=cfg.sim.reward,
                 use_direct_controls=self.is_factored,
             )
-            if curriculum_snapshots:
-                grp.push_snapshots(curriculum_snapshots)
+            if g_snaps:
+                grp.push_snapshots(g_snaps)
             if mixed_active:
-                grp.set_setter_weights(self.curriculum_weights)
+                grp.set_setter_weights(g_weights)
             grp.reset_all()
             self.groups.append(grp)
             self.cpu_buffers.append(buf)
@@ -437,6 +509,17 @@ class AsyncPPORunner:
             )
             self.timesteps = meta.step
             self.iteration = meta.iteration
+            reset_critic = bool(cfg.ppo.reset_critic_on_resume)
+            if reset_critic:
+                fresh = ActorCriticEntityTx(model.cfg).to(self.device)
+                model.critic_trunk.load_state_dict(fresh.critic_trunk.state_dict())
+                model.critic_head.load_state_dict(fresh.critic_head.state_dict())
+                del fresh
+                print(
+                    f"[INIT] Reset critic_trunk & critic_head on resume at step={self.timesteps:,} "
+                    f"(actor preserved, warmup_origin_step={self.timesteps:,})",
+                    flush=True,
+                )
             self.learner = PPOLearner(
                 model,
                 cfg.ppo,
@@ -445,11 +528,12 @@ class AsyncPPORunner:
                 phi_replay_weight=phi_replay_weight,
                 kl_prior_model=kl_prior_model,
                 step_dt=step_dt,
+                warmup_origin_step=self.timesteps if reset_critic else 0,
             )
             if train_state:
                 if train_state.get("actor_optimizer"):
                     self.learner.actor_optimizer.load_state_dict(train_state["actor_optimizer"])
-                if train_state.get("critic_optimizer"):
+                if not reset_critic and train_state.get("critic_optimizer"):
                     self.learner.critic_optimizer.load_state_dict(train_state["critic_optimizer"])
             soften_temp = float(cfg.ppo.soften_action_logits)
             jump_boost = float(cfg.ppo.jump_logit_bias_boost)
@@ -472,6 +556,18 @@ class AsyncPPORunner:
                 )
         else:
             model = ActorCriticEntityTx(cfg.model)
+            if cfg.ppo.init_actor_from_bundle:
+                src_model, src_meta, _ = load_checkpoint_bundle(
+                    cfg.ppo.init_actor_from_bundle, device="cpu", load_train_state=False
+                )
+                model.actor_trunk.load_state_dict(src_model.actor_trunk.state_dict())
+                model.actor_head.load_state_dict(src_model.actor_head.state_dict())
+                del src_model
+                print(
+                    f"[INIT] Branched actor weights from {src_meta.run_name}@step{src_meta.step:,} "
+                    f"into fresh step=0 run (critic freshly initialized!)",
+                    flush=True,
+                )
             self.learner = PPOLearner(
                 model,
                 cfg.ppo,
@@ -549,8 +645,10 @@ class AsyncPPORunner:
                 self.zoo.register_external(ext_name)
             self.router = ArenaPolicyRouter(
                 num_groups=self.num_groups,
-                arenas_per_group=cfg.sim.num_arenas_per_group,
-                team_size=cfg.sim.team_size,
+                arenas_per_group=self.group_num_arenas[0],
+                team_size=self.group_team_sizes[0],
+                group_team_sizes=self.group_team_sizes,
+                group_arenas=self.group_num_arenas,
                 mirror_fraction=cfg.league.mirror_fraction,
                 max_active_opponents=cfg.league.max_active_opponents,
                 device=self.device,
@@ -559,6 +657,10 @@ class AsyncPPORunner:
                 use_direct_controls=self.is_factored,
                 external_arena_fraction=cfg.league.external_arena_fraction,
                 max_active_external=cfg.league.max_active_external,
+                seed_temperature=cfg.league.seed_temperature,
+                historical_temperature=cfg.league.historical_temperature,
+                vram_cache_max_entries=cfg.league.vram_cache_max_entries,
+                cache_device=cfg.league.cache_device,
                 repo_root=Path(__file__).resolve().parents[2],
                 infer_stream=self.infer_stream,
                 seed=cfg.seed + 777,
@@ -781,6 +883,7 @@ class AsyncPPORunner:
                 kind="historical",
                 added_iter=completed_iter,
                 protected_ids=active_ids,
+                supported_modes=sorted(set(self.group_team_sizes)),
             )
             promoted = True
         if len(self.zoo) > 0 and (

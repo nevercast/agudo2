@@ -50,6 +50,7 @@ class PPOLearner:
         phi_replay_weight: float = 0.0,
         kl_prior_model: ActorCriticEntityTx | None = None,
         step_dt: float = 8.0 / 120.0,
+        warmup_origin_step: int = 0,
     ) -> None:
         self.model = model.to(device)
         self.is_factored = bool(getattr(model, "is_factored", False))
@@ -58,6 +59,7 @@ class PPOLearner:
         self.is_cuda = device.type == "cuda"
         self.use_bf16 = bool(cfg.use_bf16 and self.is_cuda)
         self.step_dt = float(step_dt)
+        self.warmup_origin_step = int(warmup_origin_step)
         self.phi_replay_weight = float(phi_replay_weight)
         self.phi_replay_model: nn.Module | None = None
         if phi_replay_model is not None and self.phi_replay_weight > 0.0:
@@ -218,14 +220,16 @@ class PPOLearner:
         warmup = int(self.cfg.actor_lr_warmup_steps)
         if warmup <= 0:
             return base_lr
-        elapsed = max(0, int(timesteps) - int(self.cfg.critic_warmup_steps))
+        rel_steps = max(0, int(timesteps) - self.warmup_origin_step)
+        elapsed = max(0, rel_steps - int(self.cfg.critic_warmup_steps))
         scale = min(1.0, max(0.05, elapsed / float(warmup)))
         return base_lr * scale
 
     def kl_prior_coef_at(self, timesteps: int) -> float:
         if self.kl_prior_model is None or self.cfg.kl_prior_coef_start <= 0.0:
             return 0.0
-        elapsed = max(0, int(timesteps) - int(self.cfg.critic_warmup_steps))
+        rel_steps = max(0, int(timesteps) - self.warmup_origin_step)
+        elapsed = max(0, rel_steps - int(self.cfg.critic_warmup_steps))
         if self.cfg.kl_prior_anneal_steps <= 0:
             return float(self.cfg.kl_prior_coef_start)
         frac = min(1.0, max(0.0, elapsed / float(self.cfg.kl_prior_anneal_steps)))
@@ -477,7 +481,8 @@ class PPOLearner:
             else self.ent_coef_at(timesteps)
         )
         ent_coef_t = torch.tensor(cur_ent_coef, dtype=torch.float32, device=self.device)
-        actor_frozen = int(timesteps) < int(self.cfg.critic_warmup_steps)
+        rel_steps = max(0, int(timesteps) - self.warmup_origin_step)
+        actor_frozen = rel_steps < int(self.cfg.critic_warmup_steps)
         cur_actor_lr = 0.0 if actor_frozen else self.actor_lr_at(timesteps)
         if not actor_frozen and self.cfg.actor_lr_warmup_steps > 0:
             for pg in self.actor_optimizer.param_groups:

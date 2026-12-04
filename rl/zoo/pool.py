@@ -7,11 +7,24 @@ import os
 import random
 import shutil
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from rl.zoo.bundle import BundleMeta, load_checkpoint_bundle
+
+
+def parse_bundle_mode_spec(spec: str | Path) -> tuple[str, list[int] | None]:
+    """Parse optional '@1' or '@1,2,3' mode tag suffix from a seed bundle path."""
+    s = str(spec)
+    if "@" in s:
+        base, tag = s.rsplit("@", 1)
+        parts = [p.strip() for p in tag.split(",") if p.strip()]
+        if parts and all(p.isdigit() for p in parts):
+            modes = sorted({int(p) for p in parts if int(p) in (1, 2, 3)})
+            if modes:
+                return base, modes
+    return s, None
 
 
 @dataclass
@@ -27,6 +40,7 @@ class ZooEntry:
     goals_for: int = 0
     goals_against: int = 0
     ema_winrate: float = 0.5        # Main Agent's EMA winrate against this opponent
+    supported_modes: list[int] = field(default_factory=lambda: [1, 2, 3])
 
 
 class PolicyZoo:
@@ -81,15 +95,33 @@ class PolicyZoo:
         kind: str = "historical",
         added_iter: int = 0,
         protected_ids: set[str] | None = None,
+        supported_modes: list[int] | None = None,
     ) -> ZooEntry:
-        bdir = Path(bundle_dir).resolve()
+        raw_path, parsed_modes = parse_bundle_mode_spec(bundle_dir)
+        bdir = Path(raw_path).resolve()
         meta_path = bdir / "meta.json"
         if not meta_path.is_file():
             raise FileNotFoundError(f"Checkpoint bundle missing meta.json: {bdir}")
         raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
         meta = BundleMeta(**{k: raw_meta[k] for k in BundleMeta.__dataclass_fields__ if k in raw_meta})
+        modes = (
+            sorted({int(m) for m in supported_modes})
+            if supported_modes is not None
+            else (
+                parsed_modes
+                if parsed_modes is not None
+                else (
+                    sorted({int(m) for m in raw_meta["supported_modes"]})
+                    if isinstance(raw_meta.get("supported_modes"), list) and raw_meta["supported_modes"]
+                    else [1, 2, 3]
+                )
+            )
+        )
         entry_id = f"{kind}_{meta.run_name}_s{meta.step}_{meta.policy_hash[:10]}"
         if entry_id in self.entries:
+            if supported_modes is not None or parsed_modes is not None:
+                self.entries[entry_id].supported_modes = modes
+                self.save()
             return self.entries[entry_id]
 
         entry = ZooEntry(
@@ -99,6 +131,7 @@ class PolicyZoo:
             step=int(meta.step),
             added_iter=int(added_iter),
             ema_winrate=0.5,
+            supported_modes=modes,
         )
         self.entries[entry_id] = entry
         self._prune(protected_ids=protected_ids)
@@ -116,6 +149,7 @@ class PolicyZoo:
         entry_id = f"external_{key}"
         if entry_id in self.entries:
             return self.entries[entry_id]
+        modes = [1, 2, 3] if key in {"necto", "nexto"} else [1]
         entry = ZooEntry(
             entry_id=entry_id,
             bundle_path=f"external://{key}",
@@ -123,6 +157,7 @@ class PolicyZoo:
             step=0,
             added_iter=0,
             ema_winrate=float(initial_winrate),
+            supported_modes=modes,
         )
         self.entries[entry_id] = entry
         self.save()
@@ -178,12 +213,14 @@ class PolicyZoo:
         sigma: float = 0.22,
         floor: float = 0.03,
         kind_filter: set[str] | None = None,
+        team_size: int | None = None,
     ) -> dict[str, float]:
-        pool = (
-            {eid: e for eid, e in self.entries.items() if e.kind in kind_filter}
-            if kind_filter is not None
-            else self.entries
-        )
+        pool = {
+            eid: e
+            for eid, e in self.entries.items()
+            if (kind_filter is None or e.kind in kind_filter)
+            and (team_size is None or int(team_size) in e.supported_modes)
+        }
         if not pool:
             return {}
         raw: dict[str, float] = {}
@@ -225,6 +262,7 @@ class PolicyZoo:
         sigma: float = 0.22,
         floor: float = 0.03,
         kind_filter: set[str] | None = None,
+        team_size: int | None = None,
         rng: random.Random | None = None,
     ) -> list[ZooEntry]:
         if not self.entries or k <= 0:
@@ -237,6 +275,7 @@ class PolicyZoo:
             sigma=sigma,
             floor=floor,
             kind_filter=kind_filter,
+            team_size=team_size,
         )
         if not weights_map:
             return []

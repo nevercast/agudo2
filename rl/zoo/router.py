@@ -1,15 +1,19 @@
-"""Phase 3 / Gen-2 Per-Arena Batched GPU Policy Router for Mirror + Matchmaking PFSP Zoo.
+"""Phase 3 / Gen-2 / Gen-3 Per-Arena Batched GPU Policy Router for Mirror + Matchmaking PFSP Zoo.
 
 Supports:
-  - CUDA-Graph capture for every active neural EntityTx Zoo opponent (both Gen-1 discrete90 and
-    Gen-2 factored8 checkpoints, seamlessly mixed via native 8-float controls when direct controls
-    are enabled).
-  - Capped arena slice for live real external RLBot anchors (Element, Necto, Nexto, London)
-    sampled by the exact same Matchmaking PFSP curve, using batched forward passes.
+  - Heterogeneous multi-mode SimGroups (e.g. 1v1 + 2v2 + 3v3 simultaneously) with mode-filtered
+    PFSP sampling so 1v1-only seeds never enter 2v2/3v3 arenas.
+  - Tiered actor-only weight cache (VRAM by default on CUDA, ~4.8 MB per EntityTx v2 model,
+    evicted automatically when Zoo entries are pruned) — zero MooseFS disk I/O on refresh.
+  - Persistent zero-recapture CUDA-Graph opponent slots with in-place parameter copy + in-graph
+    temperature scaling (`seed_temperature`, e.g. 0.3 for true-parity Soft-KL clones vs 1.0 for
+    historical self-play snapshots).
+  - Capped arena slice for live real external RLBot anchors (Element, Necto, Nexto, London).
 """
 from __future__ import annotations
 
 import random
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,6 +21,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from rl.config import ModelConfig
 from rl.models import (
     ActorCriticEntityTx,
     factored_active_axis_mask,
@@ -28,42 +33,68 @@ from rl.zoo.pool import PolicyZoo, ZooEntry
 from sim_core import ENTITY_COUNT, ENTITY_DIM, NUM_ACTIONS, TERMINAL_NORMAL
 
 
+def _model_arch_sig(cfg: ModelConfig) -> tuple[Any, ...]:
+    return (
+        int(cfg.entity_count),
+        int(cfg.entity_dim),
+        int(cfg.num_actions),
+        str(cfg.action_space),
+        int(cfg.d_model),
+        int(cfg.n_heads),
+        int(cfg.n_layers),
+        int(cfg.ffn_dim),
+        str(cfg.activation),
+    )
+
+
+@dataclass
+class _CachedActorWeights:
+    model_cfg: ModelConfig
+    arch_sig: tuple[Any, ...]
+    trunk_params: list[torch.Tensor]
+    trunk_buffers: list[torch.Tensor]
+    head_params: list[torch.Tensor]
+    head_buffers: list[torch.Tensor]
+
+
 @dataclass
 class _GroupGraphSlot:
+    model: ActorCriticEntityTx
+    arch_sig: tuple[Any, ...]
+    n_players: int
     opp_indices: torch.Tensor
     ent_buf: torch.Tensor
     emask_buf: torch.Tensor
     amask_buf: torch.Tensor
+    inv_temp_buf: torch.Tensor      # [1] float32 scalar (1.0 / temperature) inside CUDA graph
     act_buf: torch.Tensor           # [N] int32 (when use_direct_controls=False)
     ctrl_buf: torch.Tensor          # [N, 8] float32 (when use_direct_controls=True)
     graph: torch.cuda.CUDAGraph | None = None
 
 
 @dataclass
-class _ActiveOpponent:
+class _GroupActiveOpponent:
     entry: ZooEntry
-    model: ActorCriticEntityTx
-    group_slots: list[_GroupGraphSlot | None] = field(default_factory=list)
-    group_main_probe_indices: list[torch.Tensor] = field(default_factory=list)
+    slot: _GroupGraphSlot
+    main_probe_indices: torch.Tensor  # [n_arenas_for_opp] CPU int64
+    temperature: float = 1.0
 
 
 @dataclass
-class _ActiveExternalOpponent:
+class _GroupActiveExternal:
     entry: ZooEntry
     bot_key: str
     bot: Any
-    # Per group: list of (arena_idx, local_player_idx_in_arena, flat_player_idx_in_group)
-    group_assignments: list[list[tuple[int, int, int]]] = field(default_factory=list)
-    group_main_probe_indices: list[torch.Tensor] = field(default_factory=list)
+    # list of (arena_idx, local_player_idx_in_arena, flat_player_idx_in_group)
+    assignments: list[tuple[int, int, int]] = field(default_factory=list)
+    main_probe_indices: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))
 
 
 class ArenaPolicyRouter:
     """Routes each SimGroup arena cleanly between Mirror Self-Play, Neural Zoo, and External Bots.
 
-    Layout per SimGroup (A arenas, team_size=ts, players_per_arena=2*ts):
-      - Arenas [0 .. n_mirror - 1]                      : Mirror Self-Play (all players train)
-      - Arenas [n_mirror .. n_mirror + n_neural - 1]    : Neural EntityTx Zoo (alternating sides)
-      - Arenas [n_mirror + n_neural .. A - 1]           : Capped External Bots slice (alternating sides)
+    Supports both uniform (`num_groups`, `arenas_per_group`, `team_size`) and heterogeneous
+    multi-mode (`group_team_sizes=[1, 2, 3]`, `group_arenas=[256, 128, 96]`) SimGroup layouts.
     """
 
     def __init__(
@@ -80,16 +111,46 @@ class ArenaPolicyRouter:
         use_direct_controls: bool = False,
         external_arena_fraction: float = 0.0,
         max_active_external: int = 2,
+        seed_temperature: float = 1.0,
+        historical_temperature: float = 1.0,
+        vram_cache_max_entries: int = 48,
+        cache_device: str = "auto",
+        group_team_sizes: list[int] | None = None,
+        group_arenas: list[int] | None = None,
         repo_root: str | Path = ".",
         infer_stream: torch.cuda.Stream | None = None,
         seed: int = 20260905,
     ) -> None:
-        self.num_groups = num_groups
-        self.arenas_per_group = arenas_per_group
-        self.team_size = team_size
-        self.players_per_arena = 2 * team_size
-        self.players_per_group = arenas_per_group * self.players_per_arena
-        self.total_players = num_groups * self.players_per_group
+        self.group_team_sizes = (
+            [int(ts) for ts in group_team_sizes]
+            if group_team_sizes is not None
+            else [int(team_size)] * int(num_groups)
+        )
+        self.num_groups = len(self.group_team_sizes)
+        self.group_arenas = (
+            [int(a) for a in group_arenas]
+            if group_arenas is not None
+            else [int(arenas_per_group)] * self.num_groups
+        )
+        if len(self.group_arenas) != self.num_groups:
+            raise ValueError(
+                f"group_arenas length ({len(self.group_arenas)}) != group_team_sizes length ({self.num_groups})"
+            )
+
+        # Preserve backward-compatible scalar attributes (for uniform configs/tests)
+        self.arenas_per_group = self.group_arenas[0]
+        self.team_size = self.group_team_sizes[0]
+        self.group_players_per_arena = [2 * ts for ts in self.group_team_sizes]
+        self.group_players = [a * ppa for a, ppa in zip(self.group_arenas, self.group_players_per_arena)]
+        self.group_offsets: list[int] = []
+        off = 0
+        for pg in self.group_players:
+            self.group_offsets.append(off)
+            off += pg
+        self.players_per_arena = self.group_players_per_arena[0]
+        self.players_per_group = self.group_players[0]
+        self.total_players = off
+
         self.mirror_fraction = max(0.0, min(1.0, float(mirror_fraction)))
         self.max_active_opponents = max(1, int(max_active_opponents))
         self.device = device
@@ -100,13 +161,28 @@ class ArenaPolicyRouter:
         self.use_direct_controls = bool(use_direct_controls)
         self.external_arena_fraction = max(0.0, min(1.0 - self.mirror_fraction, float(external_arena_fraction)))
         self.max_active_external = max(1, int(max_active_external))
+        self.seed_temperature = max(1e-3, float(seed_temperature))
+        self.historical_temperature = max(1e-3, float(historical_temperature))
+        self.vram_cache_max_entries = max(0, int(vram_cache_max_entries))
+
+        cdev = str(cache_device).strip().lower()
+        if cdev == "auto":
+            self.cache_device = self.device
+        elif cdev == "cuda" and self.is_cuda:
+            self.cache_device = self.device
+        else:
+            self.cache_device = torch.device("cpu")
+
         self.repo_root = Path(repo_root).resolve()
         self.infer_stream = infer_stream
         self.rng = random.Random(seed)
 
-        self.n_mirror_arenas = int(round(arenas_per_group * self.mirror_fraction))
-        self.n_mirror_arenas = max(0, min(arenas_per_group, self.n_mirror_arenas))
-        self.n_zoo_arenas = arenas_per_group - self.n_mirror_arenas
+        self.group_n_mirror = [
+            max(0, min(a, int(round(a * self.mirror_fraction)))) for a in self.group_arenas
+        ]
+        self.group_n_zoo = [a - m for a, m in zip(self.group_arenas, self.group_n_mirror)]
+        self.n_mirror_arenas = self.group_n_mirror[0]
+        self.n_zoo_arenas = self.group_n_zoo[0]
 
         from rl.eval.bots import ACTION_TABLE_90
 
@@ -114,24 +190,59 @@ class ArenaPolicyRouter:
             device=self.device, dtype=torch.float32
         )
         self._external_bot_cache: dict[str, Any] = {}
+        self._weight_cache: OrderedDict[str, _CachedActorWeights] = OrderedDict()
+        self._persistent_slots: dict[tuple[int, int], _GroupGraphSlot] = {}
 
-        self.active_opponents: list[_ActiveOpponent] = []
-        self.active_external: list[_ActiveExternalOpponent] = []
+        # Observability counters (useful for benchmarks & tests)
+        self.cache_hits: int = 0
+        self.cache_misses: int = 0
+        self.graph_reuses: int = 0
+        self.graph_captures: int = 0
+
+        self.group_active_opponents: list[list[_GroupActiveOpponent]] = [[] for _ in range(self.num_groups)]
+        self.group_active_external: list[list[_GroupActiveExternal]] = [[] for _ in range(self.num_groups)]
         self.train_player_mask = torch.ones((self.total_players,), dtype=torch.bool, device=device)
 
     @property
+    def active_opponents(self) -> list[_GroupActiveOpponent]:
+        """Unique active neural opponent bindings (deduplicated by entry_id across groups)."""
+        seen: set[str] = set()
+        out: list[_GroupActiveOpponent] = []
+        for g_ops in self.group_active_opponents:
+            for op in g_ops:
+                if op.entry.entry_id not in seen:
+                    seen.add(op.entry.entry_id)
+                    out.append(op)
+        return out
+
+    @property
+    def active_external(self) -> list[_GroupActiveExternal]:
+        """Unique active external opponent bindings (deduplicated by entry_id across groups)."""
+        seen: set[str] = set()
+        out: list[_GroupActiveExternal] = []
+        for g_ops in self.group_active_external:
+            for op in g_ops:
+                if op.entry.entry_id not in seen:
+                    seen.add(op.entry.entry_id)
+                    out.append(op)
+        return out
+
+    @property
     def has_active_opponents(self) -> bool:
-        return len(self.active_opponents) > 0 and self.n_zoo_arenas > 0
+        return any(len(g_ops) > 0 for g_ops in self.group_active_opponents)
 
     @property
     def has_active_external(self) -> bool:
-        return len(self.active_external) > 0 and self.n_zoo_arenas > 0
+        return any(len(g_ops) > 0 for g_ops in self.group_active_external)
 
     @property
     def active_entry_ids(self) -> set[str]:
-        ids = {op.entry.entry_id for op in self.active_opponents}
-        ids.update(op.entry.entry_id for op in self.active_external)
+        ids = {op.entry.entry_id for g_ops in self.group_active_opponents for op in g_ops}
+        ids.update(op.entry.entry_id for g_ops in self.group_active_external for op in g_ops)
         return ids
+
+    def _entry_temperature(self, entry: ZooEntry) -> float:
+        return self.seed_temperature if entry.kind == "seed" else self.historical_temperature
 
     def _get_external_bot(self, bot_key: str) -> Any:
         from rl.eval.bots import ElementBot, LondonBot, NectoBot, NextoBot
@@ -153,32 +264,116 @@ class ArenaPolicyRouter:
         self._external_bot_cache[key] = bot
         return bot
 
-    def _build_train_mask_from_occupied(self, occupied_opp_arenas: set[int]) -> torch.Tensor:
+    @torch.no_grad()
+    def _get_cached_actor_weights(self, entry: ZooEntry) -> _CachedActorWeights:
+        """Fetch actor-only tensors from VRAM/RAM cache, loading from disk only on cache miss."""
+        eid = entry.entry_id
+        if self.vram_cache_max_entries > 0 and eid in self._weight_cache:
+            self._weight_cache.move_to_end(eid)
+            self.cache_hits += 1
+            return self._weight_cache[eid]
+
+        self.cache_misses += 1
+        model, _, _ = load_checkpoint_bundle(
+            entry.bundle_path, device=self.cache_device, load_train_state=False
+        )
+        if self.use_bf16:
+            model.actor_trunk = model.actor_trunk.to(dtype=torch.bfloat16)
+        cached = _CachedActorWeights(
+            model_cfg=model.cfg,
+            arch_sig=_model_arch_sig(model.cfg),
+            trunk_params=[p.detach().clone() for p in model.actor_trunk.parameters()],
+            trunk_buffers=[b.detach().clone() for b in model.actor_trunk.buffers()],
+            head_params=[p.detach().clone() for p in model.actor_head.parameters()],
+            head_buffers=[b.detach().clone() for b in model.actor_head.buffers()],
+        )
+        del model
+
+        if self.vram_cache_max_entries > 0:
+            self._weight_cache[eid] = cached
+            while len(self._weight_cache) > self.vram_cache_max_entries:
+                self._weight_cache.popitem(last=False)
+        return cached
+
+    def _evict_pruned_cache_entries(self, zoo: PolicyZoo) -> None:
+        live = zoo.entries
+        stale = [eid for eid in self._weight_cache if eid not in live]
+        for eid in stale:
+            self._weight_cache.pop(eid, None)
+
+    @staticmethod
+    @torch.no_grad()
+    def _copy_cached_into_model(cached: _CachedActorWeights, dst: ActorCriticEntityTx) -> None:
+        for src_p, dst_p in zip(cached.trunk_params, dst.actor_trunk.parameters(), strict=True):
+            dst_p.copy_(src_p.to(device=dst_p.device, dtype=dst_p.dtype, non_blocking=True))
+        for src_b, dst_b in zip(cached.trunk_buffers, dst.actor_trunk.buffers(), strict=True):
+            dst_b.copy_(src_b.to(device=dst_b.device, dtype=dst_b.dtype, non_blocking=True))
+        for src_p, dst_p in zip(cached.head_params, dst.actor_head.parameters(), strict=True):
+            dst_p.copy_(src_p.to(device=dst_p.device, dtype=dst_p.dtype, non_blocking=True))
+        for src_b, dst_b in zip(cached.head_buffers, dst.actor_head.buffers(), strict=True):
+            dst_b.copy_(src_b.to(device=dst_b.device, dtype=dst_b.dtype, non_blocking=True))
+
+    def _build_train_mask_from_occupied(self, occupied_per_group: list[set[int]]) -> torch.Tensor:
         mask = torch.ones((self.total_players,), dtype=torch.bool, device=self.device)
-        if not occupied_opp_arenas:
-            return mask
         for g in range(self.num_groups):
-            g_off = g * self.players_per_group
-            for a in occupied_opp_arenas:
-                a_off = g_off + a * self.players_per_arena
+            occ = occupied_per_group[g]
+            if not occ:
+                continue
+            g_off = self.group_offsets[g]
+            ts = self.group_team_sizes[g]
+            ppa = self.group_players_per_arena[g]
+            for a in occ:
+                a_off = g_off + a * ppa
                 opp_is_orange = (a % 2 == 0)
                 if opp_is_orange:
-                    mask[a_off + self.team_size : a_off + self.players_per_arena] = False
+                    mask[a_off + ts : a_off + ppa] = False
                 else:
-                    mask[a_off : a_off + self.team_size] = False
+                    mask[a_off : a_off + ts] = False
         return mask
 
     @torch.no_grad()
-    def _build_group_graph_slot(
-        self, model: ActorCriticEntityTx, idxs: list[int]
+    def _acquire_group_slot(
+        self,
+        group_idx: int,
+        slot_k: int,
+        cached: _CachedActorWeights,
+        idxs: list[int],
+        temperature: float,
     ) -> _GroupGraphSlot | None:
+        """Reuse persistent captured CUDA-Graph slot in-place if arch & size match, else capture once."""
         if not idxs:
             return None
         n = len(idxs)
+        inv_temp = 1.0 / max(1e-3, float(temperature))
+        key = (group_idx, slot_k)
+        existing = self._persistent_slots.get(key)
+
+        if existing is not None and existing.arch_sig == cached.arch_sig and existing.n_players == n:
+            if self.is_cuda and self.infer_stream is not None:
+                with torch.cuda.stream(self.infer_stream):
+                    self._copy_cached_into_model(cached, existing.model)
+                    existing.inv_temp_buf.fill_(inv_temp)
+            else:
+                self._copy_cached_into_model(cached, existing.model)
+                existing.inv_temp_buf.fill_(inv_temp)
+            existing.opp_indices = torch.tensor(idxs, dtype=torch.long, device=self.device)
+            self.graph_reuses += 1
+            return existing
+
+        # Cold path: allocate slot model (actor-only inference) and capture CUDA graph once
+        model = ActorCriticEntityTx(cached.model_cfg).to(self.device)
+        if self.use_bf16:
+            model.actor_trunk = model.actor_trunk.to(dtype=torch.bfloat16)
+        model.eval()
+        for p in model.parameters():
+            p.requires_grad_(False)
+        self._copy_cached_into_model(cached, model)
+
         opp_idx_t = torch.tensor(idxs, dtype=torch.long, device=self.device)
         ent_buf = torch.zeros((n, ENTITY_COUNT, ENTITY_DIM), dtype=self.obs_dtype, device=self.device)
         emask_buf = torch.ones((n, ENTITY_COUNT), dtype=torch.uint8, device=self.device)
         amask_buf = torch.ones((n, NUM_ACTIONS), dtype=torch.uint8, device=self.device)
+        inv_temp_buf = torch.tensor([inv_temp], dtype=torch.float32, device=self.device)
         act_buf = torch.zeros((n,), dtype=torch.int32, device=self.device)
         ctrl_buf = torch.zeros((n, 8), dtype=torch.float32, device=self.device)
         graph: torch.cuda.CUDAGraph | None = None
@@ -187,7 +382,7 @@ class ArenaPolicyRouter:
 
         if self.use_cuda_graph and self.infer_stream is not None:
             def _body() -> None:
-                logits = model.actor_logits(ent_buf, emask_buf, amask_buf)
+                logits = model.actor_logits(ent_buf, emask_buf, amask_buf) * inv_temp_buf
                 if self.use_direct_controls:
                     if is_fact:
                         act_m = factored_active_axis_mask(ent_buf, amask_buf)
@@ -209,16 +404,23 @@ class ArenaPolicyRouter:
             with torch.cuda.graph(graph, stream=self.infer_stream):
                 _body()
             self.infer_stream.synchronize()
+            self.graph_captures += 1
 
-        return _GroupGraphSlot(
+        slot = _GroupGraphSlot(
+            model=model,
+            arch_sig=cached.arch_sig,
+            n_players=n,
             opp_indices=opp_idx_t,
             ent_buf=ent_buf,
             emask_buf=emask_buf,
             amask_buf=amask_buf,
+            inv_temp_buf=inv_temp_buf,
             act_buf=act_buf,
             ctrl_buf=ctrl_buf,
             graph=graph,
         )
+        self._persistent_slots[key] = slot
+        return slot
 
     def refresh_opponents(
         self,
@@ -230,155 +432,159 @@ class ArenaPolicyRouter:
         pfsp_sigma: float = 0.22,
         pfsp_floor: float = 0.03,
     ) -> int:
-        """PFSP-sample active neural Zoo policies + optional capped real external bots."""
-        if self.n_zoo_arenas == 0 or len(zoo) == 0:
-            self.active_opponents = []
-            self.active_external = []
-            self.train_player_mask = self._build_train_mask_from_occupied(set())
+        """PFSP-sample mode-compatible active Zoo policies + optional capped real external bots."""
+        self._evict_pruned_cache_entries(zoo)
+        if len(zoo) == 0 or all(z == 0 for z in self.group_n_zoo):
+            self.group_active_opponents = [[] for _ in range(self.num_groups)]
+            self.group_active_external = [[] for _ in range(self.num_groups)]
+            self.train_player_mask = self._build_train_mask_from_occupied(
+                [set() for _ in range(self.num_groups)]
+            )
             return 0
 
         neural_kinds = {"historical", "seed", "exploiter", "milestone"}
-        neural_entries = zoo.sample_pfsp(
-            self.max_active_opponents,
-            mode=pfsp_mode,
-            power=pfsp_power,
-            target_winrate=pfsp_target_winrate,
-            sigma=pfsp_sigma,
-            floor=pfsp_floor,
-            kind_filter=neural_kinds,
-            rng=self.rng,
-        )
-        ext_entries: list[ZooEntry] = []
-        n_ext_arenas = 0
-        if self.external_arena_fraction > 0.0 and self.team_size == 1:
-            ext_entries = zoo.sample_pfsp(
-                self.max_active_external,
+
+        # Sample once per distinct team_size so homogeneous groups share the same PFSP draw
+        sampled_neural_by_ts: dict[int, list[ZooEntry]] = {}
+        sampled_ext_by_ts: dict[int, list[ZooEntry]] = {}
+        for ts in sorted(set(self.group_team_sizes)):
+            sampled_neural_by_ts[ts] = zoo.sample_pfsp(
+                self.max_active_opponents,
                 mode=pfsp_mode,
                 power=pfsp_power,
                 target_winrate=pfsp_target_winrate,
                 sigma=pfsp_sigma,
                 floor=pfsp_floor,
-                kind_filter={"external"},
+                kind_filter=neural_kinds,
+                team_size=ts,
                 rng=self.rng,
             )
-            if ext_entries:
+            if self.external_arena_fraction > 0.0:
+                sampled_ext_by_ts[ts] = zoo.sample_pfsp(
+                    self.max_active_external,
+                    mode=pfsp_mode,
+                    power=pfsp_power,
+                    target_winrate=pfsp_target_winrate,
+                    sigma=pfsp_sigma,
+                    floor=pfsp_floor,
+                    kind_filter={"external"},
+                    team_size=ts,
+                    rng=self.rng,
+                )
+            else:
+                sampled_ext_by_ts[ts] = []
+
+        # Pre-fetch cached weights once per unique sampled entry across all groups
+        cached_by_eid: dict[str, _CachedActorWeights] = {}
+        for entries in sampled_neural_by_ts.values():
+            for e in entries:
+                if e.entry_id not in cached_by_eid:
+                    cached_by_eid[e.entry_id] = self._get_cached_actor_weights(e)
+
+        new_group_ops: list[list[_GroupActiveOpponent]] = [[] for _ in range(self.num_groups)]
+        new_group_ext: list[list[_GroupActiveExternal]] = [[] for _ in range(self.num_groups)]
+        occupied_per_group: list[set[int]] = [set() for _ in range(self.num_groups)]
+        unique_active_ids: set[str] = set()
+
+        for g in range(self.num_groups):
+            n_zoo = self.group_n_zoo[g]
+            if n_zoo <= 0:
+                continue
+            ts = self.group_team_sizes[g]
+            ppa = self.group_players_per_arena[g]
+            n_mirror = self.group_n_mirror[g]
+            neural_entries = sampled_neural_by_ts[ts]
+            ext_entries = sampled_ext_by_ts[ts]
+
+            n_ext_arenas = 0
+            if ext_entries and self.external_arena_fraction > 0.0:
                 n_ext_arenas = max(
                     len(ext_entries),
-                    int(round(self.arenas_per_group * self.external_arena_fraction)),
+                    int(round(self.group_arenas[g] * self.external_arena_fraction)),
                 )
-                n_ext_arenas = min(n_ext_arenas, self.n_zoo_arenas)
+                n_ext_arenas = min(n_ext_arenas, n_zoo)
+            n_neural_arenas = (n_zoo - n_ext_arenas) if neural_entries else 0
 
-        n_neural_arenas = self.n_zoo_arenas - n_ext_arenas
-        if not neural_entries:
-            n_neural_arenas = 0
-        if n_neural_arenas == 0 and n_ext_arenas == 0:
-            self.active_opponents = []
-            self.active_external = []
-            self.train_player_mask = self._build_train_mask_from_occupied(set())
-            return 0
-
-        occupied: set[int] = set()
-        new_active: list[_ActiveOpponent] = []
-        if neural_entries and n_neural_arenas > 0:
-            k_act = len(neural_entries)
-            per_opp_indices: list[list[list[int]]] = [
-                [[] for _ in range(self.num_groups)] for _ in range(k_act)
-            ]
-            per_opp_probes: list[list[list[int]]] = [
-                [[] for _ in range(self.num_groups)] for _ in range(k_act)
-            ]
-            neural_start = self.n_mirror_arenas
-            neural_end = neural_start + n_neural_arenas
-            for a in range(neural_start, neural_end):
-                occupied.add(a)
-            for g in range(self.num_groups):
+            if neural_entries and n_neural_arenas > 0:
+                k_act = len(neural_entries)
+                per_slot_idxs: list[list[int]] = [[] for _ in range(k_act)]
+                per_slot_probes: list[list[int]] = [[] for _ in range(k_act)]
+                neural_start = n_mirror
+                neural_end = neural_start + n_neural_arenas
                 for idx_z, a in enumerate(range(neural_start, neural_end)):
+                    occupied_per_group[g].add(a)
                     slot_k = idx_z % k_act
-                    a_off = a * self.players_per_arena
+                    a_off = a * ppa
                     opp_is_orange = (a % 2 == 0)
                     if opp_is_orange:
-                        opp_slice = range(a_off + self.team_size, a_off + self.players_per_arena)
-                        main_probe = a_off
+                        per_slot_idxs[slot_k].extend(range(a_off + ts, a_off + ppa))
+                        per_slot_probes[slot_k].append(a_off)
                     else:
-                        opp_slice = range(a_off, a_off + self.team_size)
-                        main_probe = a_off + self.team_size
-                    per_opp_indices[slot_k][g].extend(opp_slice)
-                    per_opp_probes[slot_k][g].append(main_probe)
+                        per_slot_idxs[slot_k].extend(range(a_off, a_off + ts))
+                        per_slot_probes[slot_k].append(a_off + ts)
 
-            for slot_k, entry in enumerate(neural_entries):
-                model, _, _ = load_checkpoint_bundle(
-                    entry.bundle_path, device=self.device, load_train_state=False
-                )
-                if self.use_bf16:
-                    model.actor_trunk = model.actor_trunk.to(dtype=torch.bfloat16)
-                model.eval()
-                for p in model.parameters():
-                    p.requires_grad_(False)
-                g_slots = [
-                    self._build_group_graph_slot(model, per_opp_indices[slot_k][g])
-                    for g in range(self.num_groups)
-                ]
-                new_active.append(
-                    _ActiveOpponent(
-                        entry=entry,
-                        model=model,
-                        group_slots=g_slots,
-                        group_main_probe_indices=[
-                            torch.tensor(idxs, dtype=torch.long, device="cpu")
-                            for idxs in per_opp_probes[slot_k]
-                        ],
+                for slot_k, entry in enumerate(neural_entries):
+                    if not per_slot_idxs[slot_k]:
+                        continue
+                    temp = self._entry_temperature(entry)
+                    slot = self._acquire_group_slot(
+                        g, slot_k, cached_by_eid[entry.entry_id], per_slot_idxs[slot_k], temp
                     )
-                )
+                    if slot is not None:
+                        new_group_ops[g].append(
+                            _GroupActiveOpponent(
+                                entry=entry,
+                                slot=slot,
+                                main_probe_indices=torch.tensor(
+                                    per_slot_probes[slot_k], dtype=torch.long, device="cpu"
+                                ),
+                                temperature=temp,
+                            )
+                        )
+                        unique_active_ids.add(entry.entry_id)
 
-        new_external: list[_ActiveExternalOpponent] = []
-        if ext_entries and n_ext_arenas > 0:
-            k_ext = len(ext_entries)
-            ext_start = self.n_mirror_arenas + n_neural_arenas
-            ext_end = ext_start + n_ext_arenas
-            for a in range(ext_start, ext_end):
-                occupied.add(a)
-            per_ext_assign: list[list[list[tuple[int, int, int]]]] = [
-                [[] for _ in range(self.num_groups)] for _ in range(k_ext)
-            ]
-            per_ext_probes: list[list[list[int]]] = [
-                [[] for _ in range(self.num_groups)] for _ in range(k_ext)
-            ]
-            for g in range(self.num_groups):
+            if ext_entries and n_ext_arenas > 0:
+                k_ext = len(ext_entries)
+                per_ext_assign: list[list[tuple[int, int, int]]] = [[] for _ in range(k_ext)]
+                per_ext_probes: list[list[int]] = [[] for _ in range(k_ext)]
+                ext_start = n_mirror + n_neural_arenas
+                ext_end = ext_start + n_ext_arenas
                 for idx_e, a in enumerate(range(ext_start, ext_end)):
+                    occupied_per_group[g].add(a)
                     slot_k = idx_e % k_ext
-                    a_off = a * self.players_per_arena
+                    a_off = a * ppa
                     opp_is_orange = (a % 2 == 0)
                     if opp_is_orange:
-                        local_p = 1
-                        flat_p = a_off + 1
-                        main_probe = a_off
+                        for lp in range(ts, ppa):
+                            per_ext_assign[slot_k].append((a, lp, a_off + lp))
+                        per_ext_probes[slot_k].append(a_off)
                     else:
-                        local_p = 0
-                        flat_p = a_off
-                        main_probe = a_off + 1
-                    per_ext_assign[slot_k][g].append((a, local_p, flat_p))
-                    per_ext_probes[slot_k][g].append(main_probe)
+                        for lp in range(0, ts):
+                            per_ext_assign[slot_k].append((a, lp, a_off + lp))
+                        per_ext_probes[slot_k].append(a_off + ts)
 
-            for slot_k, entry in enumerate(ext_entries):
-                bot_key = entry.bundle_path.replace("external://", "").strip().lower()
-                bot = self._get_external_bot(bot_key)
-                new_external.append(
-                    _ActiveExternalOpponent(
-                        entry=entry,
-                        bot_key=bot_key,
-                        bot=bot,
-                        group_assignments=per_ext_assign[slot_k],
-                        group_main_probe_indices=[
-                            torch.tensor(idxs, dtype=torch.long, device="cpu")
-                            for idxs in per_ext_probes[slot_k]
-                        ],
+                for slot_k, entry in enumerate(ext_entries):
+                    if not per_ext_assign[slot_k]:
+                        continue
+                    bot_key = entry.bundle_path.replace("external://", "").strip().lower()
+                    bot = self._get_external_bot(bot_key)
+                    new_group_ext[g].append(
+                        _GroupActiveExternal(
+                            entry=entry,
+                            bot_key=bot_key,
+                            bot=bot,
+                            assignments=per_ext_assign[slot_k],
+                            main_probe_indices=torch.tensor(
+                                per_ext_probes[slot_k], dtype=torch.long, device="cpu"
+                            ),
+                        )
                     )
-                )
+                    unique_active_ids.add(entry.entry_id)
 
-        self.active_opponents = new_active
-        self.active_external = new_external
-        self.train_player_mask = self._build_train_mask_from_occupied(occupied)
-        return len(self.active_opponents) + len(self.active_external)
+        self.group_active_opponents = new_group_ops
+        self.group_active_external = new_group_ext
+        self.train_player_mask = self._build_train_mask_from_occupied(occupied_per_group)
+        return len(unique_active_ids)
 
     @torch.no_grad()
     def override_group_actions(
@@ -390,10 +596,8 @@ class ArenaPolicyRouter:
         gpu_actions: torch.Tensor,
     ) -> None:
         """Overwrite `gpu_actions` [P_g] in-place for frozen neural Zoo opponents (discrete90 mode)."""
-        for opp in self.active_opponents:
-            gslot = opp.group_slots[group_idx]
-            if gslot is None:
-                continue
+        for opp in self.group_active_opponents[group_idx]:
+            gslot = opp.slot
             idx = gslot.opp_indices
             if gslot.graph is not None:
                 gslot.ent_buf.copy_(gpu_entities.index_select(0, idx))
@@ -402,10 +606,13 @@ class ArenaPolicyRouter:
                 gslot.graph.replay()
                 gpu_actions.index_copy_(0, idx, gslot.act_buf)
             else:
-                logits = opp.model.actor_logits(
-                    gpu_entities.index_select(0, idx),
-                    gpu_entity_mask.index_select(0, idx),
-                    gpu_action_mask.index_select(0, idx),
+                logits = (
+                    gslot.model.actor_logits(
+                        gpu_entities.index_select(0, idx),
+                        gpu_entity_mask.index_select(0, idx),
+                        gpu_action_mask.index_select(0, idx),
+                    )
+                    * gslot.inv_temp_buf
                 )
                 acts, _ = sample_masked_gumbel_max(logits)
                 gpu_actions.index_copy_(0, idx, acts)
@@ -420,10 +627,8 @@ class ArenaPolicyRouter:
         gpu_controls: torch.Tensor,
     ) -> None:
         """Overwrite `gpu_controls` [P_g, 8] in-place for frozen neural Zoo opponents (direct controls)."""
-        for opp in self.active_opponents:
-            gslot = opp.group_slots[group_idx]
-            if gslot is None:
-                continue
+        for opp in self.group_active_opponents[group_idx]:
+            gslot = opp.slot
             idx = gslot.opp_indices
             if gslot.graph is not None:
                 gslot.ent_buf.copy_(gpu_entities.index_select(0, idx))
@@ -435,8 +640,8 @@ class ArenaPolicyRouter:
                 sub_e = gpu_entities.index_select(0, idx)
                 sub_em = gpu_entity_mask.index_select(0, idx)
                 sub_am = gpu_action_mask.index_select(0, idx)
-                logits = opp.model.actor_logits(sub_e, sub_em, sub_am)
-                if getattr(opp.model, "is_factored", False):
+                logits = gslot.model.actor_logits(sub_e, sub_em, sub_am) * gslot.inv_temp_buf
+                if getattr(gslot.model, "is_factored", False):
                     act_m = factored_active_axis_mask(sub_e, sub_am)
                     _, ctrls, _ = sample_factored_gumbel_max(logits, act_m)
                 else:
@@ -451,16 +656,16 @@ class ArenaPolicyRouter:
         cpu_action_mask: torch.Tensor,
     ) -> list[tuple[Any, list[int], list[dict[str, Any]], list[int], torch.Tensor]]:
         """Fast (~0.1ms) state snapshot for external-bot arenas while sim_group is synced."""
-        if not self.active_external:
+        exts = self.group_active_external[group_idx]
+        if not exts:
             return []
         captured = []
-        for ext in self.active_external:
-            assigns = ext.group_assignments[group_idx]
-            if not assigns:
+        for ext in exts:
+            if not ext.assignments:
                 continue
-            states = [sim_group.get_arena_state(a) for (a, _, _) in assigns]
-            local_ps = [lp for (_, lp, _) in assigns]
-            flat_ps = [fp for (_, _, fp) in assigns]
+            states = [sim_group.get_arena_state(a) for (a, _, _) in ext.assignments]
+            local_ps = [lp for (_, lp, _) in ext.assignments]
+            flat_ps = [fp for (_, _, fp) in ext.assignments]
             amasks = cpu_action_mask[flat_ps].clone()
             captured.append((ext.bot, flat_ps, states, local_ps, amasks))
         return captured
@@ -472,7 +677,7 @@ class ArenaPolicyRouter:
         *,
         use_direct_controls: bool,
     ) -> list[tuple[list[int], np.ndarray, np.ndarray]]:
-        """Run batched external bot forward passes (overlapped with RocketSim first-half & GPU infer!)."""
+        """Run batched external bot forward passes."""
         if not captured:
             return []
         overrides: list[tuple[list[int], np.ndarray, np.ndarray]] = []
@@ -509,8 +714,8 @@ class ArenaPolicyRouter:
         """Track Main Agent goals for/against each active Zoo & External opponent."""
         goals_for = 0
         goals_against = 0
-        for opp in (*self.active_opponents, *self.active_external):
-            probes = opp.group_main_probe_indices[group_idx]
+        for opp in (*self.group_active_opponents[group_idx], *self.group_active_external[group_idx]):
+            probes = opp.main_probe_indices
             if probes.numel() == 0:
                 continue
             terms = cpu_terminals.index_select(0, probes)

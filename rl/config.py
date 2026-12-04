@@ -29,6 +29,8 @@ class SimConfig:
     num_arenas_per_group: int = 256
     num_groups: int = 2
     team_size: int = 1
+    group_team_sizes: list[int] | None = None    # Optional per-group team sizes (e.g. [1, 2, 3])
+    group_num_arenas: list[int] | None = None    # Optional per-group arena counts (e.g. [256, 128, 96])
     num_threads_per_group: int = 0
     tick_skip: int = 8
     action_delay: int = 7
@@ -94,6 +96,8 @@ class PPOConfig:
     jump_logit_bias_boost: float = 0.0    # One-time additive bias on Action90V2 jump=1 logits on resume
     critic_warmup_steps: int = 0          # Freeze actor while critic warms up on-policy (for SL->RL crossover)
     actor_lr_warmup_steps: int = 0        # Smooth linear actor LR ramp after critic_warmup_steps (prevents cold-Adam shock)
+    init_actor_from_bundle: str | None = None  # Branch a fresh run at step=0 copying ONLY actor weights (fresh critic!)
+    reset_critic_on_resume: bool = False  # Re-init critic trunk/head/optimizer on checkpoint resume
     kl_prior_bundle: str | None = None    # Optional frozen SL checkpoint bundle for KL-to-prior crossover
     kl_prior_coef_start: float = 0.0      # KL-to-prior weight start (decays to kl_prior_coef_end)
     kl_prior_coef_end: float = 0.0
@@ -103,6 +107,8 @@ class PPOConfig:
 @dataclass
 class CurriculumConfig:
     snapshot_bank_path: str | None = None
+    group_snapshot_banks: list[str | None] | None = None  # Optional per-group snapshot bank paths
+    group_kickoff_weights: list[float] | None = None      # Optional per-group kickoff weights
     kickoff_weight: float = 1.0           # Permanent kickoff floor (>= 0.20) when mixed curriculum is active
     procedural_weight: float = 0.0
     snapshot_weight: float = 0.0
@@ -125,7 +131,11 @@ class LeagueConfig:
     pfsp_floor: float = 0.03              # Non-zero anti-forgetting & stretch floor
     max_active_opponents: int = 4         # Max frozen GPU opponent models active simultaneously
     snapshot_add_interval_iters: int = 25 # Promote Main Agent snapshot into Zoo every N iters
-    opponent_refresh_iters: int = 5       # Re-sample active Zoo opponents via PFSP every M iters
+    opponent_refresh_iters: int = 25      # Re-sample active Zoo opponents via PFSP every M iters
+    seed_temperature: float = 1.0         # Inference temperature for kind=='seed' distilled clones (e.g. 0.3)
+    historical_temperature: float = 1.0   # Inference temperature for historical self-play snapshots
+    vram_cache_max_entries: int = 48      # Max cached opponent actor weight dicts in cache_device (0=disabled)
+    cache_device: str = "auto"            # auto (VRAM on CUDA, RAM on CPU) | cuda | cpu
     seed_bundles: list[str] = field(default_factory=list)
     external_opponents: list[str] = field(default_factory=list)  # e.g. ["element", "necto", "nexto", "london"]
     external_arena_fraction: float = 0.08 # Capped arena share for real external bots (e.g. ~40 of 512)
