@@ -366,13 +366,15 @@ def mine_buckets_and_stats_dataset(
         c0_y = ent0[:, 0, 1].numpy() * 5120.0
         c0_z = ent0[:, 0, 2].numpy() * 2044.0
         c0_gnd = ent0[:, 0, 19].numpy() > 0.5
-        c0_sup = ent0[:, 0, 23].numpy() > 0.5
+        c0_spd = np.linalg.norm(ent0[:, 0, 6:9].numpy(), axis=-1) * 2300.0
+        c0_sup = (ent0[:, 0, 23].numpy() > 0.5) | (c0_spd >= 2200.0)
 
         c1_x = ent1[:, 0, 0].numpy() * 4096.0
         c1_y = ent1[:, 0, 1].numpy() * 5120.0
         c1_z = ent1[:, 0, 2].numpy() * 2044.0
         c1_gnd = ent1[:, 0, 19].numpy() > 0.5
-        c1_sup = ent1[:, 0, 23].numpy() > 0.5
+        c1_spd = np.linalg.norm(ent1[:, 0, 6:9].numpy(), axis=-1) * 2300.0
+        c1_sup = (ent1[:, 0, 23].numpy() > 0.5) | (c1_spd >= 2200.0)
 
         bx = ent0[:, 1, 0].numpy() * 4096.0
         by = ent0[:, 1, 1].numpy() * 5120.0
