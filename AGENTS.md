@@ -14,3 +14,4 @@
 ## RunPod GPU Lifecycle
 - **Prefer fast cards in `EU-RO-1`:** Prioritize `RTX 4090` / `RTX 5090` / `RTX PRO Blackwell` over slower `L4` cards whenever available.
 - **Hold scarce GPUs across back-to-back runs:** Do not destroy a captured `RTX 4090` pod between closely spaced training/eval runs; terminate pods cleanly once the full GPU session is finished and verify `pod list == []` and zero active compute spend.
+- **Treat RunPod Network Volumes as ephemeral scratch, not durable storage:** RunPod schedules volumes for deletion if account balance drops below zero. Mirror every irreplaceable asset (canonical checkpoints, distilled Zoo seeds, SSL snapshot banks, and `runs/gauntlet_6anchor_ledger/ledger.sqlite`) to local disk via `scripts/sync_volume_s3.py pull` after every milestone (and use `scripts/sync_volume_s3.py push` to re-hydrate a fresh volume if needed).
