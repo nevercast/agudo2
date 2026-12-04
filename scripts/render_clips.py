@@ -549,7 +549,7 @@ def record_and_render_clips(
             elif r_blue < 0.0:
                 orange_goals += 1
 
-            should_save = (scored_blue if require_blue_goal else True) and len(ring) >= int(hz * 8)
+            should_save = (scored_blue if require_blue_goal else True) and len(ring) >= int(hz * 4)
             if should_save:
                 frames: list[bytes] = []
                 for item in ring:
@@ -591,6 +591,7 @@ def record_and_render_clips(
             blue.reset()
             orange.reset()
             trail.clear()
+            ring.clear()
 
     return saved
 
