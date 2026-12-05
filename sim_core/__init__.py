@@ -1,12 +1,33 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
 import torch
 
-from sim_core import _sim_core
+
+def _load_backend():
+    req = os.environ.get("AGUDO_SIM_BACKEND", "auto").strip().lower()
+    if req in ("auto", "v3"):
+        try:
+            from sim_core import _sim_core_v3 as mod
+            return mod, "v3"
+        except ImportError:
+            if req == "v3":
+                raise
+            from sim_core import _sim_core as mod
+            return mod, "v2"
+    if req == "v2":
+        from sim_core import _sim_core as mod
+        return mod, "v2"
+    raise ValueError(
+        f"Unknown AGUDO_SIM_BACKEND={req!r}; expected 'auto', 'v3', or 'v2'"
+    )
+
+
+_sim_core, BACKEND = _load_backend()
 
 ENTITY_COUNT: int = _sim_core.ENTITY_COUNT
 ENTITY_DIM: int = _sim_core.ENTITY_DIM
@@ -148,6 +169,7 @@ def obs_from_snapshot(
 
 __all__ = [
     "ArenaSnapshot",
+    "BACKEND",
     "ENTITY_COUNT",
     "ENTITY_DIM",
     "GroupBufferPointers",

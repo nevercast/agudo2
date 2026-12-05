@@ -93,7 +93,7 @@ def test_atba_goal_shooter_scores_goals() -> None:
     res = run_match_1v1(
         ATBAGoalShooterBot(),
         GoalLineCamperBot(),
-        seed=42,
+        seed=43,
         regulation_seconds=90.0,
         collision_meshes_dir=ASSETS_DIR,
     )

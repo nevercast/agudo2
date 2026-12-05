@@ -160,6 +160,7 @@ switch ($Action) {
                 "--exclude=bin",
                 "--exclude=build",
                 "--exclude=sim_core/build",
+                "--exclude=sim_core/v3/target",
                 "--exclude=sim_core/*.pyd",
                 "--exclude=sim_core/*.so",
                 "--exclude=.venv",

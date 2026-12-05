@@ -12,9 +12,12 @@ export DEBIAN_FRONTEND=noninteractive
 export PIP_CACHE_DIR="${CACHE_ROOT}/pip"
 export UV_CACHE_DIR="${CACHE_ROOT}/uv"
 export HF_HOME="${CACHE_ROOT}/hf"
-mkdir -p "${PIP_CACHE_DIR}" "${UV_CACHE_DIR}" "${HF_HOME}"
+export RUSTUP_HOME="${CACHE_ROOT}/rustup"
+export CARGO_HOME="${CACHE_ROOT}/cargo"
+mkdir -p "${PIP_CACHE_DIR}" "${UV_CACHE_DIR}" "${HF_HOME}" "${RUSTUP_HOME}" "${CARGO_HOME}"
+export PATH="${CARGO_HOME}/bin:${PATH}"
 
-echo "==> [1/4] Installing C++20 build toolchain & utilities (apt)"
+echo "==> [1/4] Installing C++20 / Rust build toolchains & utilities (apt + rustup)"
 apt-get update -qq
 apt-get install -y --no-install-recommends \
   build-essential \
@@ -24,7 +27,15 @@ apt-get install -y --no-install-recommends \
   tmux \
   rsync \
   pkg-config \
+  curl \
   ca-certificates
+
+if ! command -v rustc >/dev/null 2>&1; then
+  echo "Installing Rust toolchain via rustup into ${CARGO_HOME}..."
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+else
+  rustup update stable >/dev/null 2>&1 || true
+fi
 
 echo "==> [2/4] Installing Python dependencies into template PyTorch environment"
 # Official Runpod PyTorch templates ship torch+CUDA in system Python.
@@ -43,6 +54,8 @@ echo "CPU cores: $(nproc)"
 g++ --version | head -n 1
 cmake --version | head -n 1
 ninja --version | sed 's/^/ninja /'
+rustc --version
+cargo --version
 python3 - <<'PY'
 import sys, torch, numpy, yaml, nanobind
 print(f"Python:   {sys.version.split()[0]}")
@@ -53,12 +66,18 @@ print(f"NumPy:    {numpy.__version__}")
 print(f"nanobind: {nanobind.__version__}")
 PY
 
-echo "==> [4/4] Checking agudo2 repository at ${REPO_DIR}"
-if [ -f "${REPO_DIR}/sim_core/CMakeLists.txt" ]; then
-  echo "Found sim_core/CMakeLists.txt — building Release target + nanobind extension with Ninja..."
-  python3 "${REPO_DIR}/scripts/build_sim_core.py" --run-tests
+echo "==> [4/4] Building agudo2 sim_core extensions at ${REPO_DIR}"
+if [ -f "${REPO_DIR}/sim_core/v3/Cargo.toml" ] && [ -f "${REPO_DIR}/sim_core/CMakeLists.txt" ]; then
+  echo "Building RocketSim v3 (Rust+PyO3) and v2 (C++20+nanobind) backends..."
+  python3 "${REPO_DIR}/scripts/build_sim_core.py" --backend all --run-tests
+elif [ -f "${REPO_DIR}/sim_core/v3/Cargo.toml" ]; then
+  echo "Building RocketSim v3 (Rust+PyO3)..."
+  python3 "${REPO_DIR}/scripts/build_sim_core.py" --backend v3 --run-tests
+elif [ -f "${REPO_DIR}/sim_core/CMakeLists.txt" ]; then
+  echo "Found sim_core/CMakeLists.txt — building v2 Release target + nanobind extension..."
+  python3 "${REPO_DIR}/scripts/build_sim_core.py" --backend v2 --run-tests
 else
-  echo "No sim_core/CMakeLists.txt yet — skipping C++ build (ready once sim_core CMakeLists.txt is added)."
+  echo "No sim_core build manifest found yet — skipping native build."
 fi
 
 echo "==> Bootstrap complete."

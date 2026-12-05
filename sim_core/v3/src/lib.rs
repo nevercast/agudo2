@@ -1,0 +1,1061 @@
+pub mod action_90v2;
+pub mod arena_group;
+pub mod obs_entity;
+pub mod rewards;
+pub mod setters;
+pub mod snapshot;
+
+#[cfg(feature = "python")]
+mod py_bindings {
+    use std::sync::OnceLock;
+
+    use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
+    use pyo3::intern;
+    use pyo3::prelude::*;
+    use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+
+    use crate::action_90v2::NUM_ACTIONS_90V2;
+    use crate::arena_group::{
+        GroupBufferPointers, SimConfig, SimGroup, init_rocketsim as rust_init_rocketsim,
+    };
+    use crate::obs_entity::{ENTITY_COUNT, ENTITY_DIM, build_entity_obs_from_snapshot};
+    use crate::rewards::{
+        RewardConfig, TERMINAL_NORMAL, TERMINAL_NOT_TERMINAL, TERMINAL_TRUNCATED,
+    };
+    use crate::snapshot::{
+        ArenaSnapshot, BoostPadSymmetry, MAX_CARS, Mat3Pod, NUM_BOOST_PADS, SNAPSHOT_BYTES,
+        Vec3Pod, mirror_snapshot_left_right, rotator_to_rotmat,
+        swap_snapshot_teams as rust_swap_snapshot_teams,
+    };
+
+    fn map_err(msg: String) -> PyErr {
+        if msg.contains("out of range") {
+            PyIndexError::new_err(msg)
+        } else if msg.contains("expects")
+            || msg.contains("mismatch")
+            || msg.contains("must be")
+            || msg.contains("must satisfy")
+            || msg.contains("finite")
+            || msg.contains("sum to")
+            || msg.contains("null pointer")
+        {
+            PyValueError::new_err(msg)
+        } else {
+            PyRuntimeError::new_err(msg)
+        }
+    }
+
+    #[pyclass(name = "RewardConfig", module = "sim_core._sim_core_v3", from_py_object)]
+    #[derive(Clone)]
+    struct PyRewardConfig {
+        #[pyo3(get, set)]
+        goal_weight: f32,
+        #[pyo3(get, set)]
+        first_touch_weight: f32,
+        #[pyo3(get, set)]
+        touch_weight: f32,
+        #[pyo3(get, set)]
+        target_distance_weight: f32,
+        #[pyo3(get, set)]
+        ball_progress_weight: f32,
+        #[pyo3(get, set)]
+        vel_to_ball_weight: f32,
+        #[pyo3(get, set)]
+        vel_ball_to_goal_weight: f32,
+        #[pyo3(get, set)]
+        face_ball_weight: f32,
+        #[pyo3(get, set)]
+        touch_accel_weight: f32,
+        #[pyo3(get, set)]
+        aerial_touch_weight: f32,
+        #[pyo3(get, set)]
+        boost_pickup_weight: f32,
+        #[pyo3(get, set)]
+        normalization_distance: f32,
+        #[pyo3(get, set)]
+        potential_gamma: f32,
+    }
+
+    impl From<&PyRewardConfig> for RewardConfig {
+        fn from(v: &PyRewardConfig) -> Self {
+            Self {
+                goal_weight: v.goal_weight,
+                first_touch_weight: v.first_touch_weight,
+                touch_weight: v.touch_weight,
+                target_distance_weight: v.target_distance_weight,
+                ball_progress_weight: v.ball_progress_weight,
+                vel_to_ball_weight: v.vel_to_ball_weight,
+                vel_ball_to_goal_weight: v.vel_ball_to_goal_weight,
+                face_ball_weight: v.face_ball_weight,
+                touch_accel_weight: v.touch_accel_weight,
+                aerial_touch_weight: v.aerial_touch_weight,
+                boost_pickup_weight: v.boost_pickup_weight,
+                normalization_distance: v.normalization_distance,
+                potential_gamma: v.potential_gamma,
+            }
+        }
+    }
+
+    impl From<RewardConfig> for PyRewardConfig {
+        fn from(v: RewardConfig) -> Self {
+            Self {
+                goal_weight: v.goal_weight,
+                first_touch_weight: v.first_touch_weight,
+                touch_weight: v.touch_weight,
+                target_distance_weight: v.target_distance_weight,
+                ball_progress_weight: v.ball_progress_weight,
+                vel_to_ball_weight: v.vel_to_ball_weight,
+                vel_ball_to_goal_weight: v.vel_ball_to_goal_weight,
+                face_ball_weight: v.face_ball_weight,
+                touch_accel_weight: v.touch_accel_weight,
+                aerial_touch_weight: v.aerial_touch_weight,
+                boost_pickup_weight: v.boost_pickup_weight,
+                normalization_distance: v.normalization_distance,
+                potential_gamma: v.potential_gamma,
+            }
+        }
+    }
+
+    #[pymethods]
+    impl PyRewardConfig {
+        #[new]
+        fn new() -> Self {
+            RewardConfig::default().into()
+        }
+    }
+
+    #[pyclass(name = "SimConfig", module = "sim_core._sim_core_v3")]
+    struct PySimConfig {
+        #[pyo3(get, set)]
+        num_arenas: usize,
+        #[pyo3(get, set)]
+        team_size: usize,
+        #[pyo3(get, set)]
+        num_threads: usize,
+        #[pyo3(get, set)]
+        tick_skip: usize,
+        #[pyo3(get, set)]
+        action_delay: usize,
+        #[pyo3(get, set)]
+        no_touch_seconds: f32,
+        #[pyo3(get, set)]
+        max_episode_seconds: f32,
+        #[pyo3(get, set)]
+        reward: Py<PyRewardConfig>,
+        #[pyo3(get, set)]
+        collision_meshes_dir: String,
+        #[pyo3(get, set)]
+        pin_threads: bool,
+        #[pyo3(get, set)]
+        thread_affinity_offset: usize,
+        #[pyo3(get, set)]
+        light_mem_weight: bool,
+        #[pyo3(get, set)]
+        use_direct_controls: bool,
+    }
+
+    #[pymethods]
+    impl PySimConfig {
+        #[new]
+        fn new(py: Python<'_>) -> PyResult<Self> {
+            let d = SimConfig::default();
+            let reward = Py::new(py, PyRewardConfig::from(d.reward))?;
+            Ok(Self {
+                num_arenas: d.num_arenas,
+                team_size: d.team_size,
+                num_threads: d.num_threads,
+                tick_skip: d.tick_skip,
+                action_delay: d.action_delay,
+                no_touch_seconds: d.no_touch_seconds,
+                max_episode_seconds: d.max_episode_seconds,
+                reward,
+                collision_meshes_dir: d.collision_meshes_dir,
+                pin_threads: d.pin_threads,
+                thread_affinity_offset: d.thread_affinity_offset,
+                light_mem_weight: d.light_mem_weight,
+                use_direct_controls: d.use_direct_controls,
+            })
+        }
+    }
+
+    #[pyclass(name = "GroupBufferPointers", module = "sim_core._sim_core_v3")]
+    #[derive(Clone, Copy, Default)]
+    struct PyGroupBufferPointers {
+        inner: GroupBufferPointers,
+    }
+
+    #[pymethods]
+    impl PyGroupBufferPointers {
+        #[new]
+        fn new() -> Self {
+            Self::default()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (
+            entities,
+            entity_mask,
+            action_mask,
+            actions,
+            rewards,
+            terminals,
+            boot_indices,
+            boot_entities,
+            boot_entity_mask,
+            controls = 0
+        ))]
+        fn set_ptrs(
+            &mut self,
+            entities: usize,
+            entity_mask: usize,
+            action_mask: usize,
+            actions: usize,
+            rewards: usize,
+            terminals: usize,
+            boot_indices: usize,
+            boot_entities: usize,
+            boot_entity_mask: usize,
+            controls: usize,
+        ) {
+            self.inner.set_ptrs(
+                entities,
+                entity_mask,
+                action_mask,
+                actions,
+                rewards,
+                terminals,
+                boot_indices,
+                boot_entities,
+                boot_entity_mask,
+                controls,
+            );
+        }
+    }
+
+    #[pyclass(name = "ArenaSnapshot", module = "sim_core._sim_core_v3", from_py_object)]
+    #[derive(Clone, Copy)]
+    struct PyArenaSnapshot {
+        inner: ArenaSnapshot,
+    }
+
+    #[pymethods]
+    impl PyArenaSnapshot {
+        #[new]
+        fn new() -> Self {
+            Self {
+                inner: ArenaSnapshot::default(),
+            }
+        }
+
+        #[getter]
+        fn version(&self) -> u32 {
+            self.inner.version
+        }
+
+        #[getter]
+        fn num_blue(&self) -> u8 {
+            self.inner.num_blue
+        }
+
+        #[getter]
+        fn num_orange(&self) -> u8 {
+            self.inner.num_orange
+        }
+
+        #[getter]
+        fn tick_count(&self) -> u64 {
+            self.inner.tick_count
+        }
+
+        fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+            let buf = self.inner.to_bytes();
+            PyBytes::new(py, &buf)
+        }
+
+        #[staticmethod]
+        fn from_bytes(b: &Bound<'_, PyBytes>) -> PyResult<Self> {
+            let snap = ArenaSnapshot::from_bytes(b.as_bytes()).map_err(PyValueError::new_err)?;
+            Ok(Self { inner: snap })
+        }
+    }
+
+    #[pyclass(name = "SimGroup", module = "sim_core._sim_core_v3")]
+    struct PySimGroup {
+        inner: SimGroup,
+        pad_pos_tuples: OnceLock<[Py<PyTuple>; NUM_BOOST_PADS]>,
+    }
+
+    #[pymethods]
+    impl PySimGroup {
+        #[new]
+        #[pyo3(signature = (config, base_seed = 1))]
+        fn new(py: Python<'_>, config: &PySimConfig, base_seed: u64) -> PyResult<Self> {
+            let reward_cfg = RewardConfig::from(&*config.reward.borrow(py));
+            let rust_cfg = SimConfig {
+                num_arenas: config.num_arenas,
+                team_size: config.team_size,
+                num_threads: config.num_threads,
+                tick_skip: config.tick_skip,
+                action_delay: config.action_delay,
+                no_touch_seconds: config.no_touch_seconds,
+                max_episode_seconds: config.max_episode_seconds,
+                reward: reward_cfg,
+                collision_meshes_dir: config.collision_meshes_dir.clone(),
+                pin_threads: config.pin_threads,
+                thread_affinity_offset: config.thread_affinity_offset,
+                light_mem_weight: config.light_mem_weight,
+                use_direct_controls: config.use_direct_controls,
+            };
+            let grp = py
+                .detach(|| SimGroup::new(rust_cfg, base_seed))
+                .map_err(map_err)?;
+            Ok(Self {
+                inner: grp,
+                pad_pos_tuples: OnceLock::new(),
+            })
+        }
+
+        fn bind_buffers(&mut self, ptrs: &PyGroupBufferPointers) -> PyResult<()> {
+            self.inner.bind_buffers(ptrs.inner).map_err(map_err)
+        }
+
+        fn reset_all(&mut self, py: Python<'_>) -> PyResult<()> {
+            py.detach(|| self.inner.reset_all()).map_err(map_err)
+        }
+
+        fn step_first_half_async(&mut self, py: Python<'_>) -> PyResult<()> {
+            py.detach(|| self.inner.step_first_half_async())
+                .map_err(map_err)
+        }
+
+        fn step_second_half_async(&mut self, py: Python<'_>) -> PyResult<()> {
+            py.detach(|| self.inner.step_second_half_async())
+                .map_err(map_err)
+        }
+
+        fn sync(&mut self, py: Python<'_>) -> PyResult<usize> {
+            py.detach(|| self.inner.sync()).map_err(map_err)
+        }
+
+        fn set_setter_weights(&self, weights: Vec<f32>) -> PyResult<()> {
+            self.inner.set_setter_weights(&weights).map_err(map_err)
+        }
+
+        fn push_snapshots(&self, snapshots: Vec<PyArenaSnapshot>) {
+            let snaps = snapshots.into_iter().map(|s| s.inner).collect();
+            self.inner.push_snapshots(snaps);
+        }
+
+        fn capture_snapshot(&self, arena_idx: usize) -> PyResult<PyArenaSnapshot> {
+            let snap = self.inner.capture_snapshot(arena_idx).map_err(map_err)?;
+            Ok(PyArenaSnapshot { inner: snap })
+        }
+
+        fn get_arena_state<'py>(&self, py: Python<'py>, arena_idx: usize) -> PyResult<Bound<'py, PyDict>> {
+            let snap = self.inner.capture_snapshot(arena_idx).map_err(map_err)?;
+            let sym = self.inner.pad_symmetry();
+
+            let vec3_tuple = |v: Vec3Pod| (v.x, v.y, v.z);
+
+            let k_pos = intern!(py, "pos");
+            let k_vel = intern!(py, "vel");
+            let k_ang_vel = intern!(py, "ang_vel");
+
+            let ball = PyDict::new(py);
+            ball.set_item(k_pos, vec3_tuple(snap.ball.pos))?;
+            ball.set_item(k_vel, vec3_tuple(snap.ball.vel))?;
+            ball.set_item(k_ang_vel, vec3_tuple(snap.ball.ang_vel))?;
+
+            let k_team = intern!(py, "team");
+            let k_forward = intern!(py, "forward");
+            let k_right = intern!(py, "right");
+            let k_up = intern!(py, "up");
+            let k_boost = intern!(py, "boost");
+            let k_is_on_ground = intern!(py, "is_on_ground");
+            let k_has_jumped = intern!(py, "has_jumped");
+            let k_has_double_jumped = intern!(py, "has_double_jumped");
+            let k_has_flipped = intern!(py, "has_flipped");
+            let k_is_demoed = intern!(py, "is_demoed");
+            let k_demo_respawn_timer = intern!(py, "demo_respawn_timer");
+            let k_air_time_since_jump = intern!(py, "air_time_since_jump");
+            let k_has_flip_or_jump = intern!(py, "has_flip_or_jump");
+            let k_last_controls = intern!(py, "last_controls");
+
+            let n_cars = (usize::from(snap.num_blue) + usize::from(snap.num_orange)).min(MAX_CARS);
+            let mut car_dicts = Vec::with_capacity(n_cars);
+            for i in 0..n_cars {
+                let c = &snap.cars[i];
+                let cd = PyDict::new(py);
+                cd.set_item(k_team, c.team as i32)?;
+                cd.set_item(k_pos, vec3_tuple(c.pos))?;
+                cd.set_item(k_vel, vec3_tuple(c.vel))?;
+                cd.set_item(k_ang_vel, vec3_tuple(c.ang_vel))?;
+                cd.set_item(k_forward, vec3_tuple(c.rot_mat.forward))?;
+                cd.set_item(k_right, vec3_tuple(c.rot_mat.right))?;
+                cd.set_item(k_up, vec3_tuple(c.rot_mat.up))?;
+                cd.set_item(k_boost, c.boost)?;
+                cd.set_item(k_is_on_ground, c.is_on_ground != 0)?;
+                cd.set_item(k_has_jumped, c.has_jumped != 0)?;
+                cd.set_item(k_has_double_jumped, c.has_double_jumped != 0)?;
+                cd.set_item(k_has_flipped, c.has_flipped != 0)?;
+                cd.set_item(k_is_demoed, c.is_demoed != 0)?;
+                cd.set_item(k_demo_respawn_timer, c.demo_respawn_timer)?;
+                cd.set_item(k_air_time_since_jump, c.air_time_since_jump)?;
+                let has_flip_or_jump = (c.is_on_ground != 0)
+                    || (c.has_jumped == 0)
+                    || ((c.has_double_jumped == 0)
+                        && (c.has_flipped == 0)
+                        && c.air_time_since_jump < 1.25);
+                cd.set_item(k_has_flip_or_jump, has_flip_or_jump)?;
+                cd.set_item(
+                    k_last_controls,
+                    (
+                        c.last_controls.throttle,
+                        c.last_controls.steer,
+                        c.last_controls.pitch,
+                        c.last_controls.yaw,
+                        c.last_controls.roll,
+                        f32::from(c.last_controls.jump),
+                        f32::from(c.last_controls.boost),
+                        f32::from(c.last_controls.handbrake),
+                    ),
+                )?;
+                car_dicts.push(cd);
+            }
+            let cars = PyList::new(py, &car_dicts)?;
+
+            let pad_pos_cache = self.pad_pos_tuples.get_or_init(|| {
+                std::array::from_fn(|k| {
+                    let p = sym.positions[k];
+                    (p.x, p.y, p.z).into_pyobject(py).unwrap().unbind()
+                })
+            });
+            let k_is_big = intern!(py, "is_big");
+            let k_is_active = intern!(py, "is_active");
+            let k_cooldown = intern!(py, "cooldown");
+
+            let mut pad_dicts = Vec::with_capacity(NUM_BOOST_PADS);
+            for k in 0..NUM_BOOST_PADS {
+                let pd = PyDict::new(py);
+                pd.set_item(k_pos, pad_pos_cache[k].bind(py))?;
+                pd.set_item(k_is_big, sym.is_big[k] != 0)?;
+                pd.set_item(k_is_active, snap.boost_pads[k].is_active != 0)?;
+                pd.set_item(k_cooldown, snap.boost_pads[k].cooldown)?;
+                pad_dicts.push(pd);
+            }
+            let pads = PyList::new(py, &pad_dicts)?;
+
+            let out = PyDict::new(py);
+            out.set_item(intern!(py, "tick_count"), snap.tick_count)?;
+            out.set_item(intern!(py, "ball"), ball)?;
+            out.set_item(intern!(py, "cars"), cars)?;
+            out.set_item(intern!(py, "boost_pads"), pads)?;
+            Ok(out)
+        }
+
+        #[getter]
+        fn num_arenas(&self) -> usize {
+            self.inner.num_arenas()
+        }
+        #[getter]
+        fn team_size(&self) -> usize {
+            self.inner.team_size()
+        }
+        #[getter]
+        fn players_per_arena(&self) -> usize {
+            self.inner.players_per_arena()
+        }
+        #[getter]
+        fn num_players(&self) -> usize {
+            self.inner.num_players()
+        }
+        #[getter]
+        fn num_threads(&self) -> usize {
+            self.inner.num_threads()
+        }
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (collision_meshes_dir, silent = true))]
+    fn init_rocketsim(py: Python<'_>, collision_meshes_dir: String, silent: bool) -> PyResult<()> {
+        py.detach(|| rust_init_rocketsim(&collision_meshes_dir, silent))
+            .map_err(map_err)
+    }
+
+    #[pyfunction]
+    fn mirror_snapshot(snapshot: &PyArenaSnapshot) -> PyArenaSnapshot {
+        PyArenaSnapshot {
+            inner: mirror_snapshot_left_right(&snapshot.inner, BoostPadSymmetry::default_soccar()),
+        }
+    }
+
+    #[pyfunction]
+    fn swap_snapshot_teams(snapshot: &PyArenaSnapshot) -> PyArenaSnapshot {
+        PyArenaSnapshot {
+            inner: rust_swap_snapshot_teams(&snapshot.inner, BoostPadSymmetry::default_soccar()),
+        }
+    }
+
+    #[pyfunction]
+    fn fill_obs_from_snapshot(
+        snapshot: &PyArenaSnapshot,
+        ego_idx: isize,
+        out_entities_ptr: usize,
+        out_mask_ptr: usize,
+    ) -> PyResult<()> {
+        let n_players =
+            usize::from(snapshot.inner.num_blue) + usize::from(snapshot.inner.num_orange);
+        if ego_idx < 0 || (ego_idx as usize) >= n_players {
+            return Err(PyIndexError::new_err(
+                "fill_obs_from_snapshot: ego_idx out of range",
+            ));
+        }
+        if out_entities_ptr == 0 || out_mask_ptr == 0 {
+            return Err(PyValueError::new_err(
+                "fill_obs_from_snapshot: received null output pointer",
+            ));
+        }
+        let ent_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                out_entities_ptr as *mut f32,
+                ENTITY_COUNT * ENTITY_DIM,
+            )
+        };
+        let mask_slice =
+            unsafe { std::slice::from_raw_parts_mut(out_mask_ptr as *mut u8, ENTITY_COUNT) };
+        build_entity_obs_from_snapshot(
+            &snapshot.inner,
+            ego_idx as usize,
+            BoostPadSymmetry::default_soccar(),
+            ent_slice,
+            mask_slice,
+        );
+        Ok(())
+    }
+
+    #[pyfunction]
+    fn snapshot_summary<'py>(py: Python<'py>, snapshot: &PyArenaSnapshot) -> PyResult<Bound<'py, PyDict>> {
+        let snap = &snapshot.inner;
+        let d = PyDict::new(py);
+        d.set_item(intern!(py, "num_blue"), snap.num_blue as i32)?;
+        d.set_item(intern!(py, "num_orange"), snap.num_orange as i32)?;
+        d.set_item(intern!(py, "tick_count"), snap.tick_count)?;
+        d.set_item(
+            intern!(py, "ball_pos"),
+            (snap.ball.pos.x, snap.ball.pos.y, snap.ball.pos.z),
+        )?;
+        d.set_item(
+            intern!(py, "ball_vel"),
+            (snap.ball.vel.x, snap.ball.vel.y, snap.ball.vel.z),
+        )?;
+        let n = (usize::from(snap.num_blue) + usize::from(snap.num_orange)).min(MAX_CARS);
+        let car_pos = PyList::new(
+            py,
+            (0..n).map(|i| (snap.cars[i].pos.x, snap.cars[i].pos.y, snap.cars[i].pos.z)),
+        )?;
+        d.set_item(intern!(py, "car_pos"), car_pos)?;
+        Ok(d)
+    }
+
+    fn parse_vec3_tuple(obj: &Bound<'_, PyAny>) -> PyResult<Vec3Pod> {
+        let t = obj.cast::<PyTuple>()?;
+        if t.len() < 3 {
+            return Err(PyValueError::new_err("Expected 3-element vector tuple"));
+        }
+        Ok(Vec3Pod::new(
+            t.get_item(0)?.extract::<f32>()?,
+            t.get_item(1)?.extract::<f32>()?,
+            t.get_item(2)?.extract::<f32>()?,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyfunction]
+    #[pyo3(signature = (
+        num_blue,
+        num_orange,
+        tick_count,
+        ball_pos,
+        ball_vel,
+        ball_ang_vel,
+        cars,
+        boost_pads = None
+    ))]
+    fn build_snapshot_from_state(
+        num_blue: i32,
+        num_orange: i32,
+        tick_count: u64,
+        ball_pos: &Bound<'_, PyTuple>,
+        ball_vel: &Bound<'_, PyTuple>,
+        ball_ang_vel: &Bound<'_, PyTuple>,
+        cars: &Bound<'_, PyList>,
+        boost_pads: Option<&Bound<'_, PyList>>,
+    ) -> PyResult<PyArenaSnapshot> {
+        if !(1..=3).contains(&num_blue) || !(1..=3).contains(&num_orange) {
+            return Err(PyValueError::new_err(
+                "build_snapshot_from_state: team sizes must be 1..3",
+            ));
+        }
+        if cars.len() != (num_blue + num_orange) as usize {
+            return Err(PyValueError::new_err(
+                "build_snapshot_from_state: cars length mismatch",
+            ));
+        }
+        let mut snap = ArenaSnapshot::default();
+        snap.version = 1;
+        snap.num_blue = num_blue as u8;
+        snap.num_orange = num_orange as u8;
+        snap.tick_count = tick_count;
+
+        snap.ball.pos = parse_vec3_tuple(ball_pos.as_any())?;
+        snap.ball.vel = parse_vec3_tuple(ball_vel.as_any())?;
+        snap.ball.ang_vel = parse_vec3_tuple(ball_ang_vel.as_any())?;
+        snap.ball.rot_mat = Mat3Pod::identity();
+
+        for (i, item) in cars.iter().enumerate() {
+            let cd = item.cast::<PyDict>()?;
+            let dst = &mut snap.cars[i];
+            let team_val = cd
+                .get_item("team")?
+                .ok_or_else(|| PyValueError::new_err("car dict missing `team`"))?
+                .extract::<i32>()?;
+            dst.team = team_val as u8;
+            dst.active = 1;
+            dst.pos = parse_vec3_tuple(
+                &cd.get_item("pos")?
+                    .ok_or_else(|| PyValueError::new_err("car dict missing `pos`"))?,
+            )?;
+            dst.vel = parse_vec3_tuple(
+                &cd.get_item("vel")?
+                    .ok_or_else(|| PyValueError::new_err("car dict missing `vel`"))?,
+            )?;
+            dst.ang_vel = parse_vec3_tuple(
+                &cd.get_item("ang_vel")?
+                    .ok_or_else(|| PyValueError::new_err("car dict missing `ang_vel`"))?,
+            )?;
+
+            if let (Some(fwd), Some(right), Some(up)) = (
+                cd.get_item("forward")?,
+                cd.get_item("right")?,
+                cd.get_item("up")?,
+            ) {
+                dst.rot_mat.forward = parse_vec3_tuple(&fwd)?;
+                dst.rot_mat.right = parse_vec3_tuple(&right)?;
+                dst.rot_mat.up = parse_vec3_tuple(&up)?;
+            } else {
+                let yaw = match cd.get_item("yaw")? {
+                    Some(v) => v.extract::<f32>()?,
+                    None => 0.0,
+                };
+                let pitch = match cd.get_item("pitch")? {
+                    Some(v) => v.extract::<f32>()?,
+                    None => 0.0,
+                };
+                let roll = match cd.get_item("roll")? {
+                    Some(v) => v.extract::<f32>()?,
+                    None => 0.0,
+                };
+                dst.rot_mat = Mat3Pod::from_mat3a(rotator_to_rotmat(pitch, yaw, roll));
+            }
+
+            dst.boost = match cd.get_item("boost")? {
+                Some(v) => v.extract::<f32>()?,
+                None => 33.333333,
+            };
+            dst.is_on_ground = match cd.get_item("is_on_ground")? {
+                Some(v) => u8::from(v.extract::<bool>()?),
+                None => 1,
+            };
+            dst.has_jumped = match cd.get_item("has_jumped")? {
+                Some(v) => u8::from(v.extract::<bool>()?),
+                None => 0,
+            };
+            dst.has_double_jumped = match cd.get_item("has_double_jumped")? {
+                Some(v) => u8::from(v.extract::<bool>()?),
+                None => 0,
+            };
+            dst.has_flipped = match cd.get_item("has_flipped")? {
+                Some(v) => u8::from(v.extract::<bool>()?),
+                None => 0,
+            };
+            dst.is_demoed = match cd.get_item("is_demoed")? {
+                Some(v) => u8::from(v.extract::<bool>()?),
+                None => 0,
+            };
+            dst.demo_respawn_timer = match cd.get_item("demo_respawn_timer")? {
+                Some(v) => v.extract::<f32>()?,
+                None => 0.0,
+            };
+            dst.is_supersonic = match cd.get_item("is_supersonic")? {
+                Some(v) => u8::from(v.extract::<bool>()?),
+                None => 0,
+            };
+        }
+
+        for pad in &mut snap.boost_pads {
+            pad.is_active = 1;
+            pad.cooldown = 0.0;
+        }
+        if let Some(pads_list) = boost_pads {
+            for (k, item) in pads_list.iter().take(NUM_BOOST_PADS).enumerate() {
+                let pt = item.cast::<PyTuple>()?;
+                snap.boost_pads[k].is_active = u8::from(pt.get_item(0)?.extract::<bool>()?);
+                snap.boost_pads[k].cooldown = pt.get_item(1)?.extract::<f32>()?;
+            }
+        }
+
+        Ok(PyArenaSnapshot { inner: snap })
+    }
+
+    #[pymodule]
+    fn _sim_core_v3(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add(
+            "__doc__",
+            "RocketSim v3 (Rust + PyO3) simulation core for agudo2 (zero Torch/CUDA linkage)",
+        )?;
+        m.add("ENTITY_COUNT", ENTITY_COUNT)?;
+        m.add("ENTITY_DIM", ENTITY_DIM)?;
+        m.add("NUM_ACTIONS", NUM_ACTIONS_90V2)?;
+        m.add("MAX_CARS", MAX_CARS)?;
+        m.add("NUM_BOOST_PADS", NUM_BOOST_PADS)?;
+        m.add("TERMINAL_NOT_TERMINAL", i32::from(TERMINAL_NOT_TERMINAL))?;
+        m.add("TERMINAL_NORMAL", i32::from(TERMINAL_NORMAL))?;
+        m.add("TERMINAL_TRUNCATED", i32::from(TERMINAL_TRUNCATED))?;
+        m.add("SNAPSHOT_BYTES", SNAPSHOT_BYTES)?;
+
+        m.add_function(wrap_pyfunction!(init_rocketsim, m)?)?;
+        m.add_function(wrap_pyfunction!(mirror_snapshot, m)?)?;
+        m.add_function(wrap_pyfunction!(swap_snapshot_teams, m)?)?;
+        m.add_function(wrap_pyfunction!(fill_obs_from_snapshot, m)?)?;
+        m.add_function(wrap_pyfunction!(snapshot_summary, m)?)?;
+        m.add_function(wrap_pyfunction!(build_snapshot_from_state, m)?)?;
+
+        m.add_class::<PyRewardConfig>()?;
+        m.add_class::<PySimConfig>()?;
+        m.add_class::<PyGroupBufferPointers>()?;
+        m.add_class::<PyArenaSnapshot>()?;
+        m.add_class::<PySimGroup>()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rocketsim::{
+        Arena, ArenaConfig, BallState, CarBodyConfig, CarState, GameMode, Team, Vec3A,
+    };
+
+    use crate::action_90v2::{Action90V2, NUM_ACTIONS_90V2, NUM_GROUND_ACTIONS_90V2};
+    use crate::arena_group::{GroupBufferPointers, SimConfig, SimGroup, init_rocketsim};
+    use crate::obs_entity::{ENTITY_COUNT, ENTITY_DIM, build_entity_obs_from_snapshot};
+    use crate::rewards::{ArenaRewardState, RewardConfig, TERMINAL_NORMAL, TERMINAL_TRUNCATED};
+    use crate::snapshot::{
+        ArenaSnapshot, BoostPadSymmetry, Mat3Pod, NUM_BOOST_PADS, SNAPSHOT_BYTES, Vec3Pod,
+        mirror_snapshot_left_right, rotmat_to_euler, rotator_to_rotmat, swap_snapshot_teams,
+    };
+
+    fn repo_assets_dir() -> String {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let assets = manifest.join("..").join("..").join("assets");
+        assets
+            .canonicalize()
+            .expect("missing ../../assets")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn test_action_90v2_layout_and_mirror() {
+        let ap = Action90V2::instance();
+
+        let mut dry_ground = CarState::default();
+        dry_ground.set_contact_flags(true, [true; 4]);
+        dry_ground.boost = 0.0;
+        let mut dry_mask = [0u8; NUM_ACTIONS_90V2];
+        ap.write_action_mask(&dry_ground, &mut dry_mask);
+        assert!(dry_mask[..NUM_GROUND_ACTIONS_90V2].iter().any(|&v| v == 1));
+        assert!(
+            dry_mask[NUM_GROUND_ACTIONS_90V2..]
+                .iter()
+                .enumerate()
+                .all(|(k, &v)| {
+                    let act = ap.to_controls(NUM_GROUND_ACTIONS_90V2 + k);
+                    if act.jump { v == 1 } else { v == 0 }
+                })
+        );
+
+        let mut dry_spent_air = CarState::default();
+        dry_spent_air.set_contact_flags(false, [false; 4]);
+        dry_spent_air.has_jumped = true;
+        dry_spent_air.has_flipped = true;
+        dry_spent_air.air_time_since_jump = 2.0;
+        dry_spent_air.boost = 0.0;
+        let mut spent_mask = [0u8; NUM_ACTIONS_90V2];
+        ap.write_action_mask(&dry_spent_air, &mut spent_mask);
+        for i in 0..NUM_ACTIONS_90V2 {
+            let act = ap.to_controls(i);
+            if act.boost {
+                assert_eq!(spent_mask[i], 0);
+            }
+            if act.jump {
+                assert_eq!(spent_mask[i], 0);
+            }
+        }
+
+        let mut air_boost = CarState::default();
+        air_boost.set_contact_flags(false, [false; 4]);
+        air_boost.has_jumped = true;
+        air_boost.has_flipped = true;
+        air_boost.air_time_since_jump = 2.0;
+        air_boost.boost = 50.0;
+        let mut air_mask = [0u8; NUM_ACTIONS_90V2];
+        ap.write_action_mask(&air_boost, &mut air_mask);
+        for &restored in &[6usize, 8, 10, 14, 18, 22] {
+            assert_eq!(air_mask[restored], 1, "restored index {restored}");
+        }
+
+        for i in 0..NUM_ACTIONS_90V2 {
+            let m = ap.mirror_index(i);
+            assert_eq!(ap.mirror_index(m), i);
+            let a = ap.to_controls(i);
+            let b = ap.to_controls(m);
+            assert_eq!(b.steer, -a.steer);
+            assert_eq!(b.yaw, -a.yaw);
+            assert_eq!(b.roll, -a.roll);
+            assert_eq!(b.pitch, a.pitch);
+            assert_eq!(b.throttle, a.throttle);
+            assert_eq!(b.jump, a.jump);
+            assert_eq!(b.boost, a.boost);
+            assert_eq!(b.handbrake, a.handbrake);
+        }
+    }
+
+    #[test]
+    fn test_euler_rotmat_roundtrip() {
+        for &(p, y, r) in &[(0.0f32, 0.75, 0.0), (0.3, -1.2, 2.95), (-0.4, 2.1, -3.0)] {
+            let m = rotator_to_rotmat(p, y, r);
+            let (p2, y2, r2) = rotmat_to_euler(m);
+            assert!((p - p2).abs() < 1e-5);
+            assert!((y - y2).abs() < 1e-5);
+            assert!((r - r2).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_pad_mapping_matches_live_arena() {
+        init_rocketsim(&repo_assets_dir(), true).unwrap();
+        let arena = Arena::try_new_with_config(ArenaConfig::new(GameMode::Soccar)).unwrap();
+        let live_sym = BoostPadSymmetry::from_arena(&arena);
+        let def_sym = BoostPadSymmetry::default_soccar();
+        assert_eq!(live_sym.canon_to_v3, def_sym.canon_to_v3);
+        assert_eq!(live_sym.v3_to_canon, def_sym.v3_to_canon);
+
+        for i in 0..NUM_BOOST_PADS {
+            assert_eq!(def_sym.mirror_x[def_sym.mirror_x[i]], i);
+            assert_eq!(def_sym.swap_teams[def_sym.swap_teams[i]], i);
+        }
+    }
+
+    #[test]
+    fn test_rewards_boundary_pbrs() {
+        let mut cfg = RewardConfig::default();
+        cfg.goal_weight = 1.0;
+        cfg.first_touch_weight = 0.25;
+        cfg.target_distance_weight = 0.05;
+        cfg.ball_progress_weight = 0.10;
+        cfg.normalization_distance = 12000.0;
+        cfg.potential_gamma = 0.99;
+
+        let mut c0 = CarState::default();
+        c0.phys.pos = Vec3A::new(0.0, -2000.0, 17.0);
+        let mut c1 = CarState::default();
+        c1.phys.pos = Vec3A::new(0.0, 2000.0, 17.0);
+        let teams = [Team::Blue, Team::Orange];
+
+        let mut b0 = BallState::DEFAULT;
+        b0.phys.pos = Vec3A::new(0.0, 0.0, 93.15);
+
+        let mut st_norm = ArenaRewardState::default();
+        st_norm.reset(2, &[&c0, &c1], &teams, &b0, &cfg);
+        let mut st_trunc = st_norm.clone();
+
+        let mut b1 = BallState::DEFAULT;
+        b1.phys.pos = Vec3A::new(0.0, 5200.0, 150.0);
+
+        let mut r_norm = [0.0f32; 4];
+        let mut r_trunc = [0.0f32; 4];
+        st_norm.compute(
+            2,
+            &[&c0, &c1],
+            &teams,
+            &[true, false],
+            &b1,
+            true,
+            TERMINAL_NORMAL,
+            &cfg,
+            &mut r_norm,
+        );
+        st_trunc.compute(
+            2,
+            &[&c0, &c1],
+            &teams,
+            &[true, false],
+            &b1,
+            false,
+            TERMINAL_TRUNCATED,
+            &cfg,
+            &mut r_trunc,
+        );
+
+        assert_eq!(r_norm[0], 1.0);
+        assert_eq!(r_norm[2], -1.0);
+        assert_eq!(r_trunc[0], 0.0);
+        assert!(r_trunc[1] > r_norm[1]);
+    }
+
+    #[test]
+    fn test_snapshot_bytes_and_symmetry_involution() {
+        let mut snap = ArenaSnapshot::default();
+        snap.num_blue = 1;
+        snap.num_orange = 1;
+        snap.tick_count = 42;
+        snap.ball.pos = Vec3Pod::new(100.0, 200.0, 150.0);
+        snap.cars[0].team = 0;
+        snap.cars[0].pos = Vec3Pod::new(-300.0, -500.0, 17.0);
+        snap.cars[0].rot_mat = Mat3Pod::from_mat3a(rotator_to_rotmat(0.1, 0.8, -0.2));
+        snap.cars[1].team = 1;
+        snap.cars[1].pos = Vec3Pod::new(300.0, 500.0, 17.0);
+        snap.cars[1].rot_mat = Mat3Pod::from_mat3a(rotator_to_rotmat(0.1, -2.3, 0.2));
+
+        let raw = snap.to_bytes();
+        assert_eq!(raw.len(), SNAPSHOT_BYTES);
+        let decoded = ArenaSnapshot::from_bytes(&raw).unwrap();
+        assert_eq!(decoded.tick_count, 42);
+
+        let sym = BoostPadSymmetry::default_soccar();
+        let mir = mirror_snapshot_left_right(&snap, sym);
+        let mir2 = mirror_snapshot_left_right(&mir, sym);
+        assert_eq!(mir2.ball.pos, snap.ball.pos);
+
+        let sw = swap_snapshot_teams(&snap, sym);
+        let sw2 = swap_snapshot_teams(&sw, sym);
+        assert_eq!(sw2.cars[0].pos, snap.cars[0].pos);
+
+        let mut e0 = vec![0.0f32; ENTITY_COUNT * ENTITY_DIM];
+        let mut m0 = vec![0u8; ENTITY_COUNT];
+        let mut e1 = vec![0.0f32; ENTITY_COUNT * ENTITY_DIM];
+        let mut m1 = vec![0u8; ENTITY_COUNT];
+        build_entity_obs_from_snapshot(&snap, 0, sym, &mut e0, &mut m0);
+        build_entity_obs_from_snapshot(&sw, 1, sym, &mut e1, &mut m1);
+        assert_eq!(m0, m1);
+        for (a, b) in e0.iter().zip(e1.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_simgroup_determinism_and_truncation() {
+        init_rocketsim(&repo_assets_dir(), true).unwrap();
+
+        let make_run = |seed: u64| -> (Vec<f32>, Vec<f32>) {
+            let mut cfg = SimConfig::default();
+            cfg.num_arenas = 4;
+            cfg.team_size = 2;
+            cfg.num_threads = 2;
+            cfg.tick_skip = 8;
+            cfg.action_delay = 7;
+            cfg.no_touch_seconds = 0.0;
+            cfg.max_episode_seconds = 0.2; // 24 ticks = 3 steps -> truncates on step 3
+            cfg.collision_meshes_dir = repo_assets_dir();
+
+            let mut grp = SimGroup::new(cfg, seed).unwrap();
+            let p = grp.num_players();
+            let mut entities = vec![0.0f32; p * ENTITY_COUNT * ENTITY_DIM];
+            let mut entity_mask = vec![0u8; p * ENTITY_COUNT];
+            let mut action_mask = vec![0u8; p * NUM_ACTIONS_90V2];
+            let actions = vec![0i32; p];
+            let mut rewards = vec![0.0f32; p * 2];
+            let mut terminals = vec![0i8; p];
+            let mut boot_indices = vec![0i32; p];
+            let mut boot_entities = vec![0.0f32; p * ENTITY_COUNT * ENTITY_DIM];
+            let mut boot_entity_mask = vec![0u8; p * ENTITY_COUNT];
+
+            let mut ptrs = GroupBufferPointers::default();
+            ptrs.set_ptrs(
+                entities.as_mut_ptr() as usize,
+                entity_mask.as_mut_ptr() as usize,
+                action_mask.as_mut_ptr() as usize,
+                actions.as_ptr() as usize,
+                rewards.as_mut_ptr() as usize,
+                terminals.as_mut_ptr() as usize,
+                boot_indices.as_mut_ptr() as usize,
+                boot_entities.as_mut_ptr() as usize,
+                boot_entity_mask.as_mut_ptr() as usize,
+                0,
+            );
+            grp.bind_buffers(ptrs).unwrap();
+            grp.reset_all().unwrap();
+
+            let mut last_boot = 0;
+            for _ in 0..3 {
+                grp.step_first_half_async().unwrap();
+                grp.sync().unwrap();
+                grp.step_second_half_async().unwrap();
+                last_boot = grp.sync().unwrap();
+            }
+            assert_eq!(last_boot, p);
+            assert!(terminals.iter().all(|&t| t == TERMINAL_TRUNCATED));
+            (entities, rewards)
+        };
+
+        let (e_a, r_a) = make_run(12345);
+        let (e_b, r_b) = make_run(12345);
+        assert_eq!(e_a, e_b);
+        assert_eq!(r_a, r_b);
+
+        // Smoke-check 3v3 & direct controls
+        let mut cfg3 = SimConfig::default();
+        cfg3.num_arenas = 2;
+        cfg3.team_size = 3;
+        cfg3.use_direct_controls = true;
+        cfg3.collision_meshes_dir = repo_assets_dir();
+        let mut grp3 = SimGroup::new(cfg3, 99).unwrap();
+        let p3 = grp3.num_players();
+        assert_eq!(p3, 12);
+        let mut entities = vec![0.0f32; p3 * ENTITY_COUNT * ENTITY_DIM];
+        let mut entity_mask = vec![0u8; p3 * ENTITY_COUNT];
+        let mut action_mask = vec![0u8; p3 * NUM_ACTIONS_90V2];
+        let controls = vec![1.0f32; p3 * 8];
+        let mut rewards = vec![0.0f32; p3 * 2];
+        let mut terminals = vec![0i8; p3];
+        let mut boot_indices = vec![0i32; p3];
+        let mut boot_entities = vec![0.0f32; p3 * ENTITY_COUNT * ENTITY_DIM];
+        let mut boot_entity_mask = vec![0u8; p3 * ENTITY_COUNT];
+
+        let mut ptrs = GroupBufferPointers::default();
+        ptrs.set_ptrs(
+            entities.as_mut_ptr() as usize,
+            entity_mask.as_mut_ptr() as usize,
+            action_mask.as_mut_ptr() as usize,
+            0,
+            rewards.as_mut_ptr() as usize,
+            terminals.as_mut_ptr() as usize,
+            boot_indices.as_mut_ptr() as usize,
+            boot_entities.as_mut_ptr() as usize,
+            boot_entity_mask.as_mut_ptr() as usize,
+            controls.as_ptr() as usize,
+        );
+        grp3.bind_buffers(ptrs).unwrap();
+        grp3.reset_all().unwrap();
+        grp3.step_first_half_async().unwrap();
+        grp3.sync().unwrap();
+        grp3.step_second_half_async().unwrap();
+        grp3.sync().unwrap();
+        let snap3 = grp3.capture_snapshot(0).unwrap();
+        assert_eq!(snap3.num_blue, 3);
+        assert_eq!(snap3.num_orange, 3);
+        let _ = (CarBodyConfig::OCTANE, Arena::step_tick);
+    }
+}
