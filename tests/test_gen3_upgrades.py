@@ -244,3 +244,63 @@ def test_gen3_multimode_config_loads_cleanly() -> None:
     assert cfg.league.opponent_refresh_iters == 25
     assert cfg.ppo.init_actor_from_bundle == "/workspace/runs/zoo_seeds/gen2_750m"
     assert cfg.ppo.min_steady_sps >= 35000.0
+    assert cfg.ppo.appo_rho_clip == 1.0
+
+
+def test_appo_1lag_trust_region_rebase(tmp_path: Path) -> None:
+    """APPO/V-trace 1-lag rebase reports behavior_kl & capped rho and eliminates stale-ratio pg_loss bias."""
+    def _run(rho_clip: float) -> list[dict[str, float]]:
+        cfg = TrainConfig(
+            run_name=f"appo-test-{rho_clip}",
+            output_dir=str(tmp_path / f"run_{rho_clip}"),
+            seed=1234,
+            total_timesteps=999_999,
+            log_interval_iters=0,
+            checkpoint_interval_iters=0,
+            resume=False,
+            sim=SimConfig(
+                num_groups=1,
+                group_team_sizes=[1],
+                group_num_arenas=[4],
+                num_threads_per_group=1,
+                max_episode_seconds=20.0,
+            ),
+            model=ModelConfig(
+                d_model=32,
+                n_heads=2,
+                n_layers=1,
+                ffn_dim=64,
+                action_space="factored8",
+                use_bf16=False,
+            ),
+            ppo=PPOConfig(
+                steps_per_rollout=16,
+                minibatch_size=32,
+                epochs=2,
+                actor_lr=1.5e-3,
+                critic_lr=1e-3,
+                use_bf16=False,
+                compile_learner=False,
+                use_cuda_graph=False,
+                async_learner=True,
+                appo_rho_clip=rho_clip,
+            ),
+            curriculum=CurriculumConfig(kickoff_weight=1.0, procedural_weight=0.0, snapshot_weight=0.0),
+            league=LeagueConfig(enabled=False),
+        )
+        runner = AsyncPPORunner(cfg, device_override="cpu")
+        return runner.run(max_iterations=10)
+
+    hist_off = _run(0.0)
+    hist_on = _run(1.0)
+    assert len(hist_on) == 10
+    # Iter 1 is 0-lag (init_lp == old_lp -> behavior_kl ~ 0, rho_mean ~ 1.0)
+    assert hist_on[0]["ppo/behavior_kl"] < 1e-6
+    assert abs(hist_on[0]["ppo/behavior_rho_mean"] - 1.0) < 1e-5
+    # Later iters have real 1-lag behavior_kl > 0 and strictly capped rho_mean <= 1.0
+    assert any(r["ppo/behavior_kl"] > 1e-4 for r in hist_on[1:])
+    assert all(0.0 < r["ppo/behavior_rho_mean"] <= 1.0 + 1e-6 for r in hist_on[1:])
+    # Rebased APPO keeps mean approx_kl lower than raw stale-ratio 1-lag PPO
+    mean_kl_off = sum(r["ppo/approx_kl"] for r in hist_off[1:]) / 9.0
+    mean_kl_on = sum(r["ppo/approx_kl"] for r in hist_on[1:]) / 9.0
+    assert mean_kl_on < mean_kl_off

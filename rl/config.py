@@ -89,6 +89,7 @@ class PPOConfig:
     compile_actor_infer: bool = False
     use_cuda_graph: bool = True
     async_learner: bool = True            # 1-iteration-lag overlapped learner thread/stream
+    appo_rho_clip: float = 1.0            # APPO/V-trace capped IS weight + trust-region rebase for 1-lag async PPO (<=0 disables)
     prioritize_learn_stream: bool = False # If True: learn_stream=-1 (high), infer_stream=0 (normal)
     plasticity_log_interval: int = 10     # Log SVD effective rank & dormant neurons every N iters
     min_steady_sps: float = 0.0           # Low-SPS watchdog: abort if SPS < threshold for 3 iters after iter 5 (0=off)

@@ -339,6 +339,35 @@ class PPOLearner:
             out[start:end, 1] = vh
         return out
 
+    @torch.no_grad()
+    def _eval_actor_log_probs_batched(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        actions: torch.Tensor,
+        batch_size: int = 4096,
+    ) -> torch.Tensor:
+        """Compute current learner policy log-probs over a rollout for APPO 1-lag rebase."""
+        n = entities.shape[0]
+        out = torch.empty((n,), dtype=torch.float32, device=self.device)
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            mb_e = entities[start:end]
+            mb_em = entity_mask[start:end]
+            mb_am = action_mask[start:end]
+            mb_a = actions[start:end]
+            with self._autocast():
+                logits = self.model.actor_logits(mb_e, mb_em, mb_am)
+            if self.is_factored:
+                act_m = factored_active_axis_mask(mb_e, mb_am)
+                lp, _, _ = evaluate_factored_actions(logits, mb_a, act_m)
+            else:
+                log_probs_all = F.log_softmax(logits, dim=-1)
+                lp = log_probs_all.gather(1, mb_a.long().unsqueeze(-1)).squeeze(-1)
+            out[start:end] = lp.float()
+        return out
+
     def update(
         self,
         slot: RolloutSlot,
@@ -490,6 +519,25 @@ class PPOLearner:
         cur_kl_prior_coef = 0.0 if actor_frozen else self.kl_prior_coef_at(timesteps)
         kl_prior_coef_t = torch.tensor(cur_kl_prior_coef, dtype=torch.float32, device=self.device)
 
+        # APPO / V-trace 1-lag decoupling: when async_learner=True, slot.log_probs was recorded
+        # under behavior policy theta_{k-1} while learner starts at theta_k. Rebasing PPO's trust
+        # region to init_lp = log pi(theta_k) and scaling advantages by capped importance weight
+        # rho = clip(pi(theta_k)/pi(theta_{k-1}), max=appo_rho_clip) eliminates the ~12-iter 1-lag
+        # KL sawtooth and positive pg_loss bias while preserving full 1-lag async GPU overlap.
+        behavior_kl = 0.0
+        behavior_rho_mean = 1.0
+        if (not actor_frozen) and self.cfg.async_learner and self.cfg.appo_rho_clip > 0.0:
+            init_lp = self._eval_actor_log_probs_batched(
+                train_entities, train_emask, train_amask, train_actions, batch_size=eval_bs
+            )
+            beh_log_ratio = (init_lp - train_old_lp).clamp(-20.0, 20.0)
+            beh_ratio = beh_log_ratio.exp()
+            behavior_kl = float(((beh_ratio - 1.0) - beh_log_ratio).mean().item())
+            rho = beh_ratio.clamp(max=float(self.cfg.appo_rho_clip))
+            behavior_rho_mean = float(rho.mean().item())
+            pol_adv = pol_adv * rho
+            train_old_lp = init_lp
+
         # 3) Minibatch PPO epochs (GPU-side shuffle, fused compiled losses, zero mid-epoch host sync)
         mb_size = min(self.cfg.minibatch_size, max(n_train, 1))
         kl_stop_threshold = 1.5 * self.cfg.target_kl if self.cfg.target_kl > 0 else 0.0
@@ -606,6 +654,8 @@ class PPOLearner:
             "ppo/entropy": float(sum_entropy.item()) / denom_a,
             "ppo/ent_coef": cur_ent_coef,
             "ppo/approx_kl": float(sum_kl.item()) / denom_a,
+            "ppo/behavior_kl": behavior_kl,
+            "ppo/behavior_rho_mean": behavior_rho_mean,
             "ppo/kl_prior": float(sum_kl_prior.item()) / denom_a,
             "ppo/kl_prior_coef": cur_kl_prior_coef,
             "ppo/actor_lr": cur_actor_lr,
