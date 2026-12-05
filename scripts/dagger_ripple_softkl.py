@@ -56,6 +56,7 @@ from rl.models import (
     FACTORED_OFFSETS,
     FACTORED_TOTAL_LOGITS,
     ActorCriticEntityTx,
+    factored_active_axis_mask,
     factored_bins_to_controls,
     greedy_factored_controls,
 )
@@ -499,12 +500,14 @@ def _collect_ripple_dagger_worker(payload: dict[str, Any]) -> dict[str, Any]:
                 with torch.no_grad():
                     am = torch.zeros((take, 90), dtype=torch.uint8)
                     am[:, ACTION90_JUMP_PROBE_IDX] = aj_k[:take]
-                    lg = student.actor_logits(ent_k[:take].float(), em_k[:take], am)
+                    ent_f = ent_k[:take].float()
+                    lg = student.actor_logits(ent_f, em_k[:take], am)
+                    active_m = factored_active_axis_mask(ent_f, am)
                     eq = torch.ones((take,), dtype=torch.bool)
                     p29_t = torch.from_numpy(p29_k[:take])
                     for h in range(8):
                         s_i, e_i = FACTORED_OFFSETS[h], FACTORED_OFFSETS[h + 1]
-                        eq &= lg[:, s_i:e_i].argmax(dim=-1) == p29_t[:, s_i:e_i].argmax(dim=-1)
+                        eq &= (lg[:, s_i:e_i].argmax(dim=-1) == p29_t[:, s_i:e_i].argmax(dim=-1)) | (active_m[:, h] < 0.5)
                     agree_hits += int(eq.sum().item())
                     agree_total += take
 
