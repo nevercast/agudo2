@@ -157,9 +157,94 @@ def make_ripple_lookup_table(
 RIPPLE_LOOKUP_TABLE: np.ndarray = make_ripple_lookup_table()
 
 
+def build_ripple_m276_to_29() -> np.ndarray:
+    """Exact barycentric [276, 29] projection from Ripple's 276 actions to Agudo factored8 bins.
+
+    For every Ripple action row `u` (8 controls) and every factored8 axis `k` with sorted
+    bin grid `b_0 < ... < b_{M-1}`:
+      - Exact grid matches place weight 1.0 on the matching bin.
+      - Intermediate values (e.g. throttle=+0.5, 16-angle flip pitch/roll) split linearly
+        between adjacent bins so E[u_k] is preserved to floating-point precision.
+    """
+    from rl.models.heads import FACTORED_BIN_VALUES, FACTORED_OFFSETS, FACTORED_TOTAL_LOGITS
+
+    mat = np.zeros((RIPPLE_LOOKUP_TABLE.shape[0], FACTORED_TOTAL_LOGITS), dtype=np.float32)
+    for k, bins in enumerate(FACTORED_BIN_VALUES):
+        grid = np.asarray(bins, dtype=np.float64)
+        off = FACTORED_OFFSETS[k]
+        vals = np.clip(RIPPLE_LOOKUP_TABLE[:, k], grid[0], grid[-1])
+        hi = np.searchsorted(grid, vals, side="left")
+        hi = np.clip(hi, 0, len(grid) - 1)
+        for a in range(RIPPLE_LOOKUP_TABLE.shape[0]):
+            v = float(vals[a])
+            j_hi = int(hi[a])
+            if j_hi == 0 or abs(v - float(grid[j_hi])) <= 1e-9:
+                mat[a, off + j_hi] = 1.0
+            else:
+                j_lo = j_hi - 1
+                w_hi = (v - float(grid[j_lo])) / (float(grid[j_hi]) - float(grid[j_lo]))
+                mat[a, off + j_lo] = np.float32(1.0 - w_hi)
+                mat[a, off + j_hi] = np.float32(w_hi)
+    return mat
+
+
+M_276_TO_29: np.ndarray = build_ripple_m276_to_29()
+
+
 def _log_softmax(logits: np.ndarray) -> np.ndarray:
     shifted = logits.astype(np.float64) - np.max(logits, axis=-1, keepdims=True)
     return shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
+
+
+def ripple_target_probs_276(
+    logits_rl: np.ndarray,
+    logits_bcm: np.ndarray | None = None,
+    *,
+    target_mode: str = "cfg",
+    cfg_alpha: float = 0.5,
+    log_ratio_clip: float = 4.0,
+    kl_argmax_weight: float = 0.5,
+) -> np.ndarray:
+    """Compute smooth 276-way target probability distribution for Soft-KL distillation.
+
+    Modes:
+      - ``"rl"``: pure Ripple RL softmax ``p_rl``.
+      - ``"cfg"``: classifier-free / contrastive guidance
+        ``softmax(log p_rl + cfg_alpha * clip(log p_rl - log p_bcm, -clip, +clip))``.
+      - ``"kl_mix"``: ``kl_argmax_weight * one_hot(argmax_kl) + (1 - kl_argmax_weight) * p_rl``,
+        guaranteeing top-1 matches Ripple's exact ``mode=kl`` argmax while keeping soft marginals.
+    """
+    log_p = _log_softmax(np.asarray(logits_rl, dtype=np.float64))
+    if target_mode == "rl":
+        return np.exp(log_p).astype(np.float32)
+
+    if logits_bcm is None:
+        raise ValueError(f"target_mode={target_mode!r} requires logits_bcm from Ripple's BCM model")
+    log_b = _log_softmax(np.asarray(logits_bcm, dtype=np.float64))
+
+    if target_mode == "cfg":
+        delta = np.clip(log_p - log_b, -float(log_ratio_clip), float(log_ratio_clip))
+        guided = log_p + float(cfg_alpha) * delta
+        return np.exp(_log_softmax(guided)).astype(np.float32)
+
+    if target_mode == "kl_mix":
+        p_rl = np.exp(log_p)
+        kl_scores = p_rl * (log_p - log_b)
+        argmax_idx = np.argmax(kl_scores, axis=-1)
+        one_hot = np.zeros_like(p_rl)
+        if one_hot.ndim == 1:
+            one_hot[int(argmax_idx)] = 1.0
+        else:
+            one_hot[np.arange(one_hot.shape[0]), argmax_idx] = 1.0
+        w = float(np.clip(kl_argmax_weight, 0.0, 1.0))
+        return (w * one_hot + (1.0 - w) * p_rl).astype(np.float32)
+
+    raise ValueError(f"Unsupported Ripple target_mode: {target_mode!r} (expected 'rl', 'cfg', or 'kl_mix')")
+
+
+def ripple_probs_276_to_29(probs_276: np.ndarray) -> np.ndarray:
+    """Project 276-way Ripple probabilities to exact factored8 [..., 29] marginals."""
+    return np.asarray(probs_276, dtype=np.float32) @ M_276_TO_29
 
 
 def _build_ripple_pad_map(arena_pads: list[dict[str, Any]]) -> list[int]:
@@ -370,6 +455,7 @@ class RippleBot:
         *,
         base_path: str | Path | None = None,
         mode: str | RippleActionMode = RippleActionMode.DETERMINISTIC,
+        load_base: bool = False,
         stochastic_kickoffs: bool = False,
         seed: int = 0,
         collision_meshes_dir: str | Path = "assets",
@@ -381,7 +467,7 @@ class RippleBot:
         self.base_seed = int(seed)
         self.name = name or f"external_ripple_v1_1_{self.mode.value}"
 
-        needs_base = self.mode in (RippleActionMode.KL, RippleActionMode.INVERSE_KL)
+        needs_base = bool(load_base) or self.mode in (RippleActionMode.KL, RippleActionMode.INVERSE_KL)
         if needs_base:
             bp = Path(base_path) if base_path is not None else self.model_path.with_name("ripple-v1.1-bcm.onnx")
             if not bp.is_file():
@@ -405,6 +491,8 @@ class RippleBot:
         self.action_queue = np.zeros((RIPPLE_QUEUE_STEPS, 1, 8), dtype=np.float64)
         self._last_executed = np.zeros((1, 8), dtype=np.float64)
         self.last_logits: np.ndarray | None = None
+        self.last_base_logits: np.ndarray | None = None
+        self.last_reset_fill: np.ndarray = np.zeros(0, dtype=bool)
         self.steps: int = 0
 
         # Internal RippleObs physics timers (per player in ordered_cars)
@@ -430,6 +518,8 @@ class RippleBot:
         self._n_players = 0
         self._n_ctrl = 0
         self.last_logits = None
+        self.last_base_logits = None
+        self.last_reset_fill = np.zeros(0, dtype=bool)
         self.ball_predictor.clear()
 
     def _init_episode_state(self, arena_state: dict[str, Any], ordered_cars: list[dict[str, Any]], n_ctrl: int) -> None:
@@ -657,6 +747,8 @@ class RippleBot:
     def _select_action_indices(self, obs: tuple[np.ndarray, ...], *, force_stochastic: bool) -> np.ndarray:
         logits = self.model(obs)
         self.last_logits = logits.copy()
+        base_logits = self.base_model(obs) if self.base_model is not None else None
+        self.last_base_logits = base_logits.copy() if base_logits is not None else None
         mode = RippleActionMode.STOCHASTIC if force_stochastic else self.mode
         if mode == RippleActionMode.DETERMINISTIC:
             return logits.argmax(axis=-1)
@@ -665,17 +757,60 @@ class RippleBot:
             cdf = np.cumsum(np.exp(log_policy), axis=-1)
             u = self.rng.random((len(logits), 1))
             return np.minimum((u >= cdf).sum(axis=-1), logits.shape[-1] - 1)
-        assert self.base_model is not None
-        log_base = _log_softmax(self.base_model(obs))
+        assert base_logits is not None
+        log_base = _log_softmax(base_logits)
         weight = log_policy if mode == RippleActionMode.KL else log_base
         return (np.exp(weight) * (log_policy - log_base)).argmax(axis=-1)
+
+    def predict_logits(
+        self,
+        arena_state: dict[str, Any],
+        controlled_indices: list[int],
+        *,
+        elapsed_ticks: int = RIPPLE_TICK_SKIP,
+        override_action_queue: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Run Ripple's obs builder + ONNX networks with an optional explicit 6-step action queue.
+
+        Used for offline DAgger shadow-labeling of student trajectories: ``override_action_queue``
+        has shape ``(6, n_ctrl, 8)`` where ``[-1]`` executes at ``[t..t+3]`` and ``[0]`` executes
+        at ``[t+20..t+23]``. Returns ``(logits_rl, logits_bcm)`` targeting ticks ``[t+24..t+27]``.
+        """
+        cars = arena_state["cars"]
+        ctrl_set = set(controlled_indices)
+        ordered_cars = [cars[i] for i in controlled_indices] + [
+            c for idx, c in enumerate(cars) if idx not in ctrl_set
+        ]
+        n_ctrl = len(controlled_indices)
+        n_players = len(ordered_cars)
+        if (not self._initialized) or n_players != self._n_players or n_ctrl != self._n_ctrl:
+            self._init_episode_state(arena_state, ordered_cars, n_ctrl)
+
+        if override_action_queue is not None:
+            q = np.asarray(override_action_queue, dtype=np.float64)
+            if q.shape != (RIPPLE_QUEUE_STEPS, n_ctrl, 8):
+                raise ValueError(f"override_action_queue shape {q.shape} != {(RIPPLE_QUEUE_STEPS, n_ctrl, 8)}")
+            self.action_queue[:, :n_ctrl, :] = q
+
+        obs = self.build_obs_batch(arena_state, controlled_indices, elapsed_ticks=elapsed_ticks)
+        self._prev_prev_actions[:n_ctrl] = self._last_executed
+        self._last_executed = np.nan_to_num(self.action_queue[-1, :n_ctrl, :], nan=0.0).copy()
+
+        logits = self.model(obs)
+        base_logits = self.base_model(obs) if self.base_model is not None else None
+        self.last_logits = logits.copy()
+        self.last_base_logits = base_logits.copy() if base_logits is not None else None
+        self.steps += 1
+        return logits, base_logits
 
     def _push_and_pop_queue(self, chosen_indices: np.ndarray) -> np.ndarray:
         new_actions = RIPPLE_LOOKUP_TABLE[chosen_indices]  # (n_ctrl, 8)
         n_ctrl = new_actions.shape[0]
         invalid = np.isnan(self.action_queue[:, :n_ctrl, :])
-        if invalid.any():
-            for i in np.where(invalid.any(axis=(0, 2)))[0]:
+        reset_fill = invalid.any(axis=(0, 2))
+        self.last_reset_fill = reset_fill.copy()
+        if reset_fill.any():
+            for i in np.where(reset_fill)[0]:
                 self.action_queue[:, i, :] = new_actions[i]
         next_actions = self.action_queue[-1, :n_ctrl, :].copy()
         self.action_queue[1:, :n_ctrl, :] = self.action_queue[:-1, :n_ctrl, :]
