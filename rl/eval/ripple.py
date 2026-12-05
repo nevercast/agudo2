@@ -418,7 +418,9 @@ class RippleBot:
         self._has_flippeds = np.zeros(0, dtype=bool)
         self._flip_times = np.zeros(0, dtype=np.float64)
         self._flip_dirs = np.zeros((0, 2), dtype=np.float64)
-        self._handbrakes = np.zeros(0, dtype=np.float64)
+        # Preserve RippleObs's exact training-time dtype=bool quirk (src/obs.py:154):
+        # subtracting 2*dt from False produces True (1.0) in NumPy, which Ripple trained on!
+        self._handbrakes = np.zeros(0, dtype=bool)
         self._prev_prev_actions = np.zeros((0, 8), dtype=np.float64)
 
     def reset(self, *, seed: int | None = None) -> None:
@@ -459,7 +461,7 @@ class RippleBot:
         self._has_flippeds = np.zeros(n_players, dtype=bool)
         self._flip_times = np.zeros(n_players, dtype=np.float64)
         self._flip_dirs = np.zeros((n_players, 2), dtype=np.float64)
-        self._handbrakes = np.zeros(n_players, dtype=np.float64)
+        self._handbrakes = np.zeros(n_players, dtype=bool)
         self._prev_prev_actions = np.zeros((n_players, 8), dtype=np.float64)
         self._initialized = True
 
@@ -534,11 +536,13 @@ class RippleBot:
             if self._has_flippeds[i]:
                 self._flip_times[i] = min(self._flip_times[i] + ts, 120.0)
 
-            # Handbrake blend value
-            if bool(last_actions[7]):
-                self._handbrakes[i] = min(self._handbrakes[i] + 5.0 * ts / RIPPLE_TICKS_PER_SECOND, 1.0)
+            # Handbrake blend value (preserve exact src/obs.py:439-444 bool arithmetic!)
+            if last_actions[7]:
+                self._handbrakes[i] = min(bool(self._handbrakes[i]) + 5.0 * ts / RIPPLE_TICKS_PER_SECOND, 1.0) != 0.0
             else:
-                self._handbrakes[i] = max(self._handbrakes[i] - 2.0 * ts / RIPPLE_TICKS_PER_SECOND, 0.0)
+                # Match NumPy bool in-place -= semantics: False - delta -> True, then max(True, 0.) -> True
+                hb_after_sub = (float(self._handbrakes[i]) - 2.0 * ts / RIPPLE_TICKS_PER_SECOND) != 0.0
+                self._handbrakes[i] = max(float(hb_after_sub), 0.0) != 0.0
 
             self._prev_on_grounds[i] = on_ground
 
