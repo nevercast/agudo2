@@ -1,5 +1,7 @@
 run_name: agudo2-gen4-critic-warmup-6m
 output_dir: /workspace/runs/gen4_critic_warmup_6m
+experiment_group: gen4-clean-base
+tags: [gen4, critic-warmup, clean-base]
 seed: 20260908
 total_timesteps: 6000000
 log_interval_iters: 5
@@ -127,7 +129,8 @@ league:
   vram_cache_max_entries: 48
   cache_device: auto
   seed_bundles:
-    - /workspace/runs/zoo_seeds/distil_nexto_softkl_r3@1,2,3
+    - /workspace/runs/zoo_seeds/distil_nexto_softkl_r3@1
+    - /workspace/runs/zoo_seeds/distil_nexto_team_softkl_r3@2,3
     - /workspace/runs/zoo_seeds/distil_necto_softkl_r3@1,2,3
     - /workspace/runs/zoo_seeds/distil_element_softkl_r3@1
     - /workspace/runs/zoo_seeds/distil_london_softkl_r3@1

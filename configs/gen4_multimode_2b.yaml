@@ -1,8 +1,10 @@
 run_name: agudo2-gen4-multimode-2b
 output_dir: /workspace/runs/gen4_multimode_2b
+experiment_group: gen4-multimode-2b
+tags: [gen4, multimode, 2b, equivariant, rtx5090]
 seed: 20260908
 total_timesteps: 2000000000
-milestone_steps: [1000000000, 1500000000, 2000000000]
+milestone_steps: [500000000, 1000000000, 1500000000, 2000000000]
 log_interval_iters: 25
 checkpoint_interval_iters: 500
 keep_last_checkpoints: 5
@@ -88,7 +90,7 @@ ppo:
   appo_rho_clip: 1.0
   plasticity_log_interval: 50
   min_steady_sps: 120000.0
-  init_from_bundle: /workspace/runs/zoo_seeds/gen4_phasec_winner
+  init_from_bundle: /workspace/runs/zoo_seeds/gen4_sl_warm_critic_0m
   critic_warmup_steps: 0
   actor_lr_warmup_steps: 5000000
   kl_prior_bundle: null
