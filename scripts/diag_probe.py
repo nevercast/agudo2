@@ -19,10 +19,22 @@ from rl.telemetry import checkpoint_dict_from_bundle, push_diag_probes
 from sim_core import TERMINAL_NORMAL, make_sim_group
 
 
+def _quantize_ctrl(c: np.ndarray) -> np.ndarray:
+    """Quantize 8-axis controls into discrete bins for masked exact-8 / per-axis agreement."""
+    out = np.zeros(8, dtype=np.int8)
+    for i in range(5):
+        v = float(c[i])
+        out[i] = -1 if v < -0.33 else (1 if v > 0.33 else 0)
+    for i in range(5, 8):
+        out[i] = 1 if float(c[i]) > 0.5 else 0
+    return out
+
+
 def probe_against(
     cand: EntityTxPolicy,
     opp,
     *,
+    shadow_opp=None,
     seconds: float = 180.0,
     seed: int = 2026,
     assets_dir: Path,
@@ -44,6 +56,8 @@ def probe_against(
     grp.reset_all()
     cand.reset()
     opp.reset()
+    if shadow_opp is not None:
+        shadow_opp.reset()
 
     total_steps = int(round(seconds * 15.0))
     step_dt = 8.0 / 120.0
@@ -59,6 +73,11 @@ def probe_against(
     flip_steps = 0
     supersonic_steps = 0
 
+    sim_frames = 0
+    sim_exact8_hits = 0
+    sim_axis_sum = 0.0
+    sim_l1_sum = 0.0
+
     gf = ga = ko_f = op_f = ko_a = op_a = 0
     prev_ball_vel = None
     touch_dv_list: list[float] = []
@@ -73,8 +92,34 @@ def probe_against(
             buf.controls[0].copy_(torch.from_numpy(c0_act))
             buf.controls[1].copy_(torch.from_numpy(c1_act))
         else:
-            buf.actions[0] = cand.act(st, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0])
-            buf.actions[1] = opp.act(st, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1])
+            a0 = cand.act(st, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0])
+            a1 = opp.act(st, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1])
+            buf.actions[0] = a0
+            buf.actions[1] = a1
+            c0_act = np.asarray(st["cars"][0]["last_controls"], dtype=np.float32)
+
+        if shadow_opp is not None:
+            s0_act = policy_act_controls(
+                shadow_opp, st, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0]
+            )
+            qa = _quantize_ctrl(c0_act)
+            qb = _quantize_ctrl(s0_act)
+            on_g = bool(st["cars"][0]["is_on_ground"])
+            eq = qa == qb
+            diff = np.abs(c0_act - s0_act)
+            if on_g:
+                if bool(eq[0] and eq[1] and eq[5] and eq[6] and eq[7]):
+                    sim_exact8_hits += 1
+                sim_axis_sum += float(int(eq[0]) + int(eq[1]) + int(eq[5]) + int(eq[6]) + int(eq[7])) / 5.0
+                sim_l1_sum += float(diff[0] + diff[1] + diff[5] + diff[6] + diff[7]) / 5.0
+            else:
+                if bool(eq[0] and eq[2] and eq[3] and eq[4] and eq[5] and eq[6]):
+                    sim_exact8_hits += 1
+                sim_axis_sum += (
+                    float(int(eq[0]) + int(eq[2]) + int(eq[3]) + int(eq[4]) + int(eq[5]) + int(eq[6])) / 6.0
+                )
+                sim_l1_sum += float(diff[0] + diff[2] + diff[3] + diff[4] + diff[5] + diff[6]) / 6.0
+            sim_frames += 1
 
         grp.step_first_half_async()
         grp.sync()
@@ -135,8 +180,14 @@ def probe_against(
                     op_a += 1
             cand.reset()
             opp.reset()
+            if shadow_opp is not None:
+                shadow_opp.reset()
             steps_since_ko = 0
             prev_ball_vel = None
+
+    action_exact8_pct = (100.0 * sim_exact8_hits / sim_frames) if sim_frames > 0 else None
+    action_axis_pct = (100.0 * sim_axis_sum / sim_frames) if sim_frames > 0 else None
+    action_l1_sim_pct = (100.0 * (1.0 - (sim_l1_sum / sim_frames) / 2.0)) if sim_frames > 0 else None
 
     return {
         "opponent": opp.name,
@@ -160,7 +211,35 @@ def probe_against(
         "approx_airborne_aerial_touches": aerial_touch_cnt,
         "aerial_touches_z250": aerial_touch_z250_cnt,
         "mean_touch_dv": float(np.mean(touch_dv_list)) if touch_dv_list else 0.0,
+        "action_exact8_pct": action_exact8_pct,
+        "action_axis_pct": action_axis_pct,
+        "action_l1_sim_pct": action_l1_sim_pct,
     }
+
+
+def _build_opp_pair(name: str, device: str):
+    tp = REPO_ROOT / "third_party_bots"
+    if name == "element":
+        return (
+            ElementBot(tp / "element" / "model.p", device=device),
+            ElementBot(tp / "element" / "model.p", device=device),
+        )
+    if name == "nexto":
+        return (
+            NextoBot(tp / "nexto" / "nexto-model.pt", device=device),
+            NextoBot(tp / "nexto" / "nexto-model.pt", device=device),
+        )
+    if name == "necto":
+        return (
+            NectoBot(tp / "necto" / "necto-model.pt", device=device),
+            NectoBot(tp / "necto" / "necto-model.pt", device=device),
+        )
+    if name == "london":
+        return (
+            LondonBot(tp / "redd", device=device),
+            LondonBot(tp / "redd", device=device),
+        )
+    raise ValueError(f"Unknown probe opponent: {name}")
 
 
 def main() -> None:
@@ -169,29 +248,31 @@ def main() -> None:
     p.add_argument("--seconds", type=float, default=180.0)
     p.add_argument("--device", default="cuda")
     p.add_argument("--stochastic", action="store_true")
-    p.add_argument("--include-strong", action="store_true", help="Also probe vs Nexto & London")
+    p.add_argument("--include-strong", action="store_true", help="Also probe vs Necto & London")
     p.add_argument("--json-out", default=None)
     args = p.parse_args()
 
     assets_dir = REPO_ROOT / "assets"
     cand = EntityTxPolicy(args.bundle, device=args.device, deterministic=not args.stochastic)
-    opps = [
-        ElementBot(REPO_ROOT / "third_party_bots" / "element" / "model.p", device=args.device),
-        NextoBot(REPO_ROOT / "third_party_bots" / "nexto" / "nexto-model.pt", device=args.device),
-    ]
+    opp_names = ["element", "nexto"]
     if args.include_strong:
-        opps.extend([
-            NectoBot(REPO_ROOT / "third_party_bots" / "necto" / "necto-model.pt", device=args.device),
-            LondonBot(REPO_ROOT / "third_party_bots" / "redd", device=args.device),
-        ])
+        opp_names.extend(["necto", "london"])
+    opp_pairs = [_build_opp_pair(nm, args.device) for nm in opp_names]
     results = {
         "bundle": args.bundle,
         "step": cand.meta.step,
         "deterministic": not args.stochastic,
         "is_factored": cand.is_factored,
         "probes": [
-            probe_against(cand, opp, seconds=args.seconds, seed=2026, assets_dir=assets_dir)
-            for opp in opps
+            probe_against(
+                cand,
+                opp,
+                shadow_opp=shadow_opp,
+                seconds=args.seconds,
+                seed=2026,
+                assets_dir=assets_dir,
+            )
+            for opp, shadow_opp in opp_pairs
         ],
     }
     txt = json.dumps(results, indent=2)

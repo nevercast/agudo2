@@ -6,6 +6,8 @@ from dataclasses import asdict
 import json
 import os
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -1266,6 +1268,7 @@ class AsyncPPORunner:
         prune: bool = True,
         step_override: int | None = None,
         iter_override: int | None = None,
+        launch_probe: bool = False,
     ) -> BundleMeta | None:
         """Snapshot CPU checkpoint payload and serialize + prune (optionally on background I/O thread)."""
         self._drain_checkpoint_io(announce=False)
@@ -1302,6 +1305,8 @@ class AsyncPPORunner:
                     "bundle_uri": str(bundle_dir),
                 }
             )
+            if launch_probe:
+                self._spawn_diag_probe(bundle_dir, meta.step)
             return meta
 
         if async_io:
@@ -1313,6 +1318,89 @@ class AsyncPPORunner:
             return None
 
         return _finish_write()
+
+    def _spawn_diag_probe(self, bundle_dir: Path, step: int) -> None:
+        """Launch a low-priority single-threaded CPU diag_probe.py subprocess (zero GPU/SPS impact)."""
+        if not hasattr(self, "_probe_procs"):
+            self._probe_procs: list[tuple[subprocess.Popen[Any], Any]] = []
+        # Reap already finished background probe processes
+        alive: list[tuple[subprocess.Popen[Any], Any]] = []
+        for proc, log_fh in self._probe_procs:
+            if proc.poll() is not None:
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+            else:
+                alive.append((proc, log_fh))
+        self._probe_procs = alive
+
+        repo_root = Path(__file__).resolve().parents[2]
+        probe_script = repo_root / "scripts" / "diag_probe.py"
+        if not probe_script.is_file():
+            return
+        probes_dir = self.output_dir / "probes"
+        probes_dir.mkdir(parents=True, exist_ok=True)
+        out_json = probes_dir / f"probe_step_{step:012d}.json"
+        out_log = probes_dir / f"probe_step_{step:012d}.log"
+        cmd = [
+            sys.executable,
+            "-u",
+            str(probe_script),
+            "--bundle",
+            str(bundle_dir),
+            "--seconds",
+            str(float(self.cfg.probe_seconds)),
+            "--device",
+            "cpu",
+            "--json-out",
+            str(out_json),
+        ]
+        if self.cfg.probe_include_strong:
+            cmd.append("--include-strong")
+        env = dict(os.environ)
+        env["OMP_NUM_THREADS"] = "1"
+        env["MKL_NUM_THREADS"] = "1"
+        env["OPENBLAS_NUM_THREADS"] = "1"
+        env["TORCH_NUM_THREADS"] = "1"
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        try:
+            log_fh = out_log.open("w", encoding="utf-8")
+            kwargs: dict[str, Any] = {
+                "cwd": str(repo_root),
+                "env": env,
+                "stdout": log_fh,
+                "stderr": subprocess.STDOUT,
+            }
+            if os.name == "posix":
+                kwargs["preexec_fn"] = lambda: os.nice(10)
+            proc = subprocess.Popen(cmd, **kwargs)
+            self._probe_procs.append((proc, log_fh))
+            print(
+                f"  -> spawned background CPU diag_probe (pid={proc.pid}, step={step:,}, log={out_log.name})",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"  [warn] failed to spawn background diag_probe at step={step:,}: {exc}", flush=True)
+
+    def _wait_diag_probes(self, timeout_s: float = 120.0) -> None:
+        procs = getattr(self, "_probe_procs", [])
+        if not procs:
+            return
+        deadline = time.perf_counter() + max(0.0, float(timeout_s))
+        for proc, log_fh in procs:
+            rem = max(0.0, deadline - time.perf_counter())
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                pass
+            except Exception:
+                pass
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+        self._probe_procs = []
 
     def _record_metrics(self, row: dict[str, Any]) -> None:
         with self._metrics_path.open("a", encoding="utf-8") as f:
@@ -1345,6 +1433,8 @@ class AsyncPPORunner:
         pending_milestones = sorted(
             int(m) for m in (self.cfg.milestone_steps or []) if int(m) > self.timesteps
         )
+        probe_iv = max(0, int(self.cfg.probe_interval_steps))
+        next_probe_step = ((self.timesteps // probe_iv) + 1) * probe_iv if probe_iv > 0 else 0
 
         if self._parent_checkpoint_payload is not None:
             self.telemetry.register_checkpoint(self._parent_checkpoint_payload)
@@ -1364,17 +1454,41 @@ class AsyncPPORunner:
             self._push_zoo_snapshot(self.iteration, 0.0)
 
         def _maybe_save_milestones(step_now: int, iter_now: int) -> None:
+            nonlocal next_probe_step
+            probe_due = probe_iv > 0 and step_now >= next_probe_step
+            probe_target = next_probe_step if probe_due else 0
+            while probe_iv > 0 and step_now >= next_probe_step:
+                probe_target = next_probe_step
+                next_probe_step += probe_iv
+
+            saved_probe_ckpt = False
             while pending_milestones and step_now >= pending_milestones[0]:
                 ms = pending_milestones.pop(0)
                 ms_dir = self.checkpoints_dir / f"milestone_{ms:012d}"
+                trigger_probe = probe_due and (not saved_probe_ckpt) and (not pending_milestones or step_now < pending_milestones[0])
                 self.save_checkpoint(
                     async_io=True,
                     target_dir=ms_dir,
                     prune=False,
                     step_override=step_now,
                     iter_override=iter_now,
+                    launch_probe=trigger_probe,
                 )
+                if trigger_probe:
+                    saved_probe_ckpt = True
                 print(f"  -> queued milestone checkpoint target={ms:,} (step={step_now:,})")
+
+            if probe_due and not saved_probe_ckpt:
+                probe_dir = self.checkpoints_dir / f"probe_{probe_target:012d}"
+                self.save_checkpoint(
+                    async_io=True,
+                    target_dir=probe_dir,
+                    prune=False,
+                    step_override=step_now,
+                    iter_override=iter_now,
+                    launch_probe=True,
+                )
+                print(f"  -> queued periodic probe checkpoint target={probe_target:,} (step={step_now:,})")
 
         def _check_sps_watchdog(iter_num: int, overall_sps: float) -> None:
             nonlocal finalized_in_session, low_sps_streak
@@ -1553,6 +1667,7 @@ class AsyncPPORunner:
             if self._ckpt_executor is not None:
                 self._ckpt_executor.shutdown(wait=True)
                 self._ckpt_executor = None
+            self._wait_diag_probes(timeout_s=120.0)
             self.telemetry.finish_run(status=run_status)
 
         return history

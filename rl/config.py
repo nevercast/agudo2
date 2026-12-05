@@ -164,6 +164,9 @@ class TrainConfig:
     total_timesteps: int = 10_000_000
     max_wall_seconds: float = 0.0         # Optional wall-clock training budget in seconds (0=off)
     milestone_steps: list[int] = field(default_factory=list)  # Non-pruned milestone bundles saved when crossed
+    probe_interval_steps: int = 0         # Auto-run CPU diag_probe.py (mechanics + action sim) every N steps (0=off)
+    probe_seconds: float = 120.0          # Regulation seconds per anchor for automatic periodic diag probes
+    probe_include_strong: bool = True     # Include Necto & London in addition to Element & Nexto
     log_interval_iters: int = 1
     telemetry_zoo_interval_iters: int = 10  # Push Policy Zoo snapshot to telemetry server every N iters (0=refresh only)
     checkpoint_interval_iters: int = 25
