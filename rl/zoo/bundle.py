@@ -37,6 +37,7 @@ class BundleMeta:
     iteration: int
     run_name: str
     policy_hash: str
+    parent_policy_hash: str | None = None
 
 
 def _sha256_file(path: Path) -> str:
@@ -78,6 +79,7 @@ def snapshot_checkpoint_payload(
     actor_optimizer: torch.optim.Optimizer | None = None,
     critic_optimizer: torch.optim.Optimizer | None = None,
     extra_state: dict[str, Any] | None = None,
+    parent_policy_hash: str | None = None,
 ) -> dict[str, Any]:
     """Snapshot model weights and optional optimizer states into detached CPU tensors.
 
@@ -103,6 +105,7 @@ def snapshot_checkpoint_payload(
         "step": int(step),
         "iteration": int(iteration),
         "run_name": str(run_name),
+        "parent_policy_hash": parent_policy_hash,
     }
 
 
@@ -141,6 +144,7 @@ def write_checkpoint_payload(
             iteration=int(payload["iteration"]),
             run_name=str(payload["run_name"]),
             policy_hash=policy_hash,
+            parent_policy_hash=payload.get("parent_policy_hash"),
         )
         meta_path = tmp_dir / "meta.json"
         meta_path.write_text(
@@ -179,6 +183,7 @@ def save_checkpoint_bundle(
     actor_optimizer: torch.optim.Optimizer | None = None,
     critic_optimizer: torch.optim.Optimizer | None = None,
     extra_state: dict[str, Any] | None = None,
+    parent_policy_hash: str | None = None,
 ) -> BundleMeta:
     """Atomically write a self-contained schema-versioned checkpoint bundle.
 
@@ -195,6 +200,7 @@ def save_checkpoint_bundle(
         actor_optimizer=actor_optimizer,
         critic_optimizer=critic_optimizer,
         extra_state=extra_state,
+        parent_policy_hash=parent_policy_hash,
     )
     return write_checkpoint_payload(target_dir, payload)
 
@@ -226,7 +232,7 @@ def load_checkpoint_bundle(
             f"Bundle checksum mismatch at {src}: expected {raw_meta.get('policy_hash')}, got {actual_hash}"
         )
 
-    meta = BundleMeta(**raw_meta)
+    meta = BundleMeta(**{k: raw_meta[k] for k in BundleMeta.__dataclass_fields__ if k in raw_meta})
     mc_raw = dict(meta.model_config)
     # Gen-1 bundles lacked `action_space` -> default to discrete90
     if "action_space" not in mc_raw:

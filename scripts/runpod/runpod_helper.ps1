@@ -28,6 +28,7 @@ param(
     [int]$SizeGb = 20,
     [int]$ContainerDiskGb = 30,
     [string[]]$Env = @(),
+    [switch]$DisableTelemetry,
 
     [string]$SshHost,
     [int]$SshPort = 22,
@@ -135,10 +136,30 @@ switch ($Action) {
         if ($DataCenter) {
             $createArgs += @("--data-center-ids", $DataCenter)
         }
+        $effectiveEnv = @()
+        if (-not $DisableTelemetry) {
+            $explicitKeys = @{}
+            foreach ($ev in $Env) {
+                if ($ev -and $ev.Contains("=")) {
+                    $explicitKeys[$ev.Split("=", 2)[0].Trim()] = $true
+                }
+            }
+            foreach ($pair in @(
+                @("AGUDO_TELEMETRY_URL", "{{ RUNPOD_SECRET_AGUDO_TELEMETRY_URL }}"),
+                @("AGUDO_INGEST_TOKEN", "{{ RUNPOD_SECRET_AGUDO_INGEST_TOKEN }}")
+            )) {
+                if (-not $explicitKeys.ContainsKey($pair[0])) {
+                    $effectiveEnv += "$($pair[0])=$($pair[1])"
+                }
+            }
+        }
         foreach ($ev in $Env) {
             if ($ev) {
-                $createArgs += @("--env", $ev)
+                $effectiveEnv += $ev
             }
+        }
+        foreach ($ev in $effectiveEnv) {
+            $createArgs += @("--env", $ev)
         }
         Invoke-Runpod $createArgs
     }

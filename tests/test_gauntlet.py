@@ -123,17 +123,15 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
     )
     report = run_gauntlet(bundle_dir, cfg, repo_root=REPO_ROOT, include_external=True)
 
-    assert report["games_played"] == 12  # 6 active anchors * 2 side-swapped games
+    assert report["games_played"] == 8  # 4 active neural anchors * 2 side-swapped games
     assert set(report["per_opponent_winrate"].keys()) == {
-        "cheese_atba_shooter",
-        "external_tensorbot",
         "external_necto",
         "external_element",
         "external_nexto",
         "external_london",
     }
     assert 0.0 <= report["worst_case_winrate"] <= 1.0
-    assert report["ratings"]["cheese_atba_shooter"]["elo"] == pytest.approx(1000.0)
+    assert report["ratings"]["external_nexto"]["elo"] == pytest.approx(1102.0)
     assert report["elo_lower_95"] <= report["elo"] <= report["elo_upper_95"]
     gb = report["goal_breakdown"]
     assert gb["kickoff_window_seconds"] == pytest.approx(10.0)
@@ -146,14 +144,14 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
         cfg,
         repo_root=REPO_ROOT,
         include_external=True,
-        anchor_names=["cheese_atba_shooter", "external_tensorbot"],
+        anchor_names=["external_element", "external_nexto"],
     )
     assert cal["games_played"] == 2
 
     snap_dir = tmp_path / "ledger_snap"
     with GauntletLedger(ledger_dir, pool_id="smoke-gauntlet") as ledger:
-        assert len(ledger.all_games()) == 14
-        assert len(ledger.all_candidates()) == 7
+        assert len(ledger.all_games()) == 10
+        assert len(ledger.all_candidates()) == 5
         manifest = ledger.export_snapshot(snap_dir)
         assert (snap_dir / manifest["file"]).is_file()
         assert len(manifest["sha256"]) == 64
@@ -174,7 +172,7 @@ def test_gauntlet_tournament_ledger_bt_and_snapshot(tmp_path: Path) -> None:
         cfg_par,
         repo_root=REPO_ROOT,
         include_external=True,
-        anchor_names=["cheese_atba_shooter", "external_tensorbot"],
+        anchor_names=["external_element", "external_nexto"],
     )
     assert report_par["games_played"] == 4
     for opp, wr in report_par["per_opponent_winrate"].items():

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+from dataclasses import asdict
 import json
 import os
 import shutil
@@ -23,6 +24,7 @@ from rl.models import (
 from rl.models.entity_tx import NUM_DYNAMIC_TOKENS, PAD_FEATURE_DIM
 from rl.ppo.buffer import RolloutSlot
 from rl.ppo.learner import PPOLearner
+from rl.telemetry import TelemetryClient, checkpoint_dict_from_bundle
 from rl.zoo.bundle import (
     BundleMeta,
     find_latest_bundle,
@@ -680,6 +682,10 @@ class AsyncPPORunner:
         # Build or resume live learner model + optimizers
         self.timesteps = 0
         self.iteration = 0
+        self._parent_policy_hash: str | None = None
+        self._parent_run_id: str | None = None
+        self._parent_relation: str = ""
+        self._parent_checkpoint_payload: dict[str, Any] | None = None
         latest = find_latest_bundle(self.checkpoints_dir) if cfg.resume else None
         if latest is not None:
             model, meta, train_state = load_checkpoint_bundle(
@@ -687,6 +693,8 @@ class AsyncPPORunner:
             )
             self.timesteps = meta.step
             self.iteration = meta.iteration
+            if meta.parent_policy_hash:
+                self._parent_policy_hash = meta.parent_policy_hash
             reset_critic = bool(cfg.ppo.reset_critic_on_resume)
             if reset_critic:
                 fresh = ActorCriticEntityTx(model.cfg).to(self.device)
@@ -741,6 +749,13 @@ class AsyncPPORunner:
                 )
                 model.load_state_dict(src_model.state_dict())
                 del src_model
+                self._parent_policy_hash = src_meta.policy_hash
+                self._parent_run_id = src_meta.run_name if src_meta.run_name != cfg.run_name else None
+                self._parent_relation = "init_from_bundle"
+                self._parent_checkpoint_payload = checkpoint_dict_from_bundle(
+                    cfg.ppo.init_from_bundle,
+                    kind="sl_warmstart" if src_meta.step == 0 else ("warmup" if "warmup" in src_meta.run_name.lower() else "checkpoint"),
+                )
                 print(
                     f"[INIT] Branched actor+critic weights from {src_meta.run_name}@step{src_meta.step:,} "
                     f"into fresh step=0 run (warm critic preserved!)",
@@ -753,6 +768,13 @@ class AsyncPPORunner:
                 model.actor_trunk.load_state_dict(src_model.actor_trunk.state_dict())
                 model.actor_head.load_state_dict(src_model.actor_head.state_dict())
                 del src_model
+                self._parent_policy_hash = src_meta.policy_hash
+                self._parent_run_id = src_meta.run_name if src_meta.run_name != cfg.run_name else None
+                self._parent_relation = "init_actor_from_bundle"
+                self._parent_checkpoint_payload = checkpoint_dict_from_bundle(
+                    cfg.ppo.init_actor_from_bundle,
+                    kind="sl_warmstart" if src_meta.step == 0 else "checkpoint",
+                )
                 print(
                     f"[INIT] Branched actor weights from {src_meta.run_name}@step{src_meta.step:,} "
                     f"into fresh step=0 run (critic freshly initialized!)",
@@ -823,6 +845,7 @@ class AsyncPPORunner:
         self._slot_train_masks: list[torch.Tensor | None] = [None, None]
         self._ckpt_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._pending_ckpt_future: concurrent.futures.Future[BundleMeta] | None = None
+        self.telemetry = TelemetryClient(cfg.run_name)
 
         # Phase 3 / Gen-2: Policy Zoo + Matchmaking PFSP Per-Arena Opponent Router (+ optional external bots)
         self.zoo: PolicyZoo | None = None
@@ -864,6 +887,7 @@ class AsyncPPORunner:
                     pfsp_target_winrate=cfg.league.pfsp_target_winrate,
                     pfsp_sigma=cfg.league.pfsp_sigma,
                     pfsp_floor=cfg.league.pfsp_floor,
+                    min_seed_fraction=cfg.league.min_seed_fraction,
                 )
 
     @torch.no_grad()
@@ -1141,7 +1165,31 @@ class AsyncPPORunner:
             compute_plasticity=compute_plasticity,
         )
 
-    def _maybe_update_league(self, completed_iter: int, completed_steps: int) -> None:
+    def _push_zoo_snapshot(self, iteration: int, wall_s: float) -> None:
+        if self.zoo is None or not self.telemetry.enabled or len(self.zoo) == 0:
+            return
+        entries: list[dict[str, Any]] = []
+        for e in self.zoo.entries.values():
+            games = int(e.wins) + int(e.losses) + int(e.draws)
+            entries.append(
+                {
+                    "entry_id": e.entry_id,
+                    "step": int(e.step),
+                    "kind": e.kind,
+                    "games": games,
+                    "wins": int(e.wins),
+                    "losses": int(e.losses),
+                    "draws": int(e.draws),
+                    "goals_for": int(e.goals_for),
+                    "goals_against": int(e.goals_against),
+                    "ema_winrate": float(e.ema_winrate),
+                }
+            )
+        self.telemetry.push_zoo(iteration=iteration, wall_s=wall_s, entries=entries)
+
+    def _maybe_update_league(
+        self, completed_iter: int, completed_steps: int, wall_s: float = 0.0
+    ) -> None:
         if self.zoo is None or self.router is None:
             return
         lc = self.cfg.league
@@ -1156,6 +1204,7 @@ class AsyncPPORunner:
                 step=completed_steps,
                 iteration=completed_iter,
                 run_name=self.cfg.run_name,
+                parent_policy_hash=self._parent_policy_hash,
             )
             active_ids = self.router.active_entry_ids
             self.zoo.register_bundle(
@@ -1166,6 +1215,7 @@ class AsyncPPORunner:
                 supported_modes=sorted(set(self.group_team_sizes)),
             )
             promoted = True
+        refreshed = False
         if len(self.zoo) > 0 and (
             promoted
             or (lc.opponent_refresh_iters > 0 and completed_iter % lc.opponent_refresh_iters == 0)
@@ -1178,7 +1228,12 @@ class AsyncPPORunner:
                 pfsp_target_winrate=lc.pfsp_target_winrate,
                 pfsp_sigma=lc.pfsp_sigma,
                 pfsp_floor=lc.pfsp_floor,
+                min_seed_fraction=lc.min_seed_fraction,
             )
+            refreshed = True
+        zoo_push_iv = int(self.cfg.telemetry_zoo_interval_iters)
+        if refreshed or (zoo_push_iv > 0 and completed_iter % zoo_push_iv == 0):
+            self._push_zoo_snapshot(completed_iter, wall_s)
 
     def _prune_old_checkpoints(self) -> None:
         keep = self.cfg.keep_last_checkpoints
@@ -1224,12 +1279,29 @@ class AsyncPPORunner:
             run_name=self.cfg.run_name,
             actor_optimizer=self.learner.actor_optimizer,
             critic_optimizer=self.learner.critic_optimizer,
+            parent_policy_hash=self._parent_policy_hash,
         )
 
         def _finish_write() -> BundleMeta:
             meta = write_checkpoint_payload(bundle_dir, payload)
             if prune:
                 self._prune_old_checkpoints()
+            step_m = meta.step / 1_000_000.0
+            step_lbl = f"{step_m:.1f}M" if step_m >= 1.0 else f"{meta.step // 1000}K"
+            self.telemetry.register_checkpoint(
+                {
+                    "policy_hash": meta.policy_hash,
+                    "run_id": self.cfg.run_name,
+                    "step": meta.step,
+                    "iteration": meta.iteration,
+                    "name": f"{self.cfg.run_name}@{step_lbl}",
+                    "kind": "warmup" if "warmup" in self.cfg.run_name.lower() else "checkpoint",
+                    "parent_policy_hash": meta.parent_policy_hash,
+                    "obs_schema": meta.obs_schema,
+                    "action_schema": meta.action_schema,
+                    "bundle_uri": str(bundle_dir),
+                }
+            )
             return meta
 
         if async_io:
@@ -1245,6 +1317,7 @@ class AsyncPPORunner:
     def _record_metrics(self, row: dict[str, Any]) -> None:
         with self._metrics_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, sort_keys=True) + "\n")
+        self.telemetry.log_metrics(row)
 
     def run(
         self,
@@ -1268,9 +1341,27 @@ class AsyncPPORunner:
         iters_done = 0
         finalized_in_session = 0
         low_sps_streak = 0
+        run_status = "completed"
         pending_milestones = sorted(
             int(m) for m in (self.cfg.milestone_steps or []) if int(m) > self.timesteps
         )
+
+        if self._parent_checkpoint_payload is not None:
+            self.telemetry.register_checkpoint(self._parent_checkpoint_payload)
+        self.telemetry.start_run(
+            display_name=self.cfg.run_name,
+            experiment_group=self.cfg.experiment_group or None,
+            tags=list(self.cfg.tags),
+            is_scratch=self.cfg.is_scratch,
+            total_timesteps=self.cfg.total_timesteps,
+            max_wall_seconds=self.cfg.max_wall_seconds if self.cfg.max_wall_seconds > 0 else None,
+            parent_policy_hash=self._parent_policy_hash,
+            parent_run_id=self._parent_run_id,
+            parent_relation=self._parent_relation,
+            config=asdict(self.cfg),
+        )
+        if self.zoo is not None and len(self.zoo) > 0:
+            self._push_zoo_snapshot(self.iteration, 0.0)
 
         def _maybe_save_milestones(step_now: int, iter_now: int) -> None:
             while pending_milestones and step_now >= pending_milestones[0]:
@@ -1360,7 +1451,7 @@ class AsyncPPORunner:
                 self.save_checkpoint(async_io=True)
                 print(f"  -> queued async checkpoint step={self.timesteps:,}")
 
-            self._maybe_update_league(p_iter, p_ts)
+            self._maybe_update_league(p_iter, p_ts, wall_s=row["wall_s"])
             _check_sps_watchdog(p_iter, row["perf/overall_sps"])
 
             pending_future = None
@@ -1439,13 +1530,22 @@ class AsyncPPORunner:
                         self.iteration % self.cfg.checkpoint_interval_iters == 0
                     ):
                         self.save_checkpoint(async_io=True)
-                    self._maybe_update_league(self.iteration, self.timesteps)
+                    self._maybe_update_league(self.iteration, self.timesteps, wall_s=row["wall_s"])
                     _check_sps_watchdog(self.iteration, row["perf/overall_sps"])
 
             # Drain final 1-lag async update & any background checkpoint, then save final bundle synchronously
             _finalize_pending()
             self._drain_checkpoint_io(announce=False)
             self.save_checkpoint(async_io=False)
+            if self.zoo is not None and len(self.zoo) > 0:
+                self.zoo.save()
+                self._push_zoo_snapshot(self.iteration, time.perf_counter() - start_wall)
+        except KeyboardInterrupt:
+            run_status = "stopped"
+            raise
+        except Exception:
+            run_status = "failed"
+            raise
         finally:
             if executor is not None:
                 executor.shutdown(wait=True)
@@ -1453,5 +1553,6 @@ class AsyncPPORunner:
             if self._ckpt_executor is not None:
                 self._ckpt_executor.shutdown(wait=True)
                 self._ckpt_executor = None
+            self.telemetry.finish_run(status=run_status)
 
         return history

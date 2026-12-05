@@ -22,6 +22,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from rl.eval.domain import anchor_policy_hash
+from rl.telemetry import checkpoint_dict_from_bundle, push_eval_matches
 from scripts.dagger_softkl_suite import eval_matchup
 
 
@@ -121,6 +123,85 @@ def main(argv: list[str] | None = None) -> None:
     out_p = Path(args.json_out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(results, indent=2), encoding="utf-8")
+
+    # Push all multi-mode H2H and external anchor matches to central telemetry server
+    cp_by_name: dict[str, dict[str, Any]] = {}
+    for nm, p in entries:
+        cp = checkpoint_dict_from_bundle(p, name=nm)
+        if cp is None:
+            cp = {"policy_hash": anchor_policy_hash(nm), "name": nm, "kind": "checkpoint", "step": 0}
+        cp_by_name[nm] = cp
+
+    checkpoints_out = list(cp_by_name.values())
+    seen_ext: set[str] = set()
+    matches_out: list[dict[str, Any]] = []
+    ruleset = f"regulation_{int(round(args.regulation_seconds))}s"
+
+    for mode, pairs_map in results["h2h"].items():
+        for (na, _), (nb, _) in itertools.combinations(entries, 2):
+            ev = pairs_map.get(f"{na}_vs_{nb}")
+            if not ev:
+                continue
+            g = int(ev["games"])
+            pts = float(ev["points"])
+            matches_out.append(
+                {
+                    "policy_a_hash": cp_by_name[na]["policy_hash"],
+                    "policy_b_hash": cp_by_name[nb]["policy_hash"],
+                    "mode": mode,
+                    "ruleset": ruleset,
+                    "suite_id": "multimode-h2h",
+                    "eval_kind": "h2h",
+                    "games": g,
+                    "a_points": pts,
+                    "b_points": float(g) - pts,
+                    "a_goals": int(ev.get("goals_for", 0)),
+                    "b_goals": int(ev.get("goals_against", 0)),
+                    "a_ko_goals": ev.get("kickoff_goals_for"),
+                    "a_open_goals": ev.get("open_play_goals_for"),
+                    "b_ko_goals": ev.get("kickoff_goals_against"),
+                    "b_open_goals": ev.get("open_play_goals_against"),
+                }
+            )
+
+    for mode, ext_map in results["external"].items():
+        for na, _ in entries:
+            for opp in args.external_opps:
+                ev = ext_map.get(f"{na}_vs_{opp}")
+                if not ev:
+                    continue
+                ext_name = opp if opp.startswith("external_") else f"external_{opp.lower()}"
+                ext_hash = anchor_policy_hash(ext_name)
+                if ext_hash not in seen_ext:
+                    seen_ext.add(ext_hash)
+                    checkpoints_out.append(
+                        {"policy_hash": ext_hash, "name": ext_name, "kind": "external", "step": 0}
+                    )
+                g = int(ev["games"])
+                pts = float(ev["points"])
+                matches_out.append(
+                    {
+                        "policy_a_hash": cp_by_name[na]["policy_hash"],
+                        "policy_b_hash": ext_hash,
+                        "mode": mode,
+                        "ruleset": ruleset,
+                        "suite_id": "multimode-external",
+                        "eval_kind": "gauntlet",
+                        "games": g,
+                        "a_points": pts,
+                        "b_points": float(g) - pts,
+                        "a_goals": int(ev.get("goals_for", 0)),
+                        "b_goals": int(ev.get("goals_against", 0)),
+                        "a_ko_goals": ev.get("kickoff_goals_for"),
+                        "a_open_goals": ev.get("open_play_goals_for"),
+                        "b_ko_goals": ev.get("kickoff_goals_against"),
+                        "b_open_goals": ev.get("open_play_goals_against"),
+                    }
+                )
+
+    if matches_out:
+        push_eval_matches(matches_out, checkpoints=checkpoints_out)
+
     print(f"\nH2H ROUND-ROBIN COMPLETE -> {out_p} (wall={results['wall_seconds']}s)", flush=True)
 
 

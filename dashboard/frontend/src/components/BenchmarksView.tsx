@@ -1,0 +1,598 @@
+import React, { useMemo, useState } from 'react';
+import { formatInteger, formatPct, formatSteps } from '../format';
+import type { BenchmarksResponse, LeaderboardEntry } from '../types';
+
+interface BenchmarksViewProps {
+  benchmarks: BenchmarksResponse | null;
+  mode: string;
+  onModeChange: (m: string) => void;
+  suiteId: string;
+  onSuiteChange: (s: string) => void;
+  scope: 'selected' | 'all';
+  onScopeChange: (s: 'selected' | 'all') => void;
+  selectedRunIds: string[];
+  loading: boolean;
+}
+
+type AnchorSortKey = 'elo' | 'winrate' | 'name' | 'goals_for' | 'goals_against';
+
+function formatKoOpen(ko: number | null, open: number | null): string {
+  if (ko == null && open == null) return '—';
+  return `${ko ?? 0} KO / ${open ?? 0} Open`;
+}
+
+export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
+  benchmarks,
+  mode,
+  onModeChange,
+  suiteId,
+  onSuiteChange,
+  scope,
+  onScopeChange,
+  selectedRunIds,
+  loading,
+}) => {
+  const [focusedPolicyHash, setFocusedPolicyHash] = useState<string>('');
+  const [anchorSortKey, setAnchorSortKey] = useState<AnchorSortKey>('elo');
+  const [anchorSortAsc, setAnchorSortAsc] = useState<boolean>(false);
+  const [diagMode, setDiagMode] = useState<'summary' | 'probes'>('summary');
+  const [detFilter, setDetFilter] = useState<'all' | 'det' | 'stoch'>('all');
+
+  const leaderboard = benchmarks?.leaderboard ?? [];
+  const anchors = benchmarks?.anchors ?? [];
+  const h2h = benchmarks?.h2h ?? [];
+
+  const nonAnchorModels = useMemo(
+    () => leaderboard.filter((e) => !e.is_anchor),
+    [leaderboard]
+  );
+
+  const focusedModel: LeaderboardEntry | undefined = useMemo(() => {
+    if (focusedPolicyHash) {
+      const found = nonAnchorModels.find((m) => m.policy_hash === focusedPolicyHash);
+      if (found) return found;
+    }
+    return nonAnchorModels[0];
+  }, [nonAnchorModels, focusedPolicyHash]);
+
+  // Top 2 compared models when user selected >= 2 runs and both appear in leaderboard
+  const comparedModels = useMemo(() => {
+    if (selectedRunIds.length < 2) return [];
+    const byRun: LeaderboardEntry[] = [];
+    for (const rid of selectedRunIds) {
+      const best = nonAnchorModels.find((m) => m.run_id === rid);
+      if (best) byRun.push(best);
+    }
+    return byRun;
+  }, [selectedRunIds, nonAnchorModels]);
+
+  const sortedAnchorMatrix = useMemo(() => {
+    if (!focusedModel) return [];
+    const rows = anchors.map((a) => {
+      const cell = focusedModel.anchor_winrates[a.policy_hash];
+      return {
+        policy_hash: a.policy_hash,
+        name: a.name,
+        elo: a.elo,
+        winrate: cell?.winrate ?? null,
+        games: cell?.games ?? 0,
+        goals_for: cell?.goals_for ?? null,
+        goals_against: cell?.goals_against ?? null,
+        ko_for: cell?.ko_for ?? null,
+        open_for: cell?.open_for ?? null,
+        ko_against: cell?.ko_against ?? null,
+        open_against: cell?.open_against ?? null,
+      };
+    });
+    rows.sort((a, b) => {
+      if (anchorSortKey === 'name') {
+        const cmp = a.name.localeCompare(b.name);
+        return anchorSortAsc ? cmp : -cmp;
+      }
+      const av = a[anchorSortKey];
+      const bv = b[anchorSortKey];
+      if (av == null && bv == null) return a.name.localeCompare(b.name);
+      if (av == null) return 1;
+      if (bv == null) return -1;
+      if (av !== bv) return anchorSortAsc ? av - bv : bv - av;
+      return (b.elo ?? -1e9) - (a.elo ?? -1e9);
+    });
+    return rows;
+  }, [focusedModel, anchors, anchorSortKey, anchorSortAsc]);
+
+  const handleAnchorSort = (key: AnchorSortKey) => {
+    if (anchorSortKey === key) setAnchorSortAsc((p) => !p);
+    else {
+      setAnchorSortKey(key);
+      setAnchorSortAsc(key === 'name');
+    }
+  };
+
+  const sortInd = (key: AnchorSortKey) => (anchorSortKey === key ? (anchorSortAsc ? ' ↑' : ' ↓') : '');
+
+  const filteredDiagSummaries = useMemo(() => {
+    const rows = benchmarks?.diag_summaries ?? [];
+    if (detFilter === 'all') return rows;
+    return rows.filter((r) => (detFilter === 'det' ? r.deterministic === true : r.deterministic === false));
+  }, [benchmarks, detFilter]);
+
+  const filteredDiagProbes = useMemo(() => {
+    const rows = benchmarks?.diag_probes ?? [];
+    if (detFilter === 'all') return rows;
+    return rows.filter((r) => (detFilter === 'det' ? r.deterministic === true : r.deterministic === false));
+  }, [benchmarks, detFilter]);
+
+  if (!benchmarks && loading) {
+    return <div className="empty-state">Loading benchmarks…</div>;
+  }
+
+  return (
+    <>
+      {/* Mode / Scope / Suite Controls */}
+      <div className="section-toolbar">
+        <div className="toolbar-group">
+          <div className="segmented" role="group" aria-label="Game Mode">
+            {(benchmarks?.modes ?? ['1v1']).map((m) => (
+              <button
+                key={m}
+                type="button"
+                className={`seg-btn ${mode === m ? 'active' : ''}`}
+                onClick={() => onModeChange(m)}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+
+          <div className="segmented" role="group" aria-label="Model Scope">
+            <button
+              type="button"
+              className={`seg-btn ${scope === 'selected' ? 'active' : ''}`}
+              disabled={selectedRunIds.length === 0}
+              onClick={() => onScopeChange('selected')}
+            >
+              Selected ({selectedRunIds.length})
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${scope === 'all' ? 'active' : ''}`}
+              onClick={() => onScopeChange('all')}
+            >
+              All Models
+            </button>
+          </div>
+        </div>
+
+        {(benchmarks?.suites ?? []).length > 0 && (
+          <select
+            className="select-control"
+            value={suiteId}
+            onChange={(e) => onSuiteChange(e.target.value)}
+            aria-label="Filter by Gauntlet suite"
+          >
+            <option value="">All Suites (Unified Regularized B-T)</option>
+            {(benchmarks?.suites ?? []).map((s) => (
+              <option key={s} value={s}>
+                Suite: {s}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      {/* Side-by-Side Model Comparison Strip when >= 2 selected runs have evaluations */}
+      {comparedModels.length >= 2 && (
+        <div className="table-card">
+          <div className="table-card-head">
+            <span className="section-label">Selected Model Comparison ({mode})</span>
+            <span className="dim-text">Best evaluated checkpoint per selected run</span>
+          </div>
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th className="num">B-T Elo (±95% CI)</th>
+                  <th className="num">Mean Anchor WR</th>
+                  {anchors.map((a) => (
+                    <th key={a.policy_hash} className="num">
+                      {a.name.replace(/^external_/, '')}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {comparedModels.map((m) => {
+                  const ciHalf =
+                    m.lower_95 != null && m.upper_95 != null ? (m.upper_95 - m.lower_95) / 2 : null;
+                  return (
+                    <tr key={m.policy_hash}>
+                      <td className="mono">{m.name}</td>
+                      <td className="num">
+                        {m.elo != null ? Math.round(m.elo).toLocaleString() : '—'}
+                        {ciHalf != null && (
+                          <span className="dim-text"> ± {Math.round(ciHalf)}</span>
+                        )}
+                      </td>
+                      <td className="num">{formatPct(m.mean_anchor_winrate, 1, true)}</td>
+                      {anchors.map((a) => {
+                        const cell = m.anchor_winrates[a.policy_hash];
+                        return (
+                          <td key={a.policy_hash} className="num">
+                            {cell?.winrate != null ? formatPct(cell.winrate, 1, true) : '—'}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* 1. Unified Checkpoint Leaderboard */}
+      <div className="section-toolbar">
+        <div className="section-label">
+          Checkpoint Leaderboard ({mode} · Regularized B-T Elo)
+        </div>
+        <span className="dim-text">
+          Anchor ref: <span className="mono">{benchmarks?.elo_anchor ?? 'external_nexto'}</span> ={' '}
+          {Math.round(benchmarks?.elo_anchor_rating ?? 1102).toLocaleString()}
+        </span>
+      </div>
+
+      <div className="table-card">
+        {leaderboard.length === 0 ? (
+          <div className="empty-state" style={{ border: 'none' }}>
+            No evaluations ingested for {mode} yet.
+          </div>
+        ) : (
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Model / Anchor</th>
+                  <th>Kind</th>
+                  <th className="num">Step</th>
+                  <th className="num">Elo ± 95% CI</th>
+                  <th className="num">Games</th>
+                  {anchors.slice(0, 6).map((a) => (
+                    <th key={a.policy_hash} className="num">
+                      {a.name.replace(/^(external_|cheese_)/, '')}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {leaderboard.map((row) => {
+                  const ciHalf =
+                    row.lower_95 != null && row.upper_95 != null
+                      ? (row.upper_95 - row.lower_95) / 2
+                      : null;
+                  const isFocused = !row.is_anchor && focusedModel?.policy_hash === row.policy_hash;
+                  return (
+                    <tr
+                      key={row.policy_hash}
+                      className={`${!row.is_anchor ? 'clickable' : ''} ${isFocused ? 'row-selected' : ''}`}
+                      onClick={() => {
+                        if (!row.is_anchor) setFocusedPolicyHash(row.policy_hash);
+                      }}
+                    >
+                      <td className="mono">{row.name}</td>
+                      <td>
+                        <span className={`tag-plain ${row.is_anchor ? '' : 'accent'}`}>
+                          {row.is_anchor ? 'anchor' : row.kind}
+                        </span>
+                      </td>
+                      <td className="num">{row.step > 0 ? formatSteps(row.step) : '—'}</td>
+                      <td className="num">
+                        {row.elo != null ? Math.round(row.elo).toLocaleString() : '—'}
+                        {ciHalf != null && ciHalf > 0 && (
+                          <span className="dim-text"> ± {Math.round(ciHalf)}</span>
+                        )}
+                      </td>
+                      <td className="num muted-text">{formatInteger(row.games)}</td>
+                      {anchors.slice(0, 6).map((a) => {
+                        if (row.policy_hash === a.policy_hash) {
+                          return (
+                            <td key={a.policy_hash} className="num dim-text">
+                              —
+                            </td>
+                          );
+                        }
+                        const cell = row.anchor_winrates[a.policy_hash];
+                        return (
+                          <td key={a.policy_hash} className="num">
+                            {cell?.winrate != null ? formatPct(cell.winrate, 1, true) : '—'}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* 2. Focused Model Anchor Matrix (with KO vs Open-Play splits) */}
+      {focusedModel && sortedAnchorMatrix.length > 0 && (
+        <>
+          <div className="section-toolbar">
+            <div className="section-label">Anchor Matrix · {focusedModel.name}</div>
+            {nonAnchorModels.length > 1 && (
+              <select
+                className="select-control"
+                value={focusedModel.policy_hash}
+                onChange={(e) => setFocusedPolicyHash(e.target.value)}
+                aria-label="Inspect model anchor matrix"
+              >
+                {nonAnchorModels.map((m) => (
+                  <option key={m.policy_hash} value={m.policy_hash}>
+                    {m.name} {m.elo != null ? `(Elo ${Math.round(m.elo)})` : ''}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <div className="table-card">
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th className="sortable" onClick={() => handleAnchorSort('name')}>
+                      Anchor Opponent{sortInd('name')}
+                    </th>
+                    <th className="num sortable" onClick={() => handleAnchorSort('elo')}>
+                      Anchor Elo{sortInd('elo')}
+                    </th>
+                    <th className="num sortable" onClick={() => handleAnchorSort('winrate')}>
+                      Agudo Winrate{sortInd('winrate')}
+                    </th>
+                    <th className="num sortable" onClick={() => handleAnchorSort('goals_for')}>
+                      Goals For{sortInd('goals_for')}
+                    </th>
+                    <th className="num">For (KO / Open)</th>
+                    <th className="num sortable" onClick={() => handleAnchorSort('goals_against')}>
+                      Goals Against{sortInd('goals_against')}
+                    </th>
+                    <th className="num">Against (KO / Open)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedAnchorMatrix.map((r) => {
+                    const wrPct = r.winrate != null ? Math.max(0, Math.min(100, r.winrate * 100)) : 0;
+                    return (
+                      <tr key={r.policy_hash}>
+                        <td className="mono">{r.name}</td>
+                        <td className="num">{r.elo != null ? Math.round(r.elo).toLocaleString() : '—'}</td>
+                        <td className="num">
+                          {r.winrate == null ? (
+                            <span className="dim-text">—</span>
+                          ) : (
+                            <div className="gauge-cell">
+                              <span>{formatPct(r.winrate, 1, true)}</span>
+                              <span className="gauge-track">
+                                <span className="gauge-fill" style={{ width: `${wrPct}%` }} />
+                              </span>
+                            </div>
+                          )}
+                        </td>
+                        <td className="num">{formatInteger(r.goals_for)}</td>
+                        <td className="num muted-text">{formatKoOpen(r.ko_for, r.open_for)}</td>
+                        <td className="num">{formatInteger(r.goals_against)}</td>
+                        <td className="num muted-text">{formatKoOpen(r.ko_against, r.open_against)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* 3. Direct Head-to-Head Comparisons */}
+      <div className="section-toolbar">
+        <div className="section-label">Direct Head-to-Head Comparisons</div>
+        <span className="dim-text">{h2h.length} matchups</span>
+      </div>
+
+      <div className="table-card">
+        {h2h.length === 0 ? (
+          <div className="empty-state" style={{ border: 'none' }}>
+            No direct H2H matches recorded for this filter.
+          </div>
+        ) : (
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Matchup (A vs B)</th>
+                  <th className="num">Games</th>
+                  <th className="num">A Winrate ± 95% CI</th>
+                  <th className="num">Δ Elo</th>
+                  <th className="num">Goals (A–B)</th>
+                  <th className="num">Kickoff / Open Split</th>
+                </tr>
+              </thead>
+              <tbody>
+                {h2h.map((m) => {
+                  const ciHalf = ((m.ci95[1] - m.ci95[0]) / 2) * 100;
+                  const eloSign = m.elo_diff_a_minus_b > 0 ? '+' : '';
+                  const eloClass =
+                    m.elo_diff_a_minus_b > 0
+                      ? 'polarity-pos'
+                      : m.elo_diff_a_minus_b < 0
+                        ? 'polarity-neg'
+                        : 'muted-text';
+                  return (
+                    <tr key={m.id}>
+                      <td>
+                        <span className="mono">{m.a}</span>{' '}
+                        <span className="dim-text">vs</span>{' '}
+                        <span className="mono muted-text">{m.b}</span>
+                      </td>
+                      <td className="num">{m.games}</td>
+                      <td className="num">
+                        <div className="gauge-cell">
+                          <span>
+                            {formatPct(m.a_winrate, 1, true)}{' '}
+                            <span className="dim-text">± {ciHalf.toFixed(1)}%</span>
+                          </span>
+                          <span className="gauge-track">
+                            <span
+                              className="gauge-fill"
+                              style={{ width: `${Math.max(0, Math.min(100, m.a_winrate * 100))}%` }}
+                            />
+                          </span>
+                        </div>
+                      </td>
+                      <td className={`num ${eloClass}`}>
+                        {eloSign}
+                        {Math.round(m.elo_diff_a_minus_b)}
+                      </td>
+                      <td className="num">
+                        {m.a_goals}–{m.b_goals}
+                      </td>
+                      <td className="num muted-text">
+                        {m.a_ko_goals != null
+                          ? `A ${m.a_ko_goals}KO/${m.a_open_goals}Op · B ${m.b_ko_goals}KO/${m.b_open_goals}Op`
+                          : '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* 4. Mechanics & Speed Progression */}
+      <div className="section-toolbar">
+        <div className="section-label">Mechanics & Speed Progression</div>
+        <div className="toolbar-group">
+          <div className="segmented">
+            <button
+              type="button"
+              className={`seg-btn ${diagMode === 'summary' ? 'active' : ''}`}
+              onClick={() => setDiagMode('summary')}
+            >
+              Checkpoint Summary
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${diagMode === 'probes' ? 'active' : ''}`}
+              onClick={() => setDiagMode('probes')}
+            >
+              Per-Opponent Probes
+            </button>
+          </div>
+          <div className="segmented">
+            <button
+              type="button"
+              className={`seg-btn ${detFilter === 'all' ? 'active' : ''}`}
+              onClick={() => setDetFilter('all')}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${detFilter === 'det' ? 'active' : ''}`}
+              onClick={() => setDetFilter('det')}
+            >
+              Deterministic
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${detFilter === 'stoch' ? 'active' : ''}`}
+              onClick={() => setDetFilter('stoch')}
+            >
+              Stochastic
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="table-card">
+        {(diagMode === 'summary' ? filteredDiagSummaries : filteredDiagProbes).length === 0 ? (
+          <div className="empty-state" style={{ border: 'none' }}>
+            No mechanics diagnostic probes recorded yet.
+          </div>
+        ) : (
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Checkpoint</th>
+                  {diagMode === 'probes' && <th>Opponent</th>}
+                  <th className="num">Step</th>
+                  <th>Eval</th>
+                  <th className="num">Mean Speed</th>
+                  <th className="num">Supersonic</th>
+                  <th className="num">Boost</th>
+                  <th className="num">Air</th>
+                  <th className="num">High Air</th>
+                  <th className="num">Aerial z&gt;250</th>
+                  <th className="num">Touch ΔV</th>
+                  <th className="num">Goals (F–A)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {diagMode === 'summary'
+                  ? filteredDiagSummaries.map((d, idx) => (
+                      <tr key={`${d.policy_hash}-${d.deterministic}-${idx}`}>
+                        <td className="mono">{d.checkpoint_name}</td>
+                        <td className="num">{d.step > 0 ? formatSteps(d.step) : '—'}</td>
+                        <td>
+                          <span className="tag-plain">
+                            {d.deterministic === true ? 'det' : d.deterministic === false ? 'stoch' : `${d.probe_count}p`}
+                          </span>
+                        </td>
+                        <td className="num">{d.mean_speed != null ? Math.round(d.mean_speed) : '—'}</td>
+                        <td className="num">{formatPct(d.sup_pct, 1, false)}</td>
+                        <td className="num">{formatPct(d.bst_pct, 1, false)}</td>
+                        <td className="num">{formatPct(d.air_pct, 1, false)}</td>
+                        <td className="num">{formatPct(d.high_air_pct, 2, false)}</td>
+                        <td className="num">{formatInteger(d.aerial_touches_z250)}</td>
+                        <td className="num">{d.mean_touch_dv != null ? Math.round(d.mean_touch_dv) : '—'}</td>
+                        <td className="num">
+                          {d.goals_for ?? '—'}–{d.goals_against ?? '—'}
+                        </td>
+                      </tr>
+                    ))
+                  : filteredDiagProbes.map((p) => (
+                      <tr key={p.id}>
+                        <td className="mono">{p.checkpoint_name}</td>
+                        <td className="mono muted-text">{p.opponent}</td>
+                        <td className="num">{p.step > 0 ? formatSteps(p.step) : '—'}</td>
+                        <td>
+                          <span className="tag-plain">
+                            {p.deterministic === true ? 'det' : p.deterministic === false ? 'stoch' : '—'}
+                          </span>
+                        </td>
+                        <td className="num">{p.mean_speed != null ? Math.round(p.mean_speed) : '—'}</td>
+                        <td className="num">{formatPct(p.sup_pct, 1, false)}</td>
+                        <td className="num">{formatPct(p.bst_pct, 1, false)}</td>
+                        <td className="num">{formatPct(p.air_pct, 1, false)}</td>
+                        <td className="num">{formatPct(p.high_air_pct, 2, false)}</td>
+                        <td className="num">{formatInteger(p.aerial_touches_z250)}</td>
+                        <td className="num">{p.mean_touch_dv != null ? Math.round(p.mean_touch_dv) : '—'}</td>
+                        <td className="num">
+                          {p.goals_for ?? '—'}–{p.goals_against ?? '—'}
+                        </td>
+                      </tr>
+                    ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </>
+  );
+};

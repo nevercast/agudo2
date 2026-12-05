@@ -1,0 +1,298 @@
+"""SQLite WAL storage layer for Agudo Telemetry Dashboard v2."""
+from __future__ import annotations
+
+import os
+import sqlite3
+import tempfile
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    experiment_group TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    is_scratch INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'running',
+    started_at TEXT NOT NULL,
+    last_heartbeat_at TEXT NOT NULL,
+    finished_at TEXT,
+    total_timesteps REAL,
+    max_wall_seconds REAL,
+    git_sha TEXT NOT NULL DEFAULT '',
+    gpu_name TEXT NOT NULL DEFAULT '',
+    parent_policy_hash TEXT,
+    parent_run_id TEXT,
+    parent_relation TEXT NOT NULL DEFAULT '',
+    config_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    policy_hash TEXT PRIMARY KEY,
+    run_id TEXT REFERENCES runs(run_id) ON DELETE SET NULL,
+    step INTEGER NOT NULL DEFAULT 0,
+    iteration INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'checkpoint',
+    parent_policy_hash TEXT,
+    obs_schema TEXT NOT NULL DEFAULT '',
+    action_schema TEXT NOT NULL DEFAULT '',
+    bundle_uri TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS metric_points (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    iteration INTEGER NOT NULL,
+    timesteps REAL NOT NULL DEFAULT 0,
+    wall_s REAL NOT NULL DEFAULT 0,
+    recorded_at TEXT NOT NULL,
+    overall_sps REAL,
+    ev_sparse REAL,
+    zoo_winrate REAL,
+    approx_kl REAL,
+    entropy REAL,
+    goals_per_min REAL,
+    metrics_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, iteration)
+);
+
+CREATE INDEX IF NOT EXISTS idx_metric_points_run_wall
+    ON metric_points(run_id, wall_s);
+
+CREATE TABLE IF NOT EXISTS zoo_snapshots (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    iteration INTEGER NOT NULL,
+    entry_id TEXT NOT NULL,
+    step INTEGER NOT NULL DEFAULT 0,
+    wall_s REAL NOT NULL DEFAULT 0,
+    recorded_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'historical',
+    opponent_policy_hash TEXT,
+    games INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    losses INTEGER NOT NULL DEFAULT 0,
+    draws INTEGER NOT NULL DEFAULT 0,
+    goals_for INTEGER NOT NULL DEFAULT 0,
+    goals_against INTEGER NOT NULL DEFAULT 0,
+    ema_winrate REAL,
+    pfsp_weight REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'untested',
+    PRIMARY KEY (run_id, iteration, entry_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_zoo_snapshots_run_entry
+    ON zoo_snapshots(run_id, entry_id, iteration);
+
+CREATE TABLE IF NOT EXISTS eval_matches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedup_key TEXT UNIQUE,
+    policy_a_hash TEXT NOT NULL REFERENCES checkpoints(policy_hash),
+    policy_b_hash TEXT NOT NULL REFERENCES checkpoints(policy_hash),
+    mode TEXT NOT NULL DEFAULT '1v1',
+    ruleset TEXT NOT NULL DEFAULT 'regulation_300s',
+    suite_id TEXT NOT NULL DEFAULT '',
+    eval_kind TEXT NOT NULL DEFAULT 'gauntlet',
+    games INTEGER NOT NULL,
+    a_points REAL NOT NULL,
+    b_points REAL NOT NULL,
+    a_goals INTEGER NOT NULL DEFAULT 0,
+    b_goals INTEGER NOT NULL DEFAULT 0,
+    a_ko_goals INTEGER,
+    a_open_goals INTEGER,
+    b_ko_goals INTEGER,
+    b_open_goals INTEGER,
+    wall_seconds REAL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_matches_mode
+    ON eval_matches(mode, eval_kind, suite_id);
+CREATE INDEX IF NOT EXISTS idx_eval_matches_a
+    ON eval_matches(policy_a_hash);
+CREATE INDEX IF NOT EXISTS idx_eval_matches_b
+    ON eval_matches(policy_b_hash);
+
+CREATE TABLE IF NOT EXISTS diag_probes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedup_key TEXT UNIQUE,
+    policy_hash TEXT NOT NULL REFERENCES checkpoints(policy_hash),
+    run_id TEXT,
+    mode TEXT NOT NULL DEFAULT '1v1',
+    deterministic INTEGER,
+    opponent TEXT NOT NULL,
+    seconds REAL,
+    goals_for INTEGER,
+    goals_against INTEGER,
+    mean_speed REAL,
+    sup_pct REAL,
+    bst_pct REAL,
+    jump_pct REAL,
+    hb_pct REAL,
+    air_pct REAL,
+    high_air_pct REAL,
+    wall_or_high_pct REAL,
+    has_flipped_pct REAL,
+    aerial_touches_z250 INTEGER,
+    approx_touches INTEGER,
+    mean_touch_dv REAL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_diag_probes_policy
+    ON diag_probes(policy_hash, mode);
+
+CREATE TABLE IF NOT EXISTS alert_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    scope_type TEXT NOT NULL DEFAULT 'all',
+    scope_value TEXT NOT NULL DEFAULT '',
+    metric_key TEXT NOT NULL,
+    condition_type TEXT NOT NULL,
+    threshold REAL NOT NULL,
+    window_seconds REAL NOT NULL DEFAULT 300.0,
+    min_elapsed_seconds REAL NOT NULL DEFAULT 60.0,
+    min_steps REAL NOT NULL DEFAULT 0.0,
+    consecutive_hits INTEGER NOT NULL DEFAULT 1,
+    cooldown_seconds REAL NOT NULL DEFAULT 300.0,
+    webhook_url TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alert_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id INTEGER NOT NULL REFERENCES alert_rules(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    metric_key TEXT NOT NULL,
+    triggered_at TEXT NOT NULL,
+    iteration INTEGER NOT NULL,
+    timesteps REAL NOT NULL,
+    wall_s REAL NOT NULL,
+    observed_value REAL NOT NULL,
+    baseline_value REAL,
+    message TEXT NOT NULL,
+    acknowledged INTEGER NOT NULL DEFAULT 0,
+    webhook_status TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_alert_events_run
+    ON alert_events(run_id, triggered_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alert_events_ack
+    ON alert_events(acknowledged, triggered_at DESC);
+"""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class TelemetryDB:
+    """Thread-safe SQLite WAL store for Agudo telemetry."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_lock = threading.RLock()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15.0,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA busy_timeout = 10000")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self.write_conn() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    @contextmanager
+    def read_conn(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def write_conn(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self.read_conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?", (key,)
+            ).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.write_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+
+    def create_online_backup(self) -> Path:
+        """Create a consistent SQLite snapshot in a temp file and return its path."""
+        fd, tmp_name = tempfile.mkstemp(prefix="agudo_backup_", suffix=".sqlite")
+        os.close(fd)
+        dst = Path(tmp_name)
+        with self._write_lock:
+            src_conn = self._connect()
+            dst_conn = sqlite3.connect(str(dst))
+            try:
+                src_conn.backup(dst_conn)
+                dst_conn.commit()
+            finally:
+                dst_conn.close()
+                src_conn.close()
+        return dst
+
+    def table_counts(self) -> dict[str, int]:
+        tables = (
+            "runs",
+            "checkpoints",
+            "metric_points",
+            "zoo_snapshots",
+            "eval_matches",
+            "diag_probes",
+            "alert_rules",
+            "alert_events",
+        )
+        out: dict[str, int] = {}
+        with self.read_conn() as conn:
+            for t in tables:
+                row = conn.execute(f"SELECT COUNT(*) AS c FROM {t}").fetchone()
+                out[t] = int(row["c"]) if row else 0
+        return out

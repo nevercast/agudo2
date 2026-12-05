@@ -19,7 +19,9 @@ from rl.eval.bots import (
     policy_act_controls,
 )
 from rl.eval.domain import (
+    RLGYM_ANCHOR_NAME,
     Candidate,
+    anchor_elo_for_mode,
     anchor_policy_hash,
     fit_bradley_terry,
     paired_games,
@@ -27,6 +29,7 @@ from rl.eval.domain import (
     tournament_id,
 )
 from rl.eval.ledger import GauntletLedger
+from rl.telemetry import push_eval_matches
 from sim_core import TERMINAL_NORMAL, make_sim_group
 
 
@@ -573,14 +576,15 @@ def run_gauntlet(
 
     wall_seconds = time.perf_counter() - t0
 
-    # Anchor Elo-400 at cheese_atba_shooter = 1000.0 (fallback to cheese_goal_camper or first anchor).
+    # Pin Elo scale to external_nexto = 1102 (1v1) / 1596 (2v2) / 1512 (3v3) (RLGym leaderboard scale)
     anchor_hash = next(
-        (c.policy_hash for c in anchor_candidates if c.name == "cheese_atba_shooter"),
+        (c.policy_hash for c in anchor_candidates if c.name == RLGYM_ANCHOR_NAME),
         next(
-            (c.policy_hash for c in anchor_candidates if c.name == "cheese_goal_camper"),
+            (c.policy_hash for c in anchor_candidates if c.name == "external_necto"),
             anchor_candidates[0].policy_hash,
         ),
     )
+    anchor_elo = anchor_elo_for_mode("1v1")
 
     with GauntletLedger(cfg.ledger_dir, pool_id=cfg.pool_id) as ledger:
         ordinal = ledger.next_tournament_ordinal()
@@ -594,6 +598,7 @@ def run_gauntlet(
             combined_cands,
             [*prior_games, *games_played],
             anchor_hash=anchor_hash,
+            anchor_elo=anchor_elo,
         )
         spec = {
             "pool_id": cfg.pool_id,
@@ -601,6 +606,7 @@ def run_gauntlet(
             "regulation_seconds": cfg.regulation_seconds,
             "seed_pairs": cfg.seed_pairs,
             "tournament_seed": cfg.tournament_seed,
+            "anchor_elo": anchor_elo,
             "candidate": candidate.to_dict(),
             "anchors": [c.to_dict() for c in anchor_candidates],
         }
@@ -614,6 +620,47 @@ def run_gauntlet(
             anchor_hash=anchor_hash,
             wall_seconds=wall_seconds,
         )
+
+    # Push Gauntlet match aggregates to central telemetry server (no-op when unconfigured)
+    cp_payloads = [
+        {
+            "policy_hash": c.policy_hash,
+            "run_id": None if c.anchor else c.source_run_id,
+            "step": c.step,
+            "name": c.name,
+            "kind": "external" if c.kind == "external" else ("anchor" if c.anchor else "checkpoint"),
+        }
+        for c in all_candidates
+    ]
+    match_payloads: list[dict[str, Any]] = []
+    for opp in anchor_candidates:
+        scores = per_opp_scores[opp.name]
+        if not scores:
+            continue
+        gb = per_opp_goals[opp.name]
+        a_pts = sum(scores)
+        match_payloads.append(
+            {
+                "dedup_key": f"{t_id}:{candidate.policy_hash[:12]}:{opp.policy_hash[:12]}",
+                "policy_a_hash": candidate.policy_hash,
+                "policy_b_hash": opp.policy_hash,
+                "mode": "1v1",
+                "ruleset": f"regulation_{int(round(cfg.regulation_seconds))}s",
+                "suite_id": cfg.pool_id,
+                "eval_kind": "gauntlet",
+                "games": len(scores),
+                "a_points": a_pts,
+                "b_points": float(len(scores)) - a_pts,
+                "a_goals": gb["goals_for"],
+                "b_goals": gb["goals_against"],
+                "a_ko_goals": gb["kickoff_goals_for"],
+                "a_open_goals": gb["open_play_goals_for"],
+                "b_ko_goals": gb["kickoff_goals_against"],
+                "b_open_goals": gb["open_play_goals_against"],
+                "wall_seconds": wall_seconds,
+            }
+        )
+    push_eval_matches(match_payloads, checkpoints=cp_payloads)
 
     winrates = {opp: sum(vals) / max(len(vals), 1) for opp, vals in per_opp_scores.items()}
     worst_case_wr = min(winrates.values()) if winrates else 0.0
@@ -712,12 +759,13 @@ def calibrate_gauntlet_anchors(
 
     wall_seconds = time.perf_counter() - t0
     anchor_hash = next(
-        (c.policy_hash for c in anchor_candidates if c.name == "cheese_atba_shooter"),
+        (c.policy_hash for c in anchor_candidates if c.name == RLGYM_ANCHOR_NAME),
         next(
-            (c.policy_hash for c in anchor_candidates if c.name == "cheese_goal_camper"),
+            (c.policy_hash for c in anchor_candidates if c.name == "external_necto"),
             anchor_candidates[0].policy_hash,
         ),
     )
+    anchor_elo = anchor_elo_for_mode("1v1")
 
     with GauntletLedger(cfg.ledger_dir, pool_id=cfg.pool_id) as ledger:
         ordinal = ledger.next_tournament_ordinal()
@@ -729,6 +777,7 @@ def calibrate_gauntlet_anchors(
             list(combined_map.values()),
             [*prior_games, *games_played],
             anchor_hash=anchor_hash,
+            anchor_elo=anchor_elo,
         )
         spec = {
             "pool_id": cfg.pool_id,
@@ -737,6 +786,7 @@ def calibrate_gauntlet_anchors(
             "regulation_seconds": cfg.regulation_seconds,
             "seed_pairs": cfg.seed_pairs,
             "tournament_seed": cfg.tournament_seed,
+            "anchor_elo": anchor_elo,
             "anchors": [c.to_dict() for c in anchor_candidates],
         }
         ledger.record_tournament(
@@ -749,6 +799,67 @@ def calibrate_gauntlet_anchors(
             anchor_hash=anchor_hash,
             wall_seconds=wall_seconds,
         )
+
+    # Push anchor calibration pair aggregates to central telemetry server
+    cal_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in games_played:
+        k = (str(rec["left_policy_hash"]), str(rec["right_policy_hash"]))
+        agg = cal_by_pair.setdefault(
+            k,
+            {
+                "games": 0,
+                "a_pts": 0.0,
+                "a_g": 0,
+                "b_g": 0,
+                "a_ko": 0,
+                "a_op": 0,
+                "b_ko": 0,
+                "b_op": 0,
+            },
+        )
+        agg["games"] += 1
+        agg["a_pts"] += float(rec["left_score"])
+        agg["a_g"] += int(rec["left_goals"])
+        agg["b_g"] += int(rec["right_goals"])
+        agg["a_ko"] += int(rec.get("left_kickoff_goals", 0))
+        agg["a_op"] += int(rec.get("left_open_play_goals", 0))
+        agg["b_ko"] += int(rec.get("right_kickoff_goals", 0))
+        agg["b_op"] += int(rec.get("right_open_play_goals", 0))
+
+    push_eval_matches(
+        [
+            {
+                "dedup_key": f"{t_id}:{pa[:12]}:{pb[:12]}",
+                "policy_a_hash": pa,
+                "policy_b_hash": pb,
+                "mode": "1v1",
+                "ruleset": f"regulation_{int(round(cfg.regulation_seconds))}s",
+                "suite_id": cfg.pool_id,
+                "eval_kind": "gauntlet",
+                "games": agg["games"],
+                "a_points": agg["a_pts"],
+                "b_points": float(agg["games"]) - agg["a_pts"],
+                "a_goals": agg["a_g"],
+                "b_goals": agg["b_g"],
+                "a_ko_goals": agg["a_ko"],
+                "a_open_goals": agg["a_op"],
+                "b_ko_goals": agg["b_ko"],
+                "b_open_goals": agg["b_op"],
+                "wall_seconds": wall_seconds,
+            }
+            for (pa, pb), agg in cal_by_pair.items()
+        ],
+        checkpoints=[
+            {
+                "policy_hash": c.policy_hash,
+                "run_id": None,
+                "step": 0,
+                "name": c.name,
+                "kind": "external" if c.kind == "external" else "anchor",
+            }
+            for c in anchor_candidates
+        ],
+    )
 
     return {
         "tournament_id": t_id,

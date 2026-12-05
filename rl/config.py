@@ -139,6 +139,7 @@ class LeagueConfig:
     pfsp_sigma: float = 0.22              # Matchmaking Gaussian width
     pfsp_floor: float = 0.03              # Non-zero anti-forgetting & stretch floor
     max_active_opponents: int = 4         # Max frozen GPU opponent models active simultaneously
+    min_seed_fraction: float = 0.0        # Guaranteed min fraction of active Zoo slots reserved for kind=='seed'
     snapshot_add_interval_iters: int = 25 # Promote Main Agent snapshot into Zoo every N iters
     opponent_refresh_iters: int = 25      # Re-sample active Zoo opponents via PFSP every M iters
     seed_temperature: float = 1.0         # Inference temperature for kind=='seed' distilled clones (e.g. 0.3)
@@ -156,11 +157,15 @@ class LeagueConfig:
 class TrainConfig:
     run_name: str = "agudo2-p1-1v1"
     output_dir: str = "runs/agudo2-p1-1v1"
+    experiment_group: str = ""            # Optional dashboard group override (auto-inferred from run_name if empty)
+    tags: list[str] = field(default_factory=list)
+    is_scratch: bool | None = None        # Optional scratch override (auto-inferred for _tmp_*/smoke if None)
     seed: int = 20260905
     total_timesteps: int = 10_000_000
     max_wall_seconds: float = 0.0         # Optional wall-clock training budget in seconds (0=off)
     milestone_steps: list[int] = field(default_factory=list)  # Non-pruned milestone bundles saved when crossed
     log_interval_iters: int = 1
+    telemetry_zoo_interval_iters: int = 10  # Push Policy Zoo snapshot to telemetry server every N iters (0=refresh only)
     checkpoint_interval_iters: int = 25
     keep_last_checkpoints: int = 5
     resume: bool = True

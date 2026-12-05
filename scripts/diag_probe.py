@@ -14,7 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from rl.eval.bots import ElementBot, EntityTxPolicy, LondonBot, NextoBot, TensorBot, policy_act_controls
+from rl.eval.bots import ElementBot, EntityTxPolicy, LondonBot, NectoBot, NextoBot, policy_act_controls
+from rl.telemetry import checkpoint_dict_from_bundle, push_diag_probes
 from sim_core import TERMINAL_NORMAL, make_sim_group
 
 
@@ -175,12 +176,12 @@ def main() -> None:
     assets_dir = REPO_ROOT / "assets"
     cand = EntityTxPolicy(args.bundle, device=args.device, deterministic=not args.stochastic)
     opps = [
-        TensorBot(REPO_ROOT / "third_party_bots" / "tensorbot", device=args.device),
         ElementBot(REPO_ROOT / "third_party_bots" / "element" / "model.p", device=args.device),
+        NextoBot(REPO_ROOT / "third_party_bots" / "nexto" / "nexto-model.pt", device=args.device),
     ]
     if args.include_strong:
         opps.extend([
-            NextoBot(REPO_ROOT / "third_party_bots" / "nexto" / "nexto-model.pt", device=args.device),
+            NectoBot(REPO_ROOT / "third_party_bots" / "necto" / "necto-model.pt", device=args.device),
             LondonBot(REPO_ROOT / "third_party_bots" / "redd", device=args.device),
         ])
     results = {
@@ -199,6 +200,13 @@ def main() -> None:
         out = Path(args.json_out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(txt + "\n", encoding="utf-8")
+
+    push_diag_probes(
+        results["probes"],
+        checkpoint=checkpoint_dict_from_bundle(args.bundle),
+        mode="1v1",
+        deterministic=not args.stochastic,
+    )
 
 
 if __name__ == "__main__":

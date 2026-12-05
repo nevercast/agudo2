@@ -1333,28 +1333,25 @@ def build_default_gauntlet_anchors(
 ) -> dict[str, tuple[EvalPolicy, str]]:
     """Return mapping of anchor_name -> (EvalPolicy instance, kind).
 
-    Active ladder: ATBA Goal Shooter (1000.0 Elo pin) -> TensorBot -> Element -> Necto -> Nexto -> London.
-    Obsolete low-tier cheese bots (DelayedKickoff, GoalCamper, DemoChaser) remain importable but are
-    excluded from the default Gauntlet pool once surpassed at 100% winrate.
+    Active 4-anchor neural ladder: Element -> Nexto (RLGym Elo pin) -> Necto -> London.
+    ATBA Goal Shooter and TensorBot remain importable for legacy tests/fallback when
+    `include_external=False`, but are excluded from the default Gauntlet pool.
     """
     root = Path(repo_root)
-    anchors: dict[str, tuple[EvalPolicy, str]] = {
-        "cheese_atba_shooter": (ATBAGoalShooterBot(), "cheese"),
-    }
+    anchors: dict[str, tuple[EvalPolicy, str]] = {}
     if include_external:
-        tb_dir = root / "third_party_bots" / "tensorbot"
-        if (tb_dir / "blueTorchModel.pt").is_file() and (tb_dir / "orangeTorchModel.pt").is_file():
-            anchors["external_tensorbot"] = (TensorBot(tb_dir, device=device), "external")
-        necto_pt = root / "third_party_bots" / "necto" / "necto-model.pt"
-        if necto_pt.is_file():
-            anchors["external_necto"] = (NectoBot(necto_pt, device=device), "external")
         element_p = root / "third_party_bots" / "element" / "model.p"
         if element_p.is_file():
             anchors["external_element"] = (ElementBot(element_p, device=device), "external")
+        necto_pt = root / "third_party_bots" / "necto" / "necto-model.pt"
+        if necto_pt.is_file():
+            anchors["external_necto"] = (NectoBot(necto_pt, device=device), "external")
         nexto_pt = root / "third_party_bots" / "nexto" / "nexto-model.pt"
         if nexto_pt.is_file():
             anchors["external_nexto"] = (NextoBot(nexto_pt, device=device), "external")
         london_dir = root / "third_party_bots" / "redd"
         if (london_dir / "shared_head.lt").is_file() and (london_dir / "policy.lt").is_file():
             anchors["external_london"] = (LondonBot(london_dir, device=device), "external")
+    if not anchors:
+        anchors["cheese_atba_shooter"] = (ATBAGoalShooterBot(), "cheese")
     return anchors

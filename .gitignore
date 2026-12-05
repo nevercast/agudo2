@@ -23,6 +23,7 @@ __pycache__/
 
 # Archives & data
 agudo-main.zip
+data/
 runs/
 checkpoints/
 wandb/
@@ -34,6 +35,17 @@ wandb/
 .env.*
 !.env.example
 bin/
+tools/runpod_mcp/state.json
+tools/runpod_mcp/state.json.*
+tools/runpod_mcp/*.state.json
+
+# Dashboard local artifacts & secrets
+dashboard/.env.local
+dashboard/.venv/
+dashboard/data/
+dashboard/frontend/node_modules/
+dashboard/frontend/dist/
+*.tsbuildinfo
 
 # IDE / OS
 .vscode/

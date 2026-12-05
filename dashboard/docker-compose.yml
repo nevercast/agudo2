@@ -1,0 +1,19 @@
+services:
+  agudo-dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8787:8787"
+    environment:
+      AGUDO_DB_PATH: /data/telemetry.sqlite
+      AGUDO_INGEST_TOKEN: ${AGUDO_INGEST_TOKEN:-}
+      AGUDO_UI_TOKEN: ${AGUDO_UI_TOKEN:-}
+      AGUDO_STALE_SECONDS: ${AGUDO_STALE_SECONDS:-300}
+      AGUDO_DEFAULT_WEBHOOK_URL: ${AGUDO_DEFAULT_WEBHOOK_URL:-}
+    volumes:
+      - agudo_telemetry_data:/data
+    restart: unless-stopped
+
+volumes:
+  agudo_telemetry_data:

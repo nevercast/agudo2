@@ -239,6 +239,53 @@ def main(argv: list[str] | None = None) -> None:
     }
     summary_path = out_dir / "gen4_sl_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    # Register SL warmstart root checkpoint & optional evals with central telemetry server
+    from rl.eval.domain import anchor_policy_hash
+    from rl.telemetry import checkpoint_dict_from_bundle, push_checkpoints, push_eval_matches
+
+    sl_cp = checkpoint_dict_from_bundle(
+        zoo_bundle or out_bundle,
+        name=f"{args.seed_name}@0m",
+        kind="sl_warmstart",
+    )
+    if sl_cp is not None:
+        push_checkpoints([sl_cp])
+        if evals:
+            ext_cps: list[dict[str, Any]] = [sl_cp]
+            seen_ext: set[str] = set()
+            sl_matches: list[dict[str, Any]] = []
+            for k, ev in evals.items():
+                # k format: vs_<opp>_t03_<ts>v<ts>
+                parts = k.split("_")
+                opp = parts[1] if len(parts) >= 2 else "unknown"
+                mode = parts[-1] if len(parts) >= 4 else "1v1"
+                ext_name = f"external_{opp.lower()}"
+                ext_hash = anchor_policy_hash(ext_name)
+                if ext_hash not in seen_ext:
+                    seen_ext.add(ext_hash)
+                    ext_cps.append(
+                        {"policy_hash": ext_hash, "name": ext_name, "kind": "external", "step": 0}
+                    )
+                g = int(ev["games"])
+                pts = float(ev["points"])
+                sl_matches.append(
+                    {
+                        "policy_a_hash": sl_cp["policy_hash"],
+                        "policy_b_hash": ext_hash,
+                        "mode": mode,
+                        "ruleset": f"regulation_{int(round(args.regulation_seconds))}s",
+                        "suite_id": "sl-warmstart-eval",
+                        "eval_kind": "gauntlet",
+                        "games": g,
+                        "a_points": pts,
+                        "b_points": float(g) - pts,
+                        "a_goals": int(ev.get("goals_for", 0)),
+                        "b_goals": int(ev.get("goals_against", 0)),
+                    }
+                )
+            push_eval_matches(sl_matches, checkpoints=ext_cps)
+
     print(f"\nGEN-4 0M SL WARM-START COMPLETE -> {summary_path} (wall={summary['wall_seconds']}s)", flush=True)
 
 

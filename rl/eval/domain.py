@@ -140,13 +140,32 @@ def _inverse_diagonal(matrix: list[list[float]]) -> list[float]:
     return diag
 
 
+RLGYM_ANCHOR_NAME = "external_nexto"
+RLGYM_ANCHOR_ELO_BY_MODE: dict[str, float] = {
+    "1v1": 1102.0,
+    "2v2": 1596.0,
+    "3v3": 1512.0,
+}
+
+
+def anchor_elo_for_mode(mode: str = "1v1", default: float = 1102.0) -> float:
+    return RLGYM_ANCHOR_ELO_BY_MODE.get(mode.strip().lower(), default)
+
+
 def fit_bradley_terry(
     candidates: Sequence[Candidate],
     results: Iterable[Mapping[str, Any]],
     *,
     anchor_hash: str,
+    anchor_elo: float = 1102.0,
+    prior_elo_std: float = 600.0,
 ) -> dict[str, dict[str, float]]:
-    """Fit a batch, order-independent Bradley-Terry model on an Elo-400 scale."""
+    """Fit a batch, order-independent MAP Bradley-Terry model on an Elo-400 scale.
+
+    Applies a real Gaussian L2 prior N(0, prior_elo_std^2) to free theta parameters
+    (`gradient -= lambda * theta`, `information += lambda`), preventing 100%-0%
+    sweeps from drifting to extreme ratings while yielding finite Laplace 95% CIs.
+    """
     hashes = sorted({c.policy_hash for c in candidates})
     if anchor_hash not in hashes:
         raise EvaluationError("rating anchor is not in the candidate set")
@@ -164,6 +183,10 @@ def fit_bradley_terry(
         evidence.append((left, right, score, count))
     if not evidence:
         raise EvaluationError("cannot fit ratings without game results")
+
+    scale = 400.0 / math.log(10.0)
+    tau = max(1e-3, float(prior_elo_std) / scale)
+    l2_lambda = 1.0 / (tau * tau)
 
     free = [h for h in hashes if h != anchor_hash]
     index = {h: i for i, h in enumerate(free)}
@@ -189,9 +212,10 @@ def fit_bradley_terry(
                 li, ri = index[left], index[right]
                 information[li][ri] -= count * weight
                 information[ri][li] -= count * weight
-        # Small ridge prior ensures finite Elo estimates even on 100%-0% sweeps.
-        for pos in range(len(free)):
-            information[pos][pos] += 1e-3
+        # Real Gaussian L2 prior on theta: gradient -= lambda * theta, hessian += lambda
+        for pos, h in enumerate(free):
+            gradient[pos] -= l2_lambda * theta[h]
+            information[pos][pos] += l2_lambda
         update = _solve(information, gradient)
         max_upd = max((abs(v) for v in update), default=0.0)
         for h, val in zip(free, update, strict=True):
@@ -199,18 +223,17 @@ def fit_bradley_terry(
         if max_upd < 1e-9:
             break
 
-    scale = 400.0 / math.log(10.0)
     variances = _inverse_diagonal(information) if free else []
     output = {
         anchor_hash: {
-            "elo": 1000.0,
+            "elo": float(anchor_elo),
             "standard_error": 0.0,
-            "lower_95": 1000.0,
-            "upper_95": 1000.0,
+            "lower_95": float(anchor_elo),
+            "upper_95": float(anchor_elo),
         }
     }
     for h, var in zip(free, variances, strict=True):
-        elo = 1000.0 + theta[h] * scale
+        elo = float(anchor_elo) + theta[h] * scale
         se = math.sqrt(max(0.0, var)) * scale
         output[h] = {
             "elo": elo,

@@ -18,7 +18,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from rl.eval.bots import ElementBot, EntityTxPolicy, LondonBot, NectoBot, NextoBot
+from rl.eval.domain import anchor_policy_hash
 from rl.eval.runner import run_match_1v1
+from rl.telemetry import checkpoint_dict_from_bundle, push_eval_matches
 
 
 def _build_policy(spec: str, device: str):
@@ -133,6 +135,43 @@ def main() -> None:
         out = Path(args.json_out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(txt + "\n", encoding="utf-8")
+
+    # Push H2H match to central telemetry server (no-op when unconfigured)
+    def _spec_to_cp(spec: str) -> dict:
+        low = spec.strip().lower()
+        if low in {"element", "necto", "nexto", "london"}:
+            nm = f"external_{low}"
+            return {"policy_hash": anchor_policy_hash(nm), "name": nm, "kind": "external", "step": 0}
+        cp = checkpoint_dict_from_bundle(spec)
+        if cp is not None:
+            return cp
+        return {"policy_hash": anchor_policy_hash(spec), "name": Path(spec).name, "kind": "checkpoint", "step": 0}
+
+    cp_a = _spec_to_cp(args.a)
+    cp_b = _spec_to_cp(args.b)
+    push_eval_matches(
+        [
+            {
+                "policy_a_hash": cp_a["policy_hash"],
+                "policy_b_hash": cp_b["policy_hash"],
+                "mode": "1v1",
+                "ruleset": f"regulation_{int(round(args.regulation_seconds))}s",
+                "suite_id": "h2h",
+                "eval_kind": "h2h",
+                "games": n,
+                "a_points": pts_a,
+                "b_points": pts_b,
+                "a_goals": res["a_goals"],
+                "b_goals": res["b_goals"],
+                "a_ko_goals": res["a_kickoff_goals"],
+                "a_open_goals": res["a_open_play_goals"],
+                "b_ko_goals": res["b_kickoff_goals"],
+                "b_open_goals": res["b_open_play_goals"],
+                "wall_seconds": res["wall_seconds"],
+            }
+        ],
+        checkpoints=[cp_a, cp_b],
+    )
 
 
 if __name__ == "__main__":

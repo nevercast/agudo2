@@ -1,0 +1,74 @@
+"""FastAPI application entrypoint for Agudo Telemetry Dashboard v2."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from dashboard.backend.config import REPO_ROOT, ServerConfig, load_server_config
+from dashboard.backend.db import TelemetryDB
+from dashboard.backend.routes_ingest import build_ingest_router
+from dashboard.backend.routes_ui import build_ui_router
+
+DEFAULT_DIST_DIR = REPO_ROOT / "dashboard" / "frontend" / "dist"
+
+
+def create_app(
+    *,
+    config: ServerConfig | None = None,
+    db: TelemetryDB | None = None,
+    dist_dir: Path | None = None,
+) -> FastAPI:
+    cfg = config or load_server_config()
+    database = db or TelemetryDB(cfg.db_path)
+    static_root = dist_dir or DEFAULT_DIST_DIR
+
+    app = FastAPI(title="Agudo Telemetry Dashboard v2", docs_url=None, redoc_url=None)
+    app.state.config = cfg
+    app.state.db = database
+
+    @app.middleware("http")
+    async def _no_store_api(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    app.include_router(build_ingest_router(database, cfg))
+    app.include_router(build_ui_router(database, cfg))
+
+    @app.exception_handler(Exception)
+    async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+        if request.url.path.startswith("/api/"):
+            return JSONResponse(status_code=500, content={"detail": str(exc)})
+        raise exc
+
+    if static_root.is_dir():
+        assets_dir = static_root / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str) -> Any:
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not found")
+            candidate = (static_root / full_path).resolve()
+            root_res = static_root.resolve()
+            if (
+                full_path
+                and candidate.is_file()
+                and (candidate == root_res or root_res in candidate.parents)
+            ):
+                return FileResponse(str(candidate))
+            index_file = static_root / "index.html"
+            if index_file.is_file():
+                return FileResponse(str(index_file))
+            raise HTTPException(status_code=404, detail="Frontend build missing.")
+
+    return app
+
+
+app = create_app()
