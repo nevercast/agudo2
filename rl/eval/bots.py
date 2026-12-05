@@ -653,8 +653,8 @@ class NextoBot:
         for i, c in enumerate(ordered):
             if i == 0:
                 kv[0, i, 0] = 1.0  # IS_SELF
-            elif c["team"] == ego_team:
-                kv[0, i, 1] = 1.0  # IS_MATE
+            if c["team"] == ego_team:
+                kv[0, i, 1] = 1.0  # IS_MATE (ego is also marked IS_MATE=1 in Nexto_V2_ObsBuilder)
             else:
                 kv[0, i, 2] = 1.0  # IS_OPP
             kv[0, i, 5:8] = c["pos"]
