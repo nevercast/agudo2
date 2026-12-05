@@ -20,6 +20,13 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
+
+try:
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+except ImportError:  # pragma: no cover
+    SDPBackend = None  # type: ignore[assignment]
+    sdpa_kernel = None  # type: ignore[assignment]
 
 from rl.config import ModelConfig
 from rl.models import (
@@ -28,9 +35,12 @@ from rl.models import (
     sample_factored_gumbel_max,
     sample_masked_gumbel_max,
 )
+from rl.models.entity_tx import DYNAMIC_TYPE_IDS, NUM_DYNAMIC_TOKENS, PAD_FEATURE_DIM
+from rl.models.heads import ACTION90_JUMP_PROBE_IDX, FACTORED_TOTAL_LOGITS, NEG_INF_MASK_VALUE
+from rl.models.micro_attn import micro_scaled_dot_product_attention
 from rl.zoo.bundle import load_checkpoint_bundle
 from rl.zoo.pool import PolicyZoo, ZooEntry
-from sim_core import ENTITY_COUNT, ENTITY_DIM, NUM_ACTIONS, TERMINAL_NORMAL
+from sim_core import ENTITY_COUNT, ENTITY_DIM, NUM_ACTIONS, NUM_BOOST_PADS, TERMINAL_NORMAL
 
 
 def _model_arch_sig(cfg: ModelConfig) -> tuple[Any, ...]:
@@ -44,6 +54,7 @@ def _model_arch_sig(cfg: ModelConfig) -> tuple[Any, ...]:
         int(cfg.n_layers),
         int(cfg.ffn_dim),
         str(cfg.activation),
+        bool(getattr(cfg, "equivariant_x_mirror", False)),
     )
 
 
@@ -62,13 +73,15 @@ class _GroupGraphSlot:
     model: ActorCriticEntityTx
     arch_sig: tuple[Any, ...]
     n_players: int
+    n_cap: int
     opp_indices: torch.Tensor
-    ent_buf: torch.Tensor
-    emask_buf: torch.Tensor
-    amask_buf: torch.Tensor
+    dyn_buf: torch.Tensor           # [n_cap, 8, 26] obs_dtype
+    pad_buf: torch.Tensor           # [n_cap, 34, 11] obs_dtype
+    emask_buf: torch.Tensor         # [n_cap, 8] uint8
+    amask_buf: torch.Tensor         # [n_cap, 90] uint8
     inv_temp_buf: torch.Tensor      # [1] float32 scalar (1.0 / temperature) inside CUDA graph
-    act_buf: torch.Tensor           # [N] int32 (when use_direct_controls=False)
-    ctrl_buf: torch.Tensor          # [N, 8] float32 (when use_direct_controls=True)
+    act_buf: torch.Tensor           # [n_cap] int32 (when use_direct_controls=False)
+    ctrl_buf: torch.Tensor          # [n_cap, 8] float32 (when use_direct_controls=True)
     graph: torch.cuda.CUDAGraph | None = None
 
 
@@ -78,6 +91,288 @@ class _GroupActiveOpponent:
     slot: _GroupGraphSlot
     main_probe_indices: torch.Tensor  # [n_arenas_for_opp] CPU int64
     temperature: float = 1.0
+    local_opp_indices: torch.Tensor | None = None  # optional per-group local player indices
+
+
+@dataclass
+class _UnifiedActiveOpponent:
+    entry: ZooEntry
+    slot: _GroupGraphSlot
+    temperature: float = 1.0
+
+
+def _stacked_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Per-policy RMSNorm over last dim `D` where `weight` broadcasts `[K, ..., D]`."""
+    if hasattr(F, "rms_norm"):
+        return F.rms_norm(x, (x.shape[-1],), None, eps) * weight
+    x_f = x.float()
+    normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (normed * weight.float()).to(x.dtype)
+
+
+class _StackedBmmOpponents:
+    """Executes up to `k_cap` homogeneous factored8 EntityTx v2 opponents in ONE `torch.bmm` CUDA Graph.
+
+    Eliminates sequential small-batch opponent CUDA-graph launches and per-opponent gather/scatter
+    calls: all K active opponents run simultaneously via batched GEMMs (`torch.bmm`) + batched SDPA,
+    with 4 flat gathers -> 1 graph replay -> 1 flat scatter per rollout step.
+    """
+
+    def __init__(
+        self,
+        model_cfg: ModelConfig,
+        arch_sig: tuple[Any, ...],
+        k_cap: int,
+        n_cap: int,
+        device: torch.device,
+        *,
+        obs_dtype: torch.dtype,
+        use_cuda_graph: bool,
+        infer_stream: torch.cuda.Stream | None,
+    ) -> None:
+        self.model_cfg = model_cfg
+        self.arch_sig = arch_sig
+        self.k_cap = max(1, int(k_cap))
+        self.n_cap = max(1, int(n_cap))
+        self.device = device
+        self.obs_dtype = obs_dtype
+        self.infer_stream = infer_stream
+
+        self.entity_dim = int(model_cfg.entity_dim)
+        self.pad_dim = min(PAD_FEATURE_DIM, self.entity_dim)
+        self.d_model = int(model_cfg.d_model)
+        self.n_heads = int(model_cfg.n_heads)
+        self.head_dim = self.d_model // self.n_heads
+        self.n_layers = int(model_cfg.n_layers)
+        self.ffn_dim = int(model_cfg.ffn_dim)
+        self.activation = str(model_cfg.activation)
+
+        k, n, d, ffn = self.k_cap, self.n_cap, self.d_model, self.ffn_dim
+        dt = self.obs_dtype
+
+        # Stacked trunk weights (transposed [K, in, out] for torch.bmm)
+        self.in_proj_wT = torch.zeros((k, self.entity_dim, d), dtype=dt, device=device)
+        self.in_proj_b = torch.zeros((k, 1, 1, d), dtype=dt, device=device)
+        self.dyn_type_emb = torch.zeros((k, 1, NUM_DYNAMIC_TOKENS, d), dtype=dt, device=device)
+
+        self.pad_norm_q_w = torch.ones((k, 1, 1, d), dtype=dt, device=device)
+        self.pad_q_wT = torch.zeros((k, d, d), dtype=dt, device=device)
+        self.pad_kv_wT = torch.zeros((k, self.pad_dim, 2 * d), dtype=dt, device=device)
+        self.pad_out_wT = torch.zeros((k, d, d), dtype=dt, device=device)
+
+        self.blk_norm1_w: list[torch.Tensor] = [torch.ones((k, 1, 1, d), dtype=dt, device=device) for _ in range(self.n_layers)]
+        self.blk_qkv_wT: list[torch.Tensor] = [torch.zeros((k, d, 3 * d), dtype=dt, device=device) for _ in range(self.n_layers)]
+        self.blk_proj_wT: list[torch.Tensor] = [torch.zeros((k, d, d), dtype=dt, device=device) for _ in range(self.n_layers)]
+        self.blk_norm2_w: list[torch.Tensor] = [torch.ones((k, 1, 1, d), dtype=dt, device=device) for _ in range(self.n_layers)]
+        self.blk_fc1_wT: list[torch.Tensor] = [torch.zeros((k, d, ffn), dtype=dt, device=device) for _ in range(self.n_layers)]
+        self.blk_fc2_wT: list[torch.Tensor] = [torch.zeros((k, ffn, d), dtype=dt, device=device) for _ in range(self.n_layers)]
+
+        self.final_norm_w = torch.ones((k, 1, 1, d), dtype=dt, device=device)
+        self.pool_proj_wT = torch.zeros((k, 4 * d, d), dtype=dt, device=device)
+        self.pool_proj_b = torch.zeros((k, 1, d), dtype=dt, device=device)
+        self.pool_norm_w = torch.ones((k, 1, d), dtype=dt, device=device)
+
+        # FactoredActionHead weights kept in fp32 (matches FactoredActionHead.forward)
+        self.head_wT = torch.zeros((k, d, FACTORED_TOTAL_LOGITS), dtype=torch.float32, device=device)
+        self.head_b = torch.zeros((k, 1, FACTORED_TOTAL_LOGITS), dtype=torch.float32, device=device)
+        self.inv_temp_buf = torch.ones((k, 1, 1), dtype=torch.float32, device=device)
+
+        self._type_ids = torch.tensor(DYNAMIC_TYPE_IDS, dtype=torch.long, device=device)
+
+        # Static I/O buffers for 1-shot gather -> graph.replay() -> 1-shot scatter
+        self.dyn_buf = torch.zeros((k, n, NUM_DYNAMIC_TOKENS, ENTITY_DIM), dtype=dt, device=device)
+        self.pad_buf = torch.zeros((k, n, NUM_BOOST_PADS, PAD_FEATURE_DIM), dtype=dt, device=device)
+        self.emask_buf = torch.ones((k, n, NUM_DYNAMIC_TOKENS), dtype=torch.uint8, device=device)
+        self.amask_buf = torch.ones((k, n, NUM_ACTIONS), dtype=torch.uint8, device=device)
+        self.ctrl_buf = torch.zeros((k * n, 8), dtype=torch.float32, device=device)
+
+        self.flat_src_idx = torch.zeros((k * n,), dtype=torch.long, device=device)
+        self.packed_valid_pos = torch.empty((0,), dtype=torch.long, device=device)
+        self.flat_dst_idx = torch.empty((0,), dtype=torch.long, device=device)
+        self.n_active_opps = 0
+        self.graph: torch.cuda.CUDAGraph | None = None
+
+        if use_cuda_graph and device.type == "cuda" and infer_stream is not None:
+            self._capture_graph()
+
+    @torch.no_grad()
+    def forward_logits(
+        self,
+        dyn_kn: torch.Tensor,
+        pad_kn: torch.Tensor,
+        emask_kn: torch.Tensor,
+        amask_kn: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact stacked forward matching EntityTxTrunk + FactoredActionHead * inv_temp ([K, N, 29] fp32)."""
+        k, n = dyn_kn.shape[0], dyn_kn.shape[1]
+        d = self.d_model
+        h = self.n_heads
+        dh = self.head_dim
+        dt = self.obs_dtype
+        kn = k * n
+
+        dyn_in = dyn_kn[..., : self.entity_dim] if dyn_kn.shape[-1] > self.entity_dim else dyn_kn
+        dyn_valid = emask_kn.bool()  # [K, N, 8]
+        valid_f = dyn_valid.unsqueeze(-1).to(dt)
+
+        x = torch.bmm(dyn_in.reshape(k, n * NUM_DYNAMIC_TOKENS, self.entity_dim), self.in_proj_wT).view(
+            k, n, NUM_DYNAMIC_TOKENS, d
+        )
+        x = (x + self.in_proj_b + self.dyn_type_emb) * valid_f
+
+        # 1) PadCrossAttention (8x34) using CUTLASS EFFICIENT_ATTENTION on CUDA
+        pad_in = pad_kn[..., : self.pad_dim] if pad_kn.shape[-1] > self.pad_dim else pad_kn
+        q_in = _stacked_rms_norm(x, self.pad_norm_q_w)
+        q = torch.bmm(q_in.reshape(k, n * NUM_DYNAMIC_TOKENS, d), self.pad_q_wT).view(kn, NUM_DYNAMIC_TOKENS, h, dh).transpose(1, 2)
+        kv = torch.bmm(pad_in.reshape(k, n * NUM_BOOST_PADS, self.pad_dim), self.pad_kv_wT).view(kn, NUM_BOOST_PADS, 2, h, dh)
+        kp, vp = kv.unbind(dim=2)
+        kp = kp.transpose(1, 2)
+        vp = vp.transpose(1, 2)
+        p_attn = micro_scaled_dot_product_attention(q, kp, vp, None, prefer_efficient_fallback=True)
+        p_attn = p_attn.transpose(1, 2).contiguous().view(k, n * NUM_DYNAMIC_TOKENS, d)
+        x = (x + torch.bmm(p_attn, self.pad_out_wT).view(k, n, NUM_DYNAMIC_TOKENS, d)) * valid_f
+
+        # 2) Self-attention + FFN blocks over 8 dynamic tokens
+        key_valid_flat = dyn_valid.reshape(kn, NUM_DYNAMIC_TOKENS)
+        act_fn = F.gelu if self.activation == "gelu" else F.silu
+
+        for li in range(self.n_layers):
+            h1 = _stacked_rms_norm(x, self.blk_norm1_w[li])
+            qkv = torch.bmm(h1.reshape(k, n * NUM_DYNAMIC_TOKENS, d), self.blk_qkv_wT[li]).view(
+                kn, NUM_DYNAMIC_TOKENS, 3, h, dh
+            )
+            qb, kb, vb = qkv.unbind(dim=2)
+            qb = qb.transpose(1, 2)
+            kb = kb.transpose(1, 2)
+            vb = vb.transpose(1, 2)
+            a_out = micro_scaled_dot_product_attention(qb, kb, vb, key_valid_flat)
+            a_out = a_out.transpose(1, 2).contiguous().view(k, n * NUM_DYNAMIC_TOKENS, d)
+            x = x + torch.bmm(a_out, self.blk_proj_wT[li]).view(k, n, NUM_DYNAMIC_TOKENS, d)
+
+            h2 = _stacked_rms_norm(x, self.blk_norm2_w[li])
+            ff = act_fn(torch.bmm(h2.reshape(k, n * NUM_DYNAMIC_TOKENS, d), self.blk_fc1_wT[li]))
+            x = x + torch.bmm(ff, self.blk_fc2_wT[li]).view(k, n, NUM_DYNAMIC_TOKENS, d)
+
+        # 3) Final norm + pooling + FactoredActionHead (fp32) + per-policy temperature
+        x = _stacked_rms_norm(x, self.final_norm_w)
+        denom = valid_f.sum(dim=2).clamp_min(1.0)
+        mean_pool = (x * valid_f).sum(dim=2) / denom
+        pooled = torch.cat([x[:, :, 0], x[:, :, 1], x[:, :, 7], mean_pool], dim=-1)  # [K, N, 4D]
+        feat = _stacked_rms_norm(act_fn(torch.bmm(pooled, self.pool_proj_wT) + self.pool_proj_b), self.pool_norm_w)
+
+        raw = torch.bmm(feat.float(), self.head_wT) + self.head_b  # [K, N, 29] fp32
+        has_boost = dyn_kn[:, :, 0, 18] > 0.0
+        allow_jump = amask_kn[:, :, ACTION90_JUMP_PROBE_IDX] > 0
+        neg_inf = torch.full((), NEG_INF_MASK_VALUE, dtype=torch.float32, device=raw.device)
+        logits = torch.cat(
+            [
+                raw[:, :, :24],
+                torch.where(allow_jump, raw[:, :, 24], neg_inf).unsqueeze(-1),
+                raw[:, :, 25:26],
+                torch.where(has_boost, raw[:, :, 26], neg_inf).unsqueeze(-1),
+                raw[:, :, 27:],
+            ],
+            dim=-1,
+        )
+        return logits * self.inv_temp_buf
+
+    @torch.no_grad()
+    def _body(self) -> None:
+        logits = self.forward_logits(self.dyn_buf, self.pad_buf, self.emask_buf, self.amask_buf)
+        kn = self.k_cap * self.n_cap
+        act_m = factored_active_axis_mask(
+            self.dyn_buf.view(kn, NUM_DYNAMIC_TOKENS, ENTITY_DIM),
+            self.amask_buf.view(kn, NUM_ACTIONS),
+        )
+        _, ctrls, _ = sample_factored_gumbel_max(logits.view(kn, FACTORED_TOTAL_LOGITS), act_m)
+        self.ctrl_buf.copy_(ctrls)
+
+    def _capture_graph(self) -> None:
+        assert self.infer_stream is not None
+        with torch.cuda.stream(self.infer_stream):
+            for _ in range(2):
+                self._body()
+        self.infer_stream.synchronize()
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=self.infer_stream):
+            self._body()
+        self.infer_stream.synchronize()
+
+    @torch.no_grad()
+    def load_opponents(self, ops: list[_UnifiedActiveOpponent]) -> None:
+        """Copy active opponent weights & gather/scatter index tables into static buffers."""
+        dt = self.obs_dtype
+        k_act = len(ops)
+        assert k_act <= self.k_cap
+        self.n_active_opps = k_act
+
+        src_list = [0] * (self.k_cap * self.n_cap)
+        valid_pos: list[int] = []
+        dst_list: list[int] = []
+
+        for k_idx, opp in enumerate(ops):
+            m = opp.slot.model
+            trunk = m.actor_trunk
+            head = m.actor_head
+            self.in_proj_wT[k_idx].copy_(trunk.in_proj.weight.to(device=self.device, dtype=dt).t())
+            self.in_proj_b[k_idx, 0, 0].copy_(trunk.in_proj.bias.to(device=self.device, dtype=dt))
+            self.dyn_type_emb[k_idx, 0].copy_(trunk.type_emb.weight.to(device=self.device, dtype=dt).index_select(0, self._type_ids))
+
+            pca = trunk.pad_cross_attn
+            self.pad_norm_q_w[k_idx, 0, 0].copy_(pca.norm_q.weight.to(device=self.device, dtype=dt))
+            self.pad_q_wT[k_idx].copy_(pca.q_proj.weight.to(device=self.device, dtype=dt).t())
+            self.pad_kv_wT[k_idx].copy_(pca.pad_kv.weight.to(device=self.device, dtype=dt).t())
+            self.pad_out_wT[k_idx].copy_(pca.out_proj.weight.to(device=self.device, dtype=dt).t())
+
+            for li, blk in enumerate(trunk.blocks):
+                self.blk_norm1_w[li][k_idx, 0, 0].copy_(blk.norm1.weight.to(device=self.device, dtype=dt))
+                self.blk_qkv_wT[li][k_idx].copy_(blk.qkv.weight.to(device=self.device, dtype=dt).t())
+                self.blk_proj_wT[li][k_idx].copy_(blk.proj.weight.to(device=self.device, dtype=dt).t())
+                self.blk_norm2_w[li][k_idx, 0, 0].copy_(blk.norm2.weight.to(device=self.device, dtype=dt))
+                self.blk_fc1_wT[li][k_idx].copy_(blk.fc1.weight.to(device=self.device, dtype=dt).t())
+                self.blk_fc2_wT[li][k_idx].copy_(blk.fc2.weight.to(device=self.device, dtype=dt).t())
+
+            self.final_norm_w[k_idx, 0, 0].copy_(trunk.final_norm.weight.to(device=self.device, dtype=dt))
+            self.pool_proj_wT[k_idx].copy_(trunk.pool_proj.weight.to(device=self.device, dtype=dt).t())
+            self.pool_proj_b[k_idx, 0].copy_(trunk.pool_proj.bias.to(device=self.device, dtype=dt))
+            self.pool_norm_w[k_idx, 0].copy_(trunk.pool_norm.weight.to(device=self.device, dtype=dt))
+
+            self.head_wT[k_idx].copy_(head.logits.weight.to(device=self.device, dtype=torch.float32).t())
+            self.head_b[k_idx, 0].copy_(head.logits.bias.to(device=self.device, dtype=torch.float32))
+            self.inv_temp_buf[k_idx, 0, 0].fill_(1.0 / max(1e-3, float(opp.temperature)))
+
+            idxs = opp.slot.opp_indices.tolist()
+            base = k_idx * self.n_cap
+            for j, global_p in enumerate(idxs):
+                src_list[base + j] = global_p
+                valid_pos.append(base + j)
+                dst_list.append(global_p)
+
+        self.flat_src_idx.copy_(torch.tensor(src_list, dtype=torch.long, device=self.device))
+        self.packed_valid_pos = torch.tensor(valid_pos, dtype=torch.long, device=self.device)
+        self.flat_dst_idx = torch.tensor(dst_list, dtype=torch.long, device=self.device)
+
+    @torch.no_grad()
+    def execute(
+        self,
+        gpu_dyn: torch.Tensor,
+        gpu_pad: torch.Tensor,
+        gpu_emask8: torch.Tensor,
+        gpu_amask: torch.Tensor,
+        gpu_controls: torch.Tensor,
+    ) -> None:
+        if self.n_active_opps <= 0 or self.flat_dst_idx.numel() == 0:
+            return
+        kn = self.k_cap * self.n_cap
+        self.dyn_buf.view(kn, NUM_DYNAMIC_TOKENS, ENTITY_DIM).copy_(gpu_dyn.index_select(0, self.flat_src_idx))
+        self.pad_buf.view(kn, NUM_BOOST_PADS, PAD_FEATURE_DIM).copy_(gpu_pad.index_select(0, self.flat_src_idx))
+        self.emask_buf.view(kn, NUM_DYNAMIC_TOKENS).copy_(gpu_emask8.index_select(0, self.flat_src_idx))
+        self.amask_buf.view(kn, NUM_ACTIONS).copy_(gpu_amask.index_select(0, self.flat_src_idx))
+        if self.graph is not None:
+            self.graph.replay()
+        else:
+            self._body()
+        gpu_controls.index_copy_(0, self.flat_dst_idx, self.ctrl_buf.index_select(0, self.packed_valid_pos))
 
 
 @dataclass
@@ -183,6 +478,13 @@ class ArenaPolicyRouter:
         self.group_n_zoo = [a - m for a, m in zip(self.group_arenas, self.group_n_mirror)]
         self.n_mirror_arenas = self.group_n_mirror[0]
         self.n_zoo_arenas = self.group_n_zoo[0]
+        # Default per-slot capacity sized for full multi-mode selection so unified CUDA graphs
+        # never reallocate or recapture as PFSP draws vary across modes.
+        self._default_unified_slot_cap = sum(
+            ((z + max(1, min(self.max_active_opponents, z)) - 1) // max(1, min(self.max_active_opponents, z))) * ts
+            for z, ts in zip(self.group_n_zoo, self.group_team_sizes)
+            if z > 0
+        )
 
         from rl.eval.bots import ACTION_TABLE_90
 
@@ -191,7 +493,10 @@ class ArenaPolicyRouter:
         )
         self._external_bot_cache: dict[str, Any] = {}
         self._weight_cache: OrderedDict[str, _CachedActorWeights] = OrderedDict()
-        self._persistent_slots: dict[tuple[int, int], _GroupGraphSlot] = {}
+        self._persistent_slots: dict[tuple[tuple[Any, ...], int], _GroupGraphSlot] = {}
+        self._stacked_bmm_groups: dict[tuple[Any, ...], _StackedBmmOpponents] = {}
+        self._active_bmm_groups: list[_StackedBmmOpponents] = []
+        self._fallback_unified_opponents: list[_UnifiedActiveOpponent] = []
 
         # Observability counters (useful for benchmarks & tests)
         self.cache_hits: int = 0
@@ -200,6 +505,7 @@ class ArenaPolicyRouter:
         self.graph_captures: int = 0
 
         self.group_active_opponents: list[list[_GroupActiveOpponent]] = [[] for _ in range(self.num_groups)]
+        self.unified_active_opponents: list[_UnifiedActiveOpponent] = []
         self.group_active_external: list[list[_GroupActiveExternal]] = [[] for _ in range(self.num_groups)]
         self.train_player_mask = torch.ones((self.total_players,), dtype=torch.bool, device=device)
 
@@ -331,24 +637,32 @@ class ArenaPolicyRouter:
                     mask[a_off : a_off + ts] = False
         return mask
 
+    def _is_bmm_eligible(self, cfg: ModelConfig) -> bool:
+        return bool(
+            self.use_direct_controls
+            and str(cfg.action_space) == "factored8"
+            and not bool(getattr(cfg, "equivariant_x_mirror", False))
+        )
+
     @torch.no_grad()
-    def _acquire_group_slot(
+    def _acquire_unified_slot(
         self,
-        group_idx: int,
-        slot_k: int,
+        arch_slot_k: int,
         cached: _CachedActorWeights,
-        idxs: list[int],
+        global_idxs: list[int],
         temperature: float,
+        *,
+        capture_graph: bool = True,
     ) -> _GroupGraphSlot | None:
-        """Reuse persistent captured CUDA-Graph slot in-place if arch & size match, else capture once."""
-        if not idxs:
+        """Reuse persistent captured CUDA-Graph slot in-place if arch & capacity match, else capture once."""
+        if not global_idxs:
             return None
-        n = len(idxs)
+        n = len(global_idxs)
         inv_temp = 1.0 / max(1e-3, float(temperature))
-        key = (group_idx, slot_k)
+        key = (cached.arch_sig, arch_slot_k)
         existing = self._persistent_slots.get(key)
 
-        if existing is not None and existing.arch_sig == cached.arch_sig and existing.n_players == n:
+        if existing is not None and existing.arch_sig == cached.arch_sig and existing.n_cap >= n:
             if self.is_cuda and self.infer_stream is not None:
                 with torch.cuda.stream(self.infer_stream):
                     self._copy_cached_into_model(cached, existing.model)
@@ -356,11 +670,13 @@ class ArenaPolicyRouter:
             else:
                 self._copy_cached_into_model(cached, existing.model)
                 existing.inv_temp_buf.fill_(inv_temp)
-            existing.opp_indices = torch.tensor(idxs, dtype=torch.long, device=self.device)
+            existing.n_players = n
+            existing.opp_indices = torch.tensor(global_idxs, dtype=torch.long, device=self.device)
             self.graph_reuses += 1
             return existing
 
-        # Cold path: allocate slot model (actor-only inference) and capture CUDA graph once
+        # Cold path: allocate slot model (actor-only inference) and capture compact CUDA graph once
+        n_cap = max(n, self._default_unified_slot_cap, existing.n_cap if existing is not None else 0)
         model = ActorCriticEntityTx(cached.model_cfg).to(self.device)
         if self.use_bf16:
             model.actor_trunk = model.actor_trunk.to(dtype=torch.bfloat16)
@@ -369,23 +685,24 @@ class ArenaPolicyRouter:
             p.requires_grad_(False)
         self._copy_cached_into_model(cached, model)
 
-        opp_idx_t = torch.tensor(idxs, dtype=torch.long, device=self.device)
-        ent_buf = torch.zeros((n, ENTITY_COUNT, ENTITY_DIM), dtype=self.obs_dtype, device=self.device)
-        emask_buf = torch.ones((n, ENTITY_COUNT), dtype=torch.uint8, device=self.device)
-        amask_buf = torch.ones((n, NUM_ACTIONS), dtype=torch.uint8, device=self.device)
+        opp_idx_t = torch.tensor(global_idxs, dtype=torch.long, device=self.device)
+        dyn_buf = torch.zeros((n_cap, NUM_DYNAMIC_TOKENS, ENTITY_DIM), dtype=self.obs_dtype, device=self.device)
+        pad_buf = torch.zeros((n_cap, NUM_BOOST_PADS, PAD_FEATURE_DIM), dtype=self.obs_dtype, device=self.device)
+        emask_buf = torch.ones((n_cap, NUM_DYNAMIC_TOKENS), dtype=torch.uint8, device=self.device)
+        amask_buf = torch.ones((n_cap, NUM_ACTIONS), dtype=torch.uint8, device=self.device)
         inv_temp_buf = torch.tensor([inv_temp], dtype=torch.float32, device=self.device)
-        act_buf = torch.zeros((n,), dtype=torch.int32, device=self.device)
-        ctrl_buf = torch.zeros((n, 8), dtype=torch.float32, device=self.device)
+        act_buf = torch.zeros((n_cap,), dtype=torch.int32, device=self.device)
+        ctrl_buf = torch.zeros((n_cap, 8), dtype=torch.float32, device=self.device)
         graph: torch.cuda.CUDAGraph | None = None
         is_fact = bool(getattr(model, "is_factored", False))
         table90 = self._action_table_90_gpu
 
-        if self.use_cuda_graph and self.infer_stream is not None:
+        if capture_graph and self.use_cuda_graph and self.infer_stream is not None:
             def _body() -> None:
-                logits = model.actor_logits(ent_buf, emask_buf, amask_buf) * inv_temp_buf
+                logits = model.actor_logits(dyn_buf, emask_buf, amask_buf, pads=pad_buf) * inv_temp_buf
                 if self.use_direct_controls:
                     if is_fact:
-                        act_m = factored_active_axis_mask(ent_buf, amask_buf)
+                        act_m = factored_active_axis_mask(dyn_buf, amask_buf)
                         _, ctrls, _ = sample_factored_gumbel_max(logits, act_m)
                         ctrl_buf.copy_(ctrls)
                     else:
@@ -410,8 +727,10 @@ class ArenaPolicyRouter:
             model=model,
             arch_sig=cached.arch_sig,
             n_players=n,
+            n_cap=n_cap,
             opp_indices=opp_idx_t,
-            ent_buf=ent_buf,
+            dyn_buf=dyn_buf,
+            pad_buf=pad_buf,
             emask_buf=emask_buf,
             amask_buf=amask_buf,
             inv_temp_buf=inv_temp_buf,
@@ -432,10 +751,17 @@ class ArenaPolicyRouter:
         pfsp_sigma: float = 0.22,
         pfsp_floor: float = 0.03,
     ) -> int:
-        """PFSP-sample mode-compatible active Zoo policies + optional capped real external bots."""
+        """PFSP-sample mode-compatible active Zoo policies + optional capped real external bots.
+
+        Deduplicates unique active neural policies across all SimGroups into a single unified
+        CUDA-Graph slot per policy (e.g. 6 unified graphs instead of 12-18 per-group graphs!).
+        """
         self._evict_pruned_cache_entries(zoo)
         if len(zoo) == 0 or all(z == 0 for z in self.group_n_zoo):
             self.group_active_opponents = [[] for _ in range(self.num_groups)]
+            self.unified_active_opponents = []
+            self._active_bmm_groups = []
+            self._fallback_unified_opponents = []
             self.group_active_external = [[] for _ in range(self.num_groups)]
             self.train_player_mask = self._build_train_mask_from_occupied(
                 [set() for _ in range(self.num_groups)]
@@ -476,15 +802,23 @@ class ArenaPolicyRouter:
 
         # Pre-fetch cached weights once per unique sampled entry across all groups
         cached_by_eid: dict[str, _CachedActorWeights] = {}
+        entry_by_eid: dict[str, ZooEntry] = {}
         for entries in sampled_neural_by_ts.values():
             for e in entries:
                 if e.entry_id not in cached_by_eid:
                     cached_by_eid[e.entry_id] = self._get_cached_actor_weights(e)
+                    entry_by_eid[e.entry_id] = e
 
         new_group_ops: list[list[_GroupActiveOpponent]] = [[] for _ in range(self.num_groups)]
         new_group_ext: list[list[_GroupActiveExternal]] = [[] for _ in range(self.num_groups)]
         occupied_per_group: list[set[int]] = [set() for _ in range(self.num_groups)]
         unique_active_ids: set[str] = set()
+
+        # Pass 1: assign arenas per group & accumulate global player indices per unique entry_id
+        global_idxs_by_eid: dict[str, list[int]] = {}
+        per_group_neural_records: list[list[tuple[ZooEntry, list[int], list[int]]]] = [
+            [] for _ in range(self.num_groups)
+        ]
 
         for g in range(self.num_groups):
             n_zoo = self.group_n_zoo[g]
@@ -492,6 +826,7 @@ class ArenaPolicyRouter:
                 continue
             ts = self.group_team_sizes[g]
             ppa = self.group_players_per_arena[g]
+            g_off = self.group_offsets[g]
             n_mirror = self.group_n_mirror[g]
             neural_entries = sampled_neural_by_ts[ts]
             ext_entries = sampled_ext_by_ts[ts]
@@ -526,22 +861,11 @@ class ArenaPolicyRouter:
                 for slot_k, entry in enumerate(neural_entries):
                     if not per_slot_idxs[slot_k]:
                         continue
-                    temp = self._entry_temperature(entry)
-                    slot = self._acquire_group_slot(
-                        g, slot_k, cached_by_eid[entry.entry_id], per_slot_idxs[slot_k], temp
+                    local_idxs = per_slot_idxs[slot_k]
+                    per_group_neural_records[g].append((entry, local_idxs, per_slot_probes[slot_k]))
+                    global_idxs_by_eid.setdefault(entry.entry_id, []).extend(
+                        g_off + li for li in local_idxs
                     )
-                    if slot is not None:
-                        new_group_ops[g].append(
-                            _GroupActiveOpponent(
-                                entry=entry,
-                                slot=slot,
-                                main_probe_indices=torch.tensor(
-                                    per_slot_probes[slot_k], dtype=torch.long, device="cpu"
-                                ),
-                                temperature=temp,
-                            )
-                        )
-                        unique_active_ids.add(entry.entry_id)
 
             if ext_entries and n_ext_arenas > 0:
                 k_ext = len(ext_entries)
@@ -581,10 +905,172 @@ class ArenaPolicyRouter:
                     )
                     unique_active_ids.add(entry.entry_id)
 
+        # Pass 2: acquire ONE persistent unified slot per unique neural policy.
+        # Homogeneous factored8 policies are stacked into a single `torch.bmm` CUDA Graph
+        # (`_StackedBmmOpponents`) so all K<=6 opponents run in 1 graph replay instead of K!
+        eids_sorted = sorted(
+            global_idxs_by_eid.keys(),
+            key=lambda eid: (-len(global_idxs_by_eid[eid]), eid),
+        )
+        arch_counters: dict[tuple[Any, ...], int] = {}
+        slot_by_eid: dict[str, _GroupGraphSlot] = {}
+        new_unified_ops: list[_UnifiedActiveOpponent] = []
+        bmm_ops_by_arch: dict[tuple[Any, ...], list[tuple[ModelConfig, _UnifiedActiveOpponent]]] = {}
+        fallback_ops: list[_UnifiedActiveOpponent] = []
+        for eid in eids_sorted:
+            cached = cached_by_eid[eid]
+            entry = entry_by_eid[eid]
+            temp = self._entry_temperature(entry)
+            arch_k = arch_counters.get(cached.arch_sig, 0)
+            arch_counters[cached.arch_sig] = arch_k + 1
+            bmm_elig = self._is_bmm_eligible(cached.model_cfg)
+            slot = self._acquire_unified_slot(
+                arch_k,
+                cached,
+                global_idxs_by_eid[eid],
+                temp,
+                capture_graph=not bmm_elig,
+            )
+            if slot is not None:
+                slot_by_eid[eid] = slot
+                u_opp = _UnifiedActiveOpponent(entry=entry, slot=slot, temperature=temp)
+                new_unified_ops.append(u_opp)
+                unique_active_ids.add(eid)
+                if bmm_elig:
+                    bmm_ops_by_arch.setdefault(cached.arch_sig, []).append((cached.model_cfg, u_opp))
+                else:
+                    fallback_ops.append(u_opp)
+
+        active_bmm_groups: list[_StackedBmmOpponents] = []
+        for arch_sig, cfg_ops in bmm_ops_by_arch.items():
+            model_cfg = cfg_ops[0][0]
+            ops_list = [o for _, o in cfg_ops]
+            req_k = max(len(ops_list), self.max_active_opponents)
+            req_n = max(max(o.slot.n_players for o in ops_list), self._default_unified_slot_cap)
+            bmm_grp = self._stacked_bmm_groups.get(arch_sig)
+            if bmm_grp is None or bmm_grp.k_cap < req_k or bmm_grp.n_cap < req_n:
+                bmm_grp = _StackedBmmOpponents(
+                    model_cfg=model_cfg,
+                    arch_sig=arch_sig,
+                    k_cap=req_k,
+                    n_cap=req_n,
+                    device=self.device,
+                    obs_dtype=self.obs_dtype,
+                    use_cuda_graph=self.use_cuda_graph,
+                    infer_stream=self.infer_stream,
+                )
+                self._stacked_bmm_groups[arch_sig] = bmm_grp
+                if bmm_grp.graph is not None:
+                    self.graph_captures += 1
+            else:
+                if bmm_grp.graph is not None:
+                    self.graph_reuses += 1
+            if self.is_cuda and self.infer_stream is not None:
+                with torch.cuda.stream(self.infer_stream):
+                    bmm_grp.load_opponents(ops_list)
+            else:
+                bmm_grp.load_opponents(ops_list)
+            active_bmm_groups.append(bmm_grp)
+
+        for g in range(self.num_groups):
+            for entry, local_idxs, probes in per_group_neural_records[g]:
+                slot = slot_by_eid.get(entry.entry_id)
+                if slot is None:
+                    continue
+                temp = self._entry_temperature(entry)
+                new_group_ops[g].append(
+                    _GroupActiveOpponent(
+                        entry=entry,
+                        slot=slot,
+                        main_probe_indices=torch.tensor(probes, dtype=torch.long, device="cpu"),
+                        temperature=temp,
+                        local_opp_indices=torch.tensor(local_idxs, dtype=torch.long, device=self.device),
+                    )
+                )
+
         self.group_active_opponents = new_group_ops
+        self.unified_active_opponents = new_unified_ops
+        self._active_bmm_groups = active_bmm_groups
+        self._fallback_unified_opponents = fallback_ops
         self.group_active_external = new_group_ext
         self.train_player_mask = self._build_train_mask_from_occupied(occupied_per_group)
         return len(unique_active_ids)
+
+    @torch.no_grad()
+    def override_all_actions(
+        self,
+        gpu_dyn: torch.Tensor,
+        gpu_pad: torch.Tensor,
+        gpu_emask8: torch.Tensor,
+        gpu_amask: torch.Tensor,
+        gpu_actions: torch.Tensor,
+    ) -> None:
+        """Overwrite unified `gpu_actions` [P_total] in-place across all groups (1 graph/policy)."""
+        for opp in self.unified_active_opponents:
+            gslot = opp.slot
+            idx = gslot.opp_indices
+            n = gslot.n_players
+            if gslot.graph is not None:
+                gslot.dyn_buf[:n].copy_(gpu_dyn.index_select(0, idx))
+                gslot.pad_buf[:n].copy_(gpu_pad.index_select(0, idx))
+                gslot.emask_buf[:n].copy_(gpu_emask8.index_select(0, idx))
+                gslot.amask_buf[:n].copy_(gpu_amask.index_select(0, idx))
+                gslot.graph.replay()
+                gpu_actions.index_copy_(0, idx, gslot.act_buf[:n])
+            else:
+                logits = (
+                    gslot.model.actor_logits(
+                        gpu_dyn.index_select(0, idx),
+                        gpu_emask8.index_select(0, idx),
+                        gpu_amask.index_select(0, idx),
+                        pads=gpu_pad.index_select(0, idx),
+                    )
+                    * gslot.inv_temp_buf
+                )
+                acts, _ = sample_masked_gumbel_max(logits)
+                gpu_actions.index_copy_(0, idx, acts)
+
+    @torch.no_grad()
+    def override_all_controls(
+        self,
+        gpu_dyn: torch.Tensor,
+        gpu_pad: torch.Tensor,
+        gpu_emask8: torch.Tensor,
+        gpu_amask: torch.Tensor,
+        gpu_controls: torch.Tensor,
+    ) -> None:
+        """Overwrite unified `gpu_controls` [P_total, 8] in-place across all groups.
+
+        Homogeneous factored8 opponents execute in a single batched `torch.bmm` CUDA Graph;
+        heterogeneous seeds (e.g. legacy discrete90) run via per-slot fallback graphs.
+        """
+        for bmm_grp in self._active_bmm_groups:
+            bmm_grp.execute(gpu_dyn, gpu_pad, gpu_emask8, gpu_amask, gpu_controls)
+
+        for opp in self._fallback_unified_opponents:
+            gslot = opp.slot
+            idx = gslot.opp_indices
+            n = gslot.n_players
+            if gslot.graph is not None:
+                gslot.dyn_buf[:n].copy_(gpu_dyn.index_select(0, idx))
+                gslot.pad_buf[:n].copy_(gpu_pad.index_select(0, idx))
+                gslot.emask_buf[:n].copy_(gpu_emask8.index_select(0, idx))
+                gslot.amask_buf[:n].copy_(gpu_amask.index_select(0, idx))
+                gslot.graph.replay()
+                gpu_controls.index_copy_(0, idx, gslot.ctrl_buf[:n])
+            else:
+                sub_d = gpu_dyn.index_select(0, idx)
+                sub_p = gpu_pad.index_select(0, idx)
+                sub_em = gpu_emask8.index_select(0, idx)
+                sub_am = gpu_amask.index_select(0, idx)
+                logits = gslot.model.actor_logits(sub_d, sub_em, sub_am, pads=sub_p) * gslot.inv_temp_buf
+                if getattr(gslot.model, "is_factored", False):
+                    act_m = factored_active_axis_mask(sub_d, sub_am)
+                    _, ctrls, _ = sample_factored_gumbel_max(logits, act_m)
+                else:
+                    acts, _ = sample_masked_gumbel_max(logits)
+                    ctrls = self._action_table_90_gpu.index_select(0, acts.long())
+                gpu_controls.index_copy_(0, idx, ctrls)
 
     @torch.no_grad()
     def override_group_actions(
@@ -595,27 +1081,16 @@ class ArenaPolicyRouter:
         gpu_action_mask: torch.Tensor,
         gpu_actions: torch.Tensor,
     ) -> None:
-        """Overwrite `gpu_actions` [P_g] in-place for frozen neural Zoo opponents (discrete90 mode)."""
+        """Per-group fallback: overwrite `gpu_actions` [P_g] in-place (discrete90 mode)."""
         for opp in self.group_active_opponents[group_idx]:
             gslot = opp.slot
-            idx = gslot.opp_indices
-            if gslot.graph is not None:
-                gslot.ent_buf.copy_(gpu_entities.index_select(0, idx))
-                gslot.emask_buf.copy_(gpu_entity_mask.index_select(0, idx))
-                gslot.amask_buf.copy_(gpu_action_mask.index_select(0, idx))
-                gslot.graph.replay()
-                gpu_actions.index_copy_(0, idx, gslot.act_buf)
-            else:
-                logits = (
-                    gslot.model.actor_logits(
-                        gpu_entities.index_select(0, idx),
-                        gpu_entity_mask.index_select(0, idx),
-                        gpu_action_mask.index_select(0, idx),
-                    )
-                    * gslot.inv_temp_buf
-                )
-                acts, _ = sample_masked_gumbel_max(logits)
-                gpu_actions.index_copy_(0, idx, acts)
+            idx = opp.local_opp_indices if opp.local_opp_indices is not None else gslot.opp_indices
+            sub_e = gpu_entities.index_select(0, idx)
+            sub_em = gpu_entity_mask.index_select(0, idx)
+            sub_am = gpu_action_mask.index_select(0, idx)
+            logits = gslot.model.actor_logits(sub_e, sub_em, sub_am) * gslot.inv_temp_buf
+            acts, _ = sample_masked_gumbel_max(logits)
+            gpu_actions.index_copy_(0, idx, acts)
 
     @torch.no_grad()
     def override_group_controls(
@@ -626,28 +1101,21 @@ class ArenaPolicyRouter:
         gpu_action_mask: torch.Tensor,
         gpu_controls: torch.Tensor,
     ) -> None:
-        """Overwrite `gpu_controls` [P_g, 8] in-place for frozen neural Zoo opponents (direct controls)."""
+        """Per-group fallback: overwrite `gpu_controls` [P_g, 8] in-place (direct controls)."""
         for opp in self.group_active_opponents[group_idx]:
             gslot = opp.slot
-            idx = gslot.opp_indices
-            if gslot.graph is not None:
-                gslot.ent_buf.copy_(gpu_entities.index_select(0, idx))
-                gslot.emask_buf.copy_(gpu_entity_mask.index_select(0, idx))
-                gslot.amask_buf.copy_(gpu_action_mask.index_select(0, idx))
-                gslot.graph.replay()
-                gpu_controls.index_copy_(0, idx, gslot.ctrl_buf)
+            idx = opp.local_opp_indices if opp.local_opp_indices is not None else gslot.opp_indices
+            sub_e = gpu_entities.index_select(0, idx)
+            sub_em = gpu_entity_mask.index_select(0, idx)
+            sub_am = gpu_action_mask.index_select(0, idx)
+            logits = gslot.model.actor_logits(sub_e, sub_em, sub_am) * gslot.inv_temp_buf
+            if getattr(gslot.model, "is_factored", False):
+                act_m = factored_active_axis_mask(sub_e, sub_am)
+                _, ctrls, _ = sample_factored_gumbel_max(logits, act_m)
             else:
-                sub_e = gpu_entities.index_select(0, idx)
-                sub_em = gpu_entity_mask.index_select(0, idx)
-                sub_am = gpu_action_mask.index_select(0, idx)
-                logits = gslot.model.actor_logits(sub_e, sub_em, sub_am) * gslot.inv_temp_buf
-                if getattr(gslot.model, "is_factored", False):
-                    act_m = factored_active_axis_mask(sub_e, sub_am)
-                    _, ctrls, _ = sample_factored_gumbel_max(logits, act_m)
-                else:
-                    acts, _ = sample_masked_gumbel_max(logits)
-                    ctrls = self._action_table_90_gpu.index_select(0, acts.long())
-                gpu_controls.index_copy_(0, idx, ctrls)
+                acts, _ = sample_masked_gumbel_max(logits)
+                ctrls = self._action_table_90_gpu.index_select(0, acts.long())
+            gpu_controls.index_copy_(0, idx, ctrls)
 
     def capture_external_states(
         self,
@@ -712,6 +1180,9 @@ class ArenaPolicyRouter:
         zoo: PolicyZoo,
     ) -> tuple[int, int]:
         """Track Main Agent goals for/against each active Zoo & External opponent."""
+        # Fast early-out: >97% of steps have zero goals scored -> skip all per-opponent slices!
+        if not bool((cpu_terminals.numpy() == TERMINAL_NORMAL).any()):
+            return 0, 0
         goals_for = 0
         goals_against = 0
         for opp in (*self.group_active_opponents[group_idx], *self.group_active_external[group_idx]):

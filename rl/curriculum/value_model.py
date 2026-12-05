@@ -48,8 +48,13 @@ class ReplayValueNet(nn.Module):
         self.trunk = EntityTxTrunk(cfg)
         self.head = nn.Linear(cfg.d_model, 1)
 
-    def forward(self, entities: torch.Tensor, entity_mask: torch.Tensor) -> torch.Tensor:
-        feat = self.trunk(entities, entity_mask)
+    def forward(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        feat = self.trunk(entities, entity_mask, pads=pads)
         with torch.amp.autocast(device_type=feat.device.type, enabled=False):
             return torch.tanh(self.head(feat.float()).squeeze(-1))
 

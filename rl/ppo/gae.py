@@ -2,9 +2,78 @@ from __future__ import annotations
 
 import torch
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
 TERMINAL_NOT_TERMINAL = 0
 TERMINAL_NORMAL = 1
 TERMINAL_TRUNCATED = 2
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _gae_two_head_kernel(
+        rew_ptr,
+        term_ptr,
+        val_ptr,
+        boot_ptr,
+        adv_ptr,
+        tgt_ptr,
+        t_len,
+        p_len,
+        gamma_sparse,
+        gamma_shape,
+        gae_lambda,
+        BLOCK_P: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        p_offs = pid * BLOCK_P + tl.arange(0, BLOCK_P)
+        p_mask = p_offs < p_len
+
+        gae0 = tl.zeros([BLOCK_P], dtype=tl.float32)
+        gae1 = tl.zeros([BLOCK_P], dtype=tl.float32)
+        next_v0 = tl.zeros([BLOCK_P], dtype=tl.float32)
+        next_v1 = tl.zeros([BLOCK_P], dtype=tl.float32)
+        gl0 = gamma_sparse * gae_lambda
+        gl1 = gamma_shape * gae_lambda
+
+        for step in range(0, t_len):
+            t = t_len - 1 - step
+            base2 = (t * p_len + p_offs) * 2
+            r0 = tl.load(rew_ptr + base2, mask=p_mask, other=0.0)
+            r1 = tl.load(rew_ptr + base2 + 1, mask=p_mask, other=0.0)
+            v0 = tl.load(val_ptr + base2, mask=p_mask, other=0.0)
+            v1 = tl.load(val_ptr + base2 + 1, mask=p_mask, other=0.0)
+            b0 = tl.load(boot_ptr + base2, mask=p_mask, other=0.0)
+            b1 = tl.load(boot_ptr + base2 + 1, mask=p_mask, other=0.0)
+            term = tl.load(term_ptr + t * p_len + p_offs, mask=p_mask, other=0)
+
+            is_norm = term == 1
+            is_trunc = term == 2
+            nv0 = tl.where(is_norm, 0.0, tl.where(is_trunc, b0, tl.where(step == 0, b0, next_v0)))
+            nv1 = tl.where(is_norm, 0.0, tl.where(is_trunc, b1, tl.where(step == 0, b1, next_v1)))
+            cont = tl.where(step == 0, 0.0, tl.where(is_norm | is_trunc, 0.0, 1.0))
+
+            d0 = r0 + gamma_sparse * nv0 - v0
+            d1 = r1 + gamma_shape * nv1 - v1
+            gae0 = d0 + gl0 * cont * gae0
+            gae1 = d1 + gl1 * cont * gae1
+
+            tl.store(adv_ptr + base2, gae0, mask=p_mask)
+            tl.store(adv_ptr + base2 + 1, gae1, mask=p_mask)
+            tl.store(tgt_ptr + base2, gae0 + v0, mask=p_mask)
+            tl.store(tgt_ptr + base2 + 1, gae1 + v1, mask=p_mask)
+
+            next_v0 = v0
+            next_v1 = v1
 
 
 def compute_two_head_gae(
@@ -23,19 +92,9 @@ def compute_two_head_gae(
     Ported from GigaLearnCPP's RolloutGAECore.h semantics and generalized to decoupled
     [r_sparse, r_shape] channels with independent discount factors (gamma_sparse, gamma_shape).
 
-    Args:
-        rewards:          [T, P, 2] float32 ([..., 0]=r_sparse, [..., 1]=r_shape)
-        terminals:        [T, P] int8 (0=NOT_TERMINAL, 1=NORMAL, 2=TRUNCATED)
-        values:           [T, P, 2] float32 ([..., 0]=V_sparse, [..., 1]=V_shape)
-        bootstrap_values: [T, P, 2] float32 V(s') at TRUNCATED rows and non-NORMAL horizon rows
-        gamma_sparse:     Discount factor for sparse goal head
-        gamma_shape:      Discount factor for PBRS shaping head (must match potential_gamma)
-        gae_lambda:       GAE lambda parameter
-        has_bootstrap:    Optional [T, P] bool mask; validates every required bootstrap is populated
-
-    Returns:
-        advantages: [T, P, 2] float32 (A_sparse, A_shape)
-        targets:    [T, P, 2] float32 (V_sparse_target, V_shape_target = A + V)
+    Uses a single-launch fused Triton backward-scan kernel on CUDA (zero recompilation on
+    annealing gamma_sparse) and falls back to exact PyTorch on CPU or when `has_bootstrap`
+    validation is requested.
     """
     if rewards.ndim != 3 or rewards.shape[-1] != 2:
         raise ValueError(f"Expected rewards shape [T, P, 2], got {tuple(rewards.shape)}")
@@ -44,6 +103,32 @@ def compute_two_head_gae(
         raise ValueError(f"Expected terminals shape {(t_len, p_len)}, got {tuple(terminals.shape)}")
     if values.shape != (t_len, p_len, 2) or bootstrap_values.shape != (t_len, p_len, 2):
         raise ValueError("values and bootstrap_values must match rewards shape [T, P, 2]")
+
+    # Fast 1-kernel Triton path on CUDA (runtime float args -> never recompiles on gamma anneal)
+    if _HAS_TRITON and rewards.is_cuda and has_bootstrap is None and t_len > 0 and p_len > 0:
+        rew_c = rewards.float().contiguous()
+        term_c = terminals.to(dtype=torch.int8).contiguous()
+        val_c = values.float().contiguous()
+        boot_c = bootstrap_values.float().contiguous()
+        advantages = torch.empty((t_len, p_len, 2), dtype=torch.float32, device=rewards.device)
+        targets = torch.empty((t_len, p_len, 2), dtype=torch.float32, device=rewards.device)
+        block_p = 128
+        grid = (triton.cdiv(p_len, block_p),)
+        _gae_two_head_kernel[grid](
+            rew_c,
+            term_c,
+            val_c,
+            boot_c,
+            advantages,
+            targets,
+            int(t_len),
+            int(p_len),
+            float(gamma_sparse),
+            float(gamma_shape),
+            float(gae_lambda),
+            BLOCK_P=block_p,
+        )
+        return advantages, targets
 
     is_normal = terminals == TERMINAL_NORMAL
     is_truncated = terminals == TERMINAL_TRUNCATED

@@ -56,6 +56,119 @@ def _sync_dir(path: Path) -> None:
             os.close(fd)
 
 
+def _clone_to_cpu(obj: Any) -> Any:
+    """Recursively detach and copy tensors to CPU so background I/O never touches live GPU state."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().clone()
+    if isinstance(obj, dict):
+        return {k: _clone_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_clone_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_clone_to_cpu(v) for v in obj)
+    return obj
+
+
+def snapshot_checkpoint_payload(
+    model: ActorCriticEntityTx,
+    *,
+    step: int,
+    iteration: int,
+    run_name: str,
+    actor_optimizer: torch.optim.Optimizer | None = None,
+    critic_optimizer: torch.optim.Optimizer | None = None,
+    extra_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Snapshot model weights and optional optimizer states into detached CPU tensors.
+
+    Safe to call synchronously on the trainer thread (~5-15 ms) before handing the payload
+    to a background I/O thread running `write_checkpoint_payload`.
+    """
+    state_cpu = {k: v.detach().cpu().float().clone() for k, v in model.state_dict().items()}
+    train_state: dict[str, Any] | None = None
+    if actor_optimizer is not None or critic_optimizer is not None or extra_state is not None:
+        train_state = {
+            "step": int(step),
+            "iteration": int(iteration),
+            "actor_optimizer": _clone_to_cpu(actor_optimizer.state_dict()) if actor_optimizer else None,
+            "critic_optimizer": _clone_to_cpu(critic_optimizer.state_dict()) if critic_optimizer else None,
+            "extra": extra_state or {},
+        }
+    return {
+        "state_cpu": state_cpu,
+        "train_state": train_state,
+        "model_cfg": asdict(model.cfg),
+        "entity_dim": int(model.cfg.entity_dim),
+        "action_space": str(getattr(model.cfg, "action_space", "discrete90")),
+        "step": int(step),
+        "iteration": int(iteration),
+        "run_name": str(run_name),
+    }
+
+
+def write_checkpoint_payload(
+    target_dir: str | Path,
+    payload: dict[str, Any],
+) -> BundleMeta:
+    """Atomically serialize a CPU checkpoint payload to `<target_dir>` (thread-safe, zero CUDA)."""
+    dst = Path(target_dir).resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{dst.name}-", dir=str(dst.parent)))
+    try:
+        weights_path = tmp_dir / "weights.pt"
+        torch.save(payload["state_cpu"], weights_path)
+
+        policy_hash = _sha256_file(weights_path)
+        entity_dim = int(payload["entity_dim"])
+        obs_schema = (
+            OBS_SCHEMA_VERSION_V2_26
+            if entity_dim == 26
+            else f"EntityObs-42x{entity_dim}-v2"
+        )
+        act_schema = (
+            ACTION_SCHEMA_FACTORED8
+            if payload["action_space"] == "factored8"
+            else ACTION_SCHEMA_90V2
+        )
+        meta = BundleMeta(
+            bundle_schema=BUNDLE_SCHEMA_VERSION,
+            obs_schema=obs_schema,
+            action_schema=act_schema,
+            arch_name=ARCH_NAME,
+            model_config=payload["model_cfg"],
+            step=int(payload["step"]),
+            iteration=int(payload["iteration"]),
+            run_name=str(payload["run_name"]),
+            policy_hash=policy_hash,
+        )
+        meta_path = tmp_dir / "meta.json"
+        meta_path.write_text(
+            json.dumps(asdict(meta), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+        if payload["train_state"] is not None:
+            torch.save(payload["train_state"], tmp_dir / "train_state.pt")
+
+        if dst.exists():
+            backup = dst.parent / f".old-{dst.name}-{os.getpid()}"
+            if backup.exists():
+                shutil.rmtree(backup)
+            os.replace(dst, backup)
+            try:
+                os.replace(tmp_dir, dst)
+            finally:
+                shutil.rmtree(backup, ignore_errors=True)
+        else:
+            os.replace(tmp_dir, dst)
+        _sync_dir(dst.parent)
+        return meta
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
 def save_checkpoint_bundle(
     target_dir: str | Path,
     model: ActorCriticEntityTx,
@@ -74,70 +187,16 @@ def save_checkpoint_bundle(
       - `meta.json`:  schema versions, ModelConfig, step/iteration, SHA-256 policy_hash
       - `train_state.pt` (optional): optimizer states & counters for exact training resume
     """
-    dst = Path(target_dir).resolve()
-    dst.parent.mkdir(parents=True, exist_ok=True)
-
-    tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{dst.name}-", dir=str(dst.parent)))
-    try:
-        weights_path = tmp_dir / "weights.pt"
-        # Save CPU fp32 state dict for deterministic hashing & portability across dtypes/devices.
-        state_cpu = {k: v.detach().cpu().float() for k, v in model.state_dict().items()}
-        torch.save(state_cpu, weights_path)
-
-        policy_hash = _sha256_file(weights_path)
-        obs_schema = (
-            OBS_SCHEMA_VERSION_V2_26
-            if int(model.cfg.entity_dim) == 26
-            else f"EntityObs-42x{int(model.cfg.entity_dim)}-v2"
-        )
-        act_schema = (
-            ACTION_SCHEMA_FACTORED8
-            if getattr(model.cfg, "action_space", "discrete90") == "factored8"
-            else ACTION_SCHEMA_90V2
-        )
-        meta = BundleMeta(
-            bundle_schema=BUNDLE_SCHEMA_VERSION,
-            obs_schema=obs_schema,
-            action_schema=act_schema,
-            arch_name=ARCH_NAME,
-            model_config=asdict(model.cfg),
-            step=int(step),
-            iteration=int(iteration),
-            run_name=str(run_name),
-            policy_hash=policy_hash,
-        )
-        meta_path = tmp_dir / "meta.json"
-        meta_path.write_text(
-            json.dumps(asdict(meta), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-
-        if actor_optimizer is not None or critic_optimizer is not None or extra_state is not None:
-            train_state = {
-                "step": int(step),
-                "iteration": int(iteration),
-                "actor_optimizer": actor_optimizer.state_dict() if actor_optimizer else None,
-                "critic_optimizer": critic_optimizer.state_dict() if critic_optimizer else None,
-                "extra": extra_state or {},
-            }
-            torch.save(train_state, tmp_dir / "train_state.pt")
-
-        if dst.exists():
-            backup = dst.parent / f".old-{dst.name}-{os.getpid()}"
-            if backup.exists():
-                shutil.rmtree(backup)
-            os.replace(dst, backup)
-            try:
-                os.replace(tmp_dir, dst)
-            finally:
-                shutil.rmtree(backup, ignore_errors=True)
-        else:
-            os.replace(tmp_dir, dst)
-        _sync_dir(dst.parent)
-        return meta
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
+    payload = snapshot_checkpoint_payload(
+        model,
+        step=step,
+        iteration=iteration,
+        run_name=run_name,
+        actor_optimizer=actor_optimizer,
+        critic_optimizer=critic_optimizer,
+        extra_state=extra_state,
+    )
+    return write_checkpoint_payload(target_dir, payload)
 
 
 def load_checkpoint_bundle(

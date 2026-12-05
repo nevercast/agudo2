@@ -117,18 +117,51 @@ def factored_active_axis_mask(
     )
 
 
+_BIN_SCALE_OFFSET_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _bin_scale_offset(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    cached = _BIN_SCALE_OFFSET_CACHE.get(device)
+    if cached is None:
+        scale = torch.tensor(
+            [1.0, 0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0], dtype=torch.float32, device=device
+        )
+        offset = torch.tensor(
+            [-1.0, -1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=device
+        )
+        cached = (scale, offset)
+        _BIN_SCALE_OFFSET_CACHE[device] = cached
+    return cached
+
+
+def _logits29_to_padded8x5(logits29: torch.Tensor) -> torch.Tensor:
+    """Pack [B, 29] factored logits into [B, 8, 5] with -1e9 padding for unused bins.
+
+    Uses pure slice + cat (zero index tensors, zero H2D copies, CUDA-Graph & torch.compile safe).
+    """
+    bsz = logits29.shape[0]
+    neg = torch.full((bsz, 3), NEG_INF_MASK_VALUE, dtype=logits29.dtype, device=logits29.device)
+    padded40 = torch.cat(
+        [
+            logits29[:, 0:3],
+            neg[:, :2],
+            logits29[:, 3:23],
+            logits29[:, 23:25],
+            neg,
+            logits29[:, 25:27],
+            neg,
+            logits29[:, 27:29],
+            neg,
+        ],
+        dim=-1,
+    )
+    return padded40.view(bsz, 8, 5)
+
+
 def factored_bins_to_controls(bins: torch.Tensor) -> torch.Tensor:
     """Convert [..., 8] integer bin indices into exact [..., 8] float32 RocketSim controls."""
-    b = bins.float()
-    throttle = b[..., 0] - 1.0                 # {0,1,2} -> {-1, 0, +1}
-    steer = b[..., 1] * 0.5 - 1.0              # {0..4}  -> {-1, -0.5, 0, 0.5, 1}
-    pitch = b[..., 2] * 0.5 - 1.0
-    yaw = b[..., 3] * 0.5 - 1.0
-    roll = b[..., 4] * 0.5 - 1.0
-    jump = b[..., 5]                           # {0,1} -> {0, 1}
-    boost = b[..., 6]
-    handbrake = b[..., 7]
-    return torch.stack([throttle, steer, pitch, yaw, roll, jump, boost, handbrake], dim=-1)
+    scale, offset = _bin_scale_offset(bins.device)
+    return bins.float() * scale + offset
 
 
 def controls_to_factored_bins(controls: torch.Tensor) -> torch.Tensor:
@@ -149,36 +182,28 @@ def sample_factored_gumbel_max(
     masked_logits29: torch.Tensor,
     active_mask8: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """CUDA-Graph-safe factored Gumbel-max sampling.
+    """Vectorized CUDA-Graph-safe factored Gumbel-max sampling (single [B, 8, 5] pass).
 
     Returns:
       bins:      [B, 8] int32 sampled bin indices
       controls:  [B, 8] float32 RocketSim controls
       log_probs: [B]    float32 sum of active-axis log probabilities
     """
-    bins_list: list[torch.Tensor] = []
-    lp_total = torch.zeros((masked_logits29.shape[0],), dtype=torch.float32, device=masked_logits29.device)
-    for k in range(8):
-        s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
-        lp_k = F.log_softmax(masked_logits29[:, s:e], dim=-1)
-        u = torch.empty_like(lp_k).uniform_(1e-6, 1.0 - 1e-6)
-        gumbel = -torch.log(-torch.log(u))
-        a_k = (lp_k + gumbel).argmax(dim=-1)
-        sel_lp = lp_k.gather(1, a_k.unsqueeze(-1)).squeeze(-1)
-        lp_total = lp_total + active_mask8[:, k] * sel_lp
-        bins_list.append(a_k.to(torch.int32))
-    bins = torch.stack(bins_list, dim=-1)
+    padded = _logits29_to_padded8x5(masked_logits29)
+    lp = F.log_softmax(padded, dim=-1)
+    u = torch.empty_like(lp).uniform_(1e-6, 1.0 - 1e-6)
+    gumbel = -torch.log(-torch.log(u))
+    bins_i64 = (lp + gumbel).argmax(dim=-1)
+    sel_lp = lp.gather(2, bins_i64.unsqueeze(-1)).squeeze(-1)
+    lp_total = (active_mask8 * sel_lp).sum(dim=-1)
+    bins = bins_i64.to(torch.int32)
     controls = factored_bins_to_controls(bins)
     return bins, controls, lp_total
 
 
 def greedy_factored_controls(masked_logits29: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Deterministic argmax per factored head -> (bins [B,8] int32, controls [B,8] float32)."""
-    bins_list: list[torch.Tensor] = []
-    for k in range(8):
-        s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
-        bins_list.append(masked_logits29[:, s:e].argmax(dim=-1).to(torch.int32))
-    bins = torch.stack(bins_list, dim=-1)
+    bins = _logits29_to_padded8x5(masked_logits29).argmax(dim=-1).to(torch.int32)
     return bins, factored_bins_to_controls(bins)
 
 
@@ -188,32 +213,26 @@ def evaluate_factored_actions(
     active_mask8: torch.Tensor,
     prior_logits29: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Evaluate factored log_probs [B], entropy [B], and optional KL(pi || pi_prior) [B]."""
-    bsz = masked_logits29.shape[0]
-    dev = masked_logits29.device
-    lp_total = torch.zeros((bsz,), dtype=torch.float32, device=dev)
-    ent_total = torch.zeros((bsz,), dtype=torch.float32, device=dev)
-    kl_total = torch.zeros((bsz,), dtype=torch.float32, device=dev)
-    for k in range(8):
-        s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
-        sub = masked_logits29[:, s:e]
-        lp_k = F.log_softmax(sub, dim=-1)
-        p_k = lp_k.exp()
-        a_k = actions_bins8[:, k].long().unsqueeze(-1)
-        sel_lp = lp_k.gather(1, a_k).squeeze(-1)
-        # Guard masked -1e9 entries cleanly (0 * -inf -> 0 via clamp_min)
-        ent_k = -(p_k * lp_k.clamp_min(-100.0)).sum(dim=-1)
-        act_k = active_mask8[:, k]
-        lp_total = lp_total + act_k * sel_lp
-        ent_total = ent_total + act_k * ent_k
-        if prior_logits29 is not None:
-            prior_lp_k = F.log_softmax(prior_logits29[:, s:e], dim=-1)
-            prior_p_k = prior_lp_k.exp()
-            # Forward KL(pi_prior || pi) = sum_a p_prior(a) * (log p_prior(a) - log pi(a)).
-            # Mass-covering (AlphaStar style): keeps a non-vanishing restoring force on rare
-            # mechanics (jump/flip/handbrake) instead of letting mode-seeking reverse KL drop them.
-            kl_k = (prior_p_k * (prior_lp_k - lp_k).clamp(-100.0, 100.0)).sum(dim=-1)
-            kl_total = kl_total + act_k * kl_k
+    """Vectorized evaluation of factored log_probs [B], entropy [B], and optional forward KL [B]."""
+    padded = _logits29_to_padded8x5(masked_logits29)
+    lp = F.log_softmax(padded, dim=-1)
+    p = lp.exp()
+    sel_lp = lp.gather(2, actions_bins8.long().unsqueeze(-1)).squeeze(-1)
+    # Guard masked -1e9 entries cleanly (0 * -inf -> 0 via clamp_min)
+    ent = -(p * lp.clamp_min(-100.0)).sum(dim=-1)
+    lp_total = (active_mask8 * sel_lp).sum(dim=-1)
+    ent_total = (active_mask8 * ent).sum(dim=-1)
+    if prior_logits29 is not None:
+        prior_padded = _logits29_to_padded8x5(prior_logits29)
+        prior_lp = F.log_softmax(prior_padded, dim=-1)
+        prior_p = prior_lp.exp()
+        # Forward KL(pi_prior || pi) = sum_a p_prior(a) * (log p_prior(a) - log pi(a)).
+        # Mass-covering (AlphaStar style): keeps a non-vanishing restoring force on rare
+        # mechanics (jump/flip/handbrake) instead of letting mode-seeking reverse KL drop them.
+        kl = (prior_p * (prior_lp - lp).clamp(-100.0, 100.0)).sum(dim=-1)
+        kl_total = (active_mask8 * kl).sum(dim=-1)
+    else:
+        kl_total = torch.zeros_like(lp_total)
     return lp_total, ent_total, kl_total
 
 

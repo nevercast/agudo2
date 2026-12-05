@@ -31,6 +31,7 @@ class SimConfig:
     team_size: int = 1
     group_team_sizes: list[int] | None = None    # Optional per-group team sizes (e.g. [1, 2, 3])
     group_num_arenas: list[int] | None = None    # Optional per-group arena counts (e.g. [256, 128, 96])
+    group_num_threads: list[int] | None = None   # Optional per-group CPU threads (auto-balanced when None)
     num_threads_per_group: int = 0
     tick_skip: int = 8
     action_delay: int = 7
@@ -54,13 +55,16 @@ class ModelConfig:
     ffn_dim: int = 768
     activation: str = "silu"
     use_bf16: bool = True
+    equivariant_x_mirror: bool = False    # Opt-in exact x>=0 left-right equivariance inside EntityTx
 
 
 @dataclass
 class PPOConfig:
     steps_per_rollout: int = 100          # T steps per rollout (T * P = 102,400 for P=1024)
     minibatch_size: int = 8192
+    microbatch_size: int = 4320           # Max microbatch per fwd+bwd for GPU L2 residency (0=disabled; exact divisor of minibatch_size)
     epochs: int = 2
+    critic_epochs: int | None = None      # Optional separate critic epoch count (defaults to epochs; e.g. 1 with epochs=2)
     gamma_sparse: float = 0.995
     gamma_sparse_start: float | None = None  # Phase 2 annealing start (defaults to gamma_sparse)
     gamma_sparse_end: float | None = None    # Phase 2 annealing end (e.g. 0.99 -> 0.995+)
@@ -81,11 +85,14 @@ class PPOConfig:
     critic_lr: float = 2.0e-4
     adam_eps: float = 1e-8
     weight_decay: float = 0.0
+    critic_weight_decay: float | None = None  # Optional decoupled critic AdamW weight decay (defaults to weight_decay)
     max_grad_norm: float = 0.5
     target_kl: float = 0.03               # Early-stop PPO epochs if approx_kl > 1.5 * target_kl (0=off)
     normalize_advantages: bool = True
     use_bf16: bool = True
     compile_learner: bool = True
+    compile_learner_mode: str = "max-autotune-no-cudagraphs"  # "default" or "max-autotune-no-cudagraphs"
+    use_learner_cuda_graph: bool = True   # Capture static-shape fwd+bwd+clip+AdamW minibatch step in CUDA Graph
     compile_actor_infer: bool = False
     use_cuda_graph: bool = True
     async_learner: bool = True            # 1-iteration-lag overlapped learner thread/stream
@@ -97,6 +104,7 @@ class PPOConfig:
     jump_logit_bias_boost: float = 0.0    # One-time additive bias on Action90V2 jump=1 logits on resume
     critic_warmup_steps: int = 0          # Freeze actor while critic warms up on-policy (for SL->RL crossover)
     actor_lr_warmup_steps: int = 0        # Smooth linear actor LR ramp after critic_warmup_steps (prevents cold-Adam shock)
+    init_from_bundle: str | None = None        # Branch a fresh step=0 run copying BOTH actor & critic weights (warm critic!)
     init_actor_from_bundle: str | None = None  # Branch a fresh run at step=0 copying ONLY actor weights (fresh critic!)
     reset_critic_on_resume: bool = False  # Re-init critic trunk/head/optimizer on checkpoint resume
     kl_prior_bundle: str | None = None    # Optional frozen SL checkpoint bundle for KL-to-prior crossover
@@ -150,6 +158,8 @@ class TrainConfig:
     output_dir: str = "runs/agudo2-p1-1v1"
     seed: int = 20260905
     total_timesteps: int = 10_000_000
+    max_wall_seconds: float = 0.0         # Optional wall-clock training budget in seconds (0=off)
+    milestone_steps: list[int] = field(default_factory=list)  # Non-pruned milestone bundles saved when crossed
     log_interval_iters: int = 1
     checkpoint_interval_iters: int = 25
     keep_last_checkpoints: int = 5

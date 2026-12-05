@@ -1,5 +1,14 @@
 from .diagnostics import dormant_neuron_fraction, effective_feature_rank
-from .entity_tx import ActorCriticEntityTx, EntityTxTrunk, RMSNorm
+from .entity_tx import (
+    FACTORED8_X_MIRROR_PERM,
+    ActorCriticEntityTx,
+    EntityTxTrunk,
+    RMSNorm,
+    build_action90_x_mirror_perm,
+    build_dyn_x_mirror_sign,
+    build_pad_x_mirror_sign,
+    compute_x_mirror_mask,
+)
 from .heads import (
     ACTION90_JUMP_PROBE_IDX,
     FACTORED_DIMS,
@@ -24,10 +33,15 @@ __all__ = [
     "FACTORED_DIMS",
     "FACTORED_OFFSETS",
     "FACTORED_TOTAL_LOGITS",
+    "FACTORED8_X_MIRROR_PERM",
     "FactoredActionHead",
     "MaskedCategoricalHead",
     "RMSNorm",
     "TwoHeadCritic",
+    "build_action90_x_mirror_perm",
+    "build_dyn_x_mirror_sign",
+    "build_pad_x_mirror_sign",
+    "compute_x_mirror_mask",
     "controls_to_factored_bins",
     "dormant_neuron_fraction",
     "effective_feature_rank",
