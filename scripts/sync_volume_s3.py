@@ -29,6 +29,8 @@ CANONICAL_FILES = [
     "runs/zoo_seeds/distil_necto_softkl_r3/weights.pt",
     "runs/zoo_seeds/distil_nexto_softkl_r3/meta.json",
     "runs/zoo_seeds/distil_nexto_softkl_r3/weights.pt",
+    "runs/zoo_seeds/distil_nexto_team_softkl_r3/meta.json",
+    "runs/zoo_seeds/distil_nexto_team_softkl_r3/weights.pt",
     # Gen-4 warm-start & Phase C winning bundle
     "runs/zoo_seeds/gen4_sl_0m/meta.json",
     "runs/zoo_seeds/gen4_sl_0m/weights.pt",

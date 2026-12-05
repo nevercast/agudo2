@@ -84,10 +84,39 @@ def test_dynamic_league_mixed_legacy_seeds_and_equivariant_snapshots(tmp_path: P
 
     n_act2 = router.refresh_opponents(zoo, pfsp_mode="matchmaking")
     assert n_act2 >= 2
-    # Legacy seeds must NOT be mixed with equivariant snapshots inside _StackedBmmOpponents
-    assert len(router._fallback_unified_opponents) >= 1
-    for uo in router._fallback_unified_opponents:
-        assert bool(uo.slot.model.cfg.equivariant_x_mirror) is True
+    # Legacy seeds (eq=False) and equivariant dynamic snapshots (eq=True) must batch into
+    # separate _StackedBmmOpponents groups (zero slow serial fallback slots!)
+    assert len(router._fallback_unified_opponents) == 0
+    eq_bmm = [g for g in router._active_bmm_groups if g.equivariant_x_mirror]
+    leg_bmm = [g for g in router._active_bmm_groups if not g.equivariant_x_mirror]
+    assert len(eq_bmm) == 1
+    assert len(leg_bmm) <= 1
+
+    # Verify exact logit parity between _StackedBmmOpponents(equivariant_x_mirror=True) and ActorCriticEntityTx
+    bmm = eq_bmm[0]
+    eq_uops = [u for u in router.unified_active_opponents if bool(u.slot.model.cfg.equivariant_x_mirror)]
+    assert len(eq_uops) >= 1
+    k_cap, n_cap = bmm.k_cap, bmm.n_cap
+    dyn_t = torch.randn((k_cap, n_cap, 8, ENTITY_DIM), dtype=torch.float32)
+    # Force positive-X, negative-X, and centerline tiebreak cases
+    dyn_t[:, 0, 0, 0] = 0.4
+    if n_cap > 1:
+        dyn_t[:, 1, 0, 0] = -0.4
+    if n_cap > 2:
+        dyn_t[:, 2, 0, 0] = 0.0
+        dyn_t[:, 2, 1, 0] = -0.3
+    pad_t = torch.randn((k_cap, n_cap, 34, 11), dtype=torch.float32)
+    em_t = torch.ones((k_cap, n_cap, 8), dtype=torch.uint8)
+    am_t = torch.ones((k_cap, n_cap, NUM_ACTIONS), dtype=torch.uint8)
+    bmm_logits = bmm.forward_logits(dyn_t, pad_t, em_t, am_t)
+    for ki, uo in enumerate(eq_uops):
+        ref_logits = (
+            uo.slot.model.actor_logits(dyn_t[ki], em_t[ki], am_t[ki], pads=pad_t[ki])
+            * uo.slot.inv_temp_buf
+        )
+        assert torch.allclose(bmm_logits[ki], ref_logits, atol=1e-4), (
+            f"Equivariant BMM parity mismatch: max={(bmm_logits[ki] - ref_logits).abs().max().item()}"
+        )
 
     # 5. Execute unified override_all_controls across all 3 groups without error
     p_total = router.total_players

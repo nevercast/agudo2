@@ -129,7 +129,8 @@ league:
   vram_cache_max_entries: 48
   cache_device: auto
   seed_bundles:
-    - /workspace/runs/zoo_seeds/distil_nexto_softkl_r3@1,2,3
+    - /workspace/runs/zoo_seeds/distil_nexto_softkl_r3@1
+    - /workspace/runs/zoo_seeds/distil_nexto_team_softkl_r3@2,3
     - /workspace/runs/zoo_seeds/distil_necto_softkl_r3@1,2,3
     - /workspace/runs/zoo_seeds/distil_element_softkl_r3@1
     - /workspace/runs/zoo_seeds/distil_london_softkl_r3@1

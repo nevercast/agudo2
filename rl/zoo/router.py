@@ -35,7 +35,15 @@ from rl.models import (
     sample_factored_gumbel_max,
     sample_masked_gumbel_max,
 )
-from rl.models.entity_tx import DYNAMIC_TYPE_IDS, NUM_DYNAMIC_TOKENS, PAD_FEATURE_DIM
+from rl.models.entity_tx import (
+    DYNAMIC_TYPE_IDS,
+    FACTORED8_X_MIRROR_PERM,
+    NUM_DYNAMIC_TOKENS,
+    PAD_FEATURE_DIM,
+    X_MIRROR_CENTERLINE_NORM,
+    build_dyn_x_mirror_sign,
+    build_pad_x_mirror_sign,
+)
 from rl.models.heads import ACTION90_JUMP_PROBE_IDX, FACTORED_TOTAL_LOGITS, NEG_INF_MASK_VALUE
 from rl.models.micro_attn import micro_scaled_dot_product_attention
 from rl.zoo.bundle import load_checkpoint_bundle
@@ -146,9 +154,28 @@ class _StackedBmmOpponents:
         self.n_layers = int(model_cfg.n_layers)
         self.ffn_dim = int(model_cfg.ffn_dim)
         self.activation = str(model_cfg.activation)
+        self.equivariant_x_mirror = bool(getattr(model_cfg, "equivariant_x_mirror", False))
 
         k, n, d, ffn = self.k_cap, self.n_cap, self.d_model, self.ffn_dim
         dt = self.obs_dtype
+        if self.equivariant_x_mirror:
+            self._dyn_mirror_sign: torch.Tensor | None = (
+                build_dyn_x_mirror_sign(self.entity_dim)
+                .view(1, 1, NUM_DYNAMIC_TOKENS, self.entity_dim)
+                .to(device=device, dtype=dt)
+            )
+            self._pad_mirror_sign: torch.Tensor | None = (
+                build_pad_x_mirror_sign(self.pad_dim)
+                .view(1, 1, 1, self.pad_dim)
+                .to(device=device, dtype=dt)
+            )
+            self._f8_mirror_perm: torch.Tensor | None = torch.tensor(
+                FACTORED8_X_MIRROR_PERM, dtype=torch.long, device=device
+            )
+        else:
+            self._dyn_mirror_sign = None
+            self._pad_mirror_sign = None
+            self._f8_mirror_perm = None
 
         # Stacked trunk weights (transposed [K, in, out] for torch.bmm)
         self.in_proj_wT = torch.zeros((k, self.entity_dim, d), dtype=dt, device=device)
@@ -212,6 +239,18 @@ class _StackedBmmOpponents:
         kn = k * n
 
         dyn_in = dyn_kn[..., : self.entity_dim] if dyn_kn.shape[-1] > self.entity_dim else dyn_kn
+        pad_in = pad_kn[..., : self.pad_dim] if pad_kn.shape[-1] > self.pad_dim else pad_kn
+        mirror_mask: torch.Tensor | None = None
+        if self.equivariant_x_mirror:
+            assert self._dyn_mirror_sign is not None and self._pad_mirror_sign is not None
+            ego_x = dyn_in[:, :, 0, 0]
+            ball_x = dyn_in[:, :, 1, 0]
+            near_center = ego_x.abs() < X_MIRROR_CENTERLINE_NORM
+            mirror_mask = torch.where(near_center, ball_x < 0.0, ego_x < 0.0)
+            m_f = mirror_mask.unsqueeze(-1).unsqueeze(-1)
+            dyn_in = torch.where(m_f, dyn_in * self._dyn_mirror_sign, dyn_in)
+            pad_in = torch.where(m_f, pad_in * self._pad_mirror_sign, pad_in)
+
         dyn_valid = emask_kn.bool()  # [K, N, 8]
         valid_f = dyn_valid.unsqueeze(-1).to(dt)
 
@@ -221,7 +260,6 @@ class _StackedBmmOpponents:
         x = (x + self.in_proj_b + self.dyn_type_emb) * valid_f
 
         # 1) PadCrossAttention (8x34) using CUTLASS EFFICIENT_ATTENTION on CUDA
-        pad_in = pad_kn[..., : self.pad_dim] if pad_kn.shape[-1] > self.pad_dim else pad_kn
         q_in = _stacked_rms_norm(x, self.pad_norm_q_w)
         q = torch.bmm(q_in.reshape(k, n * NUM_DYNAMIC_TOKENS, d), self.pad_q_wT).view(kn, NUM_DYNAMIC_TOKENS, h, dh).transpose(1, 2)
         kv = torch.bmm(pad_in.reshape(k, n * NUM_BOOST_PADS, self.pad_dim), self.pad_kv_wT).view(kn, NUM_BOOST_PADS, 2, h, dh)
@@ -274,6 +312,10 @@ class _StackedBmmOpponents:
             ],
             dim=-1,
         )
+        if mirror_mask is not None:
+            assert self._f8_mirror_perm is not None
+            mirrored_logits = logits.index_select(-1, self._f8_mirror_perm)
+            logits = torch.where(mirror_mask.unsqueeze(-1), mirrored_logits, logits)
         return logits * self.inv_temp_buf
 
     @torch.no_grad()
@@ -638,11 +680,7 @@ class ArenaPolicyRouter:
         return mask
 
     def _is_bmm_eligible(self, cfg: ModelConfig) -> bool:
-        return bool(
-            self.use_direct_controls
-            and str(cfg.action_space) == "factored8"
-            and not bool(getattr(cfg, "equivariant_x_mirror", False))
-        )
+        return bool(self.use_direct_controls and str(cfg.action_space) == "factored8")
 
     @torch.no_grad()
     def _acquire_unified_slot(
