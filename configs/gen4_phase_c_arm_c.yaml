@@ -1,8 +1,8 @@
 run_name: agudo2-gen4-phasec-arm-c-ep1-ce1
 output_dir: /workspace/runs/gen4_phasec_arm_c
 seed: 20260908
-total_timesteps: 600000000
-max_wall_seconds: 2100.0
+total_timesteps: 2000000000
+max_wall_seconds: 1800.0
 milestone_steps: [300000000]
 log_interval_iters: 25
 checkpoint_interval_iters: 500
