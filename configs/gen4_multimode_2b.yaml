@@ -76,7 +76,7 @@ ppo:
   critic_lr: 0.0003
   adam_eps: 1.0e-8
   weight_decay: 0.0
-  critic_weight_decay: 0.0001
+  critic_weight_decay: 0.0
   max_grad_norm: 0.5
   target_kl: 0.025
   normalize_advantages: true
@@ -122,10 +122,11 @@ league:
   pfsp_sigma: 0.22
   pfsp_floor: 0.03
   max_active_opponents: 6
-  snapshot_add_interval_iters: 250
+  min_seed_fraction: 0.50
+  snapshot_add_interval_iters: 1000
   opponent_refresh_iters: 100
   seed_temperature: 0.3
-  historical_temperature: 1.0
+  historical_temperature: 0.3
   vram_cache_max_entries: 48
   cache_device: auto
   seed_bundles:
@@ -138,4 +139,4 @@ league:
   external_opponents: []
   external_arena_fraction: 0.0
   max_active_external: 0
-  max_zoo_size: 32
+  max_zoo_size: 12

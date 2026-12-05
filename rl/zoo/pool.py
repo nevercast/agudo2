@@ -263,6 +263,7 @@ class PolicyZoo:
         floor: float = 0.03,
         kind_filter: set[str] | None = None,
         team_size: int | None = None,
+        min_seed_fraction: float = 0.0,
         rng: random.Random | None = None,
     ) -> list[ZooEntry]:
         if not self.entries or k <= 0:
@@ -279,26 +280,45 @@ class PolicyZoo:
         )
         if not weights_map:
             return []
-        ids = list(weights_map.keys())
-        probs = [weights_map[i] for i in ids]
-        # Sample without replacement up to available unique entries
+
+        def _draw_without_replacement(
+            pool_ids: list[str], pool_probs: list[float], n_pick: int
+        ) -> list[ZooEntry]:
+            out: list[ZooEntry] = []
+            pids = list(pool_ids)
+            pprobs = list(pool_probs)
+            for _ in range(min(n_pick, len(pids))):
+                tot = sum(pprobs)
+                u = r.random() * tot
+                acc = 0.0
+                sel_idx = len(pids) - 1
+                for idx, p in enumerate(pprobs):
+                    acc += p
+                    if u <= acc:
+                        sel_idx = idx
+                        break
+                eid = pids.pop(sel_idx)
+                pprobs.pop(sel_idx)
+                out.append(self.entries[eid])
+            return out
+
         chosen: list[ZooEntry] = []
-        pool_ids = list(ids)
-        pool_probs = list(probs)
-        n_pick = min(k, len(pool_ids))
-        for _ in range(n_pick):
-            tot = sum(pool_probs)
-            u = r.random() * tot
-            acc = 0.0
-            sel_idx = len(pool_ids) - 1
-            for idx, p in enumerate(pool_probs):
-                acc += p
-                if u <= acc:
-                    sel_idx = idx
-                    break
-            eid = pool_ids.pop(sel_idx)
-            pool_probs.pop(sel_idx)
-            chosen.append(self.entries[eid])
+        chosen_ids: set[str] = set()
+        seed_frac = max(0.0, min(1.0, float(min_seed_fraction)))
+        if seed_frac > 0.0:
+            seed_ids = [i for i in weights_map if self.entries[i].kind == "seed"]
+            if seed_ids:
+                n_seeds = min(len(seed_ids), int(math.ceil(k * seed_frac)))
+                seed_probs = [weights_map[i] for i in seed_ids]
+                picked_seeds = _draw_without_replacement(seed_ids, seed_probs, n_seeds)
+                chosen.extend(picked_seeds)
+                chosen_ids.update(e.entry_id for e in picked_seeds)
+
+        rem_k = k - len(chosen)
+        if rem_k > 0:
+            rem_ids = [i for i in weights_map if i not in chosen_ids]
+            rem_probs = [weights_map[i] for i in rem_ids]
+            chosen.extend(_draw_without_replacement(rem_ids, rem_probs, rem_k))
         return chosen
 
     def record_goal_event(self, entry_id: str, main_scored: bool) -> None:

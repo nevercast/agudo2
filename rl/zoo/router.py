@@ -788,6 +788,7 @@ class ArenaPolicyRouter:
         pfsp_target_winrate: float = 0.40,
         pfsp_sigma: float = 0.22,
         pfsp_floor: float = 0.03,
+        min_seed_fraction: float = 0.0,
     ) -> int:
         """PFSP-sample mode-compatible active Zoo policies + optional capped real external bots.
 
@@ -821,6 +822,7 @@ class ArenaPolicyRouter:
                 floor=pfsp_floor,
                 kind_filter=neural_kinds,
                 team_size=ts,
+                min_seed_fraction=min_seed_fraction,
                 rng=self.rng,
             )
             if self.external_arena_fraction > 0.0:

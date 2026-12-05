@@ -147,3 +147,41 @@ def test_dynamic_league_mixed_legacy_seeds_and_equivariant_snapshots(tmp_path: P
     # Seeds are never evicted
     assert e_lon.entry_id in zoo.entries and e_nxt.entry_id in zoo.entries
     assert e_s1.entry_id or e_s2.entry_id  # historicals tracked cleanly
+
+
+def test_pfsp_min_seed_fraction_prevents_historical_crowding(tmp_path: Path) -> None:
+    """Verify min_seed_fraction reserves active slots for seeds even when historicals outnumber them."""
+    cfg = ModelConfig(d_model=32, n_heads=2, n_layers=1, ffn_dim=64, action_space="factored8", equivariant_x_mirror=True)
+    zoo = PolicyZoo(tmp_path / "zoo", max_size=20)
+    seed_ids: set[str] = set()
+    for i in range(2):
+        b = tmp_path / f"seed_{i}"
+        save_checkpoint_bundle(b, ActorCriticEntityTx(cfg), step=i + 1, iteration=0, run_name=f"seed_{i}")
+        e = zoo.register_bundle(b, kind="seed", supported_modes=[2, 3])
+        # Make seeds hard (low ema_winrate) so unconstrained matchmaking under-weights them
+        e.ema_winrate = 0.05
+        seed_ids.add(e.entry_id)
+
+    for i in range(10):
+        b = tmp_path / f"hist_{i}"
+        save_checkpoint_bundle(b, ActorCriticEntityTx(cfg), step=(i + 1) * 1000, iteration=i + 1, run_name="hist")
+        e = zoo.register_bundle(b, kind="historical", added_iter=i + 1, supported_modes=[1, 2, 3])
+        e.ema_winrate = 0.40  # peak matchmaking weight
+
+    import random
+    rng = random.Random(123)
+    for _ in range(25):
+        picked = zoo.sample_pfsp(
+            6,
+            mode="matchmaking",
+            target_winrate=0.40,
+            sigma=0.22,
+            floor=0.03,
+            team_size=2,
+            min_seed_fraction=0.5,
+            rng=rng,
+        )
+        picked_seeds = [e for e in picked if e.kind == "seed"]
+        assert len(picked) == 6
+        assert len(picked_seeds) == 2  # Both available 2v2 seeds are ALWAYS guaranteed!
+        assert {e.entry_id for e in picked_seeds} == seed_ids
