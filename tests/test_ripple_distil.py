@@ -121,8 +121,10 @@ def test_shifted_queue_exact_tick_alignment_and_idle_kickoff_skip() -> None:
 
     n_steps = 20
     recorded_valid: list[bool] = []
+    recorded_valid_s2: list[bool] = []
     recorded_q3_ctrl: list[np.ndarray] = []
     recorded_q3_p29: list[np.ndarray] = []
+    recorded_q2_p29: list[np.ndarray] = []
     executed_ctrls: list[np.ndarray] = []
     # Also record episode for exact equivalence test against shadow_label_student_episode!
     ep_states = []
@@ -132,10 +134,13 @@ def test_shifted_queue_exact_tick_alignment_and_idle_kickoff_skip() -> None:
 
     for k in range(n_steps):
         valid_mask, aligned_p29 = pq.read_aligned_target(queue_blend="slot3")
+        valid_s2, aligned_s2 = pq.read_aligned_target(queue_blend="slot2")
         recorded_valid.append(bool(valid_mask.all()))
+        recorded_valid_s2.append(bool(valid_s2.all()))
         # action_queue[-3] before act_team_controls is the exact control scheduled for k+2 (+8 ticks)
         recorded_q3_ctrl.append(bot.action_queue[-3, :2, :].copy() if bot._initialized else np.zeros((2, 8)))
         recorded_q3_p29.append(aligned_p29.copy())
+        recorded_q2_p29.append(aligned_s2.copy())
 
         st = grp.get_arena_state(0)
         ep_states.append(st)
@@ -184,6 +189,26 @@ def test_shifted_queue_exact_tick_alignment_and_idle_kickoff_skip() -> None:
     for k, sp in enumerate(shadow_p29):
         k_obs = k + 4
         np.testing.assert_allclose(sp, recorded_q3_p29[k_obs], atol=1e-5)
+
+    # Also verify 30 Hz slot2 (+4 ticks, k_obs = k + 5) online-vs-shadow equivalence!
+    assert recorded_valid_s2[:5] == [False, False, False, False, False]
+    assert all(recorded_valid_s2[5:])
+    _, _, _, shadow_s2 = shadow_label_student_episode(
+        shadow_bot,
+        ep_states=ep_states,
+        ep_ent=ep_ent,
+        ep_emask=ep_emask,
+        ep_aj=ep_aj,
+        ep_ctrl=executed_ctrls,
+        controlled_indices=[0, 1],
+        sample_stride=1,
+        target_mode="cfg",
+        cfg_alpha=0.5,
+        queue_blend="slot2",
+    )
+    assert len(shadow_s2) == n_steps - RIPPLE_QUEUE_STEPS
+    for k, sp in enumerate(shadow_s2):
+        np.testing.assert_allclose(sp, recorded_q2_p29[k + 5], atol=1e-5)
 
 
 @pytest.mark.skipif(not (RIPPLE_MODEL.is_file() and RIPPLE_BCM.is_file()), reason="Ripple ONNX weights missing")

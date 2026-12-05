@@ -42,7 +42,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from rl.config import ModelConfig
 from rl.curriculum.dataset import load_snapshot_bank
-from rl.eval.bots import EntityTxPolicy, LondonBot, policy_act_controls
+from rl.eval.bots import ElementBot, EntityTxPolicy, LondonBot, NectoBot, NextoBot, policy_act_controls
 from rl.eval.ripple import (
     RIPPLE_QUEUE_STEPS,
     RIPPLE_TICK_SKIP,
@@ -91,17 +91,30 @@ class RippleProbQueue:
         self.valid.fill(False)
 
     def read_aligned_target(self, *, queue_blend: str = "slot3") -> tuple[np.ndarray, np.ndarray]:
-        """Return ``(valid_mask[n_ctrl], probs29[n_ctrl, 29])`` aligned to Agudo's +7..+14 window."""
-        mask = self.valid[-3].copy()
+        """Return ``(valid_mask[n_ctrl], probs29[n_ctrl, 29])`` aligned to student latency.
+
+        Supported ``queue_blend`` values:
+          - ``"slot1"``: ``probs[-1]`` (+0 ticks, matches 30 Hz delay=0)
+          - ``"slot2"``: ``probs[-2]`` (+4 ticks, matches 30 Hz tick_skip=4, action_delay=3)
+          - ``"slot3"``: ``probs[-3]`` (+8 ticks, matches 15 Hz tick_skip=8, action_delay=7)
+          - ``"slot34"``: ``0.5 * (probs[-3] + probs[-4])`` (+8..+12 ticks)
+        """
+        if queue_blend == "slot1":
+            return self.valid[-1].copy(), self.probs[-1].copy()
+        if queue_blend == "slot2":
+            return self.valid[-2].copy(), self.probs[-2].copy()
         if queue_blend == "slot3":
-            return mask, self.probs[-3].copy()
+            return self.valid[-3].copy(), self.probs[-3].copy()
         if queue_blend == "slot34":
+            mask = self.valid[-3].copy()
             p3 = self.probs[-3]
             p4 = self.probs[-4]
             both = (self.valid[-3] & self.valid[-4])[:, None]
             blended = np.where(both, 0.5 * (p3 + p4), p3).astype(np.float32)
             return mask, blended
-        raise ValueError(f"Unsupported queue_blend={queue_blend!r} (expected 'slot3' or 'slot34')")
+        raise ValueError(
+            f"Unsupported queue_blend={queue_blend!r} (expected 'slot1', 'slot2', 'slot3', or 'slot34')"
+        )
 
     def push(self, new_probs29: np.ndarray, *, reset_fill: np.ndarray | None = None) -> None:
         """Advance the queue identically to ``RippleBot._push_and_pop_queue``."""
@@ -216,9 +229,14 @@ def shadow_label_student_episode(
     out_aj: list[torch.Tensor] = []
     out_p29: list[np.ndarray] = []
 
+    slot_obs_offset = {"slot1": 6, "slot2": 5, "slot3": 4, "slot34": 4}
+    if queue_blend not in slot_obs_offset:
+        raise ValueError(f"Unsupported queue_blend={queue_blend!r}")
+    obs_shift = slot_obs_offset[queue_blend]
+
     stride = max(1, int(sample_stride))
     for k in range(0, n_labels, stride):
-        k_obs = k + 4
+        k_obs = k + obs_shift
         if k_obs >= n_steps:
             break
         if queue_blend == "slot34" and (k + 1) < n_labels:
@@ -388,8 +406,8 @@ def _collect_ripple_dagger_worker(payload: dict[str, Any]) -> dict[str, Any]:
     kl_argmax_weight = float(payload["kl_argmax_weight"])
     queue_blend = str(payload["queue_blend"])
     ripple_mode = str(payload["ripple_mode"])
-    student_tick_skip = 8
-    student_delay = 7
+    student_tick_skip = int(payload.get("student_tick_skip", 8))
+    student_delay = int(payload.get("student_action_delay", 7))
 
     t0 = time.perf_counter()
     student, _, _ = load_checkpoint_bundle(student_bundle, device="cpu", load_train_state=False)
@@ -651,6 +669,8 @@ def collect_ripple_mode(
     kl_argmax_weight: float,
     queue_blend: str,
     ripple_mode: str,
+    student_tick_skip: int = 8,
+    student_action_delay: int = 7,
 ) -> list[dict[str, Any]]:
     n_w = max(1, int(workers))
     per_w = max(1, math.ceil(total_frames / n_w))
@@ -679,6 +699,8 @@ def collect_ripple_mode(
                 "kl_argmax_weight": kl_argmax_weight,
                 "queue_blend": queue_blend,
                 "ripple_mode": ripple_mode,
+                "student_tick_skip": int(student_tick_skip),
+                "student_action_delay": int(student_action_delay),
             }
         )
     if pool is None or n_w == 1:
@@ -699,8 +721,10 @@ def run_match_multimode_native_cadence(
     ripple_mode: str = "kl",
     open_play_snapshot_bank: str | None = None,
     kickoff_window_seconds: float = 10.0,
+    student_tick_skip: int = 8,
+    student_action_delay: int = 7,
 ) -> dict[str, Any]:
-    """Run one 120 Hz native-cadence match (1v1/2v2/3v3) for Student vs Ripple/London/Bundle."""
+    """Run one 120 Hz native-cadence match (1v1/2v2/3v3) for Student vs Ripple/London/Nexto/Necto/Element/Bundle."""
     stu_pol = EntityTxPolicy(bundle_a, device="cpu", deterministic=(temp_a <= 0.0))
     opp_is_ripple = opp_spec == "ripple"
     opp_is_london = opp_spec == "london"
@@ -712,11 +736,21 @@ def run_match_multimode_native_cadence(
         assert team_size == 1, "LondonBot only supports 1v1"
         opp_bot = LondonBot(repo_root / "third_party_bots" / "redd", device="cpu")
         opp_skip, opp_delay = 8, 7
+    elif opp_spec == "nexto":
+        opp_bot = NextoBot(repo_root / "third_party_bots" / "nexto" / "nexto-model.pt", device="cpu")
+        opp_skip, opp_delay = 8, 7
+    elif opp_spec == "necto":
+        opp_bot = NectoBot(repo_root / "third_party_bots" / "necto" / "necto-model.pt", device="cpu")
+        opp_skip, opp_delay = 8, 7
+    elif opp_spec == "element":
+        assert team_size == 1, "ElementBot only supports 1v1"
+        opp_bot = ElementBot(repo_root / "third_party_bots" / "element" / "model.p", device="cpu")
+        opp_skip, opp_delay = 8, 7
     else:
         opp_bot = EntityTxPolicy(opp_spec, device="cpu", deterministic=True)
         opp_skip, opp_delay = 8, 7
 
-    stu_skip, stu_delay = 8, 7
+    stu_skip, stu_delay = int(student_tick_skip), int(student_action_delay)
     grp, buf = make_sim_group(
         num_arenas=1,
         team_size=team_size,
@@ -837,6 +871,8 @@ def _eval_ripple_match_worker(payload: dict[str, Any]) -> dict[str, Any]:
         regulation_seconds=float(payload["regulation_seconds"]),
         ripple_mode=str(payload["ripple_mode"]),
         open_play_snapshot_bank=payload["open_play_snapshot_bank"],
+        student_tick_skip=int(payload.get("student_tick_skip", 8)),
+        student_action_delay=int(payload.get("student_action_delay", 7)),
     )
 
 
@@ -852,6 +888,8 @@ def eval_ripple_matchup(
     base_seed: int,
     ripple_mode: str = "kl",
     open_play_snapshot_bank: str | None = None,
+    student_tick_skip: int = 8,
+    student_action_delay: int = 7,
 ) -> dict[str, Any]:
     payloads = [
         {
@@ -865,6 +903,8 @@ def eval_ripple_matchup(
             "regulation_seconds": regulation_seconds,
             "ripple_mode": ripple_mode,
             "open_play_snapshot_bank": open_play_snapshot_bank,
+            "student_tick_skip": int(student_tick_skip),
+            "student_action_delay": int(student_action_delay),
         }
         for p in range(seed_pairs)
         for sw in (False, True)
@@ -952,6 +992,7 @@ def run_ripple_distillation(args: argparse.Namespace) -> dict[str, Any]:
         f"\n============================================================\n"
         f"RIPPLE v1.1 SHIFTED-QUEUE SOFT-KL DAGGER | modes={modes}\n"
         f"target={args.target_mode}(alpha={args.cfg_alpha}) blend={args.queue_blend} "
+        f"student_cadence=({args.student_tick_skip},{args.student_action_delay}) "
         f"d={args.d_model} L={args.n_layers} device={device}\n"
         f"============================================================",
         flush=True,
@@ -1078,6 +1119,8 @@ def run_ripple_distillation(args: argparse.Namespace) -> dict[str, Any]:
                     kl_argmax_weight=args.kl_argmax_weight,
                     queue_blend=args.queue_blend,
                     ripple_mode=args.ripple_mode,
+                    student_tick_skip=args.student_tick_skip,
+                    student_action_delay=args.student_action_delay,
                 )
                 all_shards.extend([s["shard"] for s in d_stats])
                 ags = [s["exact8_agree"] for s in d_stats if s["exact8_agree"] is not None]
@@ -1111,14 +1154,15 @@ def run_ripple_distillation(args: argparse.Namespace) -> dict[str, Any]:
                 flush=True,
             )
 
-        final_seed_dir = Path(args.zoo_seeds_dir) / f"distil_ripple_softkl_r{args.rounds}" if args.zoo_seeds_dir else None
+        seed_name = args.seed_name or f"distil_ripple_softkl_r{args.rounds}"
+        final_seed_dir = Path(args.zoo_seeds_dir) / seed_name if args.zoo_seeds_dir else None
         if final_seed_dir is not None:
             save_checkpoint_bundle(
                 final_seed_dir,
                 model,
                 step=args.rounds,
                 iteration=args.rounds,
-                run_name=f"distil-ripple-softkl-r{args.rounds}",
+                run_name=seed_name.replace("_", "-"),
             )
 
         if not args.keep_shards:
@@ -1147,6 +1191,8 @@ def run_ripple_distillation(args: argparse.Namespace) -> dict[str, Any]:
                         regulation_seconds=args.regulation_seconds,
                         base_seed=600000 + ts * 1000,
                         ripple_mode=args.ripple_mode,
+                        student_tick_skip=args.student_tick_skip,
+                        student_action_delay=args.student_action_delay,
                     )
                     evals[k] = ev
                     print(
@@ -1170,6 +1216,29 @@ def run_ripple_distillation(args: argparse.Namespace) -> dict[str, Any]:
                             regulation_seconds=args.regulation_seconds,
                             base_seed=650000 + (1000 if start_lbl == "openplay" else 0),
                             open_play_snapshot_bank=snap_b,
+                            student_tick_skip=args.student_tick_skip,
+                            student_action_delay=args.student_action_delay,
+                        )
+                        evals[k] = ev
+                        print(
+                            f"  [ripple] {k:30s}: wr={ev['winrate']*100:5.1f}% ± {ev['se']*100:4.1f}% "
+                            f"(pts={ev['points']:4.1f}/{ev['games']}, goals={ev['goals_for']}-{ev['goals_against']})",
+                            flush=True,
+                        )
+                if 1 in modes and args.eval_anchors:
+                    for anc_i, anc in enumerate(("element", "nexto", "necto")):
+                        k = f"vs_{anc}_{temp_lbl}_1v1"
+                        ev = eval_ripple_matchup(
+                            pool,
+                            bundle=cur_bundle,
+                            opp_spec=anc,
+                            team_size=1,
+                            temp=temp_val,
+                            seed_pairs=args.eval_pairs,
+                            regulation_seconds=args.regulation_seconds,
+                            base_seed=680000 + anc_i * 1000,
+                            student_tick_skip=args.student_tick_skip,
+                            student_action_delay=args.student_action_delay,
                         )
                         evals[k] = ev
                         print(
@@ -1188,6 +1257,8 @@ def run_ripple_distillation(args: argparse.Namespace) -> dict[str, Any]:
                         seed_pairs=args.eval_pairs,
                         regulation_seconds=args.regulation_seconds,
                         base_seed=700000,
+                        student_tick_skip=args.student_tick_skip,
+                        student_action_delay=args.student_action_delay,
                     )
                     evals[k] = ev
                     print(
@@ -1232,8 +1303,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cfg-alpha", type=float, default=1.0)
     ap.add_argument("--log-ratio-clip", type=float, default=4.0)
     ap.add_argument("--kl-argmax-weight", type=float, default=0.5)
-    ap.add_argument("--queue-blend", type=str, default="slot3", choices=["slot3", "slot34"])
-    ap.add_argument("--sample-stride", type=int, default=2, help="30Hz step stride (2 = 15Hz)")
+    ap.add_argument("--queue-blend", type=str, default="slot3", choices=["slot1", "slot2", "slot3", "slot34"])
+    ap.add_argument("--student-tick-skip", type=int, default=8, help="Student decision cadence in 120Hz ticks (8=15Hz, 4=30Hz)")
+    ap.add_argument("--student-action-delay", type=int, default=7, help="Student action delay in 120Hz ticks (7 for 15Hz, 3 for 30Hz)")
+    ap.add_argument("--seed-name", type=str, default="", help="Optional custom bundle name inside --zoo-seeds-dir")
+    ap.add_argument("--eval-anchors", action="store_true", help="Also evaluate 1v1 against Element, Nexto, and Necto")
+    ap.add_argument("--sample-stride", type=int, default=2, help="30Hz step stride (2 = 15Hz, 1 = 30Hz)")
     ap.add_argument("--kickoff-weight", type=float, default=0.25)
     ap.add_argument("--subgame-seconds", type=float, default=15.0)
     ap.add_argument("--r0-frames-per-mode", type=int, default=400_000)
