@@ -105,6 +105,7 @@ class PPOConfig:
     critic_warmup_steps: int = 0          # Freeze actor while critic warms up on-policy (for SL->RL crossover)
     actor_lr_warmup_steps: int = 0        # Smooth linear actor LR ramp after critic_warmup_steps (prevents cold-Adam shock)
     init_from_bundle: str | None = None        # Branch a fresh step=0 run copying BOTH actor & critic weights (warm critic!)
+    init_load_train_state: bool = False        # Also restore Adam optimizer moments from init_from_bundle (zero cold-Adam shock!)
     init_actor_from_bundle: str | None = None  # Branch a fresh run at step=0 copying ONLY actor weights (fresh critic!)
     reset_critic_on_resume: bool = False  # Re-init critic trunk/head/optimizer on checkpoint resume
     kl_prior_bundle: str | None = None    # Optional frozen SL checkpoint bundle for KL-to-prior crossover

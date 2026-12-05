@@ -745,9 +745,11 @@ class AsyncPPORunner:
                 )
         else:
             model = ActorCriticEntityTx(cfg.model)
+            init_train_state: dict[str, Any] | None = None
             if cfg.ppo.init_from_bundle:
-                src_model, src_meta, _ = load_checkpoint_bundle(
-                    cfg.ppo.init_from_bundle, device="cpu", load_train_state=False
+                want_opt = bool(cfg.ppo.init_load_train_state)
+                src_model, src_meta, init_train_state = load_checkpoint_bundle(
+                    cfg.ppo.init_from_bundle, device="cpu", load_train_state=want_opt
                 )
                 model.load_state_dict(src_model.state_dict())
                 del src_model
@@ -758,9 +760,14 @@ class AsyncPPORunner:
                     cfg.ppo.init_from_bundle,
                     kind="sl_warmstart" if src_meta.step == 0 else ("warmup" if "warmup" in src_meta.run_name.lower() else "checkpoint"),
                 )
+                opt_note = (
+                    "warm critic + Adam optimizer state preserved!"
+                    if (want_opt and init_train_state)
+                    else "warm critic preserved!"
+                )
                 print(
                     f"[INIT] Branched actor+critic weights from {src_meta.run_name}@step{src_meta.step:,} "
-                    f"into fresh step=0 run (warm critic preserved!)",
+                    f"into fresh step=0 run ({opt_note})",
                     flush=True,
                 )
             elif cfg.ppo.init_actor_from_bundle:
@@ -791,6 +798,23 @@ class AsyncPPORunner:
                 kl_prior_model=kl_prior_model,
                 step_dt=step_dt,
             )
+            if init_train_state:
+                if init_train_state.get("actor_optimizer"):
+                    self.learner.actor_optimizer.load_state_dict(init_train_state["actor_optimizer"])
+                    for pg in self.learner.actor_optimizer.param_groups:
+                        pg["lr"] = float(cfg.ppo.actor_lr)
+                        pg["weight_decay"] = float(cfg.ppo.weight_decay)
+                if init_train_state.get("critic_optimizer"):
+                    self.learner.critic_optimizer.load_state_dict(init_train_state["critic_optimizer"])
+                    c_wd = (
+                        float(cfg.ppo.weight_decay)
+                        if cfg.ppo.critic_weight_decay is None
+                        else float(cfg.ppo.critic_weight_decay)
+                    )
+                    for pg in self.learner.critic_optimizer.param_groups:
+                        pg["lr"] = float(cfg.ppo.critic_lr)
+                        pg["weight_decay"] = c_wd
+                self.learner.invalidate_step_graphs()
 
         # Frozen inference actor copy (fixed GPU addresses for CUDA-Graph reuse across weight syncs)
         self.use_bf16_infer = bool(cfg.model.use_bf16 and self.is_cuda)

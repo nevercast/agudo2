@@ -166,3 +166,72 @@ def test_async_ppo_runner_multimode_and_resume(tmp_path: Path, team_size: int) -
     hist2 = resumed.run(max_iterations=1)
     assert len(hist2) == 1
     assert resumed.iteration == 4
+
+
+def test_init_load_train_state_preserves_adam_moments_and_applies_new_lr(tmp_path: Path) -> None:
+    parent_dir = tmp_path / "parent"
+    parent_cfg = TrainConfig(
+        run_name="test-parent-opt",
+        output_dir=str(parent_dir),
+        total_timesteps=500,
+        log_interval_iters=0,
+        checkpoint_interval_iters=2,
+        keep_last_checkpoints=2,
+        resume=False,
+        sim=SimConfig(
+            num_arenas_per_group=2,
+            num_groups=1,
+            team_size=1,
+            num_threads_per_group=1,
+            collision_meshes_dir=str(ASSETS_DIR),
+        ),
+        model=_tiny_model_cfg(),
+        ppo=PPOConfig(
+            steps_per_rollout=4,
+            minibatch_size=8,
+            epochs=1,
+            actor_lr=1e-4,
+            critic_lr=2e-4,
+            use_bf16=False,
+            compile_learner=False,
+            use_cuda_graph=False,
+            async_learner=False,
+            plasticity_log_interval=0,
+        ),
+    )
+    parent = AsyncPPORunner(parent_cfg, device_override="cpu")
+    parent.run(max_iterations=2)
+    ckpts = sorted((parent_dir / "checkpoints").glob("step_*"))
+    assert ckpts
+    src_bundle = ckpts[-1]
+
+    child_dir = tmp_path / "child"
+    child_cfg = TrainConfig(
+        run_name="test-child-warm-opt",
+        output_dir=str(child_dir),
+        total_timesteps=500,
+        log_interval_iters=0,
+        resume=False,
+        sim=parent_cfg.sim,
+        model=_tiny_model_cfg(),
+        ppo=PPOConfig(
+            steps_per_rollout=4,
+            minibatch_size=8,
+            epochs=1,
+            actor_lr=3e-5,
+            critic_lr=1e-4,
+            use_bf16=False,
+            compile_learner=False,
+            use_cuda_graph=False,
+            async_learner=False,
+            plasticity_log_interval=0,
+            init_from_bundle=str(src_bundle),
+            init_load_train_state=True,
+        ),
+    )
+    child = AsyncPPORunner(child_cfg, device_override="cpu")
+    assert child.timesteps == 0 and child.iteration == 0
+    assert len(child.learner.actor_optimizer.state) > 0
+    assert len(child.learner.critic_optimizer.state) > 0
+    assert child.learner.actor_optimizer.param_groups[0]["lr"] == pytest.approx(3e-5)
+    assert child.learner.critic_optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
