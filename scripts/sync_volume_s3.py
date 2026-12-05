@@ -20,7 +20,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 CANONICAL_FILES = [
-    # Distilled Soft-KL R3 Zoo seeds (d=256, L=3) + multi-mode Necto small
+    # Distilled Soft-KL R3 Zoo seeds (d=256, L=3)
     "runs/zoo_seeds/distil_element_softkl_r3/meta.json",
     "runs/zoo_seeds/distil_element_softkl_r3/weights.pt",
     "runs/zoo_seeds/distil_london_softkl_r3/meta.json",
@@ -29,10 +29,11 @@ CANONICAL_FILES = [
     "runs/zoo_seeds/distil_necto_softkl_r3/weights.pt",
     "runs/zoo_seeds/distil_nexto_softkl_r3/meta.json",
     "runs/zoo_seeds/distil_nexto_softkl_r3/weights.pt",
-    "runs/zoo_seeds/distil_necto_multimode_kl_r3/meta.json",
-    "runs/zoo_seeds/distil_necto_multimode_kl_r3/weights.pt",
-    "runs/zoo_seeds/distil_london_med_aerial/meta.json",
-    "runs/zoo_seeds/distil_london_med_aerial/weights.pt",
+    # Gen-4 warm-start & Phase C winning bundle
+    "runs/zoo_seeds/gen4_sl_0m/meta.json",
+    "runs/zoo_seeds/gen4_sl_0m/weights.pt",
+    "runs/zoo_seeds/gen4_sl_warm_critic_0m/meta.json",
+    "runs/zoo_seeds/gen4_sl_warm_critic_0m/weights.pt",
     # Mined SSL snapshot banks & auxiliary stats net
     "data/kaggle_replays/subgames_1v1.bin",
     "data/kaggle_replays/subgames_2v2.bin",
@@ -47,10 +48,9 @@ CANONICAL_FILES = [
 CHECKPOINT_HYDRATE_MAP = [
     ("runs/checkpoints/gen2_750m/meta.json", "runs/zoo_seeds/gen2_750m/meta.json"),
     ("runs/checkpoints/gen2_750m/weights.pt", "runs/zoo_seeds/gen2_750m/weights.pt"),
-    ("runs/checkpoints/gen2_300m/meta.json", "runs/zoo_seeds/gen2_300m/meta.json"),
-    ("runs/checkpoints/gen2_300m/weights.pt", "runs/zoo_seeds/gen2_300m/weights.pt"),
-    ("runs/checkpoints/gen2_100m/meta.json", "runs/zoo_seeds/gen2_100m/meta.json"),
-    ("runs/checkpoints/gen2_100m/weights.pt", "runs/zoo_seeds/gen2_100m/weights.pt"),
+    ("runs/checkpoints/gen4_phasec_winner/meta.json", "runs/zoo_seeds/gen4_phasec_winner/meta.json"),
+    ("runs/checkpoints/gen4_phasec_winner/weights.pt", "runs/zoo_seeds/gen4_phasec_winner/weights.pt"),
+    ("runs/checkpoints/gen4_phasec_winner/train_state.pt", "runs/zoo_seeds/gen4_phasec_winner/train_state.pt"),
 ]
 
 

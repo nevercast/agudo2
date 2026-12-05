@@ -344,7 +344,8 @@ def _collect_worker(payload: dict[str, Any]) -> dict[str, Any]:
             if rec_greedy_pos:
                 gp = torch.tensor(rec_greedy_pos, dtype=torch.long)
                 stu_c[rec_greedy_pos] = _student_act_batch(student, ent_r[gp], em_r[gp], am_r[gp], temperature=0.0)
-                eq = np.all(np.abs(stu_c[rec_greedy_pos] - rec_tc[rec_greedy_pos]) < 0.25, axis=-1)
+                act_m_g = factored_active_axis_mask(ent_r[gp], am_r[gp]).numpy() > 0.5
+                eq = np.all((np.abs(stu_c[rec_greedy_pos] - rec_tc[rec_greedy_pos]) < 0.25) | (~act_m_g), axis=-1)
                 agree_hits += int(eq.sum())
                 agree_total += int(eq.shape[0])
             if rec_stoch_pos:
@@ -741,10 +742,12 @@ def run_one_teacher(
 
     base_per_mode = args.base_frames_multimode if len(modes) > 1 else args.base_frames_1v1
     dg_per_mode = args.dagger_frames_multimode if len(modes) > 1 else args.dagger_frames_1v1
+    team_mult = float(getattr(args, "team_frame_mult", 1.0))
 
     print(
         f"\n============================================================\n"
-        f"SOFT-KL 3x DAGGER: {teacher.upper()} | modes={modes} | d={args.d_model} L={args.n_layers}\n"
+        f"SOFT-KL 3x DAGGER: {teacher.upper()} | modes={modes} | d={args.d_model} L={args.n_layers} "
+        f"| eq_x={bool(args.equivariant_x_mirror)} | team_mult={team_mult:.2f}\n"
         f"============================================================",
         flush=True,
     )
@@ -754,6 +757,7 @@ def run_one_teacher(
 
     for ts in modes:
         mode = f"{ts}v{ts}"
+        m_scale = team_mult if ts >= 2 else 1.0
         v_stats = collect_mode(
             pool,
             teacher=teacher,
@@ -777,7 +781,7 @@ def run_one_teacher(
             teacher=teacher,
             tag=f"r0_{mode}",
             team_size=ts,
-            total_frames=base_per_mode,
+            total_frames=int(round(base_per_mode * m_scale)),
             work_dir=work_dir,
             snap_path=snaps[ts],
             kickoff_weight=0.5,
@@ -801,6 +805,7 @@ def run_one_teacher(
         n_layers=args.n_layers,
         ffn_dim=args.ffn_dim,
         action_space="factored8",
+        equivariant_x_mirror=bool(args.equivariant_x_mirror),
     )
     model = ActorCriticEntityTx(mcfg).to(device)
     rounds_log: list[dict[str, Any]] = []
@@ -831,12 +836,13 @@ def run_one_teacher(
     for r in range(1, args.dagger_rounds + 1):
         for ts in modes:
             mode = f"{ts}v{ts}"
+            m_scale = team_mult if ts >= 2 else 1.0
             d_stats = collect_mode(
                 pool,
                 teacher=teacher,
                 tag=f"r{r}_{mode}",
                 team_size=ts,
-                total_frames=dg_per_mode,
+                total_frames=int(round(dg_per_mode * m_scale)),
                 work_dir=work_dir,
                 snap_path=snaps[ts],
                 kickoff_weight=0.5,
@@ -963,6 +969,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--ref-bundle", type=str, default="/workspace/runs/zoo_seeds/gen2_750m")
     ap.add_argument("--base-frames-multimode", type=int, default=600_000)
     ap.add_argument("--dagger-frames-multimode", type=int, default=400_000)
+    ap.add_argument("--team-frame-mult", type=float, default=1.0, help="Frame multiplier for 2v2/3v3 modes")
+    ap.add_argument("--equivariant-x-mirror", action="store_true", default=False, help="Enable exact x>=0 equivariant mirror in student")
     ap.add_argument("--base-frames-1v1", type=int, default=1_200_000)
     ap.add_argument("--dagger-frames-1v1", type=int, default=600_000)
     ap.add_argument("--val-frames-per-mode", type=int, default=50_000)

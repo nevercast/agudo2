@@ -1,16 +1,20 @@
-run_name: agudo2-gen2-phase2-750m
-output_dir: runs/agudo2-gen2-phase2-750m
-seed: 20260906
-total_timesteps: 750000000
-log_interval_iters: 1
-checkpoint_interval_iters: 100
-keep_last_checkpoints: 8
-resume: true
+run_name: agudo2-gen4-creg-ctrl-wd0
+output_dir: /workspace/runs/gen4_critic_reg_ctrl
+seed: 20260908
+total_timesteps: 2000000000
+max_wall_seconds: 1200.0
+milestone_steps: [350000000]
+log_interval_iters: 25
+checkpoint_interval_iters: 500
+keep_last_checkpoints: 3
+resume: false
 
 sim:
   num_arenas_per_group: 256
-  num_groups: 2
+  num_groups: 3
   team_size: 1
+  group_team_sizes: [1, 2, 3]
+  group_num_arenas: [192, 96, 64]
   num_threads_per_group: 0
   tick_skip: 8
   action_delay: 7
@@ -45,11 +49,14 @@ model:
   ffn_dim: 768
   activation: silu
   use_bf16: true
+  equivariant_x_mirror: true
 
 ppo:
   steps_per_rollout: 100
-  minibatch_size: 8192
-  epochs: 2
+  minibatch_size: 8640
+  microbatch_size: 4320
+  epochs: 1
+  critic_epochs: 1
   gamma_sparse: 0.9965
   gamma_sparse_start: 0.9965
   gamma_sparse_end: 0.9965
@@ -65,11 +72,12 @@ ppo:
   ent_coef_end: 0.002
   ent_coef_anneal_steps: 0
   v_sparse_coef: 1.0
-  v_shape_coef: 1.0
+  v_shape_coef: 0.0
   actor_lr: 0.00003
   critic_lr: 0.0003
   adam_eps: 1.0e-8
   weight_decay: 0.0
+  critic_weight_decay: 0.0
   max_grad_norm: 0.5
   target_kl: 0.025
   normalize_advantages: true
@@ -78,20 +86,27 @@ ppo:
   compile_actor_infer: false
   use_cuda_graph: true
   async_learner: true
-  plasticity_log_interval: 10
-  min_steady_sps: 35000.0
+  appo_rho_clip: 1.0
+  plasticity_log_interval: 50
+  min_steady_sps: 120000.0
+  init_from_bundle: /workspace/runs/zoo_seeds/gen4_phasec_winner
   critic_warmup_steps: 0
-  actor_lr_warmup_steps: 0
+  actor_lr_warmup_steps: 5000000
   kl_prior_bundle: null
   kl_prior_coef_start: 0.0
   kl_prior_coef_end: 0.0
   kl_prior_anneal_steps: 0
 
 curriculum:
-  snapshot_bank_path: /workspace/data/kaggle_replays_v2/subgames_tactical_1v1.bin
-  kickoff_weight: 0.30
+  snapshot_bank_path: null
+  group_snapshot_banks:
+    - /workspace/data/kaggle_replays_v2/subgames_tactical_1v1.bin
+    - /workspace/data/kaggle_replays/subgames_2v2.bin
+    - /workspace/data/kaggle_replays/subgames_3v3.bin
+  group_kickoff_weights: [0.40, 0.35, 0.35]
+  kickoff_weight: 0.40
   procedural_weight: 0.0
-  snapshot_weight: 0.70
+  snapshot_weight: 0.60
   min_kickoff_floor: 0.20
   subgame_max_episode_seconds: 12.0
   max_ball_z: null
@@ -108,9 +123,18 @@ league:
   pfsp_sigma: 0.22
   pfsp_floor: 0.03
   max_active_opponents: 6
-  snapshot_add_interval_iters: 150
-  opponent_refresh_iters: 5
-  seed_bundles: []
+  snapshot_add_interval_iters: 250
+  opponent_refresh_iters: 100
+  seed_temperature: 0.3
+  historical_temperature: 1.0
+  vram_cache_max_entries: 48
+  cache_device: auto
+  seed_bundles:
+    - /workspace/runs/zoo_seeds/distil_nexto_softkl_r3@1,2,3
+    - /workspace/runs/zoo_seeds/distil_necto_softkl_r3@1,2,3
+    - /workspace/runs/zoo_seeds/distil_element_softkl_r3@1
+    - /workspace/runs/zoo_seeds/distil_london_softkl_r3@1
+    - /workspace/runs/zoo_seeds/gen2_750m@1
   external_opponents: []
   external_arena_fraction: 0.0
   max_active_external: 0
