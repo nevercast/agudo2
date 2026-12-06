@@ -1,12 +1,18 @@
-"""Stage 1: Denoised DAgger Warm-Start & Sparse-Goal HL-Gauss Critic Calibration.
+"""Stage 1: Fixed-Temperature Forward-KL DAgger & Unbiased On-Policy TD(lambda) HL-Gauss Critic.
 
-Replaces raw Forward-KL DAgger with:
-  1. Per-state entropy-capped teacher targets (solving T(s) <= 1 so H <= H_max)
-     while keeping student logits strictly at T = 1.0.
-  2. Mode-seeking Reverse/Forward KL blend (default 0.7 Reverse + 0.3 Forward).
-  3. Trajectory outcome tracking during DAgger rollouts to train a calibrated
-     standalone sparse-goal HL-Gauss EntityTx critic V(s) in [-1, 1] (and warm-sync
-     the student bundle's native `critic_trunk` + `v_sparse` head for Stage 3 PPO).
+Implements textbook two-part Stage 1 distillation:
+  1. Fixed-Temperature Forward-KL DAgger (Ross et al. 2011; Rusu et al. 2016):
+     Trains the EntityTx actor against confidence-preserving constant-temperature
+     teacher targets (`softmax(z_teacher / T_0)`, pure Forward KL default
+     `reverse_kl_weight=0.0`, with opt-in Reverse-KL blend or legacy `h_max` cap
+     when `teacher_temp <= 0`) while keeping student logits at `T = 1.0`.
+  2. Unbiased On-Policy Fitted TD(lambda) HL-Gauss Critic Calibration (Farebrother et al., ICML 2024):
+     Rolls out the converged Stage 1 student policy with pure sparse goal rewards
+     (`goal_weight=1.0`, zero shaping), retains 100% of transitions (zero dropped
+     non-scoring or truncated trajectories), computes exact `TERMINAL_NORMAL` vs.
+     `TERMINAL_TRUNCATED` + horizon-bootstrapped lambda-returns via `compute_two_head_gae`,
+     evaluates on an arena-level train/val split (zero frame leakage), and warm-syncs
+     `student_model.critic_trunk` + `v_sparse` for Stage 3 PPO.
 """
 from __future__ import annotations
 
@@ -23,7 +29,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from rl.config import ModelConfig
+from rl.config import ModelConfig, RewardConfig as PyRewardConfig
 from rl.curriculum.dataset import load_snapshot_bank
 from rl.distill.fast_obs import RawStateBuffers
 from rl.distill.losses import (
@@ -44,6 +50,7 @@ from rl.models import (
     factored_bins_to_controls,
     greedy_factored_controls,
 )
+from rl.ppo.gae import compute_two_head_gae
 from rl.zoo.bundle import load_checkpoint_bundle, save_checkpoint_bundle
 from sim_core import (
     ENTITY_COUNT,
@@ -51,6 +58,7 @@ from sim_core import (
     NUM_ACTIONS,
     TERMINAL_NORMAL,
     TERMINAL_NOT_TERMINAL,
+    TERMINAL_TRUNCATED,
     make_sim_group,
 )
 
@@ -98,12 +106,20 @@ class DaggerConfig:
     preserve_optimizer: bool = True         # Preserve AdamW moments across DAgger rounds with short LR warmup
     last_controls_dropout_prob: float = 0.0 # Opt-in: randomly zero entities[:, 7, 18:26] during actor training
 
-    # Sparse-Goal HL-Gauss Critic Calibration
+    # On-Policy TD(lambda) HL-Gauss Critic Calibration (Farebrother et al., ICML 2024)
     train_critic: bool = True
     critic_gamma: float = 0.995
+    critic_gae_lambda: float = 0.95
     critic_num_bins: int = 51
     critic_sigma_ratio: float = 0.75
-    critic_epochs: int = 6
+    critic_td_iters: int = 4
+    critic_epochs_per_iter: int = 2
+    critic_rollout_frames_per_mode: int = 200_000
+    critic_max_episode_seconds: float = 30.0
+    critic_no_touch_seconds: float = 10.0
+    critic_vs_teacher_frac: float = 0.5
+    critic_rollout_temp: float = 0.0
+    critic_epochs: int = 6                  # Backward-compat alias (used as fallback if critic_epochs_per_iter <= 0)
     critic_batch_size: int = 2048
     critic_lr: float = 4e-4
     critic_sync_to_student: bool = True
@@ -221,7 +237,11 @@ def collect_dagger_shard(
     vs_teacher_frac: float = 0.5,
     stoch_frac: float = 0.25,
 ) -> dict[str, Any]:
-    """Collect a single batched DAgger shard with denoised teacher targets and discounted goal outcomes."""
+    """Collect a single batched DAgger shard with fixed-temperature teacher targets and goal telemetry.
+
+    Note: ``goal_return`` and ``has_goal`` are saved strictly as rollout telemetry and are NEVER
+    used to train the critic (which uses unbiased on-policy TD(lambda) rollouts instead).
+    """
     t0 = time.perf_counter()
     num_arenas = max(1, int(cfg.num_arenas))
     sim_threads = int(cfg.sim_threads) if cfg.sim_threads > 0 else max(1, min(num_arenas, os.cpu_count() or 4))
@@ -637,43 +657,486 @@ def train_dagger_actor_round(
     }
 
 
+def _pure_sparse_reward_cfg() -> PyRewardConfig:
+    """Pure sparse goal reward config (+1/-1 on goals, zero dense shaping)."""
+    return PyRewardConfig(
+        goal_weight=1.0,
+        first_touch_weight=0.0,
+        touch_weight=0.0,
+        target_distance_weight=0.0,
+        ball_progress_weight=0.0,
+        vel_to_ball_weight=0.0,
+        vel_ball_to_goal_weight=0.0,
+        face_ball_weight=0.0,
+        touch_accel_weight=0.0,
+        aerial_touch_weight=0.0,
+        boost_pickup_weight=0.0,
+    )
+
+
+def _split_arenas_train_val(
+    num_arenas: int,
+    n_vs_teacher: int,
+    *,
+    val_frac: float = 0.10,
+    seed: int = 0,
+) -> tuple[set[int], set[int]]:
+    """Split arenas (whole trajectories / games) into disjoint train and val sets.
+
+    Splitting by arena prevents both temporal correlation leakage across adjacent frames
+    and same-game teammate/opponent observation leakage between train and validation.
+    """
+    n_a = int(num_arenas)
+    if n_a <= 0:
+        return set(), set()
+    if n_a == 1:
+        return {0}, set()
+
+    n_val = max(1, min(n_a - 1, int(round(n_a * float(val_frac)))))
+    n_t = max(0, min(int(n_vs_teacher), n_a))
+    n_s = n_a - n_t
+    gen = torch.Generator()
+    gen.manual_seed(int(seed))
+
+    val_arenas: set[int] = set()
+    if n_val >= 2 and n_t >= 2 and n_s >= 2:
+        n_val_t = max(1, min(n_t - 1, int(round(n_val * (n_t / float(n_a))))))
+        n_val_s = max(1, min(n_s - 1, n_val - n_val_t))
+        perm_t = torch.randperm(n_t, generator=gen).tolist()
+        perm_s = torch.randperm(n_s, generator=gen).tolist()
+        val_arenas.update(perm_t[:n_val_t])
+        val_arenas.update(n_t + i for i in perm_s[:n_val_s])
+    else:
+        perm = torch.randperm(n_a, generator=gen).tolist()
+        val_arenas.update(perm[:n_val])
+
+    train_arenas = set(range(n_a)) - val_arenas
+    return train_arenas, val_arenas
+
+
+@torch.no_grad()
+def _collect_critic_rollouts(
+    *,
+    student_model: ActorCriticEntityTx,
+    teacher: DistillTeacher,
+    modes: list[int],
+    cfg: DaggerConfig,
+    device: torch.device,
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Collect 100%-retained on-policy trajectories from the converged Stage 1 student policy.
+
+    Rolls out ``student_model`` (half vs Teacher with alternating Blue/Orange sides, half vs Student)
+    across all requested ``modes`` under pure sparse goal rewards (``goal_weight=1.0``, zero shaping),
+    recording every transition as contiguous ``[T, P]`` trajectories plus exact ``boot_entities`` /
+    ``boot_entity_mask`` for every ``TERMINAL_TRUNCATED`` step and the horizon step ``T``.
+    Never drops non-scoring or truncated trajectories.
+    """
+    student_model.eval()
+    sparse_rcfg = _pure_sparse_reward_cfg()
+    blocks: list[dict[str, Any]] = []
+    vs_t_frac = max(0.0, min(1.0, float(cfg.critic_vs_teacher_frac)))
+    rollout_temp = float(cfg.critic_rollout_temp)
+    target_frames = max(1, int(cfg.critic_rollout_frames_per_mode))
+
+    for g_idx, ts in enumerate(modes):
+        num_arenas = max(2, int(cfg.num_arenas))
+        sim_threads = (
+            int(cfg.sim_threads) if cfg.sim_threads > 0 else max(1, min(num_arenas, os.cpu_count() or 4))
+        )
+        snap_path = cfg.snapshot_banks.get(ts)
+        has_snaps = bool(snap_path and Path(snap_path).is_file())
+
+        grp, buf = make_sim_group(
+            num_arenas=num_arenas,
+            team_size=ts,
+            base_seed=int(seed) + g_idx * 10007 + ts * 997,
+            num_threads=sim_threads,
+            tick_skip=8,
+            action_delay=7,
+            no_touch_seconds=float(cfg.critic_no_touch_seconds),
+            max_episode_seconds=float(cfg.critic_max_episode_seconds),
+            collision_meshes_dir=Path(cfg.repo_root) / "assets",
+            pin_memory=(device.type == "cuda"),
+            reward_cfg=sparse_rcfg,
+            use_direct_controls=True,
+        )
+        if has_snaps and snap_path is not None:
+            snaps, _ = load_snapshot_bank(snap_path)
+            snaps = [s for s in snaps if s.num_blue == ts and s.num_orange == ts]
+            if snaps:
+                grp.push_snapshots(snaps)
+                grp.set_setter_weights([cfg.kickoff_weight, 0.0, max(0.0, 1.0 - cfg.kickoff_weight)])
+        grp.reset_all()
+
+        p_per_arena = 2 * ts
+        total_players = num_arenas * p_per_arena
+        n_vs_teacher = int(round(num_arenas * vs_t_frac))
+
+        rec_flat: list[int] = []
+        rec_arena_of: list[int] = []
+        opp_flat: list[int] = []
+        opp_arena_of: list[int] = []
+        opp_local_of: list[int] = []
+
+        for a in range(num_arenas):
+            base = a * p_per_arena
+            if a < n_vs_teacher:
+                stu_is_blue = (a % 2 == 0)
+                if stu_is_blue:
+                    for lp in range(ts):
+                        rec_flat.append(base + lp)
+                        rec_arena_of.append(a)
+                    for lp in range(ts, p_per_arena):
+                        opp_flat.append(base + lp)
+                        opp_arena_of.append(a)
+                        opp_local_of.append(lp)
+                else:
+                    for lp in range(ts):
+                        opp_flat.append(base + lp)
+                        opp_arena_of.append(a)
+                        opp_local_of.append(lp)
+                    for lp in range(ts, p_per_arena):
+                        rec_flat.append(base + lp)
+                        rec_arena_of.append(a)
+            else:
+                for lp in range(p_per_arena):
+                    rec_flat.append(base + lp)
+                    rec_arena_of.append(a)
+
+        p_mode = len(rec_flat)
+        t_mode = max(2, math.ceil(target_frames / max(p_mode, 1)))
+        flat_to_pos = {fp: pos for pos, fp in enumerate(rec_flat)}
+
+        rec_flat_t = torch.tensor(rec_flat, dtype=torch.long)
+        opp_flat_t = torch.tensor(opp_flat, dtype=torch.long) if opp_flat else None
+        opp_arena_t = torch.tensor(opp_arena_of, dtype=torch.long, device=device) if opp_flat else None
+        opp_lp_t = torch.tensor(opp_local_of, dtype=torch.long, device=device) if opp_flat else None
+
+        raw_buf: RawStateBuffers | None = None
+        if opp_flat and teacher.needs_arena_state and hasattr(grp, "fill_raw_states"):
+            raw_buf = RawStateBuffers(grp, pin_memory=(device.type == "cuda"))
+
+        ent_seq = torch.empty((t_mode, p_mode, ENTITY_COUNT, ENTITY_DIM), dtype=torch.bfloat16)
+        em_seq = torch.empty((t_mode, p_mode, ENTITY_COUNT), dtype=torch.uint8)
+        rew_sparse = torch.zeros((t_mode, p_mode), dtype=torch.float32)
+        terms = torch.zeros((t_mode, p_mode), dtype=torch.int8)
+
+        boot_t_list: list[int] = []
+        boot_p_list: list[int] = []
+        boot_e_list: list[torch.Tensor] = []
+        boot_m_list: list[torch.Tensor] = []
+
+        for t in range(t_mode):
+            rec_ent = buf.entities[rec_flat_t]
+            rec_em = buf.entity_mask[rec_flat_t]
+            rec_am = buf.action_mask[rec_flat_t]
+
+            ent_seq[t] = rec_ent.to(torch.bfloat16)
+            em_seq[t] = rec_em
+
+            opp_ent = buf.entities[opp_flat_t] if opp_flat_t is not None else None
+            opp_em = buf.entity_mask[opp_flat_t] if opp_flat_t is not None else None
+            opp_am = buf.action_mask[opp_flat_t] if opp_flat_t is not None else None
+
+            raw_dev: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            opp_states: list[dict[str, Any]] | None = None
+            if opp_flat and teacher.needs_arena_state:
+                if raw_buf is not None:
+                    raw_buf.capture(grp)
+                    raw_dev = raw_buf.to_device(device)
+                else:
+                    st_cache = {a: grp.get_arena_state(a) for a in set(opp_arena_of)}
+                    opp_states = [st_cache[a] for a in opp_arena_of]
+
+            grp.step_first_half_async()
+
+            exec_ctrls = np.zeros((total_players, 8), dtype=np.float32)
+            # Strict fp32 rollout inference matching Stage 1/3 eval policy bit-for-bit
+            exec_ctrls[rec_flat] = _student_act_batch(
+                student_model,
+                rec_ent,
+                rec_em,
+                rec_am,
+                device=device,
+                use_bf16=False,
+                temperature=rollout_temp,
+            )
+            if opp_flat and opp_ent is not None and opp_em is not None and opp_am is not None:
+                exec_ctrls[opp_flat] = teacher.act_batch_controls(
+                    entities=opp_ent,
+                    entity_mask=opp_em,
+                    action_mask=opp_am,
+                    arena_states=opp_states,
+                    player_indices=(
+                        opp_lp_t
+                        if raw_dev is not None
+                        else (opp_local_of if opp_states is not None else None)
+                    ),
+                    raw_states=raw_dev,
+                    arena_indices=opp_arena_t if raw_dev is not None else None,
+                    temperature=0.0,
+                )
+
+            grp.sync()
+            buf.controls.copy_(torch.from_numpy(exec_ctrls))
+            grp.step_second_half_async()
+            n_boot = grp.sync()
+
+            rew_sparse[t] = buf.rewards[rec_flat_t, 0]
+            terms[t] = buf.terminals[rec_flat_t]
+
+            if n_boot > 0:
+                b_idxs = buf.boot_indices[:n_boot].tolist()
+                for bi, fp in enumerate(b_idxs):
+                    pos = flat_to_pos.get(fp)
+                    if pos is not None:
+                        boot_t_list.append(t)
+                        boot_p_list.append(pos)
+                        boot_e_list.append(buf.boot_entities[bi].to(torch.bfloat16).clone())
+                        boot_m_list.append(buf.boot_entity_mask[bi].clone())
+
+        hor_ent = buf.entities[rec_flat_t].to(torch.bfloat16).clone()
+        hor_em = buf.entity_mask[rec_flat_t].clone()
+
+        blocks.append(
+            {
+                "team_size": ts,
+                "mode": f"{ts}v{ts}",
+                "num_arenas": num_arenas,
+                "n_vs_teacher": n_vs_teacher,
+                "T": t_mode,
+                "P": p_mode,
+                "entities": ent_seq,
+                "entity_mask": em_seq,
+                "rewards_sparse": rew_sparse,
+                "terminals": terms,
+                "horizon_entities": hor_ent,
+                "horizon_entity_mask": hor_em,
+                "boot_t": torch.tensor(boot_t_list, dtype=torch.long),
+                "boot_p": torch.tensor(boot_p_list, dtype=torch.long),
+                "boot_entities": (
+                    torch.stack(boot_e_list, dim=0)
+                    if boot_e_list
+                    else torch.empty((0, ENTITY_COUNT, ENTITY_DIM), dtype=torch.bfloat16)
+                ),
+                "boot_entity_mask": (
+                    torch.stack(boot_m_list, dim=0)
+                    if boot_m_list
+                    else torch.empty((0, ENTITY_COUNT), dtype=torch.uint8)
+                ),
+                "player_arena_ids": torch.tensor(rec_arena_of, dtype=torch.long),
+            }
+        )
+
+    return blocks
+
+
+@torch.no_grad()
+def _eval_hl_critic_values(
+    hl_critic: HLGaussCritic,
+    ent_flat: torch.Tensor,
+    em_flat: torch.Tensor,
+    *,
+    device: torch.device,
+    batch_size: int = 4096,
+) -> torch.Tensor:
+    """Evaluate HLGaussCritic scalar expected value in strict fp32, returning [N] float32 on CPU."""
+    n = int(ent_flat.shape[0])
+    if n == 0:
+        return torch.empty((0,), dtype=torch.float32)
+    hl_critic.eval()
+    bs = max(1, int(batch_size))
+    out = torch.empty((n,), dtype=torch.float32)
+    for s in range(0, n, bs):
+        e = min(s + bs, n)
+        eb = ent_flat[s:e].to(device=device, dtype=torch.float32)
+        mb = em_flat[s:e].to(device=device)
+        out[s:e] = hl_critic.predict_value(eb, mb).float().cpu()
+    return out
+
+
+@torch.no_grad()
+def _compute_block_td_targets(
+    block: dict[str, Any],
+    hl_critic: HLGaussCritic,
+    *,
+    gamma: float,
+    gae_lambda: float,
+    device: torch.device,
+    batch_size: int = 4096,
+) -> dict[str, torch.Tensor]:
+    """Compute exact unbiased lambda-returns and 1-step Bellman residuals for one [T, P] rollout block."""
+    t_len = int(block["T"])
+    p_len = int(block["P"])
+    ent_flat = block["entities"].reshape(t_len * p_len, ENTITY_COUNT, ENTITY_DIM)
+    em_flat = block["entity_mask"].reshape(t_len * p_len, ENTITY_COUNT)
+    vals = _eval_hl_critic_values(hl_critic, ent_flat, em_flat, device=device, batch_size=batch_size).view(
+        t_len, p_len
+    )
+
+    hor_vals = _eval_hl_critic_values(
+        hl_critic,
+        block["horizon_entities"],
+        block["horizon_entity_mask"],
+        device=device,
+        batch_size=batch_size,
+    )
+
+    terms = block["terminals"]
+    rew_sparse = block["rewards_sparse"].float()
+    boot_mat = torch.zeros((t_len, p_len), dtype=torch.float32)
+    has_boot = torch.zeros((t_len, p_len), dtype=torch.bool)
+    boot_mat[-1] = hor_vals
+    has_boot[-1] = terms[-1] != TERMINAL_NORMAL
+
+    boot_t = block["boot_t"]
+    boot_p = block["boot_p"]
+    if int(boot_t.numel()) > 0:
+        boot_vals = _eval_hl_critic_values(
+            hl_critic,
+            block["boot_entities"],
+            block["boot_entity_mask"],
+            device=device,
+            batch_size=batch_size,
+        )
+        boot_mat[boot_t, boot_p] = boot_vals
+        has_boot[boot_t, boot_p] = True
+
+    rew_2ch = torch.zeros((t_len, p_len, 2), dtype=torch.float32)
+    rew_2ch[..., 0] = rew_sparse
+    val_2ch = torch.zeros((t_len, p_len, 2), dtype=torch.float32)
+    val_2ch[..., 0] = vals
+    boot_2ch = torch.zeros((t_len, p_len, 2), dtype=torch.float32)
+    boot_2ch[..., 0] = boot_mat
+
+    _, tgt_2ch = compute_two_head_gae(
+        rew_2ch,
+        terms,
+        val_2ch,
+        boot_2ch,
+        gamma_sparse=float(gamma),
+        gamma_shape=0.99,
+        gae_lambda=float(gae_lambda),
+        has_bootstrap=has_boot,
+    )
+    lambda_targets = tgt_2ch[..., 0].clamp(-1.0, 1.0)
+
+    is_norm = terms == TERMINAL_NORMAL
+    is_trunc = terms == TERMINAL_TRUNCATED
+    next_v = torch.zeros((t_len, p_len), dtype=torch.float32)
+    if t_len > 1:
+        next_v[:-1] = torch.where(
+            is_norm[:-1],
+            torch.zeros_like(vals[:-1]),
+            torch.where(is_trunc[:-1], boot_mat[:-1], vals[1:]),
+        )
+    next_v[-1] = torch.where(is_norm[-1], torch.zeros_like(boot_mat[-1]), boot_mat[-1])
+    bellman_td_err = rew_sparse + float(gamma) * next_v - vals
+
+    return {
+        "vals": vals,
+        "targets": lambda_targets,
+        "bellman_td_err": bellman_td_err,
+    }
+
+
 def calibrate_sparse_goal_critic(
-    shards: list[str],
+    student_model: ActorCriticEntityTx,
     model_cfg: ModelConfig,
     *,
     cfg: DaggerConfig,
     device: torch.device,
-    student_model: ActorCriticEntityTx | None = None,
+    teacher: DistillTeacher | None = None,
+    modes: list[int] | None = None,
     out_path: Path | None = None,
+    rollout_blocks: list[dict[str, Any]] | None = None,
 ) -> tuple[HLGaussCritic, dict[str, float]]:
-    """Train a standalone sparse-goal HL-Gauss EntityTx critic on discounted Stage 1 outcomes.
+    """Train an unbiased on-policy sparse-goal HL-Gauss EntityTx critic via Fitted TD(lambda).
 
-    If `student_model` is provided and `cfg.critic_sync_to_student` is True, copies the calibrated
-    trunk into `student_model.critic_trunk` and fits `student_model.critic_head.v_sparse` directly
-    on the same outcomes so Stage 3 PPO starts with a warm calibrated V_sparse critic.
+    Implements Farebrother et al. (ICML 2024) HL-Gauss value learning with exact Sutton & Barto
+    TD(lambda) / GAE targets on fresh on-policy rollouts of the converged Stage 1 student policy:
+      - Retains 100% of transitions (zero dropped non-scoring or truncated trajectories).
+      - Bootstraps every ``TERMINAL_TRUNCATED`` step and horizon ``T`` via exact ``boot_entities``,
+        while zeroing ``next_v`` strictly on ``TERMINAL_NORMAL`` goal steps.
+      - Splits train/validation strictly at the arena (trajectory) level to eliminate frame leakage.
+      - Warm-syncs ``hl_critic.trunk`` into ``student_model.critic_trunk`` and fits
+        ``student_model.critic_head.v_sparse`` via MSE on the final unbiased lambda-returns.
     """
     t0 = time.perf_counter()
-    data = load_dagger_shards(shards)
-    has_goal = data["has_goal"].bool()
-    n_goal = int(has_goal.sum().item())
 
-    # Prefer genuine goal-terminated trajectories; fall back to all frames if very few goals (e.g. tiny smoke run)
-    if n_goal >= 256:
-        ent_all = data["entities"][has_goal]
-        em_all = data["entity_mask"][has_goal]
-        y_all = data["goal_return"][has_goal]
-        used_goal_only = True
+    if rollout_blocks is not None:
+        blocks = rollout_blocks
     else:
-        ent_all = data["entities"]
-        em_all = data["entity_mask"]
-        y_all = data["goal_return"]
-        used_goal_only = False
+        eff_teacher = (
+            teacher
+            if teacher is not None
+            else DistillTeacher(cfg.teacher, device=device, repo_root=cfg.repo_root)
+        )
+        eff_modes = list(modes) if modes else (list(cfg.modes) if cfg.modes else list(eff_teacher.supported_modes))
+        blocks = _collect_critic_rollouts(
+            student_model=student_model,
+            teacher=eff_teacher,
+            modes=eff_modes,
+            cfg=cfg,
+            device=device,
+            seed=int(cfg.seed) + 777000,
+        )
 
-    n = int(ent_all.shape[0])
-    n_val = max(1, int(round(0.1 * n))) if n >= 20 else 0
-    perm_split = torch.randperm(n)
-    val_idx = perm_split[:n_val]
-    tr_idx = perm_split[n_val:] if n_val > 0 else perm_split
+    # Arena-level train/val split (zero temporal or same-game leakage; 100% trajectory retention)
+    block_splits: list[tuple[torch.Tensor, torch.Tensor]] = []
+    tr_ent_parts: list[torch.Tensor] = []
+    tr_em_parts: list[torch.Tensor] = []
+    val_ent_parts: list[torch.Tensor] = []
+    val_em_parts: list[torch.Tensor] = []
+    total_frames = 0
+    train_frames = 0
+    val_frames = 0
+    total_train_arenas = 0
+    total_val_arenas = 0
+    goal_terminals = 0
+    truncated_terminals = 0
+
+    for b_idx, blk in enumerate(blocks):
+        t_len = int(blk["T"])
+        p_len = int(blk["P"])
+        total_frames += t_len * p_len
+        goal_terminals += int((blk["terminals"] == TERMINAL_NORMAL).sum().item())
+        truncated_terminals += int((blk["terminals"] == TERMINAL_TRUNCATED).sum().item())
+
+        train_arenas, val_arenas = _split_arenas_train_val(
+            int(blk["num_arenas"]),
+            int(blk.get("n_vs_teacher", 0)),
+            val_frac=0.10,
+            seed=int(cfg.seed) + 17 * b_idx + 31,
+        )
+        total_train_arenas += len(train_arenas)
+        total_val_arenas += len(val_arenas)
+
+        arena_ids = blk["player_arena_ids"].tolist()
+        val_p_mask = torch.tensor([int(a) in val_arenas for a in arena_ids], dtype=torch.bool)
+        tr_p_mask = ~val_p_mask
+        block_splits.append((tr_p_mask, val_p_mask))
+
+        if bool(tr_p_mask.any()):
+            tr_e = blk["entities"][:, tr_p_mask].reshape(-1, ENTITY_COUNT, ENTITY_DIM)
+            tr_m = blk["entity_mask"][:, tr_p_mask].reshape(-1, ENTITY_COUNT)
+            tr_ent_parts.append(tr_e)
+            tr_em_parts.append(tr_m)
+            train_frames += int(tr_e.shape[0])
+        if bool(val_p_mask.any()):
+            ve = blk["entities"][:, val_p_mask].reshape(-1, ENTITY_COUNT, ENTITY_DIM)
+            vm = blk["entity_mask"][:, val_p_mask].reshape(-1, ENTITY_COUNT)
+            val_ent_parts.append(ve)
+            val_em_parts.append(vm)
+            val_frames += int(ve.shape[0])
+
+    tr_ent = torch.cat(tr_ent_parts, dim=0)
+    tr_em = torch.cat(tr_em_parts, dim=0)
+    n_tr = int(tr_ent.shape[0])
+    has_val = len(val_ent_parts) > 0
+    val_ent = torch.cat(val_ent_parts, dim=0) if has_val else tr_ent
+    val_em = torch.cat(val_em_parts, dim=0) if has_val else tr_em
 
     hl_critic = HLGaussCritic(
         model_cfg,
@@ -686,53 +1149,103 @@ def calibrate_sparse_goal_critic(
     if device.type == "cuda":
         opt_kw["fused"] = True
     opt = torch.optim.AdamW(hl_critic.parameters(), **opt_kw)
-    n_tr = int(tr_idx.numel())
+
     bs = min(int(cfg.critic_batch_size), max(n_tr, 1))
+    eval_bs = max(bs, 4096)
     use_bf16 = bool(cfg.use_bf16 and device.type == "cuda")
+    n_td_iters = max(1, int(cfg.critic_td_iters))
+    epochs_per_iter = (
+        int(cfg.critic_epochs_per_iter)
+        if int(cfg.critic_epochs_per_iter) > 0
+        else max(1, int(cfg.critic_epochs) // n_td_iters)
+    )
+    gamma = float(cfg.critic_gamma)
+    gae_lambda = float(cfg.critic_gae_lambda)
 
     last_tr_ce = 0.0
-    for _ep in range(max(1, int(cfg.critic_epochs))):
-        hl_critic.train()
-        order = tr_idx[torch.randperm(n_tr)]
-        ep_loss = 0.0
-        for s in range(0, n_tr, bs):
-            idx = order[s : s + bs]
-            eb = ent_all[idx].to(device=device, dtype=torch.float32)
-            mb = em_all[idx].to(device=device)
-            yb = y_all[idx].to(device=device, dtype=torch.float32)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                logits = hl_critic.forward_logits(eb, mb)
-            loss = hl_gauss_loss(logits, yb, v_min=-1.0, v_max=1.0, sigma_ratio=cfg.critic_sigma_ratio)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(hl_critic.parameters(), 1.0)
-            opt.step()
-            ep_loss += float(loss.item()) * idx.numel()
-        last_tr_ce = ep_loss / max(n_tr, 1)
+    for _td_iter in range(n_td_iters):
+        # 1) Compute exact unbiased lambda-returns under current critic across 100% of trajectories
+        tr_y_parts: list[torch.Tensor] = []
+        for blk, (tr_p_mask, _val_p_mask) in zip(blocks, block_splits):
+            td_out = _compute_block_td_targets(
+                blk,
+                hl_critic,
+                gamma=gamma,
+                gae_lambda=gae_lambda,
+                device=device,
+                batch_size=eval_bs,
+            )
+            if bool(tr_p_mask.any()):
+                tr_y_parts.append(td_out["targets"][:, tr_p_mask].reshape(-1))
+        tr_y = torch.cat(tr_y_parts, dim=0)
 
-    # Validation calibration metrics (MSE + sign accuracy on non-trivial states)
-    val_mse = 0.0
-    val_sign_acc = 0.0
-    hl_critic.eval()
-    eval_idx = val_idx if n_val > 0 else tr_idx
-    with torch.no_grad():
-        preds_l = []
-        for s in range(0, int(eval_idx.numel()), bs):
-            idx = eval_idx[s : s + bs]
-            eb = ent_all[idx].to(device=device, dtype=torch.float32)
-            mb = em_all[idx].to(device=device)
-            preds_l.append(hl_critic.predict_value(eb, mb).cpu())
-        preds = torch.cat(preds_l, dim=0)
-        y_ev = y_all[eval_idx]
-        val_mse = float(F.mse_loss(preds, y_ev).item())
-        nz = y_ev.abs() > 0.05
-        if bool(nz.any()):
-            val_sign_acc = float(((preds[nz] > 0.0) == (y_ev[nz] > 0.0)).float().mean().item())
+        # 2) Fit HL-Gauss cross-entropy on train arenas ONLY
+        for _ep in range(epochs_per_iter):
+            hl_critic.train()
+            order = torch.randperm(n_tr)
+            ep_loss = 0.0
+            for s in range(0, n_tr, bs):
+                idx = order[s : s + bs]
+                eb = tr_ent[idx].to(device=device, dtype=torch.float32)
+                mb = tr_em[idx].to(device=device)
+                yb = tr_y[idx].to(device=device, dtype=torch.float32)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    logits = hl_critic.forward_logits(eb, mb)
+                loss = hl_gauss_loss(logits, yb, v_min=-1.0, v_max=1.0, sigma_ratio=cfg.critic_sigma_ratio)
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(hl_critic.parameters(), 1.0)
+                opt.step()
+                ep_loss += float(loss.item()) * int(idx.numel())
+            last_tr_ce = ep_loss / max(n_tr, 1)
+
+    # Final unbiased evaluation on held-out validation arenas + final lambda-returns for student sync
+    tr_y_final_parts: list[torch.Tensor] = []
+    val_preds_parts: list[torch.Tensor] = []
+    val_y_parts: list[torch.Tensor] = []
+    val_td_err_parts: list[torch.Tensor] = []
+
+    for blk, (tr_p_mask, val_p_mask) in zip(blocks, block_splits):
+        td_final = _compute_block_td_targets(
+            blk,
+            hl_critic,
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+            device=device,
+            batch_size=eval_bs,
+        )
+        if bool(tr_p_mask.any()):
+            tr_y_final_parts.append(td_final["targets"][:, tr_p_mask].reshape(-1))
+        ev_mask = val_p_mask if has_val else tr_p_mask
+        if bool(ev_mask.any()):
+            val_preds_parts.append(td_final["vals"][:, ev_mask].reshape(-1))
+            val_y_parts.append(td_final["targets"][:, ev_mask].reshape(-1))
+            val_td_err_parts.append(td_final["bellman_td_err"][:, ev_mask].reshape(-1))
+
+    tr_y_final = torch.cat(tr_y_final_parts, dim=0)
+    preds_val = torch.cat(val_preds_parts, dim=0)
+    y_val = torch.cat(val_y_parts, dim=0)
+    td_err_val = torch.cat(val_td_err_parts, dim=0)
+
+    val_mse = float(F.mse_loss(preds_val, y_val).item())
+    val_bellman_mse = float(td_err_val.pow(2).mean().item())
+    var_y = float(y_val.var(unbiased=False).item())
+    if var_y > 1e-12:
+        val_explained_var = 1.0 - float((y_val - preds_val).var(unbiased=False).item()) / var_y
+    else:
+        val_explained_var = 0.0
+    nz = y_val.abs() > 0.05
+    val_sign_acc = (
+        float(((preds_val[nz] > 0.0) == (y_val[nz] > 0.0)).float().mean().item())
+        if bool(nz.any())
+        else 0.0
+    )
+    mean_pred_v = float(preds_val.mean().item())
 
     # Warm-sync into student_model's native TwoHeadCritic (preserves exact EntityTx schema!)
+    student_v_sparse_val_mse: float | None = None
     if student_model is not None and cfg.critic_sync_to_student:
         sync_hl_gauss_to_student_critic(hl_critic, student_model)
-        # Quick 2-epoch linear-head calibration of v_sparse on frozen trunk for exact MSE calibration
         for p in student_model.critic_trunk.parameters():
             p.requires_grad_(False)
         for p in student_model.critic_head.parameters():
@@ -741,41 +1254,66 @@ def calibrate_sparse_goal_critic(
         student_model.critic_trunk.eval()
         student_model.critic_head.train()
         for _ in range(2):
-            order = tr_idx[torch.randperm(n_tr)]
+            order = torch.randperm(n_tr)
             for s in range(0, n_tr, bs):
                 idx = order[s : s + bs]
-                eb = ent_all[idx].to(device=device, dtype=torch.float32)
-                mb = em_all[idx].to(device=device)
-                yb = y_all[idx].to(device=device, dtype=torch.float32)
+                eb = tr_ent[idx].to(device=device, dtype=torch.float32)
+                mb = tr_em[idx].to(device=device)
+                yb = tr_y_final[idx].to(device=device, dtype=torch.float32)
                 with torch.no_grad():
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                         feat = student_model.critic_trunk(eb, mb)
-                v_s, _ = student_model.critic_head(feat)
-                loss_v = F.mse_loss(v_s, yb)
+                v_s, _ = student_model.critic_head(feat.float())
+                loss_v = F.mse_loss(v_s.float(), yb)
                 head_opt.zero_grad(set_to_none=True)
                 loss_v.backward()
                 head_opt.step()
         for p in student_model.critic_trunk.parameters():
             p.requires_grad_(True)
+        student_model.eval()
+        with torch.no_grad():
+            sv_parts: list[torch.Tensor] = []
+            for s in range(0, int(val_ent.shape[0]), eval_bs):
+                e = min(s + eval_bs, int(val_ent.shape[0]))
+                eb = val_ent[s:e].to(device=device, dtype=torch.float32)
+                mb = val_em[s:e].to(device=device)
+                vs, _ = student_model.critic_values(eb, mb)
+                sv_parts.append(vs.float().cpu())
+            sv_preds = torch.cat(sv_parts, dim=0)
+            student_v_sparse_val_mse = float(F.mse_loss(sv_preds, y_val).item())
 
-    metrics = {
+    retained_fraction = float(train_frames + val_frames) / float(max(total_frames, 1))
+    metrics: dict[str, float] = {
         "train_hl_ce": round(last_tr_ce, 4),
-        "val_mse": round(val_mse, 4),
+        "val_mse": round(val_mse, 5),
+        "val_bellman_mse": round(val_bellman_mse, 5),
+        "val_explained_var": round(val_explained_var, 4),
         "val_sign_acc": round(val_sign_acc, 4),
-        "samples": float(n),
-        "goal_samples_available": float(n_goal),
-        "used_goal_only": float(1.0 if used_goal_only else 0.0),
+        "mean_pred_v": round(mean_pred_v, 4),
+        "total_frames": float(total_frames),
+        "samples": float(total_frames),
+        "train_frames": float(train_frames),
+        "val_frames": float(val_frames),
+        "train_arenas": float(total_train_arenas),
+        "val_arenas": float(total_val_arenas),
+        "retained_fraction": round(retained_fraction, 6),
+        "goal_terminals": float(goal_terminals),
+        "truncated_terminals": float(truncated_terminals),
+        "td_iters": float(n_td_iters),
+        "epochs_per_iter": float(epochs_per_iter),
         "wall_s": round(time.perf_counter() - t0, 2),
     }
+    if student_v_sparse_val_mse is not None:
+        metrics["student_v_sparse_val_mse"] = round(student_v_sparse_val_mse, 5)
     if out_path is not None:
         hl_critic.save(out_path, metadata=metrics)
-    del data
+    del blocks, tr_ent, tr_em, val_ent, val_em
     gc.collect()
     return hl_critic, metrics
 
 
 def run_stage1_dagger(cfg: DaggerConfig) -> dict[str, Any]:
-    """Run full Stage 1: Denoised DAgger warm-start + sparse-goal HL-Gauss critic calibration."""
+    """Run full Stage 1: Fixed-Temp Forward-KL DAgger + On-Policy TD(lambda) HL-Gauss critic."""
     t_all = time.perf_counter()
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
@@ -821,7 +1359,7 @@ def run_stage1_dagger(cfg: DaggerConfig) -> dict[str, Any]:
         actor_opt = torch.optim.AdamW(actor_params, **opt_kw)
 
     print(
-        f"[Stage 1] Denoised DAgger: teacher={teacher.name} modes={modes} "
+        f"[Stage 1] Fixed-Temp Forward-KL DAgger: teacher={teacher.name} modes={modes} "
         f"target={eff_temp_desc} rev_w={cfg.reverse_kl_weight} lc_drop={cfg.last_controls_dropout_prob} "
         f"preserve_opt={cfg.preserve_optimizer} action_space={mcfg.action_space} device={device}",
         flush=True,
@@ -945,17 +1483,20 @@ def run_stage1_dagger(cfg: DaggerConfig) -> dict[str, Any]:
             flush=True,
         )
 
-    # Calibrate standalone HL-Gauss sparse-goal critic (and sync warm V_sparse into final Stage 1 bundle)
+    # Calibrate standalone on-policy TD(lambda) HL-Gauss critic (and sync warm V_sparse into final bundle)
+    del val_by_mode
+    gc.collect()
     critic_path: Path | None = None
     critic_metrics: dict[str, float] = {}
     if cfg.train_critic:
         critic_path = out_dir / f"stage1_{teacher.name}_hl_critic.pt"
         _, critic_metrics = calibrate_sparse_goal_critic(
-            all_shards,
+            model,
             mcfg,
             cfg=cfg,
             device=device,
-            student_model=model,
+            teacher=teacher,
+            modes=modes,
             out_path=critic_path,
         )
         # Re-save final Stage 1 bundle so it includes the warm-calibrated V_sparse critic!
@@ -969,9 +1510,12 @@ def run_stage1_dagger(cfg: DaggerConfig) -> dict[str, Any]:
         )
         cur_bundle = final_bundle
         print(
-            f"  [Stage 1] Calibrated HL-Gauss Critic ({critic_metrics['wall_s']}s): "
-            f"val_mse={critic_metrics['val_mse']:.4f}, sign_acc={critic_metrics['val_sign_acc']:.3f}, "
-            f"samples={int(critic_metrics['samples']):,}",
+            f"  [Stage 1] Calibrated On-Policy TD(lambda) HL-Gauss Critic ({critic_metrics['wall_s']}s): "
+            f"val_mse={critic_metrics['val_mse']:.4f}, bellman_mse={critic_metrics['val_bellman_mse']:.4f}, "
+            f"ev={critic_metrics['val_explained_var']:.3f}, sign_acc={critic_metrics['val_sign_acc']:.3f}, "
+            f"mean_v={critic_metrics['mean_pred_v']:+.3f}, frames={int(critic_metrics['total_frames']):,} "
+            f"(retained={critic_metrics['retained_fraction']*100:.0f}%, "
+            f"goals={int(critic_metrics['goal_terminals'])}, trunc={int(critic_metrics['truncated_terminals'])})",
             flush=True,
         )
 

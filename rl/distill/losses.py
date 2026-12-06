@@ -1,5 +1,13 @@
-"""Loss functions, entropy-capped temperature solver, HL-Gauss critic, and Completed-Q targets
-for agudo2's 3-Stage Offline Search-Augmented Distillation pipeline.
+"""Textbook peer-reviewed loss functions and mathematical primitives for agudo2's
+3-Stage Offline Search-Augmented Distillation pipeline:
+
+  1. Fixed-temperature policy distillation targets (Rusu et al., 2016) +
+     Forward/Reverse KL distillation and anchor regularization losses
+     (Schmitt et al., 2018 Kickstarting; Vinyals et al., 2019 AlphaStar).
+  2. Exact Gumbel MuZero Completed-Q policy improvement operator (`gumbel_sigma`,
+     `build_completed_q_target`; Danihelka et al., ICLR 2022).
+  3. HL-Gauss categorical value critic (`HLGaussCritic`, `hl_gauss_targets`,
+     `hl_gauss_loss`; Farebrother et al., ICML 2024).
 """
 from __future__ import annotations
 
@@ -23,7 +31,8 @@ from rl.models.heads import (
 )
 
 # ---------------------------------------------------------------------------
-# 1. Per-State Entropy-Capped Temperature Solver (Vectorized Log-Space Bisection)
+# 1. Fixed-Temperature Policy Distillation Targets (Rusu et al., 2016)
+#    (plus deprecated legacy per-state entropy-capped helpers)
 # ---------------------------------------------------------------------------
 
 def _categorical_entropy(logits: torch.Tensor, legal_mask: torch.Tensor) -> torch.Tensor:
@@ -138,13 +147,15 @@ def solve_entropy_capped_temperature(
     t_min: float = 0.02,
     n_iters: int = 7,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Solve per-state teacher temperature T(s) in [t_min, 1.0] via vectorized bisection.
+    """[DEPRECATED LEGACY HELPER] Solve per-state teacher temperature T(s) in [t_min, 1.0].
+
+    Kept only for backward compatibility. Per-state entropy capping is NOT the pipeline
+    default because adaptive per-state temperatures can invert confidence across states;
+    prefer `fixed_temperature_target` (Rusu et al., 2016).
 
     Guarantees:
         H(softmax(z_teacher / T(s))) = min(H(softmax(z_teacher)), h_max)
     (up to t_min clamp if the teacher distribution is flat/tied).
-
-    Only bisects rows where H(T=1) > h_max and uses fused additive masking for fast GPU/CPU execution.
     """
     z = logits.float()
     if legal_mask is None:
@@ -225,7 +236,9 @@ def solve_entropy_capped_temperature_factored(
     t_min: float = 0.02,
     n_iters: int = 10,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Solve per-state shared temperature T(s) in [t_min, 1.0] for factored8 [B, 29] logits.
+    """[DEPRECATED LEGACY HELPER] Solve per-state shared temperature T(s) in [t_min, 1.0] for factored8 [B, 29] logits.
+
+    Kept only for backward compatibility. Prefer `fixed_temperature_target_factored` (Rusu et al., 2016).
 
     Caps the sum of active-head entropies to min(H(p_teacher), h_max).
     Returns:
@@ -286,7 +299,7 @@ def solve_entropy_capped_temperature_factored(
 
 
 # ---------------------------------------------------------------------------
-# 2. Asymmetric Mode-Seeking KL Blend (Reverse KL + Forward KL)
+# 2. Policy Distillation & Anchor KL Losses (Rusu et al., 2016; Schmitt et al., 2018)
 # ---------------------------------------------------------------------------
 
 def compute_denoised_kl_factored8(
@@ -294,17 +307,18 @@ def compute_denoised_kl_factored8(
     target_probs29: torch.Tensor,
     active_mask8: torch.Tensor,
     *,
-    reverse_weight: float = 0.7,
+    reverse_weight: float = 0.0,
     eps: float = 1e-4,
     sample_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Asymmetric Reverse/Forward KL blend for factored8 student (student always at T=1.0).
+    """Forward/Reverse KL distillation loss for factored8 student (student always at T=1.0).
 
-    L = reverse_weight * D_KL(q_S || p_target) + (1 - reverse_weight) * D_KL(p_target || q_S)
+    L = (1 - reverse_weight) * D_KL(p_target || q_S) + reverse_weight * D_KL(q_S || p_target)
 
-    Uses safe legal-bin smoothing (`eps`) for log(p_target) in Reverse KL so zero-mass
-    legal bins (e.g. half-bins -0.5/+0.5 from 3-bin teachers) push student probability
-    smoothly to zero without NaN or infinite gradients.
+    Defaults to pure Forward KL (`reverse_weight=0.0`, Rusu et al., 2016 Policy Distillation).
+    When `reverse_weight > 0`, uses safe legal-bin smoothing (`eps`) for log(p_target) in
+    Reverse KL so zero-mass legal bins (e.g., half-bins -0.5/+0.5 from 3-bin teachers) push
+    student probability smoothly to zero without NaN or infinite gradients.
     """
     rev_w = float(max(0.0, min(1.0, reverse_weight)))
     fwd_w = 1.0 - rev_w
@@ -400,11 +414,14 @@ def compute_denoised_kl_discrete90(
     target_probs90: torch.Tensor,
     action_mask90: torch.Tensor,
     *,
-    reverse_weight: float = 0.7,
+    reverse_weight: float = 0.0,
     eps: float = 1e-4,
     sample_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Asymmetric Reverse/Forward KL blend for discrete90 student (student always at T=1.0)."""
+    """Forward/Reverse KL distillation loss for discrete90 student (student always at T=1.0).
+
+    Defaults to pure Forward KL (`reverse_weight=0.0`, Rusu et al., 2016 Policy Distillation).
+    """
     rev_w = float(max(0.0, min(1.0, reverse_weight)))
     fwd_w = 1.0 - rev_w
 
@@ -506,15 +523,17 @@ def compute_anchor_kl_per_sample(
     is_factored: bool,
     active_mask8: torch.Tensor | None = None,
     action_mask90: torch.Tensor | None = None,
-    direction: str = "reverse",
+    direction: str = "forward",
     reverse_weight: float = 0.7,
 ) -> torch.Tensor:
     """Per-sample KL penalty between live student and frozen anchor logits [B].
 
     Supports:
-      - direction="reverse": D_KL(pi_student || pi_anchor)  (Stage 3 Kickstarting default)
-      - direction="forward": D_KL(pi_anchor  || pi_student)
-      - direction="blend":   reverse_weight * rev + (1 - reverse_weight) * fwd
+      - direction="forward" (default): D_KL(pi_anchor || pi_student), mass-covering
+        (Schmitt et al., 2018 Kickstarting; Vinyals et al., 2019 AlphaStar; `rl/models/heads.py`).
+      - direction="reverse": D_KL(pi_student || pi_anchor), mode-seeking
+        (Ouyang et al., 2022 InstructGPT / RLHF; Baker et al., 2022 VPT).
+      - direction="blend": reverse_weight * rev + (1 - reverse_weight) * fwd.
     """
     z_s = student_logits.float()
     z_a = anchor_logits.detach().float()
@@ -563,121 +582,194 @@ def compute_anchor_kl_per_sample(
 
 
 # ---------------------------------------------------------------------------
-# 3. Margin-Gated Completed-Q Soft Target (Stage 2 Search Distillation)
+# 3. Gumbel MuZero Completed-Q Policy Improvement (Danihelka et al., ICLR 2022)
 # ---------------------------------------------------------------------------
+
+
+def gumbel_sigma(
+    q: torch.Tensor,
+    max_visit: torch.Tensor | float,
+    *,
+    c_visit: float = 50.0,
+    c_scale: float = 1.0,
+) -> torch.Tensor:
+    """Linear monotonic Q-value transformation sigma(q) from Danihelka et al. (ICLR 2022, Eq. 8):
+
+        sigma(q) = (c_visit + max_b N(b)) * c_scale * q
+
+    Args:
+        q:         Action value tensor of shape `[..., A]` (or any shape broadcastable with `max_visit`).
+        max_visit: Maximum visit count `max_b N(b)` as a Python float or tensor (`[]`, `[B]`, or `[B, 1]`).
+        c_visit:   Visit-count offset (default `50.0`, per Danihelka et al., 2022).
+        c_scale:   Value scaling factor (default `1.0`, per Danihelka et al., 2022).
+    """
+    q_f = q.float()
+    if isinstance(max_visit, torch.Tensor):
+        mv = max_visit.to(device=q_f.device, dtype=torch.float32).clamp_min(0.0)
+        if mv.ndim == q_f.ndim - 1 and mv.shape == q_f.shape[:-1]:
+            mv = mv.unsqueeze(-1)
+        scale = (float(c_visit) + mv) * float(c_scale)
+    else:
+        scale = (float(c_visit) + max(0.0, float(max_visit))) * float(c_scale)
+    return scale * q_f
+
 
 @torch.no_grad()
 def build_completed_q_target(
-    teacher_logits: torch.Tensor,
+    prior_logits: torch.Tensor,
     legal_mask: torch.Tensor,
-    searched_actions: torch.Tensor,
-    searched_q: torch.Tensor,
+    visit_counts: torch.Tensor,
+    q_values: torch.Tensor,
     root_v: torch.Tensor,
     *,
-    ref_q: torch.Tensor | None = None,
-    teacher_temp: float | None = None,
-    h_max: float = 0.75,
-    t_min: float = 0.02,
-    delta_margin: float = 0.02,
-    tau_floor: float = 0.02,
-    beta: float = 2.0,
-    v_mix_root_weight: float = 0.5,
-    sigma_clip: float = 12.0,
+    c_visit: float = 50.0,
+    c_scale: float = 1.0,
+    rescale_values: bool = False,
+    value_scale_eps: float = 1e-8,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Build Margin-Gated Completed-Q soft target distribution over all actions [B, A].
+    """Build exact Gumbel MuZero Completed-Q improved policy target (Danihelka et al., ICLR 2022).
 
-    Implements Section 3 (Stage 2.C):
-      1. Completed-Q: fill unsearched actions a not in S with V_mix(s).
-      2. Deadband value boost around teacher's argmax search value V_ref(s):
-           sigma(dQ) = beta * sign(dQ) * max(0, |dQ| - delta_margin) / max(std(Q_S), tau_floor)
-      3. Final target:
-           pi_target(a | s) = softmax(z_teacher(s, a) / T(s) + sigma(completedQ(s, a) - V_ref(s)))
+    Implements Section 3, Eq. 8, Eq. 33, and Theorem 1:
+      1. Prior probabilities:
+             pi(a) = softmax(masked_prior_logits)(a)  over legal actions.
+      2. Prior-weighted mixed value (Eq. 33):
+             v_mix = (root_v + sum_b N(b) * [sum_{b: N(b)>0} pi(b) q(b) / sum_{b: N(b)>0} pi(b)])
+                     / (1 + sum_b N(b))
+      3. Completed Q-values:
+             completedQ(a) = q(a)  if N(a) > 0 and legal(a),  else v_mix.
+      4. Optional min-max rescaling over legal actions (`rescale_values=True`),
+         default `False` since RocketSim sparse-goal values are bounded in `[-1, 1]`.
+      5. Monotonic transformation (Eq. 8):
+             sigma(a) = gumbel_sigma(completedQ(a), max_b N(b), c_visit=c_visit, c_scale=c_scale)
+      6. Improved policy target (guaranteed E_{pi'}[completedQ] >= E_{pi}[completedQ] by Theorem 1):
+             pi'(a) = softmax(masked_prior_logits(a) + sigma(a))  over legal actions.
 
     Args:
-        teacher_logits:   [B, A] raw/masked teacher logits.
-        legal_mask:       [B, A] bool mask of legal actions.
-        searched_actions: [B, M] int64 indices of searched candidates (-1 for padded slots).
-        searched_q:       [B, M] float32 search Q-values for each candidate.
-        root_v:           [B]    float32 calibrated root value V(s).
-        ref_q:            Optional [B] float32 search Q-value of teacher argmax action.
+        prior_logits:    `[B, A]` (or `[A]`) prior action logits.
+        legal_mask:      `[B, A]` (or `[A]`) bool mask of legal actions.
+        visit_counts:    `[B, A]` (or `[A]`) non-negative search visit counts `N(a)`.
+        q_values:        `[B, A]` (or `[A]`) mean search action values `q(a)` for visited actions.
+        root_v:          `[B]` (or scalar) root value estimate `v_pi(s)`.
+        c_visit:         Eq. 8 visit offset (default `50.0`).
+        c_scale:         Eq. 8 scale factor (default `1.0`).
+        rescale_values:  If True, min-max rescale `completed_q` over legal actions to `[0, 1]`.
+        value_scale_eps: Minimum span threshold when `rescale_values=True`.
+
+    Returns:
+        pi_target: Improved policy probabilities `[B, A]` (or `[A]` if 1D input).
+        stats:     Dict with `override_rate`, `expected_q_gain`, `mean_q_gain`,
+                   `v_mix_mean`, `mean_max_visit`, `mean_abs_sigma`.
     """
-    device = teacher_logits.device
-    z = teacher_logits.float()
-    legal = legal_mask.bool() & (z > -1e8)
-    any_leg = legal.any(dim=-1, keepdim=True)
-    legal = torch.where(any_leg, legal, torch.ones_like(legal))
-
-    bsz, n_act = z.shape
-    s_act = searched_actions.long().to(device)
-    s_q = searched_q.float().to(device)
-    v_root = root_v.float().to(device)
-    valid_s = (s_act >= 0) & (s_act < n_act)
-
-    # 1) Determine teacher prior temperature T(s) (prefer constant teacher_temp over entropy-capping)
-    if teacher_temp is not None and float(teacher_temp) > 0.0:
-        temps = torch.full((bsz,), max(1e-4, float(teacher_temp)), dtype=torch.float32, device=device)
+    squeeze_out = prior_logits.ndim == 1
+    if squeeze_out:
+        z_in = prior_logits.unsqueeze(0)
+        legal_in = legal_mask.unsqueeze(0)
+        n_in = visit_counts.unsqueeze(0)
+        q_in = q_values.unsqueeze(0)
+        v_in = root_v.reshape(1) if isinstance(root_v, torch.Tensor) else torch.tensor([float(root_v)])
     else:
-        _, temps, _, _ = solve_entropy_capped_temperature(z, legal, h_max=h_max, t_min=t_min)
-    z_masked = z.masked_fill(~legal, NEG_INF_MASK_VALUE)
-    z_max = z_masked.max(dim=-1, keepdim=True).values
-    z_prior = torch.where(legal, (z_masked - z_max) / temps.unsqueeze(-1), torch.full_like(z, NEG_INF_MASK_VALUE))
+        z_in = prior_logits
+        legal_in = legal_mask
+        n_in = visit_counts
+        q_in = q_values
+        v_in = root_v
 
-    # 2) Compute V_mix(s) and Completed-Q [B, A]
-    s_cnt = valid_s.float().sum(dim=-1).clamp_min(1.0)
-    mean_sq = (torch.where(valid_s, s_q, torch.zeros_like(s_q)).sum(dim=-1)) / s_cnt
-    w_r = float(max(0.0, min(1.0, v_mix_root_weight)))
-    v_mix = w_r * v_root + (1.0 - w_r) * mean_sq
+    device = z_in.device
+    z = z_in.float()
+    legal = legal_in.to(device=device).bool() & (z > -1e8)
+    any_legal = legal.any(dim=-1, keepdim=True)
+    legal = torch.where(any_legal, legal, torch.ones_like(legal))
 
-    completed_q = v_mix.unsqueeze(-1).expand(bsz, n_act).clone()
-    safe_idx = s_act.clamp(0, n_act - 1)
-    # Only scatter valid searched actions
-    for b in range(bsz):
-        vm = valid_s[b]
-        if bool(vm.any()):
-            completed_q[b].scatter_(0, safe_idx[b, vm], s_q[b, vm])
+    n_vis = n_in.to(device=device, dtype=torch.float32).clamp_min(0.0)
+    n_vis = torch.where(legal, n_vis, torch.zeros_like(n_vis))
+    q_raw = q_in.to(device=device, dtype=torch.float32)
+    v_root = v_in.to(device=device, dtype=torch.float32).reshape(z.shape[0])
 
-    # 3) Reference value V_ref(s) = Q_search(s, argmax(z_teacher))
-    teacher_argmax = z_masked.argmax(dim=-1)
-    if ref_q is not None:
-        v_ref = ref_q.float().to(device)
+    # a) Prior probabilities over legal actions (row-max shifted for numerical stability)
+    masked_prior_logits = z.masked_fill(~legal, NEG_INF_MASK_VALUE)
+    z_max = masked_prior_logits.max(dim=-1, keepdim=True).values
+    z_shift = torch.where(legal, masked_prior_logits - z_max, torch.full_like(z, NEG_INF_MASK_VALUE))
+    prior_probs = F.softmax(z_shift, dim=-1)
+    prior_probs = torch.where(legal, prior_probs, torch.zeros_like(prior_probs))
+    prior_probs = prior_probs / prior_probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+
+    # b) Prior-weighted v_mix (Danihelka et al., 2022, Eq. 33)
+    sum_n = n_vis.sum(dim=-1)  # [B]
+    visited = (n_vis > 0.0) & legal  # [B, A]
+    has_visited = visited.any(dim=-1)  # [B]
+    # Sanitize unvisited/illegal entries so NaN/Inf in unused slots never leaks
+    q_clean = torch.where(visited, q_raw, torch.zeros_like(q_raw))
+
+    pi_visited = torch.where(visited, prior_probs, torch.zeros_like(prior_probs)).sum(dim=-1)  # [B]
+    weighted_q_prior = (prior_probs * q_clean).sum(dim=-1) / pi_visited.clamp_min(1e-8)
+    vis_act_cnt = visited.float().sum(dim=-1).clamp_min(1.0)
+    unweighted_q = q_clean.sum(dim=-1) / vis_act_cnt
+    fallback_q = torch.where(has_visited & (sum_n > 0.0), unweighted_q, v_root)
+    weighted_q = torch.where(pi_visited > 1e-8, weighted_q_prior, fallback_q)
+    v_mix = (v_root + sum_n * weighted_q) / (1.0 + sum_n)
+
+    # c) Completed Q-values
+    completed_q = torch.where(visited, q_clean, v_mix.unsqueeze(-1))
+
+    # d) Optional min-max value rescaling over legal actions
+    if rescale_values:
+        q_for_min = completed_q.masked_fill(~legal, float("inf"))
+        q_for_max = completed_q.masked_fill(~legal, float("-inf"))
+        min_q = q_for_min.min(dim=-1, keepdim=True).values
+        max_q = q_for_max.max(dim=-1, keepdim=True).values
+        span = max_q - min_q
+        eps = float(value_scale_eps)
+        q_for_sigma = torch.where(
+            span >= eps,
+            (completed_q - min_q) / span.clamp_min(eps),
+            torch.zeros_like(completed_q),
+        )
+        q_for_sigma = torch.where(legal, q_for_sigma, torch.zeros_like(q_for_sigma))
     else:
-        v_ref = completed_q.gather(1, teacher_argmax.unsqueeze(-1)).squeeze(-1)
+        q_for_sigma = torch.where(legal, completed_q, torch.zeros_like(completed_q))
 
-    # 4) Deadband value boost sigma(Delta Q)
-    sq_centered = torch.where(valid_s, s_q - mean_sq.unsqueeze(-1), torch.zeros_like(s_q))
-    var_sq = (sq_centered.pow(2).sum(dim=-1)) / s_cnt
-    denom = torch.sqrt(var_sq.clamp_min(0.0)).clamp_min(float(tau_floor))
-
-    dq = completed_q - v_ref.unsqueeze(-1)
-    mag = (dq.abs() - float(delta_margin)).clamp_min(0.0)
-    sigma = float(beta) * torch.sign(dq) * (mag / denom.unsqueeze(-1))
-    sigma = sigma.clamp(-float(sigma_clip), float(sigma_clip))
+    # e) Linear monotonic transformation sigma(completedQ) (Eq. 8)
+    max_visit = n_vis.max(dim=-1, keepdim=True).values  # [B, 1]
+    sigma = gumbel_sigma(q_for_sigma, max_visit, c_visit=c_visit, c_scale=c_scale)
     sigma = torch.where(legal, sigma, torch.zeros_like(sigma))
 
-    # 5) Final target distribution
-    target_logits = (z_prior + sigma).masked_fill(~legal, NEG_INF_MASK_VALUE)
+    # f) Improved policy target pi_target = softmax(masked_prior_logits + sigma) over legal actions
+    raw_target = z_shift + sigma
+    legal_max = raw_target.masked_fill(~legal, float("-inf")).max(dim=-1, keepdim=True).values
+    target_logits = torch.where(legal, raw_target - legal_max, torch.full_like(z, NEG_INF_MASK_VALUE))
     pi_target = F.softmax(target_logits, dim=-1)
     pi_target = torch.where(legal, pi_target, torch.zeros_like(pi_target))
     pi_target = pi_target / pi_target.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
-    target_argmax = pi_target.argmax(dim=-1)
-    override_rate = float((target_argmax != teacher_argmax).float().mean().item())
-    q_new = completed_q.gather(1, target_argmax.unsqueeze(-1)).squeeze(-1)
-    mean_q_gain = float((q_new - v_ref).mean().item())
+    # g) Diagnostics (Theorem 1 guarantees expected_q_gain >= 0)
+    prior_argmax = z_shift.argmax(dim=-1)
+    target_argmax = target_logits.argmax(dim=-1)
+    override_rate = float((target_argmax != prior_argmax).float().mean().item())
+    q_gain_per_row = torch.where(
+        legal,
+        (pi_target - prior_probs) * completed_q,
+        torch.zeros_like(completed_q),
+    ).sum(dim=-1)
+    expected_q_gain = float(q_gain_per_row.mean().item())
+    v_mix_mean = float(v_mix.mean().item())
+    mean_max_visit = float(max_visit.mean().item())
     mean_abs_sigma = float(sigma.abs()[legal].mean().item()) if bool(legal.any()) else 0.0
-    active_deadband_frac = float((mag[legal] > 0.0).float().mean().item()) if bool(legal.any()) else 0.0
+
+    if squeeze_out:
+        pi_target = pi_target.squeeze(0)
 
     return pi_target, {
         "override_rate": override_rate,
-        "mean_q_gain": mean_q_gain,
+        "expected_q_gain": expected_q_gain,
+        "mean_q_gain": expected_q_gain,
+        "v_mix_mean": v_mix_mean,
+        "mean_max_visit": mean_max_visit,
         "mean_abs_sigma": mean_abs_sigma,
-        "active_deadband_frac": active_deadband_frac,
-        "mean_temp": float(temps.mean().item()),
     }
 
 
 # ---------------------------------------------------------------------------
-# 4. HL-Gauss Binned Sparse-Goal EntityTx Critic (Farebrother et al. 2024)
+# 4. HL-Gauss Binned Sparse-Goal EntityTx Critic (Farebrother et al., ICML 2024)
 # ---------------------------------------------------------------------------
 
 def hl_gauss_targets(
@@ -688,15 +780,20 @@ def hl_gauss_targets(
     v_max: float = 1.0,
     sigma_ratio: float = 0.75,
 ) -> torch.Tensor:
-    """Convert scalar targets y in [v_min, v_max] into smooth HL-Gauss bin probabilities [B, K]."""
+    """Convert scalar targets y in [v_min, v_max] into HL-Gauss bin probabilities [..., K].
+
+    Exact Farebrother et al. (ICML 2024, Algorithm 1 / Appendix A) histogram-loss Gaussian
+    projection with default `sigma_ratio = sigma / bin_width = 0.75` and truncated-support
+    renormalization over `[v_min, v_max]`.
+    """
     y_f = y.float().clamp(v_min, v_max)
     bin_width = (v_max - v_min) / float(num_bins)
     sigma = max(1e-4, float(sigma_ratio) * bin_width)
     edges = torch.linspace(v_min, v_max, num_bins + 1, device=y.device, dtype=torch.float32)
     # Gaussian CDF at each bin edge: 0.5 * (1 + erf((edge - y) / (sqrt(2) * sigma)))
-    z = (edges.unsqueeze(0) - y_f.unsqueeze(-1)) / (math.sqrt(2.0) * sigma)
+    z = (edges - y_f.unsqueeze(-1)) / (math.sqrt(2.0) * sigma)
     cdf = 0.5 * (1.0 + torch.erf(z))
-    probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
+    probs = (cdf[..., 1:] - cdf[..., :-1]).clamp_min(0.0)
     return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
 

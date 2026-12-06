@@ -1,13 +1,25 @@
-"""Stage 3: Short KL-Anchored On-Policy RL Polish (Kickstarting).
+"""Stage 3: Short KL-Anchored On-Policy RL Polish (Kickstarting / AlphaStar).
 
 Polishes a Stage 2 (or Stage 1) EntityTx student directly inside sim_core with:
   - Opponents: 70% Frozen Teacher + 30% Zoo / Anchor / Self-Play (prevents overfitting).
   - Reward: Pure sparse goals (+1 / -1) using the calibrated V_sparse critic.
-  - Objective: Standard clipped PPO + decaying Reverse-KL penalty anchored to the frozen
-    Stage 2/1 student:
-        L_polish = L_PPO + alpha(t) * D_KL(pi_student || pi_anchor)
-    with alpha(t) linearly annealed from 0.1 -> 0.005 over 50M-200M steps.
-  - Enforces a low-SPS watchdog (`min_steady_sps`) so GPU throughput regressions fail fast.
+  - On-policy critic warmup (`critic_warmup_steps`, default 2M): freezes actor updates
+    while calibrating V_sparse on-policy so noisy initial advantages never corrupt the
+    distilled policy.
+  - Objective: Standard clipped PPO with linear LR annealing (`anneal_lr=True`,
+    Engstrom et al. 2020 / Huang et al. 2022) + decaying KL penalty anchored to the
+    frozen Stage 2/1 student:
+        L_polish = L_PPO + alpha(t) * D_KL_dir(pi_student, pi_anchor)
+    with alpha(t) linearly annealed from 0.1 -> 0.005 after critic warmup.
+    - `kl_direction="forward"` (default): Forward KL D_KL(pi_anchor || pi_student),
+      matching Kickstarting (Schmitt et al., 2018), AlphaStar (Vinyals et al., 2019),
+      and `rl/models/heads.py` (mass-covering so rare mechanics like jump/flip/handbrake
+      on `factored8` are preserved).
+    - `kl_direction="reverse"`: Reverse KL D_KL(pi_student || pi_anchor), matching
+      RLHF / InstructGPT (Ouyang et al., 2022) and VPT (Baker et al., 2022).
+    - `kl_direction="blend"`: Weighted blend of Reverse and Forward KL.
+  - Enforces a low-SPS watchdog (`min_steady_sps`, auto-enabled at 15k SPS on non-smoke
+    CUDA runs) so GPU throughput regressions fail fast.
 """
 from __future__ import annotations
 
@@ -79,18 +91,22 @@ class KLPolishConfig:
     ent_coef: float = 0.003
     kl_alpha_start: float = 0.10
     kl_alpha_end: float = 0.005
-    kl_direction: str = "reverse"           # reverse | forward | blend
-    critic_warmup_steps: int = 0
+    kl_direction: str = "forward"           # forward (Kickstarting/AlphaStar) | reverse (RLHF/VPT) | blend
+    critic_warmup_steps: int = 2_000_000    # On-policy V_sparse warmup before unfreezing actor updates
     epochs: int = 2
     minibatch_size: int = 4096
     actor_lr: float = 1.0e-4
     critic_lr: float = 2.0e-4
+    anneal_lr: bool = True                  # Linear LR annealing from peak -> 0.1 * peak over total_steps
     weight_decay: float = 0.0
     max_grad_norm: float = 0.5
     target_kl: float = 0.03
 
     # Reliability & runtime
-    min_steady_sps: float = 0.0             # Low-SPS watchdog (abort after 3 slow iters past iter 5)
+    # Low-SPS watchdog (abort after 3 slow iters past iter 5):
+    #   None -> auto (15,000 SPS on CUDA when total_steps >= 100k; 0.0 on CPU or smoke)
+    #   0.0  -> explicitly disabled
+    min_steady_sps: float | None = None
     checkpoint_interval_iters: int = 10
     use_bf16: bool = False                  # Pure fp32 default so rollout old_lp, anchor KL, and PPO updates match fp32 eval
     device: str = "auto"
@@ -102,6 +118,32 @@ def _resolve_device(device: str) -> torch.device:
     if d == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(d)
+
+
+def _resolve_min_steady_sps(
+    min_steady_sps: float | None,
+    *,
+    device: torch.device,
+    total_steps: int,
+) -> float:
+    """Resolve effective low-SPS watchdog threshold (per AGENTS.md performance guardrail).
+
+    - Explicit numeric value (including 0.0 to disable): honored directly.
+    - None (auto): 15,000 SPS on CUDA for non-smoke runs (total_steps >= 100,000);
+      0.0 on CPU or smoke runs (total_steps < 100,000).
+    """
+    if min_steady_sps is not None:
+        return max(0.0, float(min_steady_sps))
+    if device.type == "cuda" and int(total_steps) >= 100_000:
+        return 15_000.0
+    return 0.0
+
+
+def _explained_variance_t(y_pred: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
+    """Pure tensor explained variance: 1 - Var(y_true - y_pred) / max(Var(y_true), 1e-8)."""
+    var_y = torch.var(y_true, unbiased=False)
+    var_diff = torch.var(y_true - y_pred, unbiased=False)
+    return torch.where(var_y < 1e-8, torch.zeros_like(var_y), 1.0 - var_diff / var_y.clamp_min(1e-8))
 
 
 def _pure_sparse_reward_cfg() -> PyRewardConfig:
@@ -121,10 +163,31 @@ def _pure_sparse_reward_cfg() -> PyRewardConfig:
 
 
 def _alpha_at(step: int, total_steps: int, cfg: KLPolishConfig) -> float:
-    if total_steps <= 0:
-        return float(cfg.kl_alpha_end)
-    frac = min(1.0, max(0.0, float(step) / float(total_steps)))
+    """Linear KL anchor weight schedule from kl_alpha_start -> kl_alpha_end after critic warmup."""
+    warmup = max(0, int(cfg.critic_warmup_steps))
+    if total_steps <= 0 or total_steps <= warmup:
+        return float(cfg.kl_alpha_start)
+    if step <= warmup:
+        return float(cfg.kl_alpha_start)
+    frac = min(1.0, max(0.0, float(step - warmup) / float(total_steps - warmup)))
     return float(cfg.kl_alpha_start + frac * (cfg.kl_alpha_end - cfg.kl_alpha_start))
+
+
+def _lr_at(
+    step: int,
+    total_steps: int,
+    peak_lr: float,
+    *,
+    anneal_lr: bool = True,
+    min_frac: float = 0.1,
+) -> float:
+    """Linear LR schedule from peak_lr to min_frac * peak_lr over total_steps."""
+    lr0 = float(peak_lr)
+    if (not anneal_lr) or total_steps <= 0:
+        return lr0
+    frac = min(1.0, max(0.0, float(step) / float(total_steps)))
+    scale = 1.0 - frac * (1.0 - float(min_frac))
+    return float(lr0 * scale)
 
 
 @torch.no_grad()
@@ -163,8 +226,17 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
 
+    kl_dir = str(cfg.kl_direction).strip().lower()
+    if kl_dir not in ("forward", "reverse", "blend"):
+        raise ValueError(
+            f"Unknown kl_direction: {cfg.kl_direction!r}; expected 'forward', 'reverse', or 'blend'"
+        )
+
     device = _resolve_device(cfg.device)
     use_bf16 = bool(cfg.use_bf16 and device.type == "cuda")
+    effective_min_sps = _resolve_min_steady_sps(
+        cfg.min_steady_sps, device=device, total_steps=int(cfg.total_steps)
+    )
     out_dir = Path(cfg.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -349,7 +421,9 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
     print(
         f"[Stage 3] KL-Anchored PPO Polish: teacher={teacher.name} modes={modes} "
         f"train_players={total_train_players} steps_per_iter={steps_per_iter:,} "
-        f"total_steps={cfg.total_steps:,} alpha={cfg.kl_alpha_start}->{cfg.kl_alpha_end} ({cfg.kl_direction}) "
+        f"total_steps={cfg.total_steps:,} warmup={cfg.critic_warmup_steps:,} "
+        f"alpha={cfg.kl_alpha_start}->{cfg.kl_alpha_end} ({kl_dir}) "
+        f"anneal_lr={cfg.anneal_lr} min_sps={effective_min_sps:,.0f} "
         f"device={device}",
         flush=True,
     )
@@ -559,21 +633,36 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
             adv = adv_2ch[..., 0].reshape(n_samples)
             adv = (adv - adv.mean()) / adv.std(unbiased=False).clamp_min(1e-8)
             tgt_sparse = tgt_2ch[..., 0].reshape(n_samples)
+            ev_sparse_t = _explained_variance_t(vals_s, tgt_sparse)
 
-            # Precompute frozen anchor logits once per rollout (zero anchor fwd inside PPO epochs!)
-            anchor_logits_all = torch.empty(
-                (n_samples, 29 if is_factored else NUM_ACTIONS), dtype=torch.float32, device=device
-            )
-            for s in range(0, n_samples, eval_bs):
-                e = min(s + eval_bs, n_samples)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                    al = anchor.actor_logits(flat_ent[s:e], flat_em[s:e], flat_am[s:e])
-                anchor_logits_all[s:e] = al.float()
+            actor_frozen = timesteps < int(cfg.critic_warmup_steps)
 
-        # 3) PPO + Decaying Reverse-KL Anchor minibatch updates
+            # Precompute frozen anchor logits once per rollout (skipped during critic warmup)
+            anchor_logits_all: torch.Tensor | None = None
+            if not actor_frozen:
+                anchor_logits_all = torch.empty(
+                    (n_samples, 29 if is_factored else NUM_ACTIONS), dtype=torch.float32, device=device
+                )
+                for s in range(0, n_samples, eval_bs):
+                    e = min(s + eval_bs, n_samples)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                        al = anchor.actor_logits(flat_ent[s:e], flat_em[s:e], flat_am[s:e])
+                    anchor_logits_all[s:e] = al.float()
+
+        # 3) PPO + Decaying KL Anchor minibatch updates (with optional linear LR annealing)
         student.train()
         cur_alpha = _alpha_at(timesteps, int(cfg.total_steps), cfg)
-        actor_frozen = timesteps < int(cfg.critic_warmup_steps)
+        cur_actor_lr = _lr_at(
+            timesteps, int(cfg.total_steps), cfg.actor_lr, anneal_lr=bool(cfg.anneal_lr)
+        )
+        cur_critic_lr = _lr_at(
+            timesteps, int(cfg.total_steps), cfg.critic_lr, anneal_lr=bool(cfg.anneal_lr)
+        )
+        for pg in actor_opt.param_groups:
+            pg["lr"] = cur_actor_lr
+        for pg in critic_opt.param_groups:
+            pg["lr"] = cur_critic_lr
+
         mb_size = min(int(cfg.minibatch_size), max(n_samples, 1))
         kl_stop = 1.5 * float(cfg.target_kl) if cfg.target_kl > 0 else 0.0
 
@@ -598,7 +687,6 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                 mb_olp = flat_old_lp[idx]
                 mb_adv = adv[idx]
                 mb_tgt = tgt_sparse[idx]
-                mb_anc = anchor_logits_all[idx]
 
                 # Critic update (V_sparse MSE)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
@@ -615,7 +703,10 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                 if stop_actor:
                     continue
 
-                # Actor update (Clipped PPO + alpha(t) * Reverse-KL to frozen anchor)
+                assert anchor_logits_all is not None
+                mb_anc = anchor_logits_all[idx]
+
+                # Actor update (Clipped PPO + alpha(t) * D_KL_dir to frozen anchor)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                     logits = student.actor_logits(mb_e, mb_em, mb_am)
                 lf = logits.float()
@@ -623,7 +714,7 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                     act_m = factored_active_axis_mask(mb_e, mb_am)
                     new_lp, ent_per, _ = evaluate_factored_actions(lf, mb_a, act_m)
                     kl_anc_per = compute_anchor_kl_per_sample(
-                        lf, mb_anc, is_factored=True, active_mask8=act_m, direction=cfg.kl_direction
+                        lf, mb_anc, is_factored=True, active_mask8=act_m, direction=kl_dir
                     )
                 else:
                     log_p_all = F.log_softmax(lf, dim=-1)
@@ -632,7 +723,7 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                     probs = torch.where(legal, log_p_all.exp(), torch.zeros_like(log_p_all))
                     ent_per = (-torch.where(legal, probs * log_p_all.clamp_min(-100.0), torch.zeros_like(probs)).sum(-1))
                     kl_anc_per = compute_anchor_kl_per_sample(
-                        lf, mb_anc, is_factored=False, action_mask90=mb_am, direction=cfg.kl_direction
+                        lf, mb_anc, is_factored=False, action_mask90=mb_am, direction=kl_dir
                     )
 
                 log_ratio = (new_lp - mb_olp).clamp(-20.0, 20.0)
@@ -666,8 +757,10 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                     stop_actor = True
 
         # Single batched GPU->CPU scalar sync at end of iteration
-        scalars = torch.stack([sum_pg_t, sum_ent_t, sum_kl_anc_t, sum_approx_kl_t, sum_vloss_t]).cpu().tolist()
-        sum_pg, sum_ent, sum_kl_anc, sum_approx_kl, sum_vloss = scalars
+        scalars = torch.stack(
+            [sum_pg_t, sum_ent_t, sum_kl_anc_t, sum_approx_kl_t, sum_vloss_t, ev_sparse_t]
+        ).cpu().tolist()
+        sum_pg, sum_ent, sum_kl_anc, sum_approx_kl, sum_vloss, explained_var = scalars
 
         timesteps += steps_per_iter
         iteration += 1
@@ -680,9 +773,13 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
             "iteration": iteration,
             "timesteps": timesteps,
             "sps": round(sps, 1),
+            "actor_frozen": bool(actor_frozen),
+            "actor_lr": float(cur_actor_lr),
+            "critic_lr": float(cur_critic_lr),
             "kl_alpha": round(cur_alpha, 5),
             "pg_loss": round(sum_pg / max(n_act_upd, 1), 5),
             "v_loss": round(sum_vloss / max(n_crit_upd, 1), 5),
+            "explained_variance": round(float(explained_var), 4),
             "entropy": round(sum_ent / max(n_act_upd, 1), 4),
             "kl_anchor": round(sum_kl_anc / max(n_act_upd, 1), 4),
             "approx_kl": round(sum_approx_kl / max(n_act_upd, 1), 5),
@@ -692,21 +789,24 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
         history.append(rec)
 
         if iteration == 1 or iteration % max(1, cfg.checkpoint_interval_iters) == 0 or timesteps >= int(cfg.total_steps):
+            warmup_tag = "[CRITIC WARMUP] " if actor_frozen else ""
             print(
                 f"  [Stage 3] iter={iteration:4d} steps={timesteps:10,d} sps={sps:8,.0f} "
-                f"alpha={cur_alpha:.4f} kl_anc={rec['kl_anchor']:.4f} ent={rec['entropy']:.3f} "
-                f"v_loss={rec['v_loss']:.4f} vs_tch={iter_gf}-{iter_ga} ({goal_share*100:.1f}%)",
+                f"{warmup_tag}alpha={cur_alpha:.4f} kl_anc={rec['kl_anchor']:.4f} ent={rec['entropy']:.3f} "
+                f"v_loss={rec['v_loss']:.4f} ev={rec['explained_variance']:.3f} "
+                f"lr=({cur_actor_lr:.2e}/{cur_critic_lr:.2e}) "
+                f"vs_tch={iter_gf}-{iter_ga} ({goal_share*100:.1f}%)",
                 flush=True,
             )
 
         # Low-SPS Watchdog (per AGENTS.md performance guardrail)
-        if cfg.min_steady_sps > 0.0 and iteration > 5:
-            if sps < cfg.min_steady_sps:
+        if effective_min_sps > 0.0 and iteration > 5:
+            if sps < effective_min_sps:
                 low_sps_streak += 1
                 if low_sps_streak >= 3:
                     raise RuntimeError(
                         f"Stage 3 low-SPS watchdog triggered: {sps:,.1f} SPS < "
-                        f"min_steady_sps={cfg.min_steady_sps:,.1f} for 3 consecutive iterations."
+                        f"min_steady_sps={effective_min_sps:,.1f} for 3 consecutive iterations."
                     )
             else:
                 low_sps_streak = 0
@@ -739,6 +839,7 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
         "policy_hash": final_meta.policy_hash,
         "timesteps": timesteps,
         "iterations": iteration,
+        "effective_min_steady_sps": effective_min_sps,
         "vs_teacher_total_goals": [vs_teacher_gf, vs_teacher_ga],
         "wall_seconds": round(time.perf_counter() - t_all, 2),
         "history": history,

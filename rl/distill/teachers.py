@@ -5,12 +5,13 @@ Supports:
   - Legacy / native `EntityTx` checkpoint bundles (either `factored8` or `discrete90`)
 
 Provides:
-  - `denoised_targets(...)`: per-state entropy-capped target probabilities (in factored8 [B, 29]
-    or discrete90 [B, 90]) + teacher argmax controls [B, 8] + entropy diagnostics.
-  - `action90_logits(...)`: unified [B, 90] masked teacher logits for Stage 2 Gumbel search
-    (native 90-action logits for Nexto/London/Chronos/discrete90-EntityTx, or exact
-    factored log-likelihood projection onto ACTION_TABLE_90 for Necto/Element/factored8-EntityTx).
-  - `act_batch_controls(...)`: fast batched greedy/sampled controls for rollouts & Stage 3 PPO.
+  - `denoised_targets(...)`: fixed-temperature confidence-preserving target probabilities
+    (Rusu et al., 2016; in `factored8` [B, 29] or `discrete90` [B, 90]) + teacher argmax
+    controls [B, 8] + entropy diagnostics + optional `[B, 90]` masked logits (`return_logits90=True`).
+  - `factored29_logits_to_action90_logits(...)`: exact joint log-likelihood projection from
+    `factored8` [B, 29] logits onto `Action90V2` [B, 90] masked logits for Stage 2 Gumbel MuZero search.
+  - `act_batch_controls(...)` / `act_batch_controls_gpu(...)`: fast batched greedy/sampled
+    controls (with CRN `shared_gumbel` support) for rollouts, search, and Stage 3 PPO.
 """
 from __future__ import annotations
 
@@ -53,7 +54,7 @@ from rl.models import (
     factored_bins_to_controls,
     greedy_factored_controls,
 )
-from rl.models.heads import NEG_INF_MASK_VALUE
+from rl.models.heads import NEG_INF_MASK_VALUE, _logits29_to_padded8x5
 from rl.zoo.bundle import load_checkpoint_bundle
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -93,15 +94,59 @@ def _embed_3_to_5(p3: torch.Tensor) -> torch.Tensor:
 
 
 def _probs29_to_pseudo_logits29(probs29: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """Convert [B, 29] probabilities into [B, 29] log-probabilities (preserving zero-masked bins)."""
+    """Convert [B, 29] probabilities into [B, 29] pseudo-logits, masking structurally zero bins.
+
+    Bins with exact zero probability (e.g., the impossible `-0.5`/`+0.5` half-bins created
+    by `_embed_3_to_5` for 3-bin teachers like Necto and Element) are set to
+    `NEG_INF_MASK_VALUE` rather than `log(eps)` so `fixed_temperature_target_factored`
+    with `teacher_temp != 1.0` never leaks probability mass onto impossible bins.
+    """
     parts = []
     for k in range(8):
         s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
         p = probs29[:, s:e].float()
-        # Keep exact zero bins strongly negative only when genuinely masked; otherwise log(max(p, eps))
-        lp = torch.log(p.clamp_min(eps))
+        pos = p > 0.0
+        any_pos = pos.any(dim=-1, keepdim=True)
+        pos = torch.where(any_pos, pos, torch.ones_like(pos))
+        lp = torch.where(
+            pos,
+            torch.log(p.clamp_min(eps)),
+            torch.full_like(p, NEG_INF_MASK_VALUE),
+        )
         parts.append(lp)
     return torch.cat(parts, dim=-1)
+
+
+def factored29_logits_to_action90_logits(
+    logits29: torch.Tensor,
+    action_mask90: torch.Tensor,
+    active_mask8: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute exact joint log-likelihoods over `Action90V2` directly from `factored8` logits.
+
+    Computes:
+        z_90(a) = sum_{k=0}^{7} active_k * log_softmax(z_k)[bin_{a, k}]
+    for every legal action `a in {0, ..., 89}`, masking illegal actions (`~action_mask90`)
+    with `NEG_INF_MASK_VALUE`.
+    """
+    device = logits29.device
+    z = logits29.float()
+    bsz = z.shape[0]
+    padded = _logits29_to_padded8x5(z)  # [B, 8, 5]
+    legal_bins = padded > -1e8
+    any_leg = legal_bins.any(dim=-1, keepdim=True)
+    legal_bins = torch.where(any_leg, legal_bins, torch.ones_like(legal_bins))
+    lp8x5 = F.log_softmax(padded.masked_fill(~legal_bins, NEG_INF_MASK_VALUE), dim=-1)  # [B, 8, 5]
+
+    bins90 = BINS_90_TO_8.to(device)  # [90, 8]
+    idx = bins90.t().unsqueeze(0).expand(bsz, 8, 90)  # [B, 8, 90]
+    gathered = lp8x5.gather(2, idx)  # [B, 8, 90]
+    if active_mask8 is not None:
+        act = active_mask8.to(device=device, dtype=torch.float32).unsqueeze(-1)  # [B, 8, 1]
+        gathered = torch.where(act > 0.0, gathered * act, torch.zeros_like(gathered))
+    logits90 = gathered.sum(dim=1)  # [B, 90]
+    legal90 = action_mask90.to(device).bool()
+    return logits90.masked_fill(~legal90, NEG_INF_MASK_VALUE)
 
 
 def probs29_to_action90_logits(
@@ -136,9 +181,9 @@ class TeacherOutput:
 
     target_probs: torch.Tensor   # [B, 29] for factored8 student OR [B, 90] for discrete90 student
     controls: np.ndarray         # [B, 8]  float32 teacher argmax controls
-    temps: torch.Tensor          # [B]     float32 solved per-state temperatures
-    ent_before: torch.Tensor     # [B]     float32 raw teacher entropy
-    ent_after: torch.Tensor      # [B]     float32 entropy-capped target entropy
+    temps: torch.Tensor          # [B]     float32 applied target temperatures
+    ent_before: torch.Tensor     # [B]     float32 raw teacher entropy (T=1.0)
+    ent_after: torch.Tensor      # [B]     float32 target entropy after temperature scaling
     logits90: torch.Tensor | None = None  # [B, 90] optional world-frame masked logits
 
 
@@ -615,8 +660,19 @@ class DistillTeacher:
             ctrls = ctrls_t.cpu().numpy().astype(np.float32)
             logits90_opt = None
             if (not want_factored) or return_logits90:
-                logits90_opt = probs29_to_action90_logits(probs29, am_dev, active_mask8=active)
-            tgt = probs29 if want_factored else F.softmax(logits90_opt, dim=-1)  # type: ignore[arg-type]
+                logits90_opt = factored29_logits_to_action90_logits(logits, am_dev, active_mask8=active)
+            if want_factored:
+                tgt = probs29
+            else:
+                assert logits90_opt is not None
+                if use_fixed_temp:
+                    tgt, temps, ent_b, ent_a = fixed_temperature_target(
+                        logits90_opt, am_dev.bool(), temperature=float(teacher_temp)
+                    )
+                else:
+                    tgt, temps, ent_b, ent_a = solve_entropy_capped_temperature(
+                        logits90_opt, am_dev.bool(), h_max=h_max, t_min=t_min
+                    )
             return TeacherOutput(
                 target_probs=tgt.cpu(),
                 controls=ctrls,

@@ -3,9 +3,14 @@
 
 Pipeline:
   Teacher (External or Legacy EntityTx)
-    -> Stage 1: Denoised DAgger Warm-Start + Sparse-Goal HL-Gauss Critic Calibration
-    -> Stage 2: Selective Gumbel Sequential-Halving Search Distillation (optional via --stages)
-    -> Stage 3: Short KL-Anchored On-Policy PPO Polish (Kickstarting)
+    -> Stage 1: Fixed-Temp Forward-KL DAgger (Ross et al. 2011; Rusu et al. 2016)
+                + Unbiased On-Policy Fitted TD(lambda) HL-Gauss Critic Calibration
+                  (Farebrother et al., ICML 2024)
+    -> Stage 2: Selective Batched Gumbel MuZero MCTS Search Distillation
+                (Danihelka et al., ICLR 2022; Anthony et al., 2017; optional via --stages)
+    -> Stage 3: Short KL-Anchored On-Policy PPO Polish with On-Policy Critic Warmup,
+                Linear LR Annealing, & Forward-KL Kickstarting/AlphaStar Anchor
+                (Schmitt et al., 2018; Vinyals et al., 2019)
     -> 3 Acceptance Gates (Skill Parity/Superiority, Anti-Cheese Consistency, Zoo Throughput)
     -> Zoo-Ready EntityTx Bundle
 
@@ -484,43 +489,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--s1-arenas", type=int, default=128, help="Concurrent SimGroup arenas for Stage 1 DAgger collection")
     ap.add_argument("--s1-batch-size", type=int, default=4096)
     ap.add_argument("--s1-lr", type=float, default=6e-4)
-    ap.add_argument("--critic-epochs", type=int, default=6)
+    ap.add_argument("--critic-epochs", type=int, default=6, help="Backward-compat fallback epochs when --critic-epochs-per-iter <= 0")
+    ap.add_argument("--critic-td-iters", type=int, default=4, help="Outer Fitted TD(lambda) iterations for Stage 1 HL-Gauss critic")
+    ap.add_argument("--critic-epochs-per-iter", type=int, default=2, help="HL-Gauss optimization epochs per Fitted TD(lambda) iteration")
+    ap.add_argument("--critic-rollout-frames", type=int, default=200_000, help="On-policy student rollout frames per mode for Stage 1 critic calibration")
+    ap.add_argument("--critic-gae-lambda", type=float, default=0.95, help="TD(lambda) trace parameter for Stage 1 HL-Gauss critic calibration")
 
-    # Stage 2 knobs
+    # Stage 2 knobs (Batched Gumbel MuZero MCTS, Danihelka et al., ICLR 2022)
     ap.add_argument("--s2-rollout-frames", type=int, default=100_000)
     ap.add_argument("--s2-gate-frac", type=float, default=0.125)
     ap.add_argument("--s2-gate-dv-thresh", type=float, default=0.15)
     ap.add_argument("--s2-gate-entropy-thresh", type=float, default=2.80)
     ap.add_argument("--s2-gate-ball-prox", type=float, default=500.0)
     ap.add_argument("--s2-max-roots", type=int, default=8_000)
-    ap.add_argument("--s2-candidates", type=int, default=64)
-    ap.add_argument("--s2-survivors", type=int, default=16)
-    ap.add_argument("--s2-coarse-ticks", type=int, default=48)
-    ap.add_argument("--s2-deep-ticks", type=int, default=128)
-    ap.add_argument("--s2-batch-roots", type=int, default=4)
+    ap.add_argument("--s2-num-simulations", type=int, default=48, help="Total Gumbel MuZero MCTS simulations per root (>= --s2-candidates)")
+    ap.add_argument("--s2-candidates", type=int, default=16, help="Initial Gumbel-Top-m root candidates (clamped to #legal)")
+    ap.add_argument("--s2-edge-steps", type=int, default=1, help="Decision steps per MCTS tree edge (1 = tick_skip=8 ticks)")
+    ap.add_argument("--s2-c-visit", type=float, default=50.0, help="Danihelka et al. (2022) Eq. 8 c_visit scale")
+    ap.add_argument("--s2-c-scale", type=float, default=1.0, help="Danihelka et al. (2022) Eq. 8 c_scale multiplier")
+    ap.add_argument("--s2-prior-source", choices=["student", "teacher"], default="student", help="Root prior policy source for Gumbel MuZero")
+    ap.add_argument("--s2-rescale-values", action="store_true", default=False, help="Min-max rescale completed_q over legal actions (default False for [-1, 1] sparse goals)")
+    ap.add_argument("--s2-batch-roots", type=int, default=8)
     ap.add_argument("--s2-opp-perturb-frac", type=float, default=0.35)
     ap.add_argument("--s2-opp-perturb-temp", type=float, default=1.0)
     ap.add_argument("--s2-ego-rollout-policy", choices=["student", "teacher"], default="student")
     ap.add_argument("--s2-opp-rollout-policy", choices=["student", "teacher", "zoo_mix"], default="student")
     ap.add_argument("--s2-ego-rollout-temp", type=float, default=0.0)
-    ap.add_argument("--s2-beta", type=float, default=2.0)
-    ap.add_argument("--s2-delta-margin", type=float, default=0.02)
     ap.add_argument("--s2-epochs", type=int, default=2)
     ap.add_argument("--s2-lr", type=float, default=1e-4)
     ap.add_argument("--s2-search-weight", type=float, default=0.15)
     ap.add_argument("--s2-anchor-kl-weight", type=float, default=0.25)
     ap.add_argument("--s2-anchor-kl-dir", choices=["forward", "reverse", "blend"], default="forward")
 
-    # Stage 3 knobs
+    # Stage 3 knobs (KL-Anchored On-Policy PPO Polish)
     ap.add_argument("--s3-total-steps", type=int, default=50_000_000)
     ap.add_argument("--s3-arenas-per-mode", type=int, default=32)
     ap.add_argument("--s3-steps-per-rollout", type=int, default=64)
     ap.add_argument("--s3-teacher-frac", type=float, default=0.70)
+    ap.add_argument("--s3-critic-warmup-steps", type=int, default=2_000_000, help="On-policy V_sparse warmup steps before unfreezing actor PPO updates")
     ap.add_argument("--s3-kl-alpha-start", type=float, default=0.10)
     ap.add_argument("--s3-kl-alpha-end", type=float, default=0.005)
+    ap.add_argument("--s3-kl-direction", choices=["forward", "reverse", "blend"], default="forward", help="Anchor KL direction: forward (Kickstarting/AlphaStar) | reverse (RLHF/VPT) | blend")
     ap.add_argument("--s3-actor-lr", type=float, default=1e-4)
     ap.add_argument("--s3-critic-lr", type=float, default=2e-4)
-    ap.add_argument("--s3-min-steady-sps", type=float, default=0.0)
+    ap.add_argument("--s3-no-anneal-lr", action="store_true", default=False, help="Disable linear LR annealing (default anneals peak -> 0.1*peak over total_steps)")
+    ap.add_argument("--s3-min-steady-sps", type=float, default=None, help="Low-SPS watchdog threshold (default None -> auto 15k on CUDA non-smoke, 0 on CPU/smoke; 0 disables)")
     ap.add_argument("--zoo-bundles", nargs="*", default=[], help="Optional Zoo bundles for Stage 2/3 opponent diversity")
 
     # Acceptance Gates
@@ -561,17 +574,22 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         args.s1_epochs = 1
         args.s1_batch_size = 128
         args.critic_epochs = 1
+        args.critic_td_iters = 2
+        args.critic_epochs_per_iter = 1
+        args.critic_rollout_frames = 256
         args.s2_rollout_frames = 128
+        args.s2_gate_ball_prox = 4500.0
         args.s2_max_roots = 4
-        args.s2_candidates = 8
-        args.s2_survivors = 4
-        args.s2_coarse_ticks = 16
-        args.s2_deep_ticks = 16
+        args.s2_num_simulations = 12
+        args.s2_candidates = 4
+        args.s2_edge_steps = 1
         args.s2_batch_roots = 2
         args.s2_epochs = 1
         args.s3_total_steps = 512
+        args.s3_critic_warmup_steps = 128
         args.s3_arenas_per_mode = 4
         args.s3_steps_per_rollout = 8
+        args.s3_min_steady_sps = 0.0
         args.gate_pairs = 1
         args.gauntlet_pairs = 1
         args.gauntlet_anchors = ["cheese_atba"]
@@ -597,7 +615,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "stages": {},
     }
 
-    # --- Stage 1: Denoised DAgger Warm-Start + Sparse-Goal Critic Calibration ---
+    # --- Stage 1: Fixed-Temp Forward-KL DAgger + On-Policy TD(lambda) HL-Gauss Critic ---
     if 1 in stages:
         s1_cfg = DaggerConfig(
             teacher=args.teacher,
@@ -621,6 +639,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             batch_size=args.s1_batch_size,
             lr=args.s1_lr,
             last_controls_dropout_prob=args.s1_last_controls_dropout,
+            critic_gae_lambda=args.critic_gae_lambda,
+            critic_td_iters=args.critic_td_iters,
+            critic_epochs_per_iter=args.critic_epochs_per_iter,
+            critic_rollout_frames_per_mode=args.critic_rollout_frames,
             critic_epochs=args.critic_epochs,
             critic_batch_size=min(2048, args.s1_batch_size),
             num_arenas=4 if args.smoke else int(args.s1_arenas),
@@ -641,7 +663,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         tch_probe = DistillTeacher(args.teacher, device="cpu", repo_root=REPO_ROOT)
         modes = list(args.modes) if args.modes else list(tch_probe.supported_modes)
 
-    # --- Stage 2: Selective Gumbel Sequential-Halving Search Distillation ---
+    # --- Stage 2: Selective Batched Gumbel MuZero MCTS Search Distillation ---
     if 2 in stages:
         s2_cfg = SearchConfig(
             teacher=args.teacher,
@@ -655,10 +677,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             gate_entropy_thresh=args.s2_gate_entropy_thresh,
             gate_ball_prox_uu=args.s2_gate_ball_prox,
             max_search_roots_per_mode=args.s2_max_roots,
+            num_simulations=args.s2_num_simulations,
             num_candidates=args.s2_candidates,
-            num_survivors=args.s2_survivors,
-            coarse_ticks=args.s2_coarse_ticks,
-            deep_ticks=args.s2_deep_ticks,
+            edge_steps=args.s2_edge_steps,
+            c_visit=args.s2_c_visit,
+            c_scale=args.s2_c_scale,
+            rescale_values=bool(args.s2_rescale_values),
+            prior_source=args.s2_prior_source,
             search_batch_roots=args.s2_batch_roots,
             opp_perturb_frac=args.s2_opp_perturb_frac,
             opp_perturb_temp=args.s2_opp_perturb_temp,
@@ -668,8 +693,6 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             zoo_opp_bundles=list(args.zoo_bundles),
             teacher_temp=args.teacher_temp,
             h_max=args.h_max,
-            delta_margin=args.s2_delta_margin,
-            beta=args.s2_beta,
             reverse_kl_weight=args.reverse_kl_weight,
             epochs=args.s2_epochs,
             lr=args.s2_lr,
@@ -688,7 +711,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         report["stages"]["stage2"] = s2_res
         cur_bundle = s2_res["final_bundle"]
 
-    # --- Stage 3: Short KL-Anchored RL Polish (Kickstarting) ---
+    # --- Stage 3: Short KL-Anchored On-Policy PPO Polish (Kickstarting / AlphaStar) ---
     if 3 in stages:
         s3_cfg = KLPolishConfig(
             teacher=args.teacher,
@@ -705,8 +728,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             snapshot_banks=snap_banks,
             kl_alpha_start=args.s3_kl_alpha_start,
             kl_alpha_end=args.s3_kl_alpha_end,
+            kl_direction=args.s3_kl_direction,
+            critic_warmup_steps=args.s3_critic_warmup_steps,
             actor_lr=args.s3_actor_lr,
             critic_lr=args.s3_critic_lr,
+            anneal_lr=not bool(args.s3_no_anneal_lr),
             minibatch_size=min(4096, max(64, args.s1_batch_size)),
             min_steady_sps=args.s3_min_steady_sps,
             checkpoint_interval_iters=2 if args.smoke else 10,

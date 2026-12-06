@@ -1,11 +1,13 @@
 """Offline Search-Augmented Distillation pipeline to agudo2's native EntityTx architecture.
 
-3-Stage Pipeline:
-  - Stage 1 (`dagger_runner.py`): Denoised DAgger warm-start (per-state entropy-capped KL +
-    mode-seeking Reverse/Forward blend) + HL-Gauss sparse-goal critic calibration.
-  - Stage 2 (`search_labeler.py`): Frame-gated batched sim_core Sequential Halving (64->16)
-    with Margin-Gated Completed-Q soft targets.
-  - Stage 3 (`kl_polish.py`): Short KL-anchored on-policy PPO polish against Frozen Teacher + Zoo.
+3-Stage Textbook RL Pipeline:
+  - Stage 1 (`dagger_runner.py`): Fixed-temperature Forward-KL DAgger (Ross et al., 2011;
+    Rusu et al., 2016) + unbiased On-Policy Fitted TD(lambda) HL-Gauss sparse-goal critic
+    calibration (Farebrother et al., ICML 2024).
+  - Stage 2 (`search_labeler.py`): Batched multi-step Gumbel MuZero MCTS with Sequential
+    Halving and Completed-Q policy improvement (Danihelka et al., ICLR 2022; Anthony et al., 2017).
+  - Stage 3 (`kl_polish.py`): Short KL-anchored on-policy PPO polish with critic warmup and
+    Forward-KL Kickstarting / AlphaStar anchor regularization (Schmitt et al., 2018; Vinyals et al., 2019).
   - CLI (`convert_to_zoo.py`): End-to-end orchestration + 3-gate Zoo Admission verifier.
 """
 from __future__ import annotations
@@ -21,6 +23,7 @@ from rl.distill.losses import (
     compute_denoised_kl_factored8,
     fixed_temperature_target,
     fixed_temperature_target_factored,
+    gumbel_sigma,
     hl_gauss_loss,
     hl_gauss_targets,
     solve_entropy_capped_temperature,
@@ -28,7 +31,12 @@ from rl.distill.losses import (
     sync_hl_gauss_to_student_critic,
 )
 from rl.distill.search_labeler import SearchConfig, SequentialHalvingSearcher, run_stage2_search_distill
-from rl.distill.teachers import DEFAULT_TEACHER_TEMP, DistillTeacher, M_90_TO_29
+from rl.distill.teachers import (
+    DEFAULT_TEACHER_TEMP,
+    DistillTeacher,
+    M_90_TO_29,
+    factored29_logits_to_action90_logits,
+)
 
 __all__ = [
     "DEFAULT_TEACHER_TEMP",
@@ -44,8 +52,10 @@ __all__ = [
     "compute_cross_entropy_target",
     "compute_denoised_kl_discrete90",
     "compute_denoised_kl_factored8",
+    "factored29_logits_to_action90_logits",
     "fixed_temperature_target",
     "fixed_temperature_target_factored",
+    "gumbel_sigma",
     "hl_gauss_loss",
     "hl_gauss_targets",
     "run_stage1_dagger",
