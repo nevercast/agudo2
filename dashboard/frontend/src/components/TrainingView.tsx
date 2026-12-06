@@ -51,7 +51,64 @@ function chartMatchesMetric(chartKey: string, metricKey: string | undefined): bo
       metricKey.startsWith('hw/gpu_mem')
     );
   }
+  if (chartKey === 'exit_h2h') {
+    return metricKey.startsWith('exit/h2h_') || metricKey.startsWith('exit/search_');
+  }
+  if (chartKey === 'exit_refine') {
+    return (
+      metricKey.startsWith('exit/refine_') ||
+      metricKey.startsWith('exit/keep_rate') ||
+      metricKey.startsWith('exit/ppo_aux_')
+    );
+  }
   return false;
+}
+
+function getExitCfg(run: RunCompareEntry): Record<string, unknown> | null {
+  const raw = (run.config as Record<string, unknown> | undefined)?.exit;
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null;
+}
+
+function formatExitHeaderSummary(run: RunCompareEntry): string {
+  const ex = run.summary.exit;
+  const ecfg = getExitCfg(run);
+  const maxPhases =
+    typeof ecfg?.max_phases === 'number' && ecfg.max_phases > 0 ? ecfg.max_phases : null;
+
+  if (!ex || ex.rounds === 0) {
+    if (ecfg?.enabled) {
+      const firstStep =
+        typeof ecfg.first_trigger_step === 'number' ? ecfg.first_trigger_step : null;
+      const interval = typeof ecfg.interval_steps === 'number' ? ecfg.interval_steps : null;
+      const parts = ['Armed'];
+      if (firstStep != null) parts.push(`First @ ${formatSteps(firstStep)}`);
+      if (interval != null) parts.push(`every ${formatSteps(interval)}`);
+      if (maxPhases != null) parts.push(`0/${maxPhases}`);
+      return parts.join(' · ');
+    }
+    return '';
+  }
+
+  const lat = ex.latest ?? {};
+  const parts: string[] = [];
+  parts.push(maxPhases ? `Rounds ${ex.rounds}/${maxPhases}` : `Rounds ${ex.rounds}`);
+  parts.push(`${ex.accepted}/${ex.rounds} accepted`);
+  if (typeof lat['exit/h2h_win_rate'] === 'number') {
+    parts.push(`H2H ${(lat['exit/h2h_win_rate'] * 100).toFixed(1)}%`);
+  }
+  const qg = lat['exit/search_kept_mean_q_gain'] ?? lat['exit/search_mean_q_gain'];
+  if (typeof qg === 'number') {
+    parts.push(`Q ${qg >= 0 ? '+' : ''}${qg.toFixed(4)}`);
+  }
+  if (typeof lat['exit/refine_kl_anchor_end'] === 'number') {
+    parts.push(`KL ${lat['exit/refine_kl_anchor_end'].toFixed(4)}`);
+  }
+  if (typeof lat['exit/time_total_s'] === 'number') {
+    parts.push(formatDuration(lat['exit/time_total_s']));
+  }
+  return parts.join(' · ');
 }
 
 function formatHwHeaderSummary(hw: Record<string, number> | undefined): string {
@@ -118,6 +175,8 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
   const [emaAlpha, setEmaAlpha] = useState<number>(0.1);
   const [chainLineage, setChainLineage] = useState<boolean>(false);
   const [zoomXRange, setZoomXRange] = useState<[number, number] | null>(null);
+  const [exitOpen, setExitOpen] = useState<boolean | null>(null);
+  const [showExitMarkers, setShowExitMarkers] = useState<boolean>(true);
   const [hwOpen, setHwOpen] = useState<boolean>(false);
   const [configOpen, setConfigOpen] = useState<boolean>(false);
 
@@ -252,6 +311,81 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
     });
   };
 
+  const hasExitPhases = runs.some((r) => (r.exit_phases?.length ?? 0) > 0);
+  const hasExit = runs.some(
+    (r) =>
+      (r.exit_phases?.length ?? 0) > 0 ||
+      r.summary.exit != null ||
+      Boolean(getExitCfg(r)?.enabled)
+  );
+  const effectiveExitOpen =
+    Boolean(focusedAlert?.metric_key?.startsWith('exit/')) ||
+    (exitOpen !== null ? exitOpen : hasExitPhases);
+
+  const buildExitSeries = (
+    metricKey: string,
+    opts?: {
+      fallbackKey?: string;
+      axis?: 'left' | 'right';
+      scale?: number;
+      format?: (v: number) => string;
+      suffix?: string;
+    }
+  ): MultiSeriesSpec[] => {
+    const scale = opts?.scale ?? 1;
+    return runs.map((r, idx) => {
+      const xOff = effectiveChain ? (lineageOffsets.get(r.run_id) ?? 0) : 0;
+      const phases = r.exit_phases ?? [];
+      return {
+        id: `${r.run_id}:exit:${metricKey}`,
+        label: isMulti
+          ? `${shortRunNames[idx]}${opts?.suffix ? ` ${opts.suffix}` : ''}`
+          : opts?.suffix || metricKey,
+        color: RUN_PALETTE[idx % RUN_PALETTE.length],
+        axis: opts?.axis ?? 'left',
+        format: opts?.format,
+        points: phases
+          .map((row) => {
+            const raw =
+              typeof row[metricKey] === 'number'
+                ? row[metricKey]
+                : opts?.fallbackKey && typeof row[opts.fallbackKey] === 'number'
+                  ? row[opts.fallbackKey]
+                  : undefined;
+            if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+            const rd = row['exit/round'];
+            return {
+              x: getX(row) + xOff,
+              y: raw * scale,
+              iter: row.iteration,
+              label: typeof rd === 'number' ? `MuZero R${Math.round(rd)}` : undefined,
+            };
+          })
+          .filter((p): p is NonNullable<typeof p> => p !== null),
+      };
+    });
+  };
+
+  const exitPhaseMarkers: ChartMarker[] = (() => {
+    if (!showExitMarkers || !hasExitPhases) return [];
+    const out: ChartMarker[] = [];
+    runs.forEach((r, idx) => {
+      const xOff = effectiveChain ? (lineageOffsets.get(r.run_id) ?? 0) : 0;
+      for (const p of r.exit_phases ?? []) {
+        const rd = typeof p['exit/round'] === 'number' ? Math.round(p['exit/round']) : null;
+        const acc = Number(p['exit/accepted'] ?? 0) >= 0.5;
+        out.push({
+          id: `exit:${r.run_id}:${p.iteration}`,
+          x: getX(p) + xOff,
+          label: `${isMulti ? `${shortRunNames[idx]} ` : ''}R${rd ?? '?'} ${acc ? '✓' : '✕'}`,
+          color: acc ? (isMulti ? RUN_PALETTE[idx % RUN_PALETTE.length] : '#F59E2D') : '#6B7280',
+          highlighted: false,
+        });
+      }
+    });
+    return out;
+  })();
+
   const markersForChart = (chartKey: string): ChartMarker[] => {
     const out: ChartMarker[] = [];
     runs.forEach((r, idx) => {
@@ -270,6 +404,16 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
         });
       }
     });
+    if (
+      showExitMarkers &&
+      hasExitPhases &&
+      (chartKey === 'value' ||
+        chartKey === 'league' ||
+        chartKey === 'stability' ||
+        chartKey === 'throughput')
+    ) {
+      out.push(...exitPhaseMarkers);
+    }
     return out;
   };
 
@@ -345,6 +489,82 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
           color: '#8B929E',
         },
       ];
+
+  const exitHeaderSummary = isMulti
+    ? `${runs.filter((r) => (r.exit_phases?.length ?? 0) > 0).length}/${runs.length} runs with MuZero phases`
+    : formatExitHeaderSummary(primary);
+
+  const primaryExit = primary.summary.exit;
+  const primaryExitCfg = getExitCfg(primary);
+  const primaryExitLatest = primaryExit?.latest ?? {};
+  const primaryExitMaxPhases =
+    typeof primaryExitCfg?.max_phases === 'number' && primaryExitCfg.max_phases > 0
+      ? primaryExitCfg.max_phases
+      : null;
+
+  const exitH2hSeries: MultiSeriesSpec[] = !hasExitPhases
+    ? []
+    : isMulti
+      ? buildExitSeries('exit/h2h_win_rate', {
+          scale: 100,
+          format: (v) => `${v.toFixed(1)}%`,
+        })
+      : [
+          ...buildExitSeries('exit/h2h_win_rate', {
+            axis: 'left',
+            scale: 100,
+            suffix: 'H2H WR',
+            format: (v) => `${v.toFixed(1)}%`,
+          }),
+          {
+            ...buildExitSeries('exit/search_kept_mean_q_gain', {
+              fallbackKey: 'exit/search_mean_q_gain',
+              axis: 'right',
+              suffix: 'Q-gain',
+              format: (v) => `${v >= 0 ? '+' : ''}${v.toFixed(4)}`,
+            })[0],
+            color: '#D8DCE3',
+          },
+        ];
+
+  const exitRefineSeries: MultiSeriesSpec[] = !hasExitPhases
+    ? []
+    : isMulti
+      ? buildExitSeries('exit/refine_kl_anchor_end', {
+          format: (v) => v.toFixed(4),
+        })
+      : [
+          ...buildExitSeries('exit/refine_kl_anchor_end', {
+            axis: 'left',
+            suffix: 'KL anchor',
+            format: (v) => v.toFixed(4),
+          }),
+          {
+            ...buildExitSeries('exit/keep_rate', {
+              axis: 'right',
+              scale: 100,
+              suffix: 'kept %',
+              format: (v) => `${v.toFixed(1)}%`,
+            })[0],
+            color: '#D8DCE3',
+          },
+        ];
+
+  const allExitTableRows = (() => {
+    const list: Array<{ run: RunCompareEntry; runIdx: number; phase: Record<string, number | undefined> }> = [];
+    runs.forEach((r, idx) => {
+      for (const p of r.exit_phases ?? []) {
+        list.push({ run: r, runIdx: idx, phase: p });
+      }
+    });
+    // Most recent rounds first for fast scanning on phone
+    return list.sort((a, b) => {
+      const sa = Number(a.phase['exit/step'] ?? a.phase.timesteps ?? 0);
+      const sb = Number(b.phase['exit/step'] ?? b.phase.timesteps ?? 0);
+      if (sb !== sa) return sb - sa;
+      return Number(b.phase['exit/round'] ?? 0) - Number(a.phase['exit/round'] ?? 0);
+    });
+  })();
 
   const hasHardware = runs.some(
     (r) =>
@@ -624,6 +844,16 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
               Fit Overlap
             </button>
           )}
+          {hasExitPhases && (
+            <button
+              type="button"
+              className={`btn-control ${showExitMarkers ? 'active' : ''}`}
+              onClick={() => setShowExitMarkers((prev) => !prev)}
+              title="Overlay MuZero (ExIt) refinement rounds on the PPO curves"
+            >
+              MuZero Markers
+            </button>
+          )}
           {hasLineageChain && (
             <button
               type="button"
@@ -733,6 +963,402 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
           highlighted={chartMatchesMetric('throughput', focusedAlert?.metric_key)}
         />
       </div>
+
+      {/* Collapsible MuZero (ExIt) Refinement Section */}
+      {hasExit && (
+        <div className="accordion-card">
+          <button
+            type="button"
+            className="accordion-trigger"
+            onClick={() => setExitOpen((prev) => !(prev !== null ? prev : hasExitPhases))}
+            aria-expanded={effectiveExitOpen}
+          >
+            <span>MuZero (ExIt) Refinement</span>
+            <span
+              className="muted-text mono tabular"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}
+            >
+              {exitHeaderSummary && <span style={{ color: '#D8DCE3' }}>{exitHeaderSummary}</span>}
+              <span>{effectiveExitOpen ? '− Collapse' : '+ Expand'}</span>
+            </span>
+          </button>
+
+          {effectiveExitOpen && (
+            <div
+              style={{
+                padding: '14px 16px 16px',
+                borderTop: '1px solid #232730',
+                background: '#08090B',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '14px',
+              }}
+            >
+              {!hasExitPhases ? (
+                <div className="empty-state" style={{ padding: '20px 16px' }}>
+                  MuZero (ExIt) is armed and waiting for its first trigger
+                  {typeof primaryExitCfg?.first_trigger_step === 'number'
+                    ? ` at ${formatSteps(primaryExitCfg.first_trigger_step)}`
+                    : ''}
+                  {typeof primaryExitCfg?.num_states === 'number' &&
+                  typeof primaryExitCfg?.num_simulations === 'number'
+                    ? ` (${formatInteger(primaryExitCfg.num_states)} roots · ${primaryExitCfg.num_simulations} sims · ${primaryExitCfg.num_candidates ?? '?'} candidates)`
+                    : ''}
+                  . Phase graphs and round metrics will populate automatically once Round 1 finishes.
+                </div>
+              ) : (
+                <>
+                  {!isMulti && primaryExit && (
+                    <div className="bm-stats-4">
+                      <div className="kpi-card">
+                        <div className="kpi-label">
+                          <span>Accepted Rounds</span>
+                          {primaryExitMaxPhases != null && (
+                            <span className="dim-text tabular">
+                              {primaryExit.rounds}/{primaryExitMaxPhases}
+                            </span>
+                          )}
+                        </div>
+                        <div className="kpi-value">
+                          {primaryExit.accepted} / {primaryExit.rounds}
+                        </div>
+                        <div className="progress-track">
+                          <div
+                            className="progress-fill"
+                            style={{
+                              width: `${
+                                primaryExit.rounds > 0
+                                  ? Math.min(100, (100 * primaryExit.accepted) / primaryExit.rounds)
+                                  : 0
+                              }%`,
+                            }}
+                          />
+                        </div>
+                        <div className="kpi-meta">
+                          <span>{primaryExit.rolled_back} rolled back</span>
+                          <span>
+                            {typeof primaryExitLatest['exit/next_trigger_step'] === 'number'
+                              ? `Next @ ${formatSteps(primaryExitLatest['exit/next_trigger_step'])}`
+                              : ''}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="kpi-card">
+                        <div className="kpi-label">
+                          <span>Latest H2H Gate</span>
+                          <span
+                            className={`status-chip ${
+                              Number(primaryExitLatest['exit/accepted'] ?? 0) >= 0.5
+                                ? 'completed'
+                                : 'failed'
+                            }`}
+                          >
+                            {Number(primaryExitLatest['exit/accepted'] ?? 0) >= 0.5
+                              ? 'accepted'
+                              : 'rolled back'}
+                          </span>
+                        </div>
+                        <div className="kpi-value">
+                          {typeof primaryExitLatest['exit/h2h_win_rate'] === 'number'
+                            ? `${(primaryExitLatest['exit/h2h_win_rate'] * 100).toFixed(1)}%`
+                            : '—'}
+                        </div>
+                        <div className="kpi-meta">
+                          <span>
+                            {typeof primaryExitLatest['exit/h2h_ci95_lo'] === 'number' &&
+                            typeof primaryExitLatest['exit/h2h_ci95_hi'] === 'number'
+                              ? `CI ${(primaryExitLatest['exit/h2h_ci95_lo'] * 100).toFixed(0)}–${(
+                                  primaryExitLatest['exit/h2h_ci95_hi'] * 100
+                                ).toFixed(0)}%`
+                              : 'CI —'}
+                          </span>
+                          <span>
+                            {typeof primaryExitLatest['exit/h2h_goals_post'] === 'number' &&
+                            typeof primaryExitLatest['exit/h2h_goals_pre'] === 'number'
+                              ? `${Math.round(primaryExitLatest['exit/h2h_goals_post'])}–${Math.round(
+                                  primaryExitLatest['exit/h2h_goals_pre']
+                                )} (${Math.round(primaryExitLatest['exit/h2h_games'] ?? 0)}g)`
+                              : ''}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="kpi-card">
+                        <div className="kpi-label">Search Q-Gain &amp; Roots</div>
+                        <div className="kpi-value">
+                          {(() => {
+                            const qg =
+                              primaryExitLatest['exit/search_kept_mean_q_gain'] ??
+                              primaryExitLatest['exit/search_mean_q_gain'];
+                            return typeof qg === 'number'
+                              ? `${qg >= 0 ? '+' : ''}${qg.toFixed(4)}`
+                              : '—';
+                          })()}
+                        </div>
+                        <div className="kpi-meta">
+                          <span>
+                            {typeof primaryExitLatest['exit/roots_kept'] === 'number' &&
+                            typeof primaryExitLatest['exit/roots_collected'] === 'number'
+                              ? `Kept ${formatInteger(primaryExitLatest['exit/roots_kept'])}/${formatInteger(
+                                  primaryExitLatest['exit/roots_collected']
+                                )} (${((primaryExitLatest['exit/keep_rate'] ?? 0) * 100).toFixed(0)}%)`
+                              : 'Roots —'}
+                          </span>
+                          <span>
+                            {typeof primaryExitLatest['exit/search_roots_per_sec'] === 'number'
+                              ? `${primaryExitLatest['exit/search_roots_per_sec'].toFixed(0)} r/s`
+                              : ''}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="kpi-card">
+                        <div className="kpi-label">Refinement KL &amp; Wall</div>
+                        <div className="kpi-value">
+                          {typeof primaryExitLatest['exit/refine_kl_anchor_end'] === 'number'
+                            ? primaryExitLatest['exit/refine_kl_anchor_end'].toFixed(4)
+                            : '—'}
+                        </div>
+                        <div className="kpi-meta">
+                          <span>
+                            {typeof primaryExitLatest['exit/refine_entropy_pre'] === 'number' &&
+                            typeof primaryExitLatest['exit/refine_entropy_post'] === 'number'
+                              ? `Ent ${primaryExitLatest['exit/refine_entropy_pre'].toFixed(2)}→${primaryExitLatest[
+                                  'exit/refine_entropy_post'
+                                ].toFixed(2)}`
+                              : 'Ent —'}
+                          </span>
+                          <span>
+                            {typeof primaryExitLatest['exit/time_total_s'] === 'number'
+                              ? `Wall ${formatDuration(primaryExitLatest['exit/time_total_s'])}`
+                              : ''}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="charts-grid">
+                    <TelemetryChart
+                      title={isMulti ? 'MuZero H2H Winrate (%)' : 'MuZero H2H Gate & Q-Gain'}
+                      xMode={xMode}
+                      emaAlpha={0}
+                      zoomXRange={zoomXRange}
+                      onZoomXChange={setZoomXRange}
+                      leftDomain={[0, 100]}
+                      referenceLineLeft={{
+                        value:
+                          typeof primaryExitCfg?.min_accept_winrate === 'number'
+                            ? primaryExitCfg.min_accept_winrate * 100
+                            : 50,
+                        label:
+                          typeof primaryExitCfg?.min_accept_winrate === 'number'
+                            ? `Gate ${Math.round(primaryExitCfg.min_accept_winrate * 100)}%`
+                            : '50%',
+                      }}
+                      series={exitH2hSeries}
+                      markers={markersForChart('exit_h2h')}
+                      highlighted={chartMatchesMetric('exit_h2h', focusedAlert?.metric_key)}
+                      showPoints={true}
+                    />
+
+                    <TelemetryChart
+                      title={isMulti ? 'Refinement KL to Anchor' : 'Refinement KL & Keep Rate'}
+                      xMode={xMode}
+                      emaAlpha={0}
+                      zoomXRange={zoomXRange}
+                      onZoomXChange={setZoomXRange}
+                      rightDomain={!isMulti ? [0, 100] : undefined}
+                      referenceLineLeft={
+                        !isMulti && typeof primaryExitCfg?.max_kl_from_pre === 'number'
+                          ? {
+                              value: primaryExitCfg.max_kl_from_pre,
+                              label: `KL Cap ${primaryExitCfg.max_kl_from_pre}`,
+                            }
+                          : undefined
+                      }
+                      series={exitRefineSeries}
+                      markers={markersForChart('exit_refine')}
+                      highlighted={chartMatchesMetric('exit_refine', focusedAlert?.metric_key)}
+                      showPoints={true}
+                    />
+                  </div>
+
+                  <div className="table-card">
+                    <div className="table-card-head">
+                      <span className="section-label">MuZero (ExIt) Rounds</span>
+                      <span className="dim-text tabular">
+                        {allExitTableRows.length} phase{allExitTableRows.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                    <div className="table-scroll">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            {isMulti && <th>Run</th>}
+                            <th>Round</th>
+                            <th className="num">Step</th>
+                            <th>Outcome</th>
+                            <th className="num">H2H WR (95% CI)</th>
+                            <th className="num">Goals (Open)</th>
+                            <th className="num">Q-Gain</th>
+                            <th className="num">Roots Kept</th>
+                            <th className="num">KL Anchor</th>
+                            <th className="num">Ent (Pre→Post)</th>
+                            <th className="num">dV Rewind</th>
+                            <th className="num">Wall (C/S/R/E)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {allExitTableRows.map(({ run, runIdx, phase }) => {
+                            const acc = Number(phase['exit/accepted'] ?? 0) >= 0.5;
+                            const rd = phase['exit/round'];
+                            const wr = phase['exit/h2h_win_rate'];
+                            const ciLo = phase['exit/h2h_ci95_lo'];
+                            const ciHi = phase['exit/h2h_ci95_hi'];
+                            const gPost = phase['exit/h2h_goals_post'];
+                            const gPre = phase['exit/h2h_goals_pre'];
+                            const oPost = phase['exit/h2h_open_goals_post'];
+                            const oPre = phase['exit/h2h_open_goals_pre'];
+                            const qg =
+                              phase['exit/search_kept_mean_q_gain'] ??
+                              phase['exit/search_mean_q_gain'];
+                            const kept = phase['exit/roots_kept'];
+                            const col = phase['exit/roots_collected'];
+                            const kr = phase['exit/keep_rate'];
+                            const kl = phase['exit/refine_kl_anchor_end'];
+                            const ePre = phase['exit/refine_entropy_pre'];
+                            const ePost = phase['exit/refine_entropy_post'];
+                            const dvRew = phase['exit/dv_rewound_frac'];
+                            const tTot = phase['exit/time_total_s'];
+                            const tC = phase['exit/time_collect_s'];
+                            const tS = phase['exit/time_search_s'];
+                            const tR = phase['exit/time_refine_s'];
+                            const tE = phase['exit/time_eval_s'];
+
+                            return (
+                              <tr key={`${run.run_id}:${phase.iteration}:${rd ?? 0}`}>
+                                {isMulti && (
+                                  <td>
+                                    <span
+                                      className="run-pill-swatch"
+                                      style={{
+                                        display: 'inline-block',
+                                        marginRight: '8px',
+                                        backgroundColor: RUN_PALETTE[runIdx % RUN_PALETTE.length],
+                                      }}
+                                    />
+                                    <span className="mono">{shortRunNames[runIdx]}</span>
+                                  </td>
+                                )}
+                                <td className="mono">
+                                  R{typeof rd === 'number' ? Math.round(rd) : '—'}
+                                </td>
+                                <td className="num">
+                                  {formatSteps(phase['exit/step'] ?? phase.timesteps)}
+                                </td>
+                                <td>
+                                  <span className={`status-chip ${acc ? 'completed' : 'failed'}`}>
+                                    {acc ? 'accepted' : 'rolled back'}
+                                  </span>
+                                </td>
+                                <td className="num">
+                                  {typeof wr === 'number' ? (
+                                    <>
+                                      <span style={{ color: wr >= 0.5 ? '#34D399' : '#EAECEF' }}>
+                                        {(wr * 100).toFixed(1)}%
+                                      </span>
+                                      {typeof ciLo === 'number' && typeof ciHi === 'number' && (
+                                        <span className="dim-text">
+                                          {' '}
+                                          ({(ciLo * 100).toFixed(0)}–{(ciHi * 100).toFixed(0)})
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                                <td className="num">
+                                  {typeof gPost === 'number' && typeof gPre === 'number' ? (
+                                    <>
+                                      {Math.round(gPost)}–{Math.round(gPre)}
+                                      {typeof oPost === 'number' && typeof oPre === 'number' && (
+                                        <span className="dim-text">
+                                          {' '}
+                                          ({Math.round(oPost)}–{Math.round(oPre)})
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                                <td className="num">
+                                  {typeof qg === 'number' ? (
+                                    <span className={qg > 0 ? 'polarity-pos' : ''}>
+                                      {qg >= 0 ? '+' : ''}
+                                      {qg.toFixed(4)}
+                                    </span>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                                <td className="num">
+                                  {typeof kept === 'number' && typeof col === 'number'
+                                    ? `${formatInteger(kept)}/${formatInteger(col)} (${(
+                                        (kr ?? (col > 0 ? kept / col : 0)) * 100
+                                      ).toFixed(0)}%)`
+                                    : '—'}
+                                </td>
+                                <td className="num">
+                                  {typeof kl === 'number' ? kl.toFixed(4) : '—'}
+                                </td>
+                                <td className="num muted-text">
+                                  {typeof ePre === 'number' && typeof ePost === 'number'
+                                    ? `${ePre.toFixed(2)}→${ePost.toFixed(2)}`
+                                    : '—'}
+                                </td>
+                                <td className="num muted-text">
+                                  {typeof dvRew === 'number'
+                                    ? `${(dvRew * 100).toFixed(0)}%`
+                                    : '—'}
+                                </td>
+                                <td className="num muted-text">
+                                  {typeof tTot === 'number' ? (
+                                    <>
+                                      <span style={{ color: '#D8DCE3' }}>
+                                        {formatDuration(tTot)}
+                                      </span>
+                                      {typeof tC === 'number' &&
+                                        typeof tS === 'number' &&
+                                        typeof tR === 'number' &&
+                                        typeof tE === 'number' && (
+                                          <span className="dim-text">
+                                            {' '}
+                                            ({Math.round(tC)}/{Math.round(tS)}/{Math.round(tR)}/
+                                            {Math.round(tE)}s)
+                                          </span>
+                                        )}
+                                    </>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Collapsible Hardware Telemetry (GPU Power/TDP, Clocks, Temp, VRAM, Container CPU & RAM) */}
       {hasHardware && (

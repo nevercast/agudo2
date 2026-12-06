@@ -464,10 +464,35 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                 sampled: list[dict[str, Any]] = []
                 tail_rows: list[dict[str, Any]] = []
                 sparse_rows: list[dict[str, Any]] = []
+                exit_phases: list[dict[str, Any]] = []
+                exit_aux: dict[str, float] = {}
 
                 if total_rows > 0:
+                    # Fetch all ExIt refinement phases via indexed is_exit_phase column (<0.1ms)
+                    exit_raw = conn.execute(
+                        """
+                        SELECT iteration, timesteps, wall_s, metrics_json
+                        FROM metric_points
+                        WHERE run_id = ? AND is_exit_phase = 1
+                        ORDER BY iteration ASC
+                        """,
+                        (rid,),
+                    ).fetchall()
+                    exit_iters: list[int] = []
+                    for er in exit_raw:
+                        parsed_exit = _parse_metric_row(er)
+                        exit_iters.append(int(er["iteration"]))
+                        exit_phases.append(
+                            {
+                                "iteration": parsed_exit["iteration"],
+                                "timesteps": parsed_exit["timesteps"],
+                                "wall_s": parsed_exit["wall_s"],
+                                **{k: v for k, v in parsed_exit.items() if k.startswith("exit/")},
+                            }
+                        )
+
                     sampled_idx = _downsample_indices(total_rows, max_points)
-                    sampled_iters = [all_iters[i] for i in sampled_idx]
+                    sampled_iters = sorted({all_iters[i] for i in sampled_idx} | set(exit_iters))
                     tail_sps_iters = all_iters[-13:]
                     needed_iters = sorted(set(sampled_iters) | set(tail_sps_iters))
 
@@ -491,7 +516,7 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     sampled = [by_iter[it] for it in sampled_iters if it in by_iter]
                     tail_rows = [by_iter[it] for it in tail_sps_iters if it in by_iter]
 
-                    # Bounded tail scan (<= 250 rows) for sparse plasticity/* and hw/* summaries
+                    # Bounded tail scan (<= 250 rows) for sparse plasticity/*, hw/*, and exit/ppo_aux_* summaries
                     tail_raw = conn.execute(
                         """
                         SELECT iteration, timesteps, wall_s, metrics_json
@@ -502,10 +527,23 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                         """,
                         (rid,),
                     ).fetchall()
+                    aux_keys = (
+                        "exit/ppo_aux_kl_loss",
+                        "exit/ppo_aux_kl_lambda",
+                        "exit/buffer_size",
+                        "exit/buffer_mean_age_steps",
+                    )
                     for tr in reversed(tail_raw):
                         raw_json = tr["metrics_json"] or ""
-                        if '"hw/' in raw_json or '"plasticity/' in raw_json:
-                            sparse_rows.append(_parse_metric_row(tr))
+                        if '"hw/' in raw_json or '"plasticity/' in raw_json or '"exit/ppo_aux_' in raw_json or '"exit/buffer_' in raw_json:
+                            prow = _parse_metric_row(tr)
+                            sparse_rows.append(prow)
+                    for prow in reversed(sparse_rows):
+                        for ak in aux_keys:
+                            if ak not in exit_aux and isinstance(prow.get(ak), (int, float)):
+                                exit_aux[ak] = float(prow[ak])
+                        if len(exit_aux) == len(aux_keys):
+                            break
 
                 summary = _compute_run_summary_from_rows(
                     run,
@@ -514,6 +552,18 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     total_count=total_rows,
                     extra_sparse_rows=sparse_rows if sparse_rows else tail_rows,
                 )
+                if exit_phases or exit_aux:
+                    acc_cnt = sum(1 for p in exit_phases if float(p.get("exit/accepted", 0.0) or 0.0) >= 0.5)
+                    rb_cnt = sum(1 for p in exit_phases if float(p.get("exit/rolled_back", 0.0) or 0.0) >= 0.5)
+                    summary["exit"] = {
+                        "rounds": len(exit_phases),
+                        "accepted": acc_cnt,
+                        "rolled_back": rb_cnt,
+                        "latest": exit_phases[-1] if exit_phases else {},
+                        "aux": exit_aux,
+                    }
+                else:
+                    summary["exit"] = None
 
                 ev_rows = conn.execute(
                     """
@@ -555,6 +605,7 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     "summary": summary,
                     "config": cfg_obj,
                     "rows": sampled,
+                    "exit_phases": exit_phases,
                     "alert_markers": [
                         {**dict(e), "acknowledged": bool(e["acknowledged"])} for e in ev_rows
                     ],

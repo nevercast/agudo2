@@ -62,6 +62,14 @@ export interface MetricRow {
   [key: string]: number | undefined;
 }
 
+export interface ExitSummary {
+  rounds: number;
+  accepted: number;
+  rolled_back: number;
+  latest: Record<string, number | undefined>;
+  aux?: Record<string, number>;
+}
+
 export interface RunSummary {
   count: number;
   iteration: number;
@@ -78,6 +86,7 @@ export interface RunSummary {
   latest: Record<string, number>;
   plasticity: Record<string, number>;
   hardware?: Record<string, number>;
+  exit?: ExitSummary | null;
 }
 
 export interface AlertMarker {
@@ -109,6 +118,7 @@ export interface RunCompareEntry {
   summary: RunSummary;
   config: Record<string, unknown>;
   rows: MetricRow[];
+  exit_phases?: MetricRow[];
   alert_markers: AlertMarker[];
 }
 

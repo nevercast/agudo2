@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS metric_points (
     approx_kl REAL,
     entropy REAL,
     goals_per_min REAL,
+    is_exit_phase INTEGER NOT NULL DEFAULT 0,
     metrics_json TEXT NOT NULL,
     PRIMARY KEY (run_id, iteration)
 );
@@ -235,6 +236,27 @@ class TelemetryDB:
             for col in ("action_exact8_pct", "action_axis_pct", "action_l1_sim_pct"):
                 if col not in diag_cols:
                     conn.execute(f"ALTER TABLE diag_probes ADD COLUMN {col} REAL")
+            mp_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(metric_points)").fetchall()
+            }
+            if "is_exit_phase" not in mp_cols:
+                conn.execute(
+                    "ALTER TABLE metric_points ADD COLUMN is_exit_phase INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute(
+                    """
+                    UPDATE metric_points
+                    SET is_exit_phase = 1
+                    WHERE metrics_json LIKE '%"exit/round"%'
+                       OR metrics_json LIKE '%"event":"exit_phase"%'
+                    """
+                )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_metric_points_run_exit
+                    ON metric_points(run_id, is_exit_phase, iteration)
+                """
+            )
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:

@@ -293,21 +293,89 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     ),
                 )
 
-            batch: list[tuple[Any, ...]] = []
-            for row in raw_rows:
-                if not isinstance(row, dict):
-                    continue
+            valid_rows = [r for r in raw_rows if isinstance(r, dict)]
+            if not valid_rows:
+                return {"ok": True, "ingested": 0, "alerts_triggered": 0}
+
+            incoming_iters = sorted(
+                {int(round(float(r.get("iteration", 0) or 0))) for r in valid_rows}
+            )
+            existing_by_iter: dict[int, tuple[float, float, str, int, dict[str, Any]]] = {}
+            chunk_size = 800
+            for start in range(0, len(incoming_iters), chunk_size):
+                chunk = incoming_iters[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                for er in conn.execute(
+                    f"""
+                    SELECT iteration, timesteps, wall_s, recorded_at, is_exit_phase, metrics_json
+                    FROM metric_points
+                    WHERE run_id = ? AND iteration IN ({placeholders})
+                    """,
+                    (run_id, *chunk),
+                ).fetchall():
+                    try:
+                        prev_obj = json.loads(er["metrics_json"])
+                        if not isinstance(prev_obj, dict):
+                            prev_obj = {}
+                    except json.JSONDecodeError:
+                        prev_obj = {}
+                    existing_by_iter[int(er["iteration"])] = (
+                        float(er["timesteps"] or 0.0),
+                        float(er["wall_s"] or 0.0),
+                        str(er["recorded_at"] or now),
+                        int(er["is_exit_phase"] or 0),
+                        prev_obj,
+                    )
+
+            merged_order: list[int] = []
+            merged_state: dict[int, tuple[float, float, str, int, dict[str, Any]]] = {}
+
+            for row in valid_rows:
                 it = int(round(float(row.get("iteration", 0) or 0)))
                 ts = float(row.get("timesteps", 0.0) or 0.0)
                 wall_s = float(row.get("wall_s", 0.0) or 0.0)
                 rec_at = str(row.get("recorded_at") or now)
 
-                def _f(key: str) -> float | None:
-                    v = row.get(key)
-                    if isinstance(v, (int, float)) and not math.isnan(float(v)) and not math.isinf(float(v)):
-                        return float(v)
-                    return None
+                if it in merged_state:
+                    prev_ts, prev_wall, prev_rec, prev_exit, merged_obj = merged_state[it]
+                elif it in existing_by_iter:
+                    prev_ts, prev_wall, prev_rec, prev_exit, prev_obj = existing_by_iter[it]
+                    merged_obj = dict(prev_obj)
+                    merged_order.append(it)
+                else:
+                    prev_ts, prev_wall, prev_rec, prev_exit = 0.0, 0.0, rec_at, 0
+                    merged_obj = {}
+                    merged_order.append(it)
 
+                for k, v in row.items():
+                    if v is None:
+                        continue
+                    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+                        continue
+                    merged_obj[k] = v
+
+                new_ts = max(prev_ts, ts) if prev_ts > 0.0 else ts
+                new_wall = max(prev_wall, wall_s) if prev_wall > 0.0 else wall_s
+                is_exit = (
+                    1
+                    if (
+                        prev_exit
+                        or merged_obj.get("event") == "exit_phase"
+                        or "exit/round" in merged_obj
+                    )
+                    else 0
+                )
+                merged_state[it] = (new_ts, new_wall, rec_at or prev_rec, is_exit, merged_obj)
+
+            def _f_from(obj: dict[str, Any], key: str) -> float | None:
+                v = obj.get(key)
+                if isinstance(v, (int, float)) and not math.isnan(float(v)) and not math.isinf(float(v)):
+                    return float(v)
+                return None
+
+            batch: list[tuple[Any, ...]] = []
+            for it in merged_order:
+                ts, wall_s, rec_at, is_exit, merged_obj = merged_state[it]
                 batch.append(
                     (
                         run_id,
@@ -315,13 +383,14 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                         ts,
                         wall_s,
                         rec_at,
-                        _f("perf/overall_sps"),
-                        _f("ppo/ev_sparse"),
-                        _f("league/main_winrate_vs_zoo"),
-                        _f("ppo/approx_kl"),
-                        _f("ppo/entropy"),
-                        _f("ppo/goals_per_min"),
-                        json.dumps(row, separators=(",", ":")),
+                        _f_from(merged_obj, "perf/overall_sps"),
+                        _f_from(merged_obj, "ppo/ev_sparse"),
+                        _f_from(merged_obj, "league/main_winrate_vs_zoo"),
+                        _f_from(merged_obj, "ppo/approx_kl"),
+                        _f_from(merged_obj, "ppo/entropy"),
+                        _f_from(merged_obj, "ppo/goals_per_min"),
+                        is_exit,
+                        json.dumps(merged_obj, separators=(",", ":")),
                     )
                 )
 
@@ -330,23 +399,24 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                 INSERT INTO metric_points (
                     run_id, iteration, timesteps, wall_s, recorded_at,
                     overall_sps, ev_sparse, zoo_winrate, approx_kl, entropy, goals_per_min,
-                    metrics_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    is_exit_phase, metrics_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, iteration) DO UPDATE SET
-                    timesteps = excluded.timesteps,
-                    wall_s = excluded.wall_s,
+                    timesteps = MAX(metric_points.timesteps, excluded.timesteps),
+                    wall_s = MAX(metric_points.wall_s, excluded.wall_s),
                     recorded_at = excluded.recorded_at,
-                    overall_sps = excluded.overall_sps,
-                    ev_sparse = excluded.ev_sparse,
-                    zoo_winrate = excluded.zoo_winrate,
-                    approx_kl = excluded.approx_kl,
-                    entropy = excluded.entropy,
-                    goals_per_min = excluded.goals_per_min,
+                    overall_sps = COALESCE(excluded.overall_sps, metric_points.overall_sps),
+                    ev_sparse = COALESCE(excluded.ev_sparse, metric_points.ev_sparse),
+                    zoo_winrate = COALESCE(excluded.zoo_winrate, metric_points.zoo_winrate),
+                    approx_kl = COALESCE(excluded.approx_kl, metric_points.approx_kl),
+                    entropy = COALESCE(excluded.entropy, metric_points.entropy),
+                    goals_per_min = COALESCE(excluded.goals_per_min, metric_points.goals_per_min),
+                    is_exit_phase = MAX(metric_points.is_exit_phase, excluded.is_exit_phase),
                     metrics_json = excluded.metrics_json
                 """,
                 batch,
             )
-            inserted = len(batch)
+            inserted = len(valid_rows)
             conn.execute(
                 """
                 UPDATE runs

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { formatDuration, formatSteps, formatSyncClock } from '../format';
 import type { AlertEvent, AlertRule, RunListItem } from '../types';
@@ -26,6 +26,11 @@ const COMMON_METRICS = [
   'hw/gpu_clock_mhz',
   'hw/gpu_util_pct',
   'hw/cpu_util_pct',
+  'exit/h2h_win_rate',
+  'exit/search_mean_q_gain',
+  'exit/refine_kl_anchor_end',
+  'exit/keep_rate',
+  'exit/ppo_aux_kl_loss',
 ];
 
 export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
@@ -37,7 +42,9 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
   onJumpToAlert,
   onRefreshAlerts,
 }) => {
+  const formRef = useRef<HTMLFormElement | null>(null);
   const [panelTab, setPanelTab] = useState<'events' | 'rules'>('events');
+  const [editingRuleId, setEditingRuleId] = useState<number | null>(null);
   const [name, setName] = useState('');
   const [metricKey, setMetricKey] = useState('ppo/ev_sparse');
   const [condType, setCondType] = useState<AlertRule['condition_type']>('gt');
@@ -54,10 +61,48 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
   const [whStatus, setWhStatus] = useState<string | null>(null);
   const [formErr, setFormErr] = useState<string | null>(null);
 
+  const resetForm = () => {
+    setEditingRuleId(null);
+    setName('');
+    setMetricKey('ppo/ev_sparse');
+    setCondType('gt');
+    setThreshold('0.9');
+    setWindowSec('300');
+    setMinElapsed('120');
+    setMinSteps('0');
+    setConsecHits('2');
+    setCooldownSec('300');
+    setScopeType('all');
+    setScopeValue('');
+    setWebhookUrl('');
+    setWhStatus(null);
+    setFormErr(null);
+  };
+
+  const startEditRule = (rule: AlertRule) => {
+    setEditingRuleId(rule.id);
+    setName(rule.name);
+    setMetricKey(rule.metric_key);
+    setCondType(rule.condition_type);
+    setThreshold(String(rule.threshold));
+    setWindowSec(String(rule.window_seconds));
+    setMinElapsed(String(rule.min_elapsed_seconds));
+    setMinSteps(String(rule.min_steps));
+    setConsecHits(String(rule.consecutive_hits));
+    setCooldownSec(String(rule.cooldown_seconds));
+    setScopeType(rule.scope_type);
+    setScopeValue(rule.scope_value || '');
+    setWebhookUrl(rule.webhook_url || '');
+    setWhStatus(null);
+    setFormErr(null);
+    requestAnimationFrame(() => {
+      formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
+
   useEffect(() => {
     if (!open) {
-      setWhStatus(null);
-      setFormErr(null);
+      resetForm();
     }
   }, [open]);
 
@@ -65,7 +110,7 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
 
   const isRate = condType === 'rate_gt' || condType === 'rate_lt' || condType === 'abs_rate_gt';
 
-  const handleCreateRule = async (e: React.FormEvent) => {
+  const handleSaveRule = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormErr(null);
     const numThresh = Number(threshold);
@@ -73,24 +118,33 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
       setFormErr('Name, metric key, and numeric threshold are required.');
       return;
     }
+    const numOr = (raw: string, fallback: number) => {
+      const n = Number(raw);
+      return raw.trim() !== '' && Number.isFinite(n) ? n : fallback;
+    };
+    const payload: Partial<AlertRule> = {
+      name: name.trim(),
+      metric_key: metricKey.trim(),
+      condition_type: condType,
+      threshold: numThresh,
+      window_seconds: numOr(windowSec, 300),
+      min_elapsed_seconds: numOr(minElapsed, 0),
+      min_steps: numOr(minSteps, 0),
+      consecutive_hits: Math.max(1, Math.round(numOr(consecHits, 1))),
+      cooldown_seconds: numOr(cooldownSec, 300),
+      scope_type: scopeType,
+      scope_value: scopeType === 'all' ? '' : scopeValue.trim(),
+      webhook_url: webhookUrl.trim(),
+    };
     setSubmitting(true);
     try {
-      await api.createAlertRule({
-        name: name.trim(),
-        metric_key: metricKey.trim(),
-        condition_type: condType,
-        threshold: numThresh,
-        window_seconds: Number(windowSec) || 300,
-        min_elapsed_seconds: Number(minElapsed) || 0,
-        min_steps: Number(minSteps) || 0,
-        consecutive_hits: Number(consecHits) || 1,
-        cooldown_seconds: Number(cooldownSec) || 300,
-        scope_type: scopeType,
-        scope_value: scopeType === 'all' ? '' : scopeValue.trim(),
-        webhook_url: webhookUrl.trim(),
-        enabled: true,
-      });
-      setName('');
+      if (editingRuleId !== null) {
+        await api.updateAlertRule(editingRuleId, payload);
+        resetForm();
+      } else {
+        await api.createAlertRule({ ...payload, enabled: true });
+        setName('');
+      }
       onRefreshAlerts();
     } catch (err) {
       setFormErr(err instanceof Error ? err.message : String(err));
@@ -106,6 +160,9 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
 
   const handleDeleteRule = async (ruleId: number) => {
     await api.deleteAlertRule(ruleId);
+    if (editingRuleId === ruleId) {
+      resetForm();
+    }
     onRefreshAlerts();
   };
 
@@ -220,18 +277,28 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
           ) : (
             <>
               <form
-                onSubmit={handleCreateRule}
+                ref={formRef}
+                onSubmit={handleSaveRule}
                 style={{
                   display: 'flex',
                   flexDirection: 'column',
                   gap: '10px',
                   padding: '12px',
                   background: '#08090B',
-                  border: '1px solid #232730',
+                  border: `1px solid ${editingRuleId !== null ? '#B86A14' : '#232730'}`,
                   borderRadius: '4px',
                 }}
               >
-                <div className="section-label">New Alert Rule</div>
+                <div className="section-toolbar">
+                  <div className="section-label">
+                    {editingRuleId !== null ? `Edit Alert Rule #${editingRuleId}` : 'New Alert Rule'}
+                  </div>
+                  {editingRuleId !== null && (
+                    <button type="button" className="btn-control" onClick={resetForm}>
+                      Cancel
+                    </button>
+                  )}
+                </div>
 
                 <div className="form-row-2">
                   <div className="form-field">
@@ -414,20 +481,43 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                 {whStatus && <div className="dim-text" style={{ fontSize: '11px' }}>{whStatus}</div>}
                 {formErr && <div className="status-bar error">{formErr}</div>}
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                  {editingRuleId !== null && (
+                    <button type="button" className="btn-control" onClick={resetForm}>
+                      Cancel
+                    </button>
+                  )}
                   <button type="submit" className="btn-primary" disabled={submitting}>
-                    {submitting ? 'Adding…' : 'Add Rule'}
+                    {submitting
+                      ? editingRuleId !== null
+                        ? 'Saving…'
+                        : 'Adding…'
+                      : editingRuleId !== null
+                        ? 'Save Changes'
+                        : 'Add Rule'}
                   </button>
                 </div>
               </form>
 
               {rules.map((rule) => (
-                <div key={rule.id} className="alert-item">
+                <div
+                  key={rule.id}
+                  className={`alert-item ${editingRuleId === rule.id ? 'unread' : ''}`}
+                >
                   <div className="section-toolbar">
                     <span className="mono" style={{ fontWeight: 600 }}>
                       {rule.name}
                     </span>
                     <div className="toolbar-group">
+                      <button
+                        type="button"
+                        className={`btn-control ${editingRuleId === rule.id ? 'active' : ''}`}
+                        onClick={() =>
+                          editingRuleId === rule.id ? resetForm() : startEditRule(rule)
+                        }
+                      >
+                        {editingRuleId === rule.id ? 'Editing' : 'Edit'}
+                      </button>
                       <button
                         type="button"
                         className={`btn-control ${rule.enabled ? 'active' : ''}`}
@@ -446,8 +536,9 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                   </div>
                   <div className="dim-text mono" style={{ fontSize: '11px' }}>
                     {rule.metric_key} {rule.condition_type} {rule.threshold}
-                    {rule.condition_type.includes('rate') ? `/min (${rule.window_seconds}s win)` : ''} ·
-                    grace {rule.min_elapsed_seconds}s · scope {rule.scope_type}
+                    {rule.condition_type.includes('rate') ? `/min (${rule.window_seconds}s win)` : ''} ·{' '}
+                    hits {rule.consecutive_hits} · grace {rule.min_elapsed_seconds}s · cd{' '}
+                    {rule.cooldown_seconds}s · scope {rule.scope_type}
                     {rule.scope_value ? `:${rule.scope_value}` : ''}
                   </div>
                 </div>

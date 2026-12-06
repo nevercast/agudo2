@@ -850,3 +850,111 @@ def test_compare_extracts_latest_hardware_summary_and_alerts(tmp_path: Path) -> 
     assert hw["hw/gpu_temp_c"] == 83.0
     assert hw["hw/cpu_util_pct"] == 96.5
     assert hw["hw/cpu_cores_active"] == 15.4
+
+
+def test_exit_phase_merges_without_clobbering_ppo_and_pins_on_downsample(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    hdr = _ingest_headers()
+
+    client.post(
+        "/api/v1/ingest/runs/start",
+        headers=hdr,
+        json={
+            "run_id": "exit_merge_run",
+            "config": {"exit": {"enabled": True, "max_phases": 4, "min_accept_winrate": 0.45}},
+        },
+    )
+
+    # Ingest 80 PPO rows; iter 20 gets exit_phase in the SAME batch, iter 60 gets exit_phase in a SECOND request
+    batch1 = []
+    for i in range(1, 81):
+        batch1.append(
+            {
+                "iteration": i,
+                "timesteps": float(i * 100_000),
+                "wall_s": float(i * 2.0),
+                "perf/overall_sps": 190_000.0,
+                "ppo/ev_sparse": 0.80,
+                "ppo/entropy": 2.40,
+            }
+        )
+        if i == 20:
+            batch1.append(
+                {
+                    "event": "exit_phase",
+                    "iteration": 20,
+                    "timesteps": 2_000_000.0,
+                    "wall_s": 85.0,
+                    "exit/round": 1.0,
+                    "exit/step": 2_000_000.0,
+                    "exit/accepted": 1.0,
+                    "exit/rolled_back": 0.0,
+                    "exit/h2h_win_rate": 0.57,
+                    "exit/h2h_games": 30.0,
+                    "exit/search_mean_q_gain": 0.032,
+                    "exit/roots_collected": 8192.0,
+                    "exit/roots_kept": 6144.0,
+                    "exit/keep_rate": 0.75,
+                    "exit/refine_kl_anchor_end": 0.018,
+                    "exit/time_total_s": 45.0,
+                }
+            )
+    r1 = client.post(
+        "/api/v1/ingest/runs/exit_merge_run/metrics",
+        headers=hdr,
+        json={"rows": batch1, "dispatch_webhooks": False},
+    )
+    assert r1.status_code == 200
+
+    # Separate HTTP request with exit_phase colliding on existing PPO iter 60
+    r2 = client.post(
+        "/api/v1/ingest/runs/exit_merge_run/metrics",
+        headers=hdr,
+        json={
+            "rows": [
+                {
+                    "event": "exit_phase",
+                    "iteration": 60,
+                    "timesteps": 6_000_000.0,
+                    "wall_s": 165.0,
+                    "exit/round": 2.0,
+                    "exit/step": 6_000_000.0,
+                    "exit/accepted": 0.0,
+                    "exit/rolled_back": 1.0,
+                    "exit/h2h_win_rate": 0.42,
+                    "exit/h2h_games": 30.0,
+                    "exit/search_mean_q_gain": 0.015,
+                    "exit/roots_collected": 8192.0,
+                    "exit/roots_kept": 5000.0,
+                    "exit/keep_rate": 0.61,
+                    "exit/refine_kl_anchor_end": 0.025,
+                    "exit/time_total_s": 48.0,
+                }
+            ],
+            "dispatch_webhooks": False,
+        },
+    )
+    assert r2.status_code == 200
+
+    # Downsample aggressively (max_points=50 < 80) and confirm BOTH ExIt rounds are pinned and PPO fields survived!
+    cmp = client.get("/api/v1/runs/compare?run_ids=exit_merge_run&max_points=50").json()
+    entry = cmp["runs"]["exit_merge_run"]
+    assert entry["total_rows"] == 80
+    assert len(entry["exit_phases"]) == 2
+    assert [int(p["exit/round"]) for p in entry["exit_phases"]] == [1, 2]
+
+    ex_sum = entry["summary"]["exit"]
+    assert ex_sum["rounds"] == 2
+    assert ex_sum["accepted"] == 1
+    assert ex_sum["rolled_back"] == 1
+    assert ex_sum["latest"]["exit/h2h_win_rate"] == 0.42
+
+    # Verify PPO metrics on collided iters 20 and 60 were NOT wiped by exit_phase rows
+    by_iter = {r["iteration"]: r for r in entry["rows"]}
+    assert 20 in by_iter and 60 in by_iter
+    assert by_iter[20]["ppo/ev_sparse"] == 0.80
+    assert by_iter[20]["perf/overall_sps"] == 190_000.0
+    assert by_iter[20]["exit/h2h_win_rate"] == 0.57
+    assert by_iter[60]["ppo/ev_sparse"] == 0.80
+    assert by_iter[60]["perf/overall_sps"] == 190_000.0
+    assert by_iter[60]["exit/h2h_win_rate"] == 0.42
