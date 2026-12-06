@@ -1120,10 +1120,16 @@ class ExItPhaseOrchestrator:
         exit_buffer: Any | None = None,
         parent_policy_hash: str | None = None,
     ) -> dict[str, float]:
-        """Execute one full periodic ExIt phase and return `exit/*` telemetry dict."""
-        fork_devices = [self.device] if self.device.type == "cuda" else []
-        with torch.random.fork_rng(devices=fork_devices):
-            torch.manual_seed(int(self._np_rng.integers(1, 2**31 - 1)))
+        """Execute one full periodic ExIt phase and return `exit/*` telemetry dict.
+
+        Note: Only fork the CPU default RNG (never CUDA default RNG, and never
+        call `torch.manual_seed` which resets CUDA default generator state),
+        because live inference CUDA graphs (`unified_slot.launch_infer`) hold
+        Philox offset state on the default CUDA generator. All ExIt CUDA/CPU
+        randomness uses isolated `self._torch_gen`, `self._np_rng`, and
+        `MuZeroSearchFrontend`'s private generators.
+        """
+        with torch.random.fork_rng(devices=[]):
             return self._run_phase_impl(
                 learner=learner,
                 current_step=current_step,

@@ -1708,6 +1708,14 @@ class AsyncPPORunner:
             pending_future = None
             pending_iter_info = None
 
+        _force_sync_next_learn = bool(
+            self.exit_phase is not None
+            and self.exit_buffer is not None
+            and self.exit_buffer.size > 0
+            and self.is_cuda
+            and self.learner._use_step_graphs
+        )
+
         try:
             while self.timesteps < self.cfg.total_timesteps:
                 if max_iterations is not None and iters_done >= max_iterations:
@@ -1739,7 +1747,15 @@ class AsyncPPORunner:
                     else None
                 )
 
-                if executor is not None:
+                sync_for_graph_capture = bool(
+                    self.exit_phase is not None
+                    and (
+                        _force_sync_next_learn
+                        or self.learner.needs_graph_capture(self.timesteps)
+                    )
+                )
+
+                if executor is not None and not sync_for_graph_capture:
                     pending_future = executor.submit(
                         self._run_learner_on_slot,
                         slot_idx,
@@ -1749,6 +1765,8 @@ class AsyncPPORunner:
                     )
                     pending_iter_info = (self.iteration, self.timesteps, col_metrics)
                 else:
+                    was_sync_recapture = sync_for_graph_capture
+                    _force_sync_next_learn = False
                     learn_metrics = self._run_learner_on_slot(
                         slot_idx, self.timesteps, do_plast, lam_override
                     )
@@ -1782,7 +1800,11 @@ class AsyncPPORunner:
                     ):
                         self.save_checkpoint(async_io=True)
                     self._maybe_update_league(self.iteration, self.timesteps, wall_s=row["wall_s"])
-                    _check_sps_watchdog(self.iteration, row["perf/overall_sps"])
+                    if was_sync_recapture:
+                        last_finalize_wall = time.perf_counter()
+                        low_sps_streak = 0
+                    else:
+                        _check_sps_watchdog(self.iteration, row["perf/overall_sps"])
 
                 if self.exit_phase is not None and self.exit_phase.should_trigger(self.timesteps):
                     # 1) Drain all async learner, checkpoint I/O, and SimGroup work before ExIt phase
@@ -1808,7 +1830,11 @@ class AsyncPPORunner:
                     )
 
                     # 3) Invalidate captured learner CUDA graphs (defense-in-depth after ExIt) & sync actor weights
+                    # Run the single next learner step synchronously so CUDA graph recapture on learn_stream
+                    # never overlaps with infer_stream graph replays (which share CUDAGenerator capture state).
                     self.learner.invalidate_step_graphs()
+                    if self.is_cuda and self.learner._use_step_graphs:
+                        _force_sync_next_learn = True
                     if self.is_cuda:
                         torch.cuda.synchronize(self.device)
                     self._sync_actor_weights_to_infer()

@@ -210,6 +210,32 @@ class PPOLearner:
         if self.is_cuda:
             self._ensure_capturable_optimizers()
 
+    def needs_graph_capture(self, current_step: int | None = None) -> bool:
+        """Return True if the next CUDA-graphed learner update will capture a new CUDA graph.
+
+        Used by AsyncPPORunner (only when ExIt is enabled) to run that single graph-capture
+        iteration synchronously so learn_stream capture never overlaps with infer_stream
+        CUDAGraph replays (which share PyTorch's device-global CUDAGenerator capture state).
+        """
+        if not (self._use_step_graphs and self.is_cuda):
+            return False
+        st = self._step_graph_state
+        if st is None:
+            return True
+        if st.get("critic_graph") is None:
+            return True
+        use_exit = False
+        if self._exit_aux_active and self._exit_buffer is not None and current_step is not None:
+            eff_lam = self._exit_buffer.effective_lambda(
+                self._exit_aux_kl_lambda,
+                int(current_step),
+                decay_with_age=self._exit_aux_decay_with_age,
+            )
+            use_exit = eff_lam > 0.0
+        if use_exit:
+            return st.get("actor_exit_graph") is None
+        return st.get("actor_graph") is None
+
     def _ensure_capturable_optimizers(self) -> None:
         """Ensure CUDA AdamW optimizers keep capturable=True and 0-d CUDA tensor LRs after resume."""
         if not self.is_cuda:
