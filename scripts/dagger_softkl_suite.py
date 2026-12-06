@@ -39,6 +39,7 @@ from rl.config import ModelConfig
 from rl.curriculum.dataset import load_snapshot_bank
 from rl.eval.bots import (
     ACTION_TABLE_90,
+    ChronosBot,
     ElementBot,
     EntityTxPolicy,
     LondonBot,
@@ -88,6 +89,8 @@ def _make_teacher(teacher_name: str, repo_root: Path):
         return ElementBot(repo_root / "third_party_bots" / "element" / "model.p", device="cpu")
     if teacher_name == "london":
         return LondonBot(repo_root / "third_party_bots" / "redd", device="cpu")
+    if teacher_name == "chronos":
+        return ChronosBot(repo_root / "third_party_bots" / "chronos", device="cpu")
     raise ValueError(f"Unsupported teacher: {teacher_name}")
 
 
@@ -159,6 +162,13 @@ def teacher_batch_probs29_and_ctrls(
         logits90 = teacher.policy(teacher.shared_head(x)).float().cpu()
         if action_masks is not None:
             logits90 = logits90.masked_fill(~action_masks.cpu().bool(), -1e9)
+        p90 = torch.softmax(logits90, dim=-1)
+        probs29 = p90 @ M_90_TO_29
+        idxs = logits90.argmax(dim=-1).numpy().astype(np.int32)
+        return probs29, ACTION_TABLE_90[idxs].copy()
+
+    if teacher_name == "chronos":
+        logits90 = teacher.act_batch_world_logits(arena_states, player_indices, action_masks)
         p90 = torch.softmax(logits90, dim=-1)
         probs29 = p90 @ M_90_TO_29
         idxs = logits90.argmax(dim=-1).numpy().astype(np.int32)
@@ -583,7 +593,7 @@ def _eval_game_worker(payload: dict[str, Any]) -> dict[str, Any]:
     reg_s = float(payload["regulation_seconds"])
 
     stu_pol = EntityTxPolicy(bundle_a, device="cpu", deterministic=(temp_a <= 0.0))
-    if opp_spec in {"necto", "nexto", "element", "london"}:
+    if opp_spec in {"necto", "nexto", "element", "london", "chronos"}:
         opps = [_make_teacher(opp_spec, repo_root) for _ in range(team_size)]
     else:
         opps = [EntityTxPolicy(opp_spec, device="cpu", deterministic=True) for _ in range(team_size)]
@@ -723,7 +733,7 @@ def run_one_teacher(
     device: torch.device,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    modes = [1, 2, 3] if teacher in {"necto", "nexto"} else [1]
+    modes = [1, 2, 3] if teacher in {"necto", "nexto", "chronos"} else [1]
     out_dir = Path(args.out_dir) / teacher
     work_dir = Path(args.work_dir) / teacher
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -734,7 +744,7 @@ def run_one_teacher(
     tact_1v1 = Path(args.tactical_1v1_bank)
     snaps: dict[int, str | None] = {}
     for ts in modes:
-        if ts == 1 and teacher in {"london", "element"} and tact_1v1.is_file():
+        if ts == 1 and teacher in {"london", "element", "chronos"} and tact_1v1.is_file():
             snaps[ts] = str(tact_1v1)
         else:
             p = sub_dir / f"subgames_{ts}v{ts}.bin"

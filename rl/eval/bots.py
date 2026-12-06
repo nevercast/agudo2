@@ -598,6 +598,298 @@ class LondonBot:
         return idx
 
 
+def _build_boost_pad_mirror_x() -> list[int]:
+    """Exact X-mirror permutation for the 34 CommonValues boost pads (tolerance 3 uu)."""
+    out: list[int] = []
+    for i in range(len(COMMON_BOOST_LOCATIONS)):
+        lx, ly = float(COMMON_BOOST_LOCATIONS[i, 0]), float(COMMON_BOOST_LOCATIONS[i, 1])
+        match = -1
+        for j in range(len(COMMON_BOOST_LOCATIONS)):
+            ox, oy = float(COMMON_BOOST_LOCATIONS[j, 0]), float(COMMON_BOOST_LOCATIONS[j, 1])
+            if abs(lx + ox) < 3.0 and abs(ly - oy) < 3.0:
+                match = j
+                break
+        if match < 0:
+            raise RuntimeError(f"Failed to find X-mirrored boost pad for index {i}")
+        out.append(match)
+    return out
+
+
+def _build_action90_mirror_x() -> np.ndarray:
+    """Exact X-mirror permutation of DefaultAction90 (negates steer, yaw, roll)."""
+    perm = np.zeros(NUM_ACTIONS, dtype=np.int64)
+    for i in range(NUM_ACTIONS):
+        mirrored = ACTION_TABLE_90[i].copy()
+        mirrored[1] *= -1.0  # steer
+        mirrored[3] *= -1.0  # yaw
+        mirrored[4] *= -1.0  # roll
+        dists = np.abs(ACTION_TABLE_90 - mirrored[None, :]).max(axis=1)
+        j = int(np.argmin(dists))
+        if dists[j] > 1e-5:
+            raise RuntimeError(f"Failed to find X-mirrored action for index {i}")
+        perm[i] = j
+    return perm
+
+
+BOOST_PAD_MIRROR_X: list[int] = _build_boost_pad_mirror_x()
+ACTION90_MIRROR_X: np.ndarray = _build_action90_mirror_x()
+ACTION90_MIRROR_X_T: torch.Tensor = torch.from_numpy(ACTION90_MIRROR_X)
+
+
+class ChronosBot:
+    """Python adapter for KingJake's Chronos v2.1 (1v1/2v2/3v3 AdvancedObsPadded 225 / DefaultAction 90 / ReLU)."""
+
+    name = "external_chronos"
+
+    def __init__(
+        self,
+        rlbot_dir: str | Path = "third_party_bots/chronos",
+        *,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        self.device = torch.device(device)
+        root = Path(rlbot_dir)
+        sh_path = root / "shared_head.lt"
+        if not sh_path.is_file():
+            sh_path = root / "SHARED_HEAD.lt"
+        pol_path = root / "policy.lt"
+        if not pol_path.is_file():
+            pol_path = root / "POLICY.lt"
+
+        sh_jit = torch.jit.load(str(sh_path), map_location="cpu")
+        pol_jit = torch.jit.load(str(pol_path), map_location="cpu")
+
+        self.shared_head = nn.Sequential(
+            nn.Linear(225, 960),
+            nn.LayerNorm(960),
+            nn.ReLU(),
+            nn.Linear(960, 960),
+            nn.LayerNorm(960),
+            nn.ReLU(),
+        )
+        self.policy = nn.Sequential(
+            nn.Linear(960, 960),
+            nn.LayerNorm(960),
+            nn.ReLU(),
+            nn.Linear(960, 800),
+            nn.LayerNorm(800),
+            nn.ReLU(),
+            nn.Linear(800, 640),
+            nn.LayerNorm(640),
+            nn.ReLU(),
+            nn.Linear(640, 640),
+            nn.LayerNorm(640),
+            nn.ReLU(),
+            nn.Linear(640, 90),
+        )
+        self.shared_head.load_state_dict(sh_jit.state_dict())
+        self.policy.load_state_dict(pol_jit.state_dict())
+        self.shared_head.to(self.device).eval()
+        self.policy.to(self.device).eval()
+
+        self._prev_action = np.zeros(8, dtype=np.float32)
+        self._pad_map: list[int] | None = None
+
+    def reset(self) -> None:
+        self._prev_action.fill(0.0)
+
+    @staticmethod
+    def _xform_vec(v: tuple[float, float, float], inv: bool, mirror_x: bool) -> np.ndarray:
+        """Apply InvertPhys then MirrorPhysX for pos, vel, forward, up."""
+        x, y, z = float(v[0]), float(v[1]), float(v[2])
+        if inv:
+            x, y = -x, -y
+        if mirror_x:
+            x = -x
+        return np.array([x, y, z], dtype=np.float32)
+
+    @staticmethod
+    def _xform_right_or_ang(v: tuple[float, float, float], inv: bool, mirror_x: bool) -> np.ndarray:
+        """Apply InvertPhys then MirrorPhysX for rotMat.right and angVel: (*= (1, -1, -1) on mirrorX)."""
+        x, y, z = float(v[0]), float(v[1]), float(v[2])
+        if inv:
+            x, y = -x, -y
+        if mirror_x:
+            y, z = -y, -z
+        return np.array([x, y, z], dtype=np.float32)
+
+    def _add_player_obs(
+        self,
+        out: list[float],
+        car: dict[str, Any],
+        inv: bool,
+        mirror_x: bool,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+    ) -> None:
+        pos_coef = 1.0 / 5000.0
+        vel_coef = 1.0 / 2300.0
+        ang_coef = 1.0 / 3.0
+
+        pos = self._xform_vec(car["pos"], inv, mirror_x)
+        vel = self._xform_vec(car["vel"], inv, mirror_x)
+        ang = self._xform_right_or_ang(car["ang_vel"], inv, mirror_x)
+        fwd = self._xform_vec(car["forward"], inv, mirror_x)
+        right = self._xform_right_or_ang(car["right"], inv, mirror_x)
+        up = self._xform_vec(car["up"], inv, mirror_x)
+
+        def dot_rot(vec: np.ndarray) -> list[float]:
+            return [float(np.dot(vec, fwd)), float(np.dot(vec, right)), float(np.dot(vec, up))]
+
+        out.extend((pos * pos_coef).tolist())
+        out.extend(fwd.tolist())
+        out.extend(up.tolist())
+        out.extend((vel * vel_coef).tolist())
+        out.extend((ang * ang_coef).tolist())
+        out.extend([x * ang_coef for x in dot_rot(ang)])
+        out.extend([x * pos_coef for x in dot_rot(ball_pos - pos)])
+        out.extend([x * vel_coef for x in dot_rot(ball_vel - vel)])
+        out.append(float(car["boost"]) / 100.0)
+        out.append(1.0 if car["is_on_ground"] else 0.0)
+        out.append(1.0 if car["has_flip_or_jump"] else 0.0)
+        out.append(1.0 if car["is_demoed"] else 0.0)
+        out.append(1.0 if car["has_jumped"] else 0.0)
+
+    def build_obs_225(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        prev_action: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, bool]:
+        """Build exact AdvancedObsPadded(maxPlayers=3) 225-float vector and mirror_x flag."""
+        cars = arena_state["cars"]
+        ego = cars[player_idx]
+        inv = ego["team"] == 1
+        inv_ego_x = -float(ego["pos"][0]) if inv else float(ego["pos"][0])
+        mirror_x = inv_ego_x > 0.0
+
+        pads = arena_state["boost_pads"]
+        if self._pad_map is None:
+            self._pad_map = _build_pad_index_map(pads)
+
+        ball_pos = self._xform_vec(arena_state["ball"]["pos"], inv, mirror_x)
+        ball_vel = self._xform_vec(arena_state["ball"]["vel"], inv, mirror_x)
+        ball_ang = self._xform_right_or_ang(arena_state["ball"]["ang_vel"], inv, mirror_x)
+
+        out: list[float] = []
+        out.extend((ball_pos / 5000.0).tolist())
+        out.extend((ball_vel / 2300.0).tolist())
+        out.extend((ball_ang / 3.0).tolist())
+
+        pa = (self._prev_action if prev_action is None else prev_action).copy()
+        if mirror_x:
+            pa[1] *= -1.0
+            pa[3] *= -1.0
+            pa[4] *= -1.0
+        out.extend(pa.tolist())
+
+        for i in range(34):
+            pad_idx = BOOST_PAD_MIRROR_X[i] if mirror_x else i
+            cmn_idx = (33 - pad_idx) if inv else pad_idx
+            p = pads[self._pad_map[cmn_idx]]
+            if p["is_active"]:
+                out.append(1.0)
+            else:
+                out.append(1.0 / (1.0 + float(p["cooldown"])))
+
+        self._add_player_obs(out, ego, inv, mirror_x, ball_pos, ball_vel)
+
+        teammates: list[list[float]] = []
+        opponents: list[list[float]] = []
+        for i, other in enumerate(cars):
+            if i == player_idx:
+                continue
+            p_obs: list[float] = []
+            self._add_player_obs(p_obs, other, inv, mirror_x, ball_pos, ball_vel)
+            if other["team"] == ego["team"]:
+                teammates.append(p_obs)
+            else:
+                opponents.append(p_obs)
+
+        if len(teammates) > 2 or len(opponents) > 3:
+            raise ValueError(
+                f"ChronosBot supports up to 3v3 (got {len(teammates)} teammates, {len(opponents)} opponents)"
+            )
+        while len(teammates) < 2:
+            teammates.append([0.0] * 29)
+        while len(opponents) < 3:
+            opponents.append([0.0] * 29)
+
+        for tm in teammates:
+            out.extend(tm)
+        for op in opponents:
+            out.extend(op)
+
+        arr = np.asarray(out, dtype=np.float32)
+        if arr.shape != (225,):
+            raise ValueError(f"ChronosBot expected 225 features, got {arr.shape}")
+        return arr, mirror_x
+
+    @torch.no_grad()
+    def act_batch_world_logits(
+        self,
+        arena_states: list[dict[str, Any]],
+        player_indices: list[int],
+        action_masks: torch.Tensor | None = None,
+        *,
+        use_last_controls: bool = True,
+    ) -> torch.Tensor:
+        """Return world-frame (un-mirrored) [B, 90] masked logits for inference or Soft-KL distillation."""
+        obs_list: list[np.ndarray] = []
+        mirrors: list[bool] = []
+        for st, pidx in zip(arena_states, player_indices):
+            pa = (
+                np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
+                if use_last_controls
+                else self._prev_action
+            )
+            obs_np, mx = self.build_obs_225(st, pidx, prev_action=pa)
+            obs_list.append(obs_np)
+            mirrors.append(mx)
+        x = torch.from_numpy(np.stack(obs_list, axis=0)).to(self.device)
+        logits = self.policy(self.shared_head(x)).float().cpu()
+        # Un-mirror logits back to world-frame action indices whenever mirror_x was active
+        for i, mx in enumerate(mirrors):
+            if mx:
+                logits[i] = logits[i, ACTION90_MIRROR_X_T]
+        if action_masks is not None:
+            logits = logits.masked_fill(~action_masks.cpu().bool(), -1e9)
+        return logits
+
+    @torch.no_grad()
+    def act_batch_controls(
+        self,
+        arena_states: list[dict[str, Any]],
+        player_indices: list[int],
+        action_masks: torch.Tensor,
+        *,
+        need_action90: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        del need_action90
+        logits = self.act_batch_world_logits(arena_states, player_indices, action_masks)
+        idxs = logits.argmax(dim=-1).numpy().astype(np.int32)
+        return idxs, ACTION_TABLE_90[idxs].copy()
+
+    @torch.no_grad()
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        logits = self.act_batch_world_logits(
+            [arena_state],
+            [player_idx],
+            action_mask.unsqueeze(0),
+            use_last_controls=False,
+        ).squeeze(0)
+        idx = int(logits.argmax().item())
+        self._prev_action = ACTION_TABLE_90[idx].copy()
+        return idx
+
+
 # ---------------------------------------------------------------------------
 # 4) External Benchmark Bot: Nexto (TorchScript Transformer + 90-action lookup)
 # ---------------------------------------------------------------------------

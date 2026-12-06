@@ -44,6 +44,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from rl.eval.bots import (
+    ChronosBot,
     ElementBot,
     EntityTxPolicy,
     LondonBot,
@@ -56,8 +57,8 @@ from rl.eval.ripple import RippleActionMode, RippleBot
 from rl.eval.runner import policy_cadence
 from sim_core import TERMINAL_NORMAL, make_sim_group
 
-ALL_EXTERNAL_1V1 = ["tensorbot", "element", "necto", "nexto", "london", "ripple"]
-MULTI_MODE_EXTERNAL = {"necto", "nexto"}
+ALL_EXTERNAL_1V1 = ["tensorbot", "element", "necto", "nexto", "london", "chronos", "ripple"]
+MULTI_MODE_EXTERNAL = {"necto", "nexto", "chronos"}
 ONE_V_ONE_ONLY = {"tensorbot", "element", "london", "ripple"}
 
 
@@ -74,6 +75,8 @@ def _build_opponent(opp_spec: str, repo_root: Path, seed: int = 0) -> Any:
         return NextoBot(tp / "nexto" / "nexto-model.pt", device="cpu")
     if key == "london":
         return LondonBot(tp / "redd", device="cpu")
+    if key == "chronos":
+        return ChronosBot(tp / "chronos", device="cpu")
     if key == "ripple":
         return RippleBot(
             tp / "ripple" / "ripple-v1.1.onnx",
@@ -440,7 +443,7 @@ def main(argv: list[str] | None = None) -> None:
     raw_opps: list[str] = []
     for o in args.opponents:
         if o.strip().lower() == "all":
-            raw_opps.extend(ALL_EXTERNAL_1V1 if args.mode == 1 else ["necto", "nexto"])
+            raw_opps.extend(ALL_EXTERNAL_1V1 if args.mode == 1 else ["necto", "nexto", "chronos"])
         else:
             raw_opps.append(o.strip())
 
