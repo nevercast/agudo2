@@ -257,8 +257,7 @@ def verify_zoo_throughput_gate(
         infer_stream = torch.cuda.Stream(device=device)
         with torch.cuda.stream(infer_stream):
             for _ in range(5):
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    logits = model.actor_logits(ent, em, am)
+                logits = model.actor_logits(ent, em, am)
                 if is_factored:
                     act_m = factored_active_axis_mask(ent, am)
                     sample_factored_gumbel_max(logits, act_m)
@@ -269,8 +268,7 @@ def verify_zoo_throughput_gate(
         t0 = time.perf_counter()
         with torch.cuda.stream(infer_stream):
             for _ in range(bench_iters):
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    logits = model.actor_logits(ent, em, am)
+                logits = model.actor_logits(ent, em, am)
                 if is_factored:
                     act_m = factored_active_axis_mask(ent, am)
                     sample_factored_gumbel_max(logits, act_m)
@@ -469,8 +467,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--ffn-dim", type=int, default=768)
 
     # Stage 1 knobs
-    ap.add_argument("--h-max", type=float, default=0.75, help="Per-state teacher entropy cap in nats (0.6..0.9)")
-    ap.add_argument("--reverse-kl-weight", type=float, default=0.70, help="Weight on Reverse KL in Stage 1 blend")
+    ap.add_argument("--h-max", type=float, default=0.75, help="Per-state teacher entropy cap in nats (0.25..0.75)")
+    ap.add_argument("--reverse-kl-weight", type=float, default=0.0, help="Weight on Reverse KL in Stage 1/2 blend (0.0 = pure Forward KL)")
+    ap.add_argument("--s1-last-controls-dropout", type=float, default=0.25, help="Probability of zeroing entities[:, 7, 18:26] during Stage 1 actor training")
     ap.add_argument("--dagger-rounds", type=int, default=3)
     ap.add_argument("--base-frames", type=int, default=600_000)
     ap.add_argument("--dagger-frames", type=int, default=400_000)
@@ -484,6 +483,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Stage 2 knobs
     ap.add_argument("--s2-rollout-frames", type=int, default=100_000)
     ap.add_argument("--s2-gate-frac", type=float, default=0.125)
+    ap.add_argument("--s2-gate-entropy-thresh", type=float, default=2.80)
     ap.add_argument("--s2-max-roots", type=int, default=8_000)
     ap.add_argument("--s2-candidates", type=int, default=64)
     ap.add_argument("--s2-survivors", type=int, default=16)
@@ -529,6 +529,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Runtime
     ap.add_argument("--sim-threads", type=int, default=0)
     ap.add_argument("--device", type=str, default="auto")
+    ap.add_argument("--use-bf16", action="store_true", default=False, help="Opt-in bf16 autocast for training updates (external teachers & rollout/eval stay fp32)")
     ap.add_argument("--seed", type=int, default=20260905)
     ap.add_argument("--smoke", action="store_true", default=False, help="Fast local CPU/GPU end-to-end smoke run")
     return ap.parse_args(argv)
@@ -606,12 +607,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             epochs=args.s1_epochs,
             batch_size=args.s1_batch_size,
             lr=args.s1_lr,
+            last_controls_dropout_prob=args.s1_last_controls_dropout,
             critic_epochs=args.critic_epochs,
             critic_batch_size=min(2048, args.s1_batch_size),
             num_arenas=4 if args.smoke else int(args.s1_arenas),
             sim_threads=sim_threads,
             snapshot_banks=snap_banks,
             device=str(device),
+            use_bf16=bool(args.use_bf16),
             seed=args.seed,
         )
         s1_res = run_stage1_dagger(s1_cfg)
@@ -635,6 +638,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             modes=modes,
             rollout_frames_per_mode=args.s2_rollout_frames,
             target_gate_fraction=args.s2_gate_frac,
+            gate_entropy_thresh=args.s2_gate_entropy_thresh,
             max_search_roots_per_mode=args.s2_max_roots,
             num_candidates=args.s2_candidates,
             num_survivors=args.s2_survivors,
@@ -656,6 +660,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             collect_arenas=4 if args.smoke else 16,
             sim_threads=sim_threads,
             snapshot_banks=snap_banks,
+            use_bf16=bool(args.use_bf16),
             device=str(device),
             seed=args.seed + 2000,
         )
@@ -685,6 +690,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             minibatch_size=min(4096, max(64, args.s1_batch_size)),
             min_steady_sps=args.s3_min_steady_sps,
             checkpoint_interval_iters=2 if args.smoke else 10,
+            use_bf16=bool(args.use_bf16),
             device=str(device),
             seed=args.seed + 3000,
         )

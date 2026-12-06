@@ -77,7 +77,7 @@ class SearchConfig:
     target_gate_fraction: float = 0.125
     max_search_roots_per_mode: int = 8_000
     gate_dv_thresh: float = 0.08
-    gate_entropy_thresh: float = 1.60
+    gate_entropy_thresh: float = 2.80       # Above Chronos/Nexto routine H~2.3-2.6 so gate focuses on true tactical spikes
     gate_ball_prox_uu: float = 950.0
     gate_5050_ego_uu: float = 1500.0
     gate_5050_opp_uu: float = 1200.0
@@ -107,7 +107,7 @@ class SearchConfig:
     tau_floor: float = 0.02
     beta: float = 2.0
     v_mix_root_weight: float = 0.5
-    reverse_kl_weight: float = 0.70
+    reverse_kl_weight: float = 0.0
 
     # Mixed-minibatch distillation optimization
     epochs: int = 4
@@ -122,7 +122,7 @@ class SearchConfig:
     snapshot_banks: dict[int, str] = field(default_factory=dict)
     kickoff_weight: float = 0.50
     subgame_seconds: float = 20.0
-    use_bf16: bool = True
+    use_bf16: bool = False                  # Opt-in training autocast; search rollouts & critic eval always run in fp32
     device: str = "auto"
     seed: int = 20260905
 
@@ -334,7 +334,8 @@ class SequentialHalvingSearcher:
         self.teacher = teacher
         self.cfg = cfg
         self.device = device
-        self.use_bf16 = bool(cfg.use_bf16 and device.type == "cuda")
+        # Search rollout actions and leaf critic evals always run in fp32 to match fp32 evaluation bit-for-bit.
+        self.use_bf16 = False
         self.zoo_opps = zoo_opps or []
 
         self.m_cands = max(2, min(int(cfg.num_candidates), NUM_ACTIONS))
@@ -928,7 +929,8 @@ def collect_search_and_standard_data(
     total_frames = n_steps * total_p
     is_factored = bool(getattr(student, "is_factored", True))
     tgt_dim = FACTORED_TOTAL_LOGITS if is_factored else NUM_ACTIONS
-    use_bf16 = bool(cfg.use_bf16 and device.type == "cuda")
+    # Rollout collection actions and critic value gating always run in fp32 to match fp32 evaluation bit-for-bit.
+    use_bf16 = False
 
     std_ent = torch.empty((total_frames, ENTITY_COUNT, ENTITY_DIM), dtype=torch.bfloat16)
     std_em = torch.empty((total_frames, ENTITY_COUNT), dtype=torch.uint8)

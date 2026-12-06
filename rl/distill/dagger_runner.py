@@ -73,9 +73,9 @@ class DaggerConfig:
     init_bundle: str | None = None
 
     # Denoised KL hyperparameters
-    h_max: float = 0.75                     # Per-state entropy cap in nats (0.6..0.9)
+    h_max: float = 0.75                     # Per-state entropy cap in nats (0.25..0.75)
     t_min: float = 0.02                     # Minimum temperature floor
-    reverse_kl_weight: float = 0.70         # 0.7 Reverse KL + 0.3 Forward KL
+    reverse_kl_weight: float = 0.0          # 0.0 = pure Forward KL (ablate 0.0 vs 0.3..0.7)
 
     # DAgger schedule
     dagger_rounds: int = 3
@@ -94,6 +94,7 @@ class DaggerConfig:
     lr: float = 6e-4
     lr_decay_per_round: float = 0.80
     weight_decay: float = 1e-4
+    last_controls_dropout_prob: float = 0.25  # Randomly zero entities[:, 7, 18:26] during actor training (breaks causal confusion)
 
     # Sparse-Goal HL-Gauss Critic Calibration
     train_critic: bool = True
@@ -109,7 +110,7 @@ class DaggerConfig:
     num_arenas: int = 16
     sim_threads: int = 0
     device: str = "auto"
-    use_bf16: bool = True
+    use_bf16: bool = False                   # Opt-in training autocast; rollout & val inference always run in fp32
     seed: int = 20260905
     keep_shards: bool = False
 
@@ -129,12 +130,13 @@ def _student_act_batch(
     amask: torch.Tensor,
     *,
     device: torch.device,
-    use_bf16: bool,
+    use_bf16: bool = False,
     temperature: float = 0.0,
 ) -> np.ndarray:
     e_dev = ent.to(device=device, dtype=torch.float32, non_blocking=True)
     m_dev = emask.to(device=device, non_blocking=True)
     a_dev = amask.to(device=device, non_blocking=True)
+    # Rollout inference runs strictly in fp32 unless explicitly overridden so rollouts match fp32 eval bit-for-bit.
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(use_bf16 and device.type == "cuda")):
         logits = student.actor_logits(e_dev, m_dev, a_dev)
     lf = logits.float()
@@ -273,7 +275,8 @@ def collect_dagger_shard(
     goals_recorded = 0
 
     cursor = 0
-    use_bf16 = bool(cfg.use_bf16 and device.type == "cuda")
+    # Student DAgger rollouts always run in fp32 so closed-loop trajectories match fp32 evaluation bit-for-bit.
+    rollout_bf16 = False
 
     for _step in range(n_steps):
         # 1) Snapshot current-step obs & raw state, then overlap 7-tick physics first-half with GPU inference!
@@ -346,7 +349,13 @@ def collect_dagger_shard(
             stu_c = np.zeros((rec_per_step, 8), dtype=np.float32)
             if gp_t is not None:
                 stu_c[rec_greedy_pos] = _student_act_batch(
-                    student, rec_ent[gp_t], rec_em[gp_t], rec_am[gp_t], device=device, use_bf16=use_bf16, temperature=0.0
+                    student,
+                    rec_ent[gp_t],
+                    rec_em[gp_t],
+                    rec_am[gp_t],
+                    device=device,
+                    use_bf16=rollout_bf16,
+                    temperature=0.0,
                 )
                 act_m_g = factored_active_axis_mask(rec_ent[gp_t], rec_am[gp_t]).numpy() > 0.5
                 eq = np.all((np.abs(stu_c[rec_greedy_pos] - rec_t_ctrls[rec_greedy_pos]) < 0.25) | (~act_m_g), axis=-1)
@@ -359,7 +368,7 @@ def collect_dagger_shard(
                     rec_em[sp_t],
                     rec_am[sp_t],
                     device=device,
-                    use_bf16=use_bf16,
+                    use_bf16=rollout_bf16,
                     temperature=cfg.stoch_temp,
                 )
             exec_ctrls[rec_flat] = stu_c
@@ -517,6 +526,7 @@ def train_dagger_actor_round(
     total_steps = max(1, int(cfg.epochs) * math.ceil(n / bs))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=float(lr) * 0.06)
     use_bf16 = bool(cfg.use_bf16 and device.type == "cuda")
+    lc_drop = float(max(0.0, min(1.0, cfg.last_controls_dropout_prob)))
 
     last_val: dict[str, dict[str, float]] = {}
     last_train_loss = 0.0
@@ -530,6 +540,10 @@ def train_dagger_actor_round(
             em = data["entity_mask"][idx].to(device=device)
             am = data["action_mask"][idx].to(device=device)
             tp = data["target_probs"][idx].to(device=device, dtype=torch.float32)
+            if lc_drop > 0.0:
+                drop_mask = torch.rand((ent.shape[0],), device=device) < lc_drop
+                if bool(drop_mask.any()):
+                    ent[drop_mask, 7, 18:26] = 0.0
             loss, _ = _compute_student_loss(
                 model, ent, em, am, tp, reverse_weight=cfg.reverse_kl_weight, use_bf16=use_bf16, device=device
             )
@@ -540,8 +554,9 @@ def train_dagger_actor_round(
             sched.step()
             tr_loss += float(loss.item()) * idx.numel()
         last_train_loss = tr_loss / max(n, 1)
+        # Always evaluate validation in fp32 so reported metrics match fp32 evaluation bit-for-bit.
         last_val = evaluate_dagger_val(
-            model, val_by_mode, reverse_weight=cfg.reverse_kl_weight, device=device, use_bf16=use_bf16
+            model, val_by_mode, reverse_weight=cfg.reverse_kl_weight, device=device, use_bf16=False
         )
 
     meta = save_checkpoint_bundle(out_bundle, model, step=round_idx, iteration=round_idx, run_name=run_name)
@@ -643,8 +658,7 @@ def calibrate_sparse_goal_critic(
             idx = eval_idx[s : s + bs]
             eb = ent_all[idx].to(device=device, dtype=torch.float32)
             mb = em_all[idx].to(device=device)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                preds_l.append(hl_critic.predict_value(eb, mb).cpu())
+            preds_l.append(hl_critic.predict_value(eb, mb).cpu())
         preds = torch.cat(preds_l, dim=0)
         y_ev = y_all[eval_idx]
         val_mse = float(F.mse_loss(preds, y_ev).item())
@@ -733,7 +747,8 @@ def run_stage1_dagger(cfg: DaggerConfig) -> dict[str, Any]:
 
     print(
         f"[Stage 1] Denoised DAgger: teacher={teacher.name} modes={modes} "
-        f"h_max={cfg.h_max} rev_w={cfg.reverse_kl_weight} action_space={mcfg.action_space} device={device}",
+        f"h_max={cfg.h_max} rev_w={cfg.reverse_kl_weight} lc_drop={cfg.last_controls_dropout_prob} "
+        f"action_space={mcfg.action_space} device={device}",
         flush=True,
     )
 

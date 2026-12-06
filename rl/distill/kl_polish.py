@@ -92,7 +92,7 @@ class KLPolishConfig:
     # Reliability & runtime
     min_steady_sps: float = 0.0             # Low-SPS watchdog (abort after 3 slow iters past iter 5)
     checkpoint_interval_iters: int = 10
-    use_bf16: bool = True
+    use_bf16: bool = False                  # Pure fp32 default so rollout old_lp, anchor KL, and PPO updates match fp32 eval
     device: str = "auto"
     seed: int = 20260905
 

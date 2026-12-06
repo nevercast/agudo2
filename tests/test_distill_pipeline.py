@@ -502,6 +502,97 @@ def test_anchor_kl_reverse_and_forward():
     assert z_s2.grad is not None and torch.isfinite(z_s2.grad).all()
 
 
+def test_fp32_defaults_gate_entropy_and_last_controls_dropout(tmp_path: Path):
+    """Regression checks for fp32 defaults, Chronos-safe gate entropy threshold, and last_controls dropout."""
+    from rl.distill.dagger_runner import DaggerConfig, train_dagger_actor_round
+    from rl.distill.kl_polish import KLPolishConfig
+
+    # 1) Pure fp32 defaults across all 3 stages
+    dcfg = DaggerConfig(teacher="chronos", out_dir=str(tmp_path))
+    scfg = SearchConfig(teacher="chronos", init_bundle="", out_dir=str(tmp_path))
+    kcfg = KLPolishConfig(teacher="chronos", init_bundle="", out_dir=str(tmp_path))
+    assert dcfg.use_bf16 is False
+    assert scfg.use_bf16 is False
+    assert kcfg.use_bf16 is False
+    assert dcfg.reverse_kl_weight == 0.0
+    assert dcfg.last_controls_dropout_prob == pytest.approx(0.25)
+    assert scfg.gate_entropy_thresh >= 2.5
+
+    # 2) Routine Chronos entropy (2.4 nats) in midfield does NOT false-trigger frame gate
+    ent = torch.zeros(2, ENTITY_COUNT, ENTITY_DIM)
+    em = torch.ones(2, ENTITY_COUNT, dtype=torch.uint8)
+    ent[:, 0, 0:3] = torch.tensor([0.5, -0.5, 0.05])
+    ent[:, 1, 0:3] = torch.tensor([-0.5, 0.5, 0.05])
+    dv = torch.tensor([0.01, 0.01])
+    h = torch.tensor([2.4, 3.1])
+    trig, _ = compute_frame_gate_mask_and_scores(ent, em, dv, h, scfg)
+    assert trig.tolist() == [False, True]
+
+    # 3) External teachers never carry a CUDA bf16 autocast toggle
+    if (REPO_ROOT / "third_party_bots" / "chronos" / "policy.lt").is_file():
+        tch = DistillTeacher("chronos", device="cpu", repo_root=REPO_ROOT)
+        assert not hasattr(tch, "_use_bf16")
+
+    # 4) Stage 1 actor training with last_controls_dropout_prob=1.0 & equivariant_x_mirror=True
+    n = 32
+    shard_ent = torch.randn(n, ENTITY_COUNT, ENTITY_DIM, dtype=torch.float32)
+    shard_ent[:, 7, 18:26] = 1.0  # Non-zero last_controls
+    shard_em = torch.ones(n, ENTITY_COUNT, dtype=torch.uint8)
+    shard_am = torch.ones(n, NUM_ACTIONS, dtype=torch.uint8)
+    shard_tp = torch.zeros(n, 29, dtype=torch.float32)
+    for k in range(8):
+        s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
+        shard_tp[:, s] = 1.0
+    shard_path = tmp_path / "lc_shard.pt"
+    torch.save(
+        {
+            "entities": shard_ent.to(torch.bfloat16),
+            "entity_mask": shard_em,
+            "action_mask": shard_am,
+            "target_probs": shard_tp.to(torch.bfloat16),
+            "goal_return": torch.zeros(n),
+            "has_goal": torch.zeros(n, dtype=torch.uint8),
+        },
+        shard_path,
+    )
+    mcfg = ModelConfig(
+        d_model=64, n_heads=4, n_layers=1, ffn_dim=128, action_space="factored8", equivariant_x_mirror=True
+    )
+    stu = ActorCriticEntityTx(mcfg)
+    cfg_drop = DaggerConfig(
+        teacher="chronos",
+        out_dir=str(tmp_path),
+        epochs=1,
+        batch_size=16,
+        last_controls_dropout_prob=1.0,
+        reverse_kl_weight=0.0,
+        device="cpu",
+    )
+    val_pack = {
+        "1v1": {
+            "entities": shard_ent.to(torch.bfloat16),
+            "entity_mask": shard_em,
+            "action_mask": shard_am,
+            "target_probs": shard_tp.to(torch.bfloat16),
+        }
+    }
+    res = train_dagger_actor_round(
+        stu,
+        [str(shard_path)],
+        val_pack,
+        out_bundle=tmp_path / "lc_bundle",
+        run_name="test-lc-drop",
+        round_idx=0,
+        cfg=cfg_drop,
+        lr=1e-3,
+        device=torch.device("cpu"),
+    )
+    assert res["train_loss"] >= 0.0
+    assert (tmp_path / "lc_bundle").is_dir()
+    # Val tensor must remain unmutated
+    assert torch.all(val_pack["1v1"]["entities"][:, 7, 18:26].float() == 1.0)
+
+
 @pytest.mark.skipif(
     not (REPO_ROOT / "third_party_bots" / "redd" / "policy.lt").is_file(),
     reason="London teacher weights not present",

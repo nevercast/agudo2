@@ -182,7 +182,6 @@ class DistillTeacher:
 
         self._m90_to_29 = M_90_TO_29.to(self.device)
         self._action90_mirror_x = ACTION90_MIRROR_X_T.to(self.device)
-        self._use_bf16 = self.device.type == "cuda"
 
     @torch.no_grad()
     def _raw_logits90_external_fast(
@@ -192,7 +191,7 @@ class DistillTeacher:
         player_indices: torch.Tensor,
         action_masks: torch.Tensor,
     ) -> torch.Tensor:
-        """Zero-dict GPU-vectorized [B, 90] masked logits for Chronos, London, or Nexto."""
+        """Zero-dict GPU-vectorized fp32 [B, 90] masked logits for Chronos, London, or Nexto."""
         ball, cars, pads_cmn = raw_states
         a_idx = arena_indices.to(self.device, dtype=torch.long, non_blocking=True)
         p_idx = player_indices.to(self.device, dtype=torch.long, non_blocking=True)
@@ -200,9 +199,7 @@ class DistillTeacher:
 
         if self.name == "chronos":
             x, mirror_x = build_chronos_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
-                logits = self.bot.policy(self.bot.shared_head(x))
-            logits = logits.float()
+            logits = self.bot.policy(self.bot.shared_head(x)).float()
             # Vectorized GPU un-mirror (replaces Python per-sample loop!)
             logits = torch.where(
                 mirror_x.unsqueeze(-1),
@@ -213,9 +210,8 @@ class DistillTeacher:
 
         if self.name == "london":
             x = build_london_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
-                logits = self.bot.policy(self.bot.shared_head(x))
-            return logits.float().masked_fill(~am, NEG_INF_MASK_VALUE)
+            logits = self.bot.policy(self.bot.shared_head(x)).float()
+            return logits.masked_fill(~am, NEG_INF_MASK_VALUE)
 
         if self.name == "nexto":
             q, kv, m = build_nexto_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
@@ -277,8 +273,7 @@ class DistillTeacher:
 
         if self.name == "element":
             x = build_element_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
-                cat_logits, ber_logits = self.bot.actor(x)
+            cat_logits, ber_logits = self.bot.actor(x)
             cat_logits = cat_logits.float()
             ber_logits = ber_logits.float()
             p_cat = F.softmax(cat_logits, dim=-1)
