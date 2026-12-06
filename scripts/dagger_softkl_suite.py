@@ -101,9 +101,12 @@ def teacher_batch_probs29_and_ctrls(
     arena_states: list[dict[str, Any]],
     player_indices: list[int],
     action_masks: torch.Tensor | None = None,
+    *,
+    teacher_temp: float = 1.0,
 ) -> tuple[torch.Tensor, np.ndarray]:
     """Return exact [B, 29] factored8 marginal probabilities and argmax controls [B, 8]."""
     bsz = len(arena_states)
+    inv_t = 1.0 / max(1e-4, float(teacher_temp))
 
     if teacher_name == "necto":
         qs, kvs, ms = [], [], []
@@ -169,7 +172,7 @@ def teacher_batch_probs29_and_ctrls(
 
     if teacher_name == "chronos":
         logits90 = teacher.act_batch_world_logits(arena_states, player_indices, action_masks)
-        p90 = torch.softmax(logits90, dim=-1)
+        p90 = torch.softmax(logits90 * inv_t, dim=-1)
         probs29 = p90 @ M_90_TO_29
         idxs = logits90.argmax(dim=-1).numpy().astype(np.int32)
         return probs29, ACTION_TABLE_90[idxs].copy()
@@ -247,6 +250,7 @@ def _collect_worker(payload: dict[str, Any]) -> dict[str, Any]:
     student_bundle = payload["student_bundle"]
     vs_teacher = bool(payload["vs_teacher"])
     stoch_frac = float(payload["stoch_frac"])
+    teacher_temp = float(payload.get("teacher_temp", 1.0))
 
     t0 = time.perf_counter()
     teacher = _make_teacher(teacher_name, repo_root)
@@ -320,7 +324,9 @@ def _collect_worker(payload: dict[str, Any]) -> dict[str, Any]:
                 q_flat.append(a * p_per_arena + lp)
 
         q_amask = buf.action_mask[torch.tensor(q_flat, dtype=torch.long)]
-        all_p29, all_t_ctrls = teacher_batch_probs29_and_ctrls(teacher_name, teacher, q_states, q_lps, q_amask)
+        all_p29, all_t_ctrls = teacher_batch_probs29_and_ctrls(
+            teacher_name, teacher, q_states, q_lps, q_amask, teacher_temp=teacher_temp
+        )
 
         rec_p_list, rec_tc_list, opp_tc_list = [], [], []
         pos = 0
@@ -411,6 +417,7 @@ def collect_mode(
     base_seed: int,
     student_bundle: str | None,
     stoch_frac: float,
+    teacher_temp: float = 1.0,
 ) -> list[dict[str, Any]]:
     per_w = max(1, math.ceil(total_frames / workers))
     payloads = []
@@ -431,6 +438,7 @@ def collect_mode(
                 "student_bundle": student_bundle,
                 "vs_teacher": vs_t,
                 "stoch_frac": stoch_frac,
+                "teacher_temp": float(teacher_temp),
             }
         )
     return [f.result() for f in [pool.submit(_collect_worker, p) for p in payloads]]
@@ -783,6 +791,7 @@ def run_one_teacher(
             base_seed=91000 + ts * 10000,
             student_bundle=None,
             stoch_frac=0.0,
+            teacher_temp=float(args.teacher_temp),
         )
         val_by_mode[mode] = load_shards([s["shard"] for s in v_stats], cap=args.val_frames_per_mode)
 
@@ -801,6 +810,7 @@ def run_one_teacher(
             base_seed=11000 + ts * 10000,
             student_bundle=None,
             stoch_frac=0.0,
+            teacher_temp=float(args.teacher_temp),
         )
         all_shards.extend([s["shard"] for s in b_stats])
         print(
@@ -862,6 +872,7 @@ def run_one_teacher(
                 base_seed=100000 * r + ts * 10000,
                 student_bundle=str(cur_bundle),
                 stoch_frac=args.stoch_frac,
+                teacher_temp=float(args.teacher_temp),
             )
             all_shards.extend([s["shard"] for s in d_stats])
             ags = [s["exact8_agree"] for s in d_stats if s["exact8_agree"] is not None]
@@ -994,6 +1005,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--batch-size", type=int, default=4096)
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--stoch-frac", type=float, default=0.25)
+    ap.add_argument("--teacher-temp", type=float, default=1.0, help="Softmax temperature for teacher logits before M_90_TO_29 projection")
     ap.add_argument("--fixed-temp", type=float, default=0.3)
     ap.add_argument("--eval-pairs", type=int, default=8)
     ap.add_argument("--regulation-seconds", type=float, default=180.0)
