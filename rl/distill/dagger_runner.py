@@ -72,9 +72,10 @@ class DaggerConfig:
     ffn_dim: int = 768
     init_bundle: str | None = None
 
-    # Denoised KL hyperparameters
-    h_max: float = 0.75                     # Per-state entropy cap in nats (0.25..0.75)
-    t_min: float = 0.02                     # Minimum temperature floor
+    # Target distribution & KL hyperparameters
+    teacher_temp: float | None = None       # None -> teacher.default_teacher_temp (<=0 opts into legacy h_max cap)
+    h_max: float = 0.75                     # Legacy per-state entropy cap in nats (only used if teacher_temp <= 0)
+    t_min: float = 0.02                     # Minimum temperature floor for legacy entropy cap
     reverse_kl_weight: float = 0.0          # 0.0 = pure Forward KL (ablate 0.0 vs 0.3..0.7)
 
     # DAgger schedule
@@ -85,16 +86,17 @@ class DaggerConfig:
     stoch_frac: float = 0.25
     stoch_temp: float = 0.70
     kickoff_weight: float = 0.50
-    subgame_seconds: float = 20.0
+    subgame_seconds: float = 15.0
     snapshot_banks: dict[int, str] = field(default_factory=dict)
 
     # Optimization
-    epochs: int = 5
+    epochs: int = 10
     batch_size: int = 4096
     lr: float = 6e-4
     lr_decay_per_round: float = 0.80
     weight_decay: float = 1e-4
-    last_controls_dropout_prob: float = 0.25  # Randomly zero entities[:, 7, 18:26] during actor training (breaks causal confusion)
+    preserve_optimizer: bool = True         # Preserve AdamW moments across DAgger rounds with short LR warmup
+    last_controls_dropout_prob: float = 0.0 # Opt-in: randomly zero entities[:, 7, 18:26] during actor training
 
     # Sparse-Goal HL-Gauss Critic Calibration
     train_critic: bool = True
@@ -113,6 +115,52 @@ class DaggerConfig:
     use_bf16: bool = False                   # Opt-in training autocast; rollout & val inference always run in fp32
     seed: int = 20260905
     keep_shards: bool = False
+
+
+def compute_stratified_stoch_arenas(
+    num_arenas: int,
+    n_vs_teacher: int,
+    stoch_frac: float,
+) -> set[int]:
+    """Stratify stochastic exploration arenas proportionally across vs-teacher and vs-student strata.
+
+    Arenas ``[0, n_vs_teacher)`` are Student-vs-Teacher (1 recorded team per arena) and
+    ``[n_vs_teacher, num_arenas)`` are Student-vs-Student (2 recorded teams per arena).
+    Stratifying ensures both strata — and the total recorded frame pool — receive the
+    exact requested ``stoch_frac`` exploration rate rather than concentrating all
+    stochasticity inside vs-teacher arenas.
+    """
+    f = max(0.0, min(1.0, float(stoch_frac)))
+    if f <= 0.0 or num_arenas <= 0:
+        return set()
+    n_t = max(0, min(int(n_vs_teacher), int(num_arenas)))
+    n_s = int(num_arenas) - n_t
+    n_stoch_t = int(round(n_t * f))
+    n_stoch_s = int(round(n_s * f))
+    stoch: set[int] = set(range(n_stoch_t))
+    stoch.update(range(n_t, n_t + n_stoch_s))
+    return stoch
+
+
+def _compute_round_lr(
+    step: int,
+    total_steps: int,
+    peak_lr: float,
+    *,
+    warmup_steps: int = 0,
+    min_lr_ratio: float = 0.06,
+    warmup_start_ratio: float = 0.08,
+) -> float:
+    """Smooth per-step learning rate: optional linear warmup followed by cosine decay."""
+    total = max(1, int(total_steps))
+    min_lr = float(peak_lr) * float(min_lr_ratio)
+    eff_warmup = min(max(0, int(warmup_steps)), total // 4)
+    if eff_warmup > 0 and step < eff_warmup:
+        start_lr = float(peak_lr) * float(warmup_start_ratio)
+        return start_lr + (float(peak_lr) - start_lr) * (float(step) / float(eff_warmup))
+    decay_steps = max(1, total - eff_warmup)
+    progress = min(1.0, max(0.0, float(step - eff_warmup) / float(decay_steps)))
+    return min_lr + 0.5 * (float(peak_lr) - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
 def _resolve_device(device: str) -> torch.device:
@@ -253,13 +301,19 @@ def collect_dagger_shard(
     if teacher.needs_arena_state and hasattr(grp, "fill_raw_states"):
         raw_buf = RawStateBuffers(grp, pin_memory=(device.type == "cuda"))
 
-    # Determine stochastic vs greedy arenas among recorded slots
-    n_stoch_arenas = int(round(num_arenas * stoch_frac)) if student is not None else 0
-    stoch_arenas = set(range(n_stoch_arenas))
+    # Determine stochastic vs greedy arenas stratified across vs-teacher and vs-student arenas
+    stoch_arenas = (
+        compute_stratified_stoch_arenas(num_arenas, n_vs_teacher, stoch_frac)
+        if student is not None
+        else set()
+    )
     rec_greedy_pos = [i for i, a in enumerate(rec_arena_of) if a not in stoch_arenas]
     rec_stoch_pos = [i for i, a in enumerate(rec_arena_of) if a in stoch_arenas]
     gp_t = torch.tensor(rec_greedy_pos, dtype=torch.long) if rec_greedy_pos else None
     sp_t = torch.tensor(rec_stoch_pos, dtype=torch.long) if rec_stoch_pos else None
+
+    raw_temp = cfg.teacher_temp if cfg.teacher_temp is not None else teacher.default_teacher_temp
+    eff_teacher_temp: float | None = float(raw_temp) if float(raw_temp) > 0.0 else None
 
     # Per-arena trajectory buffers for sparse-goal return attribution:
     # arena_segments[a] holds list of (global_row_idx, is_blue_bool) for current rally.
@@ -316,6 +370,7 @@ def collect_dagger_shard(
             raw_states=raw_dev,
             arena_indices=q_arena_t if raw_dev is not None else None,
             target_action_space=cfg.action_space,
+            teacher_temp=eff_teacher_temp,
             h_max=cfg.h_max,
             t_min=cfg.t_min,
             return_logits90=False,
@@ -504,6 +559,8 @@ def train_dagger_actor_round(
     cfg: DaggerConfig,
     lr: float,
     device: torch.device,
+    optimizer: torch.optim.Optimizer | None = None,
+    warmup_steps: int = 0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     data = load_dagger_shards(shards)
@@ -518,23 +575,29 @@ def train_dagger_actor_round(
         p.requires_grad_(True)
 
     actor_params = list(model.actor_trunk.parameters()) + list(model.actor_head.parameters())
-    opt_kw: dict[str, Any] = {"lr": float(lr), "weight_decay": float(cfg.weight_decay)}
-    if device.type == "cuda":
-        opt_kw["fused"] = True
-    opt = torch.optim.AdamW(actor_params, **opt_kw)
+    if optimizer is not None:
+        opt = optimizer
+    else:
+        opt_kw: dict[str, Any] = {"lr": float(lr), "weight_decay": float(cfg.weight_decay)}
+        if device.type == "cuda":
+            opt_kw["fused"] = True
+        opt = torch.optim.AdamW(actor_params, **opt_kw)
     bs = min(int(cfg.batch_size), max(n, 1))
     total_steps = max(1, int(cfg.epochs) * math.ceil(n / bs))
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=float(lr) * 0.06)
     use_bf16 = bool(cfg.use_bf16 and device.type == "cuda")
     lc_drop = float(max(0.0, min(1.0, cfg.last_controls_dropout_prob)))
 
     last_val: dict[str, dict[str, float]] = {}
     last_train_loss = 0.0
+    step_idx = 0
     for _ep in range(1, int(cfg.epochs) + 1):
         model.train()
         perm = torch.randperm(n)
         tr_loss = 0.0
         for s in range(0, n, bs):
+            cur_lr = _compute_round_lr(step_idx, total_steps, float(lr), warmup_steps=warmup_steps)
+            for pg in opt.param_groups:
+                pg["lr"] = cur_lr
             idx = perm[s : s + bs]
             ent = data["entities"][idx].to(device=device, dtype=torch.float32)
             em = data["entity_mask"][idx].to(device=device)
@@ -551,7 +614,7 @@ def train_dagger_actor_round(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(actor_params, 1.0)
             opt.step()
-            sched.step()
+            step_idx += 1
             tr_loss += float(loss.item()) * idx.numel()
         last_train_loss = tr_loss / max(n, 1)
         # Always evaluate validation in fp32 so reported metrics match fp32 evaluation bit-for-bit.
@@ -745,10 +808,22 @@ def run_stage1_dagger(cfg: DaggerConfig) -> dict[str, Any]:
     collect_logs: list[dict[str, Any]] = []
     rounds_log: list[dict[str, Any]] = []
 
+    raw_temp = cfg.teacher_temp if cfg.teacher_temp is not None else teacher.default_teacher_temp
+    eff_temp_desc = f"T={float(raw_temp):.3f}" if float(raw_temp) > 0.0 else f"h_max={cfg.h_max}"
+
+    # Create persistent actor optimizer once so AdamW moments carry cleanly across DAgger rounds
+    actor_opt: torch.optim.Optimizer | None = None
+    if cfg.preserve_optimizer:
+        actor_params = list(model.actor_trunk.parameters()) + list(model.actor_head.parameters())
+        opt_kw: dict[str, Any] = {"lr": float(cfg.lr), "weight_decay": float(cfg.weight_decay)}
+        if device.type == "cuda":
+            opt_kw["fused"] = True
+        actor_opt = torch.optim.AdamW(actor_params, **opt_kw)
+
     print(
         f"[Stage 1] Denoised DAgger: teacher={teacher.name} modes={modes} "
-        f"h_max={cfg.h_max} rev_w={cfg.reverse_kl_weight} lc_drop={cfg.last_controls_dropout_prob} "
-        f"action_space={mcfg.action_space} device={device}",
+        f"target={eff_temp_desc} rev_w={cfg.reverse_kl_weight} lc_drop={cfg.last_controls_dropout_prob} "
+        f"preserve_opt={cfg.preserve_optimizer} action_space={mcfg.action_space} device={device}",
         flush=True,
     )
 
@@ -805,6 +880,8 @@ def run_stage1_dagger(cfg: DaggerConfig) -> dict[str, Any]:
         cfg=cfg,
         lr=cfg.lr,
         device=device,
+        optimizer=actor_opt,
+        warmup_steps=0,
     )
     rounds_log.append(tr0)
     cur_bundle = r0_bundle
@@ -854,6 +931,8 @@ def run_stage1_dagger(cfg: DaggerConfig) -> dict[str, Any]:
             cfg=cfg,
             lr=cfg.lr * (cfg.lr_decay_per_round ** r),
             device=device,
+            optimizer=actor_opt,
+            warmup_steps=50 if actor_opt is not None else 0,
         )
         rounds_log.append(tr)
         cur_bundle = rb

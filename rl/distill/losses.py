@@ -36,6 +36,100 @@ def _categorical_entropy(logits: torch.Tensor, legal_mask: torch.Tensor) -> torc
 
 
 @torch.no_grad()
+def fixed_temperature_target(
+    logits: torch.Tensor,
+    legal_mask: torch.Tensor | None = None,
+    *,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute confidence-preserving fixed-temperature target distribution `softmax(z / T_0)`.
+
+    Unlike per-state entropy capping (`solve_entropy_capped_temperature`), a constant
+    temperature `T_0 > 0` preserves strict monotonicity between teacher logit margin
+    and target confidence (zero confidence inversion; bounded `1/T_0` Lipschitz constant).
+
+    Returns:
+        probs:      [B, A] float32 sharpened target probabilities.
+        temps:      [B]    float32 constant temperature tensor filled with `T_0`.
+        ent_before: [B]    float32 teacher entropy at T=1.0.
+        ent_after:  [B]    float32 resulting target entropy at T=T_0.
+    """
+    z = logits.float()
+    if legal_mask is None:
+        legal = z > -1e8
+    else:
+        legal = legal_mask.bool()
+    any_legal = legal.any(dim=-1, keepdim=True)
+    legal = torch.where(any_legal, legal, torch.ones_like(legal))
+
+    t_val = max(1e-4, float(temperature))
+    neg_add = torch.where(legal, torch.zeros_like(z), torch.full_like(z, NEG_INF_MASK_VALUE))
+    z_masked = z + neg_add
+    z_max = z_masked.max(dim=-1, keepdim=True).values
+    z_shift = torch.where(legal, z - z_max, torch.zeros_like(z))
+
+    lp0 = F.log_softmax(z_shift + neg_add, dim=-1)
+    p0 = lp0.exp()
+    ent_before = (-(p0 * lp0.clamp_min(-100.0)).sum(dim=-1)).clamp_min(0.0)
+
+    if abs(t_val - 1.0) < 1e-6:
+        probs = torch.where(legal, p0, torch.zeros_like(p0))
+        probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        ent_after = ent_before
+    else:
+        lp_t = F.log_softmax((z_shift / t_val) + neg_add, dim=-1)
+        p_t = torch.where(legal, lp_t.exp(), torch.zeros_like(lp_t))
+        probs = p_t / p_t.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        ent_after = (-(probs * lp_t.clamp_min(-100.0)).sum(dim=-1)).clamp_min(0.0)
+
+    temps = torch.full((z.shape[0],), t_val, dtype=torch.float32, device=z.device)
+    return probs, temps, ent_before, ent_after
+
+
+@torch.no_grad()
+def fixed_temperature_target_factored(
+    logits29: torch.Tensor,
+    active_mask8: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute confidence-preserving fixed-temperature factored8 [B, 29] marginals."""
+    padded = _logits29_to_padded8x5(logits29.float())  # [B, 8, 5]
+    legal = padded > -1e8
+    any_legal = legal.any(dim=-1, keepdim=True)
+    legal = torch.where(any_legal, legal, torch.ones_like(legal))
+    act_m = active_mask8.float()
+
+    t_val = max(1e-4, float(temperature))
+    z_masked = padded.masked_fill(~legal, NEG_INF_MASK_VALUE)
+    z_max = z_masked.max(dim=-1, keepdim=True).values
+    z_shift = torch.where(legal, z_masked - z_max, torch.zeros_like(z_masked))
+
+    ent_before = _factored_entropy_padded(z_shift, legal, act_m)
+    scaled = (z_shift / t_val).masked_fill(~legal, NEG_INF_MASK_VALUE)
+    log_p = F.log_softmax(scaled, dim=-1)
+    p8x5 = torch.where(legal, log_p.exp(), torch.zeros_like(log_p))
+    p8x5 = p8x5 / p8x5.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+    ent_after = ((-(p8x5 * log_p.clamp_min(-100.0)).sum(dim=-1)).clamp_min(0.0) * act_m).sum(dim=-1)
+
+    probs29 = torch.cat(
+        [
+            p8x5[:, 0, :3],
+            p8x5[:, 1, :5],
+            p8x5[:, 2, :5],
+            p8x5[:, 3, :5],
+            p8x5[:, 4, :5],
+            p8x5[:, 5, :2],
+            p8x5[:, 6, :2],
+            p8x5[:, 7, :2],
+        ],
+        dim=-1,
+    )
+    temps = torch.full((logits29.shape[0],), t_val, dtype=torch.float32, device=logits29.device)
+    return probs29, temps, ent_before, ent_after
+
+
+@torch.no_grad()
 def solve_entropy_capped_temperature(
     logits: torch.Tensor,
     legal_mask: torch.Tensor | None = None,
@@ -481,6 +575,7 @@ def build_completed_q_target(
     root_v: torch.Tensor,
     *,
     ref_q: torch.Tensor | None = None,
+    teacher_temp: float | None = None,
     h_max: float = 0.75,
     t_min: float = 0.02,
     delta_margin: float = 0.02,
@@ -518,8 +613,11 @@ def build_completed_q_target(
     v_root = root_v.float().to(device)
     valid_s = (s_act >= 0) & (s_act < n_act)
 
-    # 1) Solve per-state entropy-capped teacher temperature T(s)
-    _, temps, _, _ = solve_entropy_capped_temperature(z, legal, h_max=h_max, t_min=t_min)
+    # 1) Determine teacher prior temperature T(s) (prefer constant teacher_temp over entropy-capping)
+    if teacher_temp is not None and float(teacher_temp) > 0.0:
+        temps = torch.full((bsz,), max(1e-4, float(teacher_temp)), dtype=torch.float32, device=device)
+    else:
+        _, temps, _, _ = solve_entropy_capped_temperature(z, legal, h_max=h_max, t_min=t_min)
     z_masked = z.masked_fill(~legal, NEG_INF_MASK_VALUE)
     z_max = z_masked.max(dim=-1, keepdim=True).values
     z_prior = torch.where(legal, (z_masked - z_max) / temps.unsqueeze(-1), torch.full_like(z, NEG_INF_MASK_VALUE))

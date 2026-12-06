@@ -30,6 +30,8 @@ from rl.distill.fast_obs import (
     build_nexto_obs_batch,
 )
 from rl.distill.losses import (
+    fixed_temperature_target,
+    fixed_temperature_target_factored,
     solve_entropy_capped_temperature,
     solve_entropy_capped_temperature_factored,
 )
@@ -57,6 +59,16 @@ from rl.zoo.bundle import load_checkpoint_bundle
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXTERNAL_TEACHERS = frozenset({"necto", "nexto", "element", "london", "chronos"})
 MULTIMODE_TEACHERS = frozenset({"necto", "nexto", "chronos"})
+# Default confidence-preserving constant softmax temperature per teacher.
+# Chronos has unusually flat raw logits (mean raw H ~ 2.9 nats, top-2 margin ~ 0.1-0.6) so T=0.15
+# sharpens decisive states monotonically without inverting confidence across states.
+DEFAULT_TEACHER_TEMP: dict[str, float] = {
+    "chronos": 0.15,
+    "london": 1.0,
+    "nexto": 1.0,
+    "necto": 1.0,
+    "element": 1.0,
+}
 
 
 def build_m90_to_29() -> torch.Tensor:
@@ -180,6 +192,7 @@ class DistillTeacher:
             self.bot = None
             self.entity_model = model
 
+        self.default_teacher_temp: float = float(DEFAULT_TEACHER_TEMP.get(self.name, 1.0))
         self._m90_to_29 = M_90_TO_29.to(self.device)
         self._action90_mirror_x = ACTION90_MIRROR_X_T.to(self.device)
 
@@ -230,15 +243,17 @@ class DistillTeacher:
         entities: torch.Tensor,
         action_masks: torch.Tensor,
         *,
+        teacher_temp: float | None = None,
         h_max: float,
         t_min: float,
     ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Zero-dict GPU-vectorized entropy-capped [B, 29] probs + controls for Necto or Element."""
+        """Zero-dict GPU-vectorized [B, 29] probs + controls for Necto or Element."""
         ball, cars, pads_cmn = raw_states
         a_idx = arena_indices.to(self.device, dtype=torch.long, non_blocking=True)
         p_idx = player_indices.to(self.device, dtype=torch.long, non_blocking=True)
         bsz = int(a_idx.shape[0])
         active = factored_active_axis_mask(entities.to(self.device), action_masks.to(self.device))
+        use_fixed_temp = teacher_temp is not None and float(teacher_temp) > 0.0
 
         if self.name == "necto":
             q, kv, m = build_necto_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
@@ -258,9 +273,14 @@ class DistillTeacher:
                 dim=-1,
             )
             pseudo_z = _probs29_to_pseudo_logits29(raw_p29)
-            probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
-                pseudo_z, active, h_max=h_max, t_min=t_min
-            )
+            if use_fixed_temp:
+                probs29, temps, ent_b, ent_a = fixed_temperature_target_factored(
+                    pseudo_z, active, temperature=float(teacher_temp)
+                )
+            else:
+                probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
+                    pseudo_z, active, h_max=h_max, t_min=t_min
+                )
             a0, a1, a2, a3, a4 = [h.argmax(dim=-1).cpu().numpy() for h in (h0, h1, h2, h3, h4)]
             th = (a0 - 1).astype(np.float32)
             st_v = (a1 - 1).astype(np.float32)
@@ -297,9 +317,14 @@ class DistillTeacher:
                 dim=-1,
             )
             pseudo_z = _probs29_to_pseudo_logits29(raw_p29)
-            probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
-                pseudo_z, active, h_max=h_max, t_min=t_min
-            )
+            if use_fixed_temp:
+                probs29, temps, ent_b, ent_a = fixed_temperature_target_factored(
+                    pseudo_z, active, temperature=float(teacher_temp)
+                )
+            else:
+                probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
+                    pseudo_z, active, h_max=h_max, t_min=t_min
+                )
             a_cat = cat_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
             a_ber = ber_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
             ctrls = np.concatenate([a_cat, a_ber], axis=1) + self.bot._ACTION_TRANS[None, :]
@@ -355,12 +380,14 @@ class DistillTeacher:
         entities: torch.Tensor,
         action_masks: torch.Tensor,
         *,
+        teacher_temp: float | None = None,
         h_max: float,
         t_min: float,
     ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute entropy-capped [B, 29] probabilities and argmax controls for Necto or Element."""
+        """Compute [B, 29] probabilities and argmax controls for Necto or Element."""
         bsz = len(arena_states)
         active = factored_active_axis_mask(entities.to(self.device), action_masks.to(self.device))
+        use_fixed_temp = teacher_temp is not None and float(teacher_temp) > 0.0
 
         if self.name == "necto":
             qs, kvs, ms = [], [], []
@@ -377,7 +404,7 @@ class DistillTeacher:
             h3 = out[3].reshape(bsz, 2).float().to(self.device)
             h4 = out[4].reshape(bsz, 2).float().to(self.device)
 
-            # Build exact [B, 29] marginal probs at T=1.0 first, then cap per-state entropy
+            # Build exact [B, 29] marginal probs at T=1.0 first, then apply target temperature law
             p0, p1, p2, p3, p4 = [F.softmax(h, dim=-1) for h in (h0, h1, h2, h3, h4)]
             p_hb0, p_hb1 = p4[:, 0:1], p4[:, 1:2]
             p_yaw3 = torch.cat([p_hb0 * p1[:, 0:1], p_hb1 + p_hb0 * p1[:, 1:2], p_hb0 * p1[:, 2:3]], dim=-1)
@@ -387,9 +414,14 @@ class DistillTeacher:
                 dim=-1,
             )
             pseudo_z = _probs29_to_pseudo_logits29(raw_p29)
-            probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
-                pseudo_z, active, h_max=h_max, t_min=t_min
-            )
+            if use_fixed_temp:
+                probs29, temps, ent_b, ent_a = fixed_temperature_target_factored(
+                    pseudo_z, active, temperature=float(teacher_temp)
+                )
+            else:
+                probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
+                    pseudo_z, active, h_max=h_max, t_min=t_min
+                )
             a0, a1, a2, a3, a4 = [h.argmax(dim=-1).cpu().numpy() for h in (h0, h1, h2, h3, h4)]
             th = (a0 - 1).astype(np.float32)
             st_v = (a1 - 1).astype(np.float32)
@@ -430,9 +462,14 @@ class DistillTeacher:
                 dim=-1,
             )
             pseudo_z = _probs29_to_pseudo_logits29(raw_p29)
-            probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
-                pseudo_z, active, h_max=h_max, t_min=t_min
-            )
+            if use_fixed_temp:
+                probs29, temps, ent_b, ent_a = fixed_temperature_target_factored(
+                    pseudo_z, active, temperature=float(teacher_temp)
+                )
+            else:
+                probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
+                    pseudo_z, active, h_max=h_max, t_min=t_min
+                )
             a_cat = cat_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
             a_ber = ber_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
             ctrls = np.concatenate([a_cat, a_ber], axis=1) + self.bot._ACTION_TRANS[None, :]
@@ -453,12 +490,19 @@ class DistillTeacher:
         raw_states: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         arena_indices: torch.Tensor | None = None,
         target_action_space: str = "factored8",
+        teacher_temp: float | None = None,
         h_max: float = 0.75,
         t_min: float = 0.02,
         return_logits90: bool = False,
     ) -> TeacherOutput:
-        """Compute per-state entropy-capped teacher target distribution and argmax controls."""
+        """Compute teacher target distribution and argmax controls.
+
+        When `teacher_temp > 0`, applies a constant confidence-preserving softmax temperature
+        (eliminating per-state confidence inversion). When `teacher_temp is None` or `<= 0`,
+        falls back to legacy per-state entropy capping (`h_max`, `t_min`).
+        """
         want_factored = target_action_space == "factored8"
+        use_fixed_temp = teacher_temp is not None and float(teacher_temp) > 0.0
         am_dev = action_mask.to(self.device, non_blocking=True)
         ent_dev = entities.to(self.device, dtype=torch.float32, non_blocking=True)
         em_dev = entity_mask.to(self.device, non_blocking=True)
@@ -478,9 +522,14 @@ class DistillTeacher:
                     assert arena_states is not None and player_indices is not None
                     p_list = player_indices.tolist() if isinstance(player_indices, torch.Tensor) else list(player_indices)
                     logits90 = self._raw_logits90_external(arena_states, p_list, am_dev)
-                p90, temps, ent_b, ent_a = solve_entropy_capped_temperature(
-                    logits90, am_dev.bool(), h_max=h_max, t_min=t_min
-                )
+                if use_fixed_temp:
+                    p90, temps, ent_b, ent_a = fixed_temperature_target(
+                        logits90, am_dev.bool(), temperature=float(teacher_temp)
+                    )
+                else:
+                    p90, temps, ent_b, ent_a = solve_entropy_capped_temperature(
+                        logits90, am_dev.bool(), h_max=h_max, t_min=t_min
+                    )
                 idxs = logits90.argmax(dim=-1).cpu().numpy().astype(np.int32)
                 ctrls = ACTION_TABLE_90[idxs].copy()
                 tgt = (p90 @ self._m90_to_29) if want_factored else p90
@@ -502,13 +551,26 @@ class DistillTeacher:
                     else torch.tensor(player_indices, dtype=torch.long, device=self.device)
                 )
                 probs29, ctrls, temps, ent_b, ent_a = self._raw_factored_external_fast(
-                    raw_states, arena_indices, p_idx_t, ent_dev, am_dev, h_max=h_max, t_min=t_min
+                    raw_states,
+                    arena_indices,
+                    p_idx_t,
+                    ent_dev,
+                    am_dev,
+                    teacher_temp=teacher_temp,
+                    h_max=h_max,
+                    t_min=t_min,
                 )
             else:
                 assert arena_states is not None and player_indices is not None
                 p_list = player_indices.tolist() if isinstance(player_indices, torch.Tensor) else list(player_indices)
                 probs29, ctrls, temps, ent_b, ent_a = self._raw_factored_external(
-                    arena_states, p_list, ent_dev, am_dev, h_max=h_max, t_min=t_min
+                    arena_states,
+                    p_list,
+                    ent_dev,
+                    am_dev,
+                    teacher_temp=teacher_temp,
+                    h_max=h_max,
+                    t_min=t_min,
                 )
             logits90_opt: torch.Tensor | None = None
             if (not want_factored) or return_logits90:
@@ -518,9 +580,14 @@ class DistillTeacher:
                 tgt = probs29
             else:
                 assert logits90_opt is not None
-                tgt, temps, ent_b, ent_a = solve_entropy_capped_temperature(
-                    logits90_opt, am_dev.bool(), h_max=h_max, t_min=t_min
-                )
+                if use_fixed_temp:
+                    tgt, temps, ent_b, ent_a = fixed_temperature_target(
+                        logits90_opt, am_dev.bool(), temperature=float(teacher_temp)
+                    )
+                else:
+                    tgt, temps, ent_b, ent_a = solve_entropy_capped_temperature(
+                        logits90_opt, am_dev.bool(), h_max=h_max, t_min=t_min
+                    )
             return TeacherOutput(
                 target_probs=tgt.cpu(),
                 controls=ctrls,
@@ -535,9 +602,14 @@ class DistillTeacher:
         logits = self.entity_model.actor_logits(ent_dev, em_dev, am_dev).float()
         if getattr(self.entity_model, "is_factored", True):
             active = factored_active_axis_mask(ent_dev, am_dev)
-            probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
-                logits, active, h_max=h_max, t_min=t_min
-            )
+            if use_fixed_temp:
+                probs29, temps, ent_b, ent_a = fixed_temperature_target_factored(
+                    logits, active, temperature=float(teacher_temp)
+                )
+            else:
+                probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
+                    logits, active, h_max=h_max, t_min=t_min
+                )
             _, ctrls_t = greedy_factored_controls(logits)
             ctrls = ctrls_t.cpu().numpy().astype(np.float32)
             logits90_opt = None
@@ -554,9 +626,14 @@ class DistillTeacher:
             )
 
         # discrete90 EntityTx bundle teacher
-        p90, temps, ent_b, ent_a = solve_entropy_capped_temperature(
-            logits, am_dev.bool(), h_max=h_max, t_min=t_min
-        )
+        if use_fixed_temp:
+            p90, temps, ent_b, ent_a = fixed_temperature_target(
+                logits, am_dev.bool(), temperature=float(teacher_temp)
+            )
+        else:
+            p90, temps, ent_b, ent_a = solve_entropy_capped_temperature(
+                logits, am_dev.bool(), h_max=h_max, t_min=t_min
+            )
         idxs = logits.argmax(dim=-1).cpu().numpy().astype(np.int32)
         ctrls = ACTION_TABLE_90[idxs].copy()
         tgt = (p90 @ self._m90_to_29) if want_factored else p90
@@ -622,7 +699,14 @@ class DistillTeacher:
                 # Factored external teacher (necto / element) fast path
                 if temperature <= 0.0:
                     _, ctrls, _, _, _ = self._raw_factored_external_fast(
-                        raw_states, arena_indices, p_idx_t, entities, action_mask, h_max=10.0, t_min=0.02
+                        raw_states,
+                        arena_indices,
+                        p_idx_t,
+                        entities,
+                        action_mask,
+                        teacher_temp=1.0,
+                        h_max=10.0,
+                        t_min=0.02,
                     )
                     return ctrls
                 out = self.denoised_targets(
@@ -633,7 +717,7 @@ class DistillTeacher:
                     arena_indices=arena_indices,
                     player_indices=p_idx_t,
                     target_action_space="discrete90",
-                    h_max=10.0,
+                    teacher_temp=1.0,
                     return_logits90=True,
                 )
                 assert out.logits90 is not None
@@ -660,7 +744,7 @@ class DistillTeacher:
                 arena_states=arena_states,
                 player_indices=p_list,
                 target_action_space="discrete90",
-                h_max=10.0,
+                teacher_temp=1.0,
                 return_logits90=True,
             )
             assert out.logits90 is not None

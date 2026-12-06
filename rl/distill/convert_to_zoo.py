@@ -467,14 +467,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--ffn-dim", type=int, default=768)
 
     # Stage 1 knobs
-    ap.add_argument("--h-max", type=float, default=0.75, help="Per-state teacher entropy cap in nats (0.25..0.75)")
+    ap.add_argument(
+        "--teacher-temp",
+        type=float,
+        default=None,
+        help="Constant teacher softmax temperature (default: teacher-specific, e.g. 0.15 for Chronos; <=0 opts into legacy --h-max cap)",
+    )
+    ap.add_argument("--h-max", type=float, default=0.75, help="Legacy per-state teacher entropy cap in nats (used only when --teacher-temp <= 0)")
     ap.add_argument("--reverse-kl-weight", type=float, default=0.0, help="Weight on Reverse KL in Stage 1/2 blend (0.0 = pure Forward KL)")
-    ap.add_argument("--s1-last-controls-dropout", type=float, default=0.25, help="Probability of zeroing entities[:, 7, 18:26] during Stage 1 actor training")
+    ap.add_argument("--s1-last-controls-dropout", type=float, default=0.0, help="Opt-in probability of zeroing entities[:, 7, 18:26] during Stage 1 actor training")
     ap.add_argument("--dagger-rounds", type=int, default=3)
     ap.add_argument("--base-frames", type=int, default=600_000)
     ap.add_argument("--dagger-frames", type=int, default=400_000)
     ap.add_argument("--val-frames", type=int, default=40_000)
-    ap.add_argument("--s1-epochs", type=int, default=5)
+    ap.add_argument("--s1-epochs", type=int, default=10)
     ap.add_argument("--s1-arenas", type=int, default=128, help="Concurrent SimGroup arenas for Stage 1 DAgger collection")
     ap.add_argument("--s1-batch-size", type=int, default=4096)
     ap.add_argument("--s1-lr", type=float, default=6e-4)
@@ -598,6 +604,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             n_layers=args.n_layers,
             ffn_dim=args.ffn_dim,
             init_bundle=cur_bundle or None,
+            teacher_temp=args.teacher_temp,
             h_max=args.h_max,
             reverse_kl_weight=args.reverse_kl_weight,
             dagger_rounds=args.dagger_rounds,
@@ -651,6 +658,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             opp_rollout_policy=args.s2_opp_rollout_policy,
             ego_rollout_temp=args.s2_ego_rollout_temp,
             zoo_opp_bundles=list(args.zoo_bundles),
+            teacher_temp=args.teacher_temp,
             h_max=args.h_max,
             delta_margin=args.s2_delta_margin,
             beta=args.s2_beta,

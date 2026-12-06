@@ -15,6 +15,8 @@ from rl.distill.losses import (
     compute_anchor_kl_per_sample,
     compute_denoised_kl_discrete90,
     compute_denoised_kl_factored8,
+    fixed_temperature_target,
+    fixed_temperature_target_factored,
     hl_gauss_loss,
     hl_gauss_targets,
     solve_entropy_capped_temperature,
@@ -27,7 +29,7 @@ from rl.distill.search_labeler import (
     compute_frame_gate_mask_and_scores,
     propose_gumbel_candidates,
 )
-from rl.distill.teachers import DistillTeacher
+from rl.distill.teachers import DEFAULT_TEACHER_TEMP, DistillTeacher, M_90_TO_29
 from rl.models import ActorCriticEntityTx, FACTORED_OFFSETS, factored_active_axis_mask
 from rl.zoo.bundle import load_checkpoint_bundle
 from rl.zoo.pool import PolicyZoo
@@ -515,7 +517,14 @@ def test_fp32_defaults_gate_entropy_and_last_controls_dropout(tmp_path: Path):
     assert scfg.use_bf16 is False
     assert kcfg.use_bf16 is False
     assert dcfg.reverse_kl_weight == 0.0
-    assert dcfg.last_controls_dropout_prob == pytest.approx(0.25)
+    assert dcfg.last_controls_dropout_prob == 0.0
+    assert dcfg.preserve_optimizer is True
+    assert dcfg.epochs == 10
+    assert dcfg.subgame_seconds == pytest.approx(15.0)
+    assert dcfg.teacher_temp is None
+    assert scfg.teacher_temp is None
+    assert DEFAULT_TEACHER_TEMP["chronos"] == pytest.approx(0.15)
+    assert DEFAULT_TEACHER_TEMP["london"] == pytest.approx(1.0)
     assert scfg.gate_entropy_thresh >= 2.5
 
     # 2) Routine Chronos entropy (2.4 nats) in midfield does NOT false-trigger frame gate
@@ -652,3 +661,247 @@ def test_end_to_end_stage1_and_stage3_smoke_element(tmp_path: Path):
     assert "stage2" not in report["stages"]
     assert "stage3" in report["stages"]
     assert Path(report["final_candidate_bundle"]).is_dir()
+
+
+def test_fixed_temperature_target_confidence_monotonicity_and_parity():
+    """Verify fixed_temperature_target is strictly confidence-monotonic and matches SoftKL parity."""
+    # Construct 4 states with strictly increasing top-2 margin delta12 on identical legal mask
+    margins = [0.05, 0.15, 0.45, 0.90]
+    z = torch.full((len(margins), 90), -2.0, dtype=torch.float32)
+    for i, d12 in enumerate(margins):
+        z[i, 0] = 1.0 + d12
+        z[i, 1] = 1.0
+    legal = torch.ones((len(margins), 90), dtype=torch.bool)
+    legal[:, 70:] = False
+
+    temp = 0.15
+    probs, temps, ent_b, ent_a = fixed_temperature_target(z, legal, temperature=temp)
+    assert torch.allclose(temps, torch.full_like(temps, temp))
+    assert torch.allclose(probs.sum(dim=-1), torch.ones(len(margins)), atol=1e-6)
+    assert torch.all(probs[:, 70:] == 0.0)
+    assert torch.all(ent_a <= ent_b + 1e-5)
+
+    # Exact Bayes odds ratio: p_(1) / p_(2) == exp(delta12 / T)
+    odds = probs[:, 0] / probs[:, 1]
+    expected_odds = torch.exp(torch.tensor(margins) / temp)
+    assert torch.allclose(odds, expected_odds, rtol=1e-5, atol=1e-5)
+
+    # Strict confidence monotonicity: larger margin -> strictly larger p_(1) and strictly lower entropy
+    assert torch.all(probs[1:, 0] > probs[:-1, 0])
+    assert torch.all(ent_a[1:] < ent_a[:-1])
+
+    # Exact marginal projection parity with dagger_softkl_suite.py: softmax(z / T) @ M_90_TO_29
+    z_masked = z.masked_fill(~legal, -1e9)
+    ref_p29 = F.softmax(z_masked / temp, dim=-1) @ M_90_TO_29
+    got_p29 = probs @ M_90_TO_29
+    assert torch.allclose(got_p29, ref_p29, atol=1e-6)
+
+    # Factored fixed-temperature target: exact per-axis simplex and monotonicity
+    zf = torch.randn(8, 29, dtype=torch.float32)
+    active = torch.ones(8, 8, dtype=torch.float32)
+    active[:, 2:5] = 0.0  # ground state: pitch/yaw/roll inactive
+    pf, tf, hbf, haf = fixed_temperature_target_factored(zf, active, temperature=0.25)
+    assert torch.allclose(tf, torch.full_like(tf, 0.25))
+    for k in range(8):
+        s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
+        assert torch.allclose(pf[:, s:e].sum(dim=-1), torch.ones(8), atol=1e-6)
+    assert torch.all(haf <= hbf + 1e-5)
+
+
+def test_stratified_stoch_arenas_invariants():
+    """Verify stochastic arenas are stratified proportionally across vs-teacher and vs-student strata."""
+    from rl.distill.dagger_runner import compute_stratified_stoch_arenas
+
+    for num_arenas, n_vs_t, stoch_frac in [
+        (128, 64, 0.25),
+        (64, 32, 0.25),
+        (16, 8, 0.25),
+        (128, 0, 0.25),
+        (128, 128, 0.25),
+        (128, 64, 0.0),
+    ]:
+        stoch = compute_stratified_stoch_arenas(num_arenas, n_vs_t, stoch_frac)
+        n_vs_s = num_arenas - n_vs_t
+        t_hits = sum(1 for a in stoch if a < n_vs_t)
+        s_hits = sum(1 for a in stoch if a >= n_vs_t)
+        assert t_hits == int(round(n_vs_t * stoch_frac))
+        assert s_hits == int(round(n_vs_s * stoch_frac))
+
+        # Verify recorded player-slot stochastic fraction across 1v1, 2v2, 3v3
+        for team_size in (1, 2, 3):
+            total_rec_slots = n_vs_t * team_size + n_vs_s * (2 * team_size)
+            stoch_rec_slots = t_hits * team_size + s_hits * (2 * team_size)
+            if total_rec_slots > 0:
+                assert stoch_rec_slots / total_rec_slots == pytest.approx(stoch_frac, abs=1e-9)
+
+
+def test_completed_q_and_gumbel_with_fixed_teacher_temp():
+    """Verify Stage 2 Gumbel proposal and Completed-Q respect constant teacher_temp cleanly."""
+    z = torch.zeros(3, 90, dtype=torch.float32)
+    z[:, 5] = 2.5
+    z[:, 12] = 2.25  # Realistic Chronos margin delta12=0.25 -> prior log-odds = 0.25/0.15 = 1.67
+    legal = torch.ones(3, 90, dtype=torch.bool)
+    legal[:, 80:] = False
+
+    cands = propose_gumbel_candidates(z, legal, num_candidates=16, teacher_temp=0.15)
+    assert cands.shape == (3, 16)
+    assert torch.all(cands[:, 0] == 5)
+    assert torch.all(cands < 80)
+
+    # Deadband check: tiny advantage < delta_margin => no override; large Q gain => overrides to 12
+    searched_a = torch.tensor([[5, 12, 0], [5, 12, 0], [5, 12, 0]], dtype=torch.long)
+    searched_q = torch.tensor([[0.50, 0.505, 0.10], [0.50, 0.90, 0.10], [0.50, 0.501, 0.10]])
+    root_v = torch.tensor([0.50, 0.50, 0.50])
+    pi, stats = build_completed_q_target(
+        z,
+        legal,
+        searched_a,
+        searched_q,
+        root_v,
+        ref_q=searched_q[:, 0],
+        teacher_temp=0.15,
+        delta_margin=0.02,
+        tau_floor=0.02,
+        beta=2.0,
+    )
+    assert torch.allclose(pi.sum(dim=-1), torch.ones(3), atol=1e-5)
+    assert torch.all(pi[:, 80:] == 0.0)
+    assert int(pi[0].argmax().item()) == 5
+    assert int(pi[1].argmax().item()) == 12
+    assert int(pi[2].argmax().item()) == 5
+    assert stats["override_rate"] == pytest.approx(1.0 / 3.0, abs=1e-3)
+
+
+def test_persistent_adamw_optimizer_and_warmup_cosine_schedule(tmp_path: Path):
+    """Verify AdamW moments persist across DAgger rounds and LR warmup+cosine schedule is continuous."""
+    from rl.distill.dagger_runner import DaggerConfig, _compute_round_lr, train_dagger_actor_round
+
+    # 1) LR schedule continuity & bounds
+    peak = 4.8e-4
+    lr_start = _compute_round_lr(0, 200, peak, warmup_steps=50)
+    lr_peak = _compute_round_lr(50, 200, peak, warmup_steps=50)
+    lr_end = _compute_round_lr(200, 200, peak, warmup_steps=50)
+    assert lr_start == pytest.approx(peak * 0.08, rel=1e-6)
+    assert lr_peak == pytest.approx(peak, rel=1e-6)
+    assert lr_end == pytest.approx(peak * 0.06, rel=1e-6)
+    # Monotonic increase during warmup, monotonic decrease during cosine decay
+    warm_lrs = [_compute_round_lr(s, 200, peak, warmup_steps=50) for s in range(51)]
+    decay_lrs = [_compute_round_lr(s, 200, peak, warmup_steps=50) for s in range(50, 201)]
+    assert all(b > a for a, b in zip(warm_lrs, warm_lrs[1:]))
+    assert all(b <= a + 1e-12 for a, b in zip(decay_lrs, decay_lrs[1:]))
+
+    # 2) Two consecutive DAgger rounds sharing one AdamW optimizer
+    n = 64
+    shard_ent = torch.randn(n, ENTITY_COUNT, ENTITY_DIM, dtype=torch.float32)
+    shard_em = torch.ones(n, ENTITY_COUNT, dtype=torch.uint8)
+    shard_am = torch.ones(n, NUM_ACTIONS, dtype=torch.uint8)
+    shard_tp = torch.zeros(n, 29, dtype=torch.float32)
+    for k in range(8):
+        s, _ = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
+        shard_tp[:, s] = 1.0
+    shard_path = tmp_path / "opt_shard.pt"
+    torch.save(
+        {
+            "entities": shard_ent.to(torch.bfloat16),
+            "entity_mask": shard_em,
+            "action_mask": shard_am,
+            "target_probs": shard_tp.to(torch.bfloat16),
+            "goal_return": torch.zeros(n),
+            "has_goal": torch.zeros(n, dtype=torch.uint8),
+        },
+        shard_path,
+    )
+    mcfg = ModelConfig(d_model=64, n_heads=4, n_layers=1, ffn_dim=128, action_space="factored8")
+    stu = ActorCriticEntityTx(mcfg)
+    actor_params = list(stu.actor_trunk.parameters()) + list(stu.actor_head.parameters())
+    opt = torch.optim.AdamW(actor_params, lr=6e-4, weight_decay=1e-4)
+    val_pack = {
+        "1v1": {
+            "entities": shard_ent.to(torch.bfloat16),
+            "entity_mask": shard_em,
+            "action_mask": shard_am,
+            "target_probs": shard_tp.to(torch.bfloat16),
+        }
+    }
+    cfg = DaggerConfig(
+        teacher="chronos",
+        out_dir=str(tmp_path),
+        epochs=2,
+        batch_size=16,
+        device="cpu",
+    )
+
+    res0 = train_dagger_actor_round(
+        stu,
+        [str(shard_path)],
+        val_pack,
+        out_bundle=tmp_path / "b0",
+        run_name="opt-r0",
+        round_idx=0,
+        cfg=cfg,
+        lr=6e-4,
+        device=torch.device("cpu"),
+        optimizer=opt,
+        warmup_steps=0,
+    )
+    steps_after_r0 = [int(opt.state[p]["step"].item()) for p in actor_params if p in opt.state]
+    assert len(steps_after_r0) == len(actor_params)
+    assert all(s == 8 for s in steps_after_r0)  # 2 epochs * (64 / 16) = 8 steps
+
+    res1 = train_dagger_actor_round(
+        stu,
+        [str(shard_path)],
+        val_pack,
+        out_bundle=tmp_path / "b1",
+        run_name="opt-r1",
+        round_idx=1,
+        cfg=cfg,
+        lr=4.8e-4,
+        device=torch.device("cpu"),
+        optimizer=opt,
+        warmup_steps=2,
+    )
+    steps_after_r1 = [int(opt.state[p]["step"].item()) for p in actor_params if p in opt.state]
+    assert all(s == 16 for s in steps_after_r1)
+    assert all(torch.isfinite(opt.state[p]["exp_avg_sq"]).all() for p in actor_params)
+    assert res0["train_loss"] >= 0.0 and res1["train_loss"] >= 0.0
+
+
+@pytest.mark.skipif(
+    not (REPO_ROOT / "third_party_bots" / "chronos" / "policy.lt").is_file(),
+    reason="Chronos teacher weights not present",
+)
+def test_chronos_fixed_temp_matches_softkl_suite():
+    """Verify Chronos DistillTeacher with default_teacher_temp=0.15 matches SoftKL T=0.15 bit-for-bit."""
+    tch = DistillTeacher("chronos", device="cpu", repo_root=REPO_ROOT)
+    assert tch.default_teacher_temp == pytest.approx(0.15)
+    grp, buf = make_sim_group(
+        num_arenas=2,
+        team_size=1,
+        base_seed=12345,
+        num_threads=1,
+        tick_skip=8,
+        action_delay=7,
+        collision_meshes_dir=REPO_ROOT / "assets",
+        pin_memory=False,
+        use_direct_controls=True,
+    )
+    grp.reset_all()
+    states = [grp.get_arena_state(a) for a in range(2) for _ in range(2)]
+    lps = [0, 1, 0, 1]
+    out = tch.denoised_targets(
+        entities=buf.entities,
+        entity_mask=buf.entity_mask,
+        action_mask=buf.action_mask,
+        arena_states=states,
+        player_indices=lps,
+        target_action_space="factored8",
+        teacher_temp=tch.default_teacher_temp,
+        return_logits90=True,
+    )
+    assert out.logits90 is not None
+    assert torch.allclose(out.temps, torch.full_like(out.temps, 0.15))
+    ref_p90 = F.softmax(out.logits90 / 0.15, dim=-1)
+    ref_p29 = ref_p90 @ M_90_TO_29
+    assert torch.allclose(out.target_probs, ref_p29, atol=1e-6)
+

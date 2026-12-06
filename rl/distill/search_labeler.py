@@ -101,6 +101,7 @@ class SearchConfig:
     zoo_opp_bundles: list[str] = field(default_factory=list)
 
     # Margin-Gated Completed-Q parameters
+    teacher_temp: float | None = None       # None -> teacher.default_teacher_temp (<=0 uses legacy h_max cap)
     h_max: float = 0.75
     t_min: float = 0.02
     delta_margin: float = 0.02
@@ -267,6 +268,7 @@ def propose_gumbel_candidates(
     legal_mask90: torch.Tensor,
     *,
     num_candidates: int = 64,
+    teacher_temp: float | None = None,
     h_max: float = 0.75,
     t_min: float = 0.02,
     generator: torch.Generator | None = None,
@@ -284,7 +286,10 @@ def propose_gumbel_candidates(
 
     bsz, n_act = z.shape
     m = min(int(num_candidates), n_act)
-    _, temps, _, _ = solve_entropy_capped_temperature(z, legal, h_max=h_max, t_min=t_min)
+    if teacher_temp is not None and float(teacher_temp) > 0.0:
+        temps = torch.full((bsz,), float(teacher_temp), dtype=torch.float32, device=z.device)
+    else:
+        _, temps, _, _ = solve_entropy_capped_temperature(z, legal, h_max=h_max, t_min=t_min)
     z_masked = z.masked_fill(~legal, NEG_INF_MASK_VALUE)
     z_max = z_masked.max(dim=-1, keepdim=True).values
     log_p = F.log_softmax(
@@ -334,6 +339,8 @@ class SequentialHalvingSearcher:
         self.teacher = teacher
         self.cfg = cfg
         self.device = device
+        raw_temp = cfg.teacher_temp if cfg.teacher_temp is not None else teacher.default_teacher_temp
+        self.eff_teacher_temp: float | None = float(raw_temp) if float(raw_temp) > 0.0 else None
         # Search rollout actions and leaf critic evals always run in fp32 to match fp32 evaluation bit-for-bit.
         self.use_bf16 = False
         self.zoo_opps = zoo_opps or []
@@ -659,7 +666,12 @@ class SequentialHalvingSearcher:
 
             # 1) Propose m candidates per root via Gumbel-Top-k (cand 0 == teacher argmax)
             cands = propose_gumbel_candidates(
-                b_z90, b_leg, num_candidates=m, h_max=self.cfg.h_max, t_min=self.cfg.t_min
+                b_z90,
+                b_leg,
+                num_candidates=m,
+                teacher_temp=self.eff_teacher_temp,
+                h_max=self.cfg.h_max,
+                t_min=self.cfg.t_min,
             )  # [r_cnt, m]
 
             # Pad snapshot list to coarse_grp.num_arenas (batch_roots * m)
@@ -869,6 +881,7 @@ class SequentialHalvingSearcher:
                 searched_q,
                 b_rv,
                 ref_q=ref_q,
+                teacher_temp=self.eff_teacher_temp,
                 h_max=self.cfg.h_max,
                 t_min=self.cfg.t_min,
                 delta_margin=self.cfg.delta_margin,
@@ -966,6 +979,8 @@ def collect_search_and_standard_data(
             states = [grp.get_arena_state(a) for a in range(num_arenas)]
         q_states = [states[a] for a in range(num_arenas) for _ in range(p_per)] if states is not None else None
 
+        raw_temp = cfg.teacher_temp if cfg.teacher_temp is not None else teacher.default_teacher_temp
+        eff_teacher_temp: float | None = float(raw_temp) if float(raw_temp) > 0.0 else None
         t_out = teacher.denoised_targets(
             entities=buf.entities,
             entity_mask=buf.entity_mask,
@@ -975,6 +990,7 @@ def collect_search_and_standard_data(
             raw_states=raw_dev,
             arena_indices=all_arenas_t if raw_dev is not None else None,
             target_action_space="factored8" if is_factored else "discrete90",
+            teacher_temp=eff_teacher_temp,
             h_max=cfg.h_max,
             t_min=cfg.t_min,
             return_logits90=True,

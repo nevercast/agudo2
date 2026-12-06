@@ -19,6 +19,8 @@ from rl.distill.losses import (
     compute_cross_entropy_target,
     compute_denoised_kl_discrete90,
     compute_denoised_kl_factored8,
+    fixed_temperature_target,
+    fixed_temperature_target_factored,
     hl_gauss_loss,
     hl_gauss_targets,
     solve_entropy_capped_temperature,
@@ -26,9 +28,10 @@ from rl.distill.losses import (
     sync_hl_gauss_to_student_critic,
 )
 from rl.distill.search_labeler import SearchConfig, SequentialHalvingSearcher, run_stage2_search_distill
-from rl.distill.teachers import DistillTeacher, M_90_TO_29
+from rl.distill.teachers import DEFAULT_TEACHER_TEMP, DistillTeacher, M_90_TO_29
 
 __all__ = [
+    "DEFAULT_TEACHER_TEMP",
     "DaggerConfig",
     "DistillTeacher",
     "HLGaussCritic",
@@ -41,6 +44,8 @@ __all__ = [
     "compute_cross_entropy_target",
     "compute_denoised_kl_discrete90",
     "compute_denoised_kl_factored8",
+    "fixed_temperature_target",
+    "fixed_temperature_target_factored",
     "hl_gauss_loss",
     "hl_gauss_targets",
     "run_stage1_dagger",
