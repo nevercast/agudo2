@@ -274,8 +274,9 @@ class DistillTeacher:
 
         if self.name == "nexto":
             q, kv, m = build_nexto_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
-            out, _ = self.bot.actor((q, kv, m))
-            logits = out.reshape(a_idx.shape[0], 90).float()
+            bot_dev = self.bot.device
+            out, _ = self.bot.actor((q.to(bot_dev), kv.to(bot_dev), m.to(bot_dev)))
+            logits = out.reshape(a_idx.shape[0], 90).float().to(self.device)
             return logits.masked_fill(~am, NEG_INF_MASK_VALUE)
 
         raise RuntimeError(f"_raw_logits90_external_fast called on non-90 teacher {self.name!r}")
@@ -303,12 +304,13 @@ class DistillTeacher:
 
         if self.name == "necto":
             q, kv, m = build_necto_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
-            out, _ = self.bot.actor((q, kv, m))
-            h0 = out[0].reshape(bsz, 3).float()
-            h1 = out[1].reshape(bsz, 3).float()
-            h2 = out[2].reshape(bsz, 2).float()
-            h3 = out[3].reshape(bsz, 2).float()
-            h4 = out[4].reshape(bsz, 2).float()
+            bot_dev = self.bot.device
+            out, _ = self.bot.actor((q.to(bot_dev), kv.to(bot_dev), m.to(bot_dev)))
+            h0 = out[0].reshape(bsz, 3).float().to(self.device)
+            h1 = out[1].reshape(bsz, 3).float().to(self.device)
+            h2 = out[2].reshape(bsz, 2).float().to(self.device)
+            h3 = out[3].reshape(bsz, 2).float().to(self.device)
+            h4 = out[4].reshape(bsz, 2).float().to(self.device)
 
             p0, p1, p2, p3, p4 = [F.softmax(h, dim=-1) for h in (h0, h1, h2, h3, h4)]
             p_hb0, p_hb1 = p4[:, 0:1], p4[:, 1:2]
