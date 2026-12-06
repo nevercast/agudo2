@@ -235,3 +235,64 @@ def test_init_load_train_state_preserves_adam_moments_and_applies_new_lr(tmp_pat
     assert len(child.learner.critic_optimizer.state) > 0
     assert child.learner.actor_optimizer.param_groups[0]["lr"] == pytest.approx(3e-5)
     assert child.learner.critic_optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
+
+
+def test_runner_init_zoo_from_preserves_pfsp_and_rebases_iters(tmp_path: Path):
+    """league.init_zoo_from copies parent PFSP winrates and shifts historical added_iter < 0."""
+    from rl.config import LeagueConfig
+    from rl.zoo.pool import PolicyZoo
+
+    parent_dir = tmp_path / "parent"
+    parent_cfg = TrainConfig(
+        run_name="parent-zoo",
+        output_dir=str(parent_dir),
+        total_timesteps=32,
+        log_interval_iters=1,
+        checkpoint_interval_iters=1,
+        resume=False,
+        sim=SimConfig(num_arenas_per_group=2, num_groups=1, num_threads_per_group=1, tick_skip=8, max_episode_seconds=5.0),
+        model=ModelConfig(d_model=32, n_heads=2, n_layers=1, ffn_dim=64, use_bf16=False),
+        ppo=PPOConfig(steps_per_rollout=4, minibatch_size=16, microbatch_size=16, epochs=1, use_bf16=False, compile_learner=False, use_cuda_graph=False, async_learner=False),
+        league=LeagueConfig(enabled=True, max_zoo_size=4, snapshot_add_interval_iters=100, opponent_refresh_iters=100),
+    )
+    parent = AsyncPPORunner(parent_cfg, device_override="cpu")
+    parent.run()
+    parent_ckpt = parent_dir / "checkpoints" / "step_000000000032"
+    assert parent.zoo is not None
+    hist = parent.zoo.register_bundle(parent_ckpt, kind="historical", added_iter=500)
+    hist.wins = 12
+    hist.losses = 8
+    hist.ema_winrate = 0.61
+    parent.zoo.save()
+
+    child_dir = tmp_path / "child"
+    child_cfg = TrainConfig(
+        run_name="child-zoo",
+        output_dir=str(child_dir),
+        total_timesteps=16,
+        resume=False,
+        sim=parent_cfg.sim,
+        model=parent_cfg.model,
+        ppo=PPOConfig(
+            steps_per_rollout=4, minibatch_size=16, microbatch_size=16, epochs=1,
+            use_bf16=False, compile_learner=False, use_cuda_graph=False, async_learner=False,
+            init_from_bundle=str(parent_ckpt), init_load_train_state=True,
+        ),
+        league=LeagueConfig(
+            enabled=True,
+            init_zoo_from=str(parent_dir / "zoo"),
+            max_zoo_size=4,
+            snapshot_add_interval_iters=100,
+            opponent_refresh_iters=100,
+        ),
+    )
+    child = AsyncPPORunner(child_cfg, device_override="cpu")
+    assert child.zoo is not None
+    assert hist.entry_id in child.zoo.entries
+    copied = child.zoo.entries[hist.entry_id]
+    assert copied.ema_winrate == pytest.approx(0.61)
+    assert copied.wins == 12 and copied.losses == 8
+    assert copied.added_iter < 0
+    # Parent zoo index remains completely untouched
+    parent_reloaded = PolicyZoo(parent_dir / "zoo", max_size=4)
+    assert parent_reloaded.entries[hist.entry_id].added_iter == 500

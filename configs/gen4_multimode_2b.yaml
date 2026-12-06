@@ -3,8 +3,8 @@ output_dir: /workspace/runs/gen4_multimode_2b
 experiment_group: gen4-multimode-2b
 tags: [gen4, multimode, 2b, equivariant, rtx5090]
 seed: 20260908
-total_timesteps: 2000000000
-milestone_steps: [500000000, 1000000000, 1500000000, 2000000000]
+total_timesteps: 4000000000
+milestone_steps: [500000000, 1000000000, 1500000000, 2000000000, 2500000000, 3000000000, 3500000000, 4000000000]
 probe_interval_steps: 1000000000
 probe_seconds: 120.0
 probe_include_strong: true

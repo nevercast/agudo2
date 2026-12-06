@@ -133,6 +133,7 @@ class CurriculumConfig:
 class LeagueConfig:
     enabled: bool = False
     zoo_dir: str | None = None            # Defaults to <output_dir>/zoo
+    init_zoo_from: str | None = None      # Optional parent zoo dir / zoo_index.json to seed fresh continuation runs
     mirror_fraction: float = 0.50         # Fraction of arenas in mirror self-play; rest play Zoo PFSP
     pfsp_mode: str = "hard"               # hard | variance | uniform | matchmaking
     pfsp_power: float = 2.0

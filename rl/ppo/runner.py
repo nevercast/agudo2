@@ -878,6 +878,37 @@ class AsyncPPORunner:
         self.router: ArenaPolicyRouter | None = None
         if cfg.league.enabled:
             zoo_dir = Path(cfg.league.zoo_dir) if cfg.league.zoo_dir else (self.output_dir / "zoo")
+            if cfg.league.init_zoo_from and not (zoo_dir / "zoo_index.json").is_file():
+                src_zoo = Path(cfg.league.init_zoo_from)
+                src_idx = src_zoo if src_zoo.is_file() else (src_zoo / "zoo_index.json")
+                if not src_idx.is_file():
+                    raise FileNotFoundError(
+                        f"league.init_zoo_from missing zoo_index.json: {src_idx}"
+                    )
+                raw_zoo = json.loads(src_idx.read_text(encoding="utf-8"))
+                src_entries = list(raw_zoo.get("entries", []))
+                valid_entries = [
+                    dict(item)
+                    for item in src_entries
+                    if item.get("kind") == "external"
+                    or (item.get("bundle_path") and Path(str(item["bundle_path"])).is_dir())
+                ]
+                if self.iteration == 0 and valid_entries:
+                    max_imp_iter = max(int(item.get("added_iter", 0)) for item in valid_entries)
+                    if max_imp_iter >= 0:
+                        shift = max_imp_iter + 1
+                        for item in valid_entries:
+                            if item.get("kind") == "historical":
+                                item["added_iter"] = int(item.get("added_iter", 0)) - shift
+                zoo_dir.mkdir(parents=True, exist_ok=True)
+                (zoo_dir / "zoo_index.json").write_text(
+                    json.dumps({"entries": valid_entries}, indent=2, sort_keys=True),
+                    encoding="utf-8",
+                )
+                print(
+                    f"[ZOO] Seeded {len(valid_entries)} entries (with PFSP history) from {src_idx}",
+                    flush=True,
+                )
             self.zoo = PolicyZoo(zoo_dir, max_size=cfg.league.max_zoo_size)
             for bpath in cfg.league.seed_bundles:
                 self.zoo.register_bundle(bpath, kind="seed", added_iter=self.iteration)
@@ -1431,6 +1462,30 @@ class AsyncPPORunner:
             f.write(json.dumps(row, sort_keys=True) + "\n")
         self.telemetry.log_metrics(row)
 
+    def _load_prior_wall_s(self) -> float:
+        """Recover the last recorded `wall_s` from metrics.jsonl so resumed runs stay monotonic."""
+        if self.iteration <= 0 or not self._metrics_path.is_file():
+            return 0.0
+        try:
+            with self._metrics_path.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                read_bytes = min(size, 65536)
+                f.seek(size - read_bytes)
+                tail = f.read(read_bytes).decode("utf-8", errors="ignore")
+            for line in reversed(tail.splitlines()):
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                val = float(row.get("wall_s", 0.0))
+                if val > 0.0 and val == val:
+                    return val
+                break
+        except Exception:
+            pass
+        return 0.0
+
     def run(
         self,
         *,
@@ -1448,6 +1503,7 @@ class AsyncPPORunner:
 
         pending_future: concurrent.futures.Future[dict[str, float]] | None = None
         pending_iter_info: tuple[int, int, dict[str, float]] | None = None
+        prior_wall_s = self._load_prior_wall_s()
         start_wall = time.perf_counter()
         last_finalize_wall = start_wall
         iters_done = 0
@@ -1475,7 +1531,7 @@ class AsyncPPORunner:
             config=asdict(self.cfg),
         )
         if self.zoo is not None and len(self.zoo) > 0:
-            self._push_zoo_snapshot(self.iteration, 0.0)
+            self._push_zoo_snapshot(self.iteration, prior_wall_s)
 
         def _maybe_save_milestones(step_now: int, iter_now: int) -> None:
             nonlocal next_probe_step
@@ -1545,7 +1601,7 @@ class AsyncPPORunner:
             row: dict[str, float] = {
                 "iteration": float(p_iter),
                 "timesteps": float(p_ts),
-                "wall_s": time.perf_counter() - start_wall,
+                "wall_s": prior_wall_s + (time.perf_counter() - start_wall),
                 "perf/overall_sps": self.timesteps_per_iter / max(iter_wall, 1e-9),
                 "perf/consume_sps": self.timesteps_per_iter
                 / max(learn_metrics["ppo/update_ms"] / 1000.0, 1e-9),
@@ -1644,7 +1700,7 @@ class AsyncPPORunner:
                     row = {
                         "iteration": float(self.iteration),
                         "timesteps": float(self.timesteps),
-                        "wall_s": time.perf_counter() - start_wall,
+                        "wall_s": prior_wall_s + (time.perf_counter() - start_wall),
                         "perf/overall_sps": self.timesteps_per_iter / max(iter_wall, 1e-9),
                         "perf/consume_sps": self.timesteps_per_iter
                         / max(learn_metrics["ppo/update_ms"] / 1000.0, 1e-9),
@@ -1677,7 +1733,7 @@ class AsyncPPORunner:
             self.save_checkpoint(async_io=False)
             if self.zoo is not None and len(self.zoo) > 0:
                 self.zoo.save()
-                self._push_zoo_snapshot(self.iteration, time.perf_counter() - start_wall)
+                self._push_zoo_snapshot(self.iteration, prior_wall_s + (time.perf_counter() - start_wall))
         except KeyboardInterrupt:
             run_status = "stopped"
             raise
