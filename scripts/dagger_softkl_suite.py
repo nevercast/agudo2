@@ -924,13 +924,15 @@ def run_one_teacher(
     del val_by_mode
     gc.collect()
 
-    # Final Evaluations: Greedy (T=0.0) and Fixed Low-Temp (T=0.3) vs Real Teacher (+ vs gen2_750m in 1v1!)
+    # Final Evaluations: Batched GPU/CPU Greedy (T=0.0) and Fixed Low-Temp (T=0.3) vs Real Teacher (+ ref)
+    from rl.eval.fast_batch import BatchedEvalContext
+
+    ev_ctx = BatchedEvalContext(device=str(device), sim_threads=int(args.workers))
     evals: dict[str, Any] = {}
     for temp_lbl, temp_val in (("greedy", 0.0), ("t03", float(args.fixed_temp))):
         for ts in modes:
             k = f"vs_teacher_{temp_lbl}_{ts}v{ts}"
-            ev = eval_matchup(
-                pool,
+            ev = ev_ctx.eval_matchup(
                 bundle=cur_bundle,
                 opp_spec=teacher,
                 team_size=ts,
@@ -948,8 +950,7 @@ def run_one_teacher(
             )
         if args.ref_bundle and Path(args.ref_bundle).is_dir():
             k = f"vs_ref750m_{temp_lbl}_1v1"
-            ev = eval_matchup(
-                pool,
+            ev = ev_ctx.eval_matchup(
                 bundle=cur_bundle,
                 opp_spec=args.ref_bundle,
                 team_size=1,
