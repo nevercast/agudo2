@@ -479,8 +479,15 @@ class ExItPhaseOrchestrator:
         target_states: int,
         bank_path: str | None,
         kickoff_weight: float | None,
-    ) -> tuple[list[ArenaSnapshot], list[int], dict[str, int]]:
-        """Collect tactical (snapshot, ego_lp) roots for one team_size mode via temporary SimGroup."""
+        anchor_target: int = 0,
+    ) -> tuple[
+        list[ArenaSnapshot],
+        list[int],
+        dict[str, float],
+        list[ArenaSnapshot],
+        list[int],
+    ]:
+        """Collect tactical (snapshot, ego_lp) roots + broad on-policy anchor states for one mode."""
         ts = int(team_size)
         p_per = 2 * ts
         base_arenas = max(1, int(self.exit_cfg.collect_arenas))
@@ -519,6 +526,14 @@ class ExItPhaseOrchestrator:
         dv_bucket: list[tuple[ArenaSnapshot, int]] = []
         unif_bucket: list[tuple[ArenaSnapshot, int]] = []
         fallback_bucket: list[tuple[ArenaSnapshot, int]] = []
+        anchor_bucket: list[tuple[ArenaSnapshot, int]] = []
+
+        dv_triggers = 0
+        dv_neg_count = 0
+        dv_pos_count = 0
+        dv_near_goal_count = 0
+        dv_abs_sum = 0.0
+        dv_rewind_steps_sum = 0.0
 
         try:
             resolved_bank = self._resolve_bank_path(bank_path)
@@ -546,12 +561,14 @@ class ExItPhaseOrchestrator:
             kickoff_skip = max(0, int(self.exit_cfg.collect_kickoff_skip_steps))
             dv_window = max(1, int(getattr(self.exit_cfg, "collect_dv_window", 4)))
             dv_threshold = float(getattr(self.exit_cfg, "collect_dv_threshold", 0.12))
+            dv_rewind_steps = max(0, int(getattr(self.exit_cfg, "collect_dv_rewind_steps", 8)))
             collect_temp = float(self.exit_cfg.collect_temp)
             use_bf16 = bool(self.exit_cfg.search_use_bf16 and self.device.type == "cuda")
 
             n_goal_target = int(round(target_states * float(self.exit_cfg.collect_goal_rewind_frac)))
             n_dv_target = int(round(target_states * float(self.exit_cfg.collect_high_dv_frac)))
             n_unif_target = max(0, target_states - n_goal_target - n_dv_target)
+            anchor_cap = max(0, int(anchor_target))
 
             goal_cap = max(n_goal_target * 2, target_states)
             dv_cap = max(n_dv_target * 2, target_states)
@@ -562,8 +579,10 @@ class ExItPhaseOrchestrator:
             dv_seen = 0
             unif_seen = 0
             fallback_seen = 0
+            anchor_seen = 0
 
-            ring_len = max(8, (rewind_steps // capture_stride) + 6)
+            ring_span = max(rewind_steps, dv_rewind_steps + dv_window)
+            ring_len = max(8, (ring_span // capture_stride) + 6)
             rings: list[deque[tuple[int, ArenaSnapshot]]] = [
                 deque(maxlen=ring_len) for _ in range(n_arenas)
             ]
@@ -606,6 +625,15 @@ class ExItPhaseOrchestrator:
                                 seen_count=fallback_seen,
                                 rng=self._np_rng,
                             )
+                            # Broad on-policy PPG anchor includes kickoffs AND all open-play frames
+                            if anchor_cap > 0:
+                                anchor_seen = _reservoir_append(
+                                    anchor_bucket,
+                                    (snap_now, rand_lp),
+                                    cap=anchor_cap,
+                                    seen_count=anchor_seen,
+                                    rng=self._np_rng,
+                                )
                             if (not bool(is_kickoff_ep[a])) or (st_a >= kickoff_skip):
                                 unif_seen = _reservoir_append(
                                     unif_bucket,
@@ -615,20 +643,57 @@ class ExItPhaseOrchestrator:
                                     rng=self._np_rng,
                                 )
 
-                        # High-|ΔV| inflection trigger
+                        # High-|ΔV| inflection trigger (with pre-inflection rewind from rings[a])
                         if (
                             len(v_hists[a]) > dv_window
                             and (st_a - int(last_dv_step[a])) >= 6
                             and ((not bool(is_kickoff_ep[a])) or (st_a >= kickoff_skip))
                         ):
-                            dv = np.abs(v_hists[a][-1] - v_hists[a][0])
-                            max_lp = int(np.argmax(dv))
-                            if float(dv[max_lp]) >= dv_threshold:
-                                if snap_now is None:
-                                    snap_now = sim_grp.capture_snapshot(a)
+                            dv_vec = v_hists[a][-1] - v_hists[a][0]
+                            dv_abs = np.abs(dv_vec)
+                            max_lp = int(np.argmax(dv_abs))
+                            dv_mag = float(dv_abs[max_lp])
+                            if dv_mag >= dv_threshold:
+                                dv_signed = float(dv_vec[max_lp])
+                                dv_triggers += 1
+                                dv_abs_sum += dv_mag
+                                if dv_signed < 0.0:
+                                    dv_neg_count += 1
+                                else:
+                                    dv_pos_count += 1
+                                ball_y_uu = abs(
+                                    float(sim_buf.entities[a * p_per + max_lp, 1, 1].item()) * 5120.0
+                                )
+                                if ball_y_uu >= 3200.0:
+                                    dv_near_goal_count += 1
+
+                                # Rewind ~dv_rewind_steps before the surprise so search sees the decision moment
+                                chosen_snap: ArenaSnapshot | None = None
+                                rewind_used = 0
+                                if dv_rewind_steps > 0 and rings[a]:
+                                    target_step_r = st_a - dv_rewind_steps
+                                    earlier = [
+                                        (step_r, s_r)
+                                        for (step_r, s_r) in rings[a]
+                                        if step_r < st_a
+                                    ]
+                                    if earlier:
+                                        best_step_r, chosen_snap = min(
+                                            earlier,
+                                            key=lambda pair: abs(pair[0] - target_step_r),
+                                        )
+                                        rewind_used = max(0, st_a - int(best_step_r))
+
+                                if chosen_snap is None:
+                                    if snap_now is None:
+                                        snap_now = sim_grp.capture_snapshot(a)
+                                    chosen_snap = snap_now
+                                    rewind_used = 0
+
+                                dv_rewind_steps_sum += float(rewind_used)
                                 dv_seen = _reservoir_append(
                                     dv_bucket,
-                                    (snap_now, max_lp),
+                                    (chosen_snap, max_lp),
                                     cap=dv_cap,
                                     seen_count=dv_seen,
                                     rng=self._np_rng,
@@ -756,13 +821,21 @@ class ExItPhaseOrchestrator:
 
         snaps_out = [s for (s, _) in selected]
         lps_out = [lp for (_, lp) in selected]
+        anchor_snaps = [s for (s, _) in anchor_bucket]
+        anchor_lps = [lp for (_, lp) in anchor_bucket]
         counts = {
-            "goal_rewind": len(chosen_goal),
-            "high_dv": len(chosen_dv),
-            "uniform": len(chosen_unif),
-            "fallback": n_fallback,
+            "goal_rewind": float(len(chosen_goal)),
+            "high_dv": float(len(chosen_dv)),
+            "uniform": float(len(chosen_unif)),
+            "fallback": float(n_fallback),
+            "dv_triggers": float(dv_triggers),
+            "dv_neg_count": float(dv_neg_count),
+            "dv_pos_count": float(dv_pos_count),
+            "dv_near_goal_count": float(dv_near_goal_count),
+            "dv_abs_sum": float(dv_abs_sum),
+            "dv_rewind_steps_sum": float(dv_rewind_steps_sum),
         }
-        return snaps_out, lps_out, counts
+        return snaps_out, lps_out, counts, anchor_snaps, anchor_lps
 
     def _refine_actor_ppg(
         self,
@@ -773,10 +846,27 @@ class ExItPhaseOrchestrator:
         action_mask: torch.Tensor,
         target_probs: torch.Tensor,
         q_gain: torch.Tensor,
+        anchor_entities: torch.Tensor | None = None,
+        anchor_entity_mask: torch.Tensor | None = None,
+        anchor_action_mask: torch.Tensor | None = None,
     ) -> dict[str, float]:
-        """Actor-only PPG KL refinement with strictly frozen critic and KL early stopping."""
+        """Actor-only PPG KL refinement with strictly frozen critic and KL early stopping.
+
+        When broad on-policy `anchor_*` tensors (including kickoffs and full rollout states)
+        are provided, applies textbook PPG `beta_clone * KL(pi_pre || pi_theta)` on the broad
+        on-policy distribution instead of only the non-kickoff searched subset.
+        """
         model: ActorCriticEntityTx = learner.model
         n_kept = int(entities.shape[0])
+        n_anchor = (
+            int(anchor_entities.shape[0])
+            if (
+                anchor_entities is not None
+                and anchor_entity_mask is not None
+                and anchor_action_mask is not None
+            )
+            else 0
+        )
         if n_kept == 0 or int(self.exit_cfg.refine_epochs) <= 0:
             return {
                 "epochs_run": 0.0,
@@ -784,6 +874,8 @@ class ExItPhaseOrchestrator:
                 "kl_target_start": 0.0,
                 "kl_target_end": 0.0,
                 "kl_anchor_end": 0.0,
+                "kl_anchor_searched_end": 0.0,
+                "anchor_states_used": float(n_anchor),
                 "entropy_pre": 0.0,
                 "entropy_post": 0.0,
                 "grad_norm": 0.0,
@@ -793,6 +885,7 @@ class ExItPhaseOrchestrator:
         model_is_factored = bool(getattr(model, "is_factored", True))
         use_factored_kl = model_is_factored and (target_dim == 29)
         project_factored_to_90 = model_is_factored and (target_dim == 90)
+        use_broad_anchor = n_anchor > 0
 
         bs = max(1, int(self.exit_cfg.refine_batch_size))
         beta_clone = float(self.exit_cfg.beta_clone)
@@ -804,6 +897,9 @@ class ExItPhaseOrchestrator:
         act_mask_chunks: list[torch.Tensor] = []
         kl_tgt_start_sum = 0.0
         ent_pre_sum = 0.0
+
+        anc_pre_probs_chunks: list[torch.Tensor] = []
+        anc_act_mask_chunks: list[torch.Tensor] = []
 
         was_training = model.training
         model.eval()
@@ -835,8 +931,30 @@ class ExItPhaseOrchestrator:
                 kl_tgt_start_sum += float(kl_s.sum().item())
                 ent_pre_sum += float(ent_b.sum().item())
 
+            if use_broad_anchor:
+                assert (
+                    anchor_entities is not None
+                    and anchor_entity_mask is not None
+                    and anchor_action_mask is not None
+                )
+                for start in range(0, n_anchor, bs):
+                    end = min(start + bs, n_anchor)
+                    e_a = anchor_entities[start:end].to(device=self.device, dtype=torch.float32)
+                    em_a = anchor_entity_mask[start:end].to(device=self.device)
+                    am_a = anchor_action_mask[start:end].to(device=self.device)
+                    logits_a = model.actor_logits(e_a, em_a, am_a).float()
+                    if model_is_factored:
+                        act_a = factored_active_axis_mask(e_a, am_a)
+                        anc_p, _ = _logits29_to_probs29_and_entropy(logits_a, act_a)
+                        anc_act_mask_chunks.append(act_a.cpu())
+                    else:
+                        anc_p, _ = _logits90_to_probs90_and_entropy(logits_a, am_a)
+                    anc_pre_probs_chunks.append(anc_p.cpu())
+
         pre_probs_all = torch.cat(pre_probs_chunks, dim=0)
         act_mask_all = torch.cat(act_mask_chunks, dim=0) if act_mask_chunks else None
+        anc_pre_probs_all = torch.cat(anc_pre_probs_chunks, dim=0) if anc_pre_probs_chunks else None
+        anc_act_mask_all = torch.cat(anc_act_mask_chunks, dim=0) if anc_act_mask_chunks else None
         kl_target_start = kl_tgt_start_sum / float(n_kept)
         entropy_pre = ent_pre_sum / float(n_kept)
 
@@ -879,6 +997,7 @@ class ExItPhaseOrchestrator:
         early_stopped_kl = 0.0
         kl_target_end = kl_target_start
         kl_anchor_end = 0.0
+        kl_anchor_searched_end = 0.0
         entropy_post = entropy_pre
         last_grad_norm = 0.0
         grad_norm_sum = 0.0
@@ -886,6 +1005,12 @@ class ExItPhaseOrchestrator:
 
         try:
             model.train()
+            anc_perm = (
+                torch.randperm(n_anchor, generator=self._torch_gen)
+                if use_broad_anchor
+                else None
+            )
+            anc_cursor = 0
             for _epoch in range(int(self.exit_cfg.refine_epochs)):
                 perm = torch.randperm(n_kept, generator=self._torch_gen)
                 for start in range(0, n_kept, bs):
@@ -916,22 +1041,60 @@ class ExItPhaseOrchestrator:
                     if use_factored_kl:
                         assert act_b is not None
                         kl_tgt = factored8_forward_kl_per_sample(lf, tgt_b, act_b)
-                        kl_anc = factored8_forward_kl_per_sample(lf, pre_b, act_b)
+                        kl_anc_s = factored8_forward_kl_per_sample(lf, pre_b, act_b)
                     elif project_factored_to_90:
                         assert act_b is not None
                         z90 = factored29_logits_to_action90_logits(lf, am_b, active_mask8=act_b)
                         kl_tgt = discrete90_forward_kl_per_sample(z90, tgt_b, am_b)
-                        kl_anc = discrete90_forward_kl_per_sample(z90, pre_b, am_b)
+                        kl_anc_s = discrete90_forward_kl_per_sample(z90, pre_b, am_b)
                     else:
                         kl_tgt = discrete90_forward_kl_per_sample(lf, tgt_b, am_b)
-                        kl_anc = discrete90_forward_kl_per_sample(lf, pre_b, am_b)
+                        kl_anc_s = discrete90_forward_kl_per_sample(lf, pre_b, am_b)
 
-                    per_sample = kl_tgt + beta_clone * kl_anc
-                    loss = (
-                        (w_b * per_sample).mean()
-                        if w_b is not None
-                        else per_sample.mean()
-                    )
+                    if use_broad_anchor and beta_clone > 0.0:
+                        assert (
+                            anchor_entities is not None
+                            and anchor_entity_mask is not None
+                            and anchor_action_mask is not None
+                            and anc_pre_probs_all is not None
+                            and anc_perm is not None
+                        )
+                        a_bs = min(bs, n_anchor)
+                        if anc_cursor + a_bs > n_anchor:
+                            anc_perm = torch.randperm(n_anchor, generator=self._torch_gen)
+                            anc_cursor = 0
+                        a_idx = anc_perm[anc_cursor : anc_cursor + a_bs]
+                        anc_cursor += a_bs
+                        ea_b = anchor_entities[a_idx].to(device=self.device, dtype=torch.float32)
+                        ema_b = anchor_entity_mask[a_idx].to(device=self.device)
+                        ama_b = anchor_action_mask[a_idx].to(device=self.device)
+                        prea_b = anc_pre_probs_all[a_idx].to(
+                            device=self.device, dtype=torch.float32
+                        )
+                        with torch.amp.autocast(
+                            "cuda", dtype=torch.bfloat16, enabled=use_bf16
+                        ):
+                            logits_a = model.actor_logits(ea_b, ema_b, ama_b)
+                        lfa = logits_a.float()
+                        if model_is_factored:
+                            assert anc_act_mask_all is not None
+                            acta_b = anc_act_mask_all[a_idx].to(
+                                device=self.device, dtype=torch.float32
+                            )
+                            kl_anc_broad = factored8_forward_kl_per_sample(lfa, prea_b, acta_b)
+                        else:
+                            kl_anc_broad = discrete90_forward_kl_per_sample(lfa, prea_b, ama_b)
+                        loss_tgt = (
+                            (w_b * kl_tgt).mean() if w_b is not None else kl_tgt.mean()
+                        )
+                        loss = loss_tgt + beta_clone * kl_anc_broad.mean()
+                    else:
+                        per_sample = kl_tgt + beta_clone * kl_anc_s
+                        loss = (
+                            (w_b * per_sample).mean()
+                            if w_b is not None
+                            else per_sample.mean()
+                        )
                     loss.backward()
                     gn = float(
                         torch.nn.utils.clip_grad_norm_(
@@ -948,7 +1111,7 @@ class ExItPhaseOrchestrator:
                 # Post-epoch KL trust-region evaluation
                 model.eval()
                 kl_t_sum = 0.0
-                kl_a_sum = 0.0
+                kl_a_s_sum = 0.0
                 ent_sum = 0.0
                 with torch.no_grad():
                     for start in range(0, n_kept, bs):
@@ -982,11 +1145,45 @@ class ExItPhaseOrchestrator:
                             kl_a = discrete90_forward_kl_per_sample(lf, pre_b, am_b)
                             _, ent_b = _logits90_to_probs90_and_entropy(lf, am_b)
                         kl_t_sum += float(kl_t.sum().item())
-                        kl_a_sum += float(kl_a.sum().item())
+                        kl_a_s_sum += float(kl_a.sum().item())
                         ent_sum += float(ent_b.sum().item())
 
+                    kl_a_broad_sum = 0.0
+                    if use_broad_anchor:
+                        assert (
+                            anchor_entities is not None
+                            and anchor_entity_mask is not None
+                            and anchor_action_mask is not None
+                            and anc_pre_probs_all is not None
+                        )
+                        for start in range(0, n_anchor, bs):
+                            end = min(start + bs, n_anchor)
+                            ea_b = anchor_entities[start:end].to(
+                                device=self.device, dtype=torch.float32
+                            )
+                            ema_b = anchor_entity_mask[start:end].to(device=self.device)
+                            ama_b = anchor_action_mask[start:end].to(device=self.device)
+                            prea_b = anc_pre_probs_all[start:end].to(
+                                device=self.device, dtype=torch.float32
+                            )
+                            lfa = model.actor_logits(ea_b, ema_b, ama_b).float()
+                            if model_is_factored:
+                                assert anc_act_mask_all is not None
+                                acta_b = anc_act_mask_all[start:end].to(
+                                    device=self.device, dtype=torch.float32
+                                )
+                                kl_ab = factored8_forward_kl_per_sample(lfa, prea_b, acta_b)
+                            else:
+                                kl_ab = discrete90_forward_kl_per_sample(lfa, prea_b, ama_b)
+                            kl_a_broad_sum += float(kl_ab.sum().item())
+
                 kl_target_end = kl_t_sum / float(n_kept)
-                kl_anchor_end = kl_a_sum / float(n_kept)
+                kl_anchor_searched_end = kl_a_s_sum / float(n_kept)
+                kl_anchor_end = (
+                    (kl_a_broad_sum / float(n_anchor))
+                    if use_broad_anchor
+                    else kl_anchor_searched_end
+                )
                 entropy_post = ent_sum / float(n_kept)
                 model.train()
 
@@ -1007,6 +1204,8 @@ class ExItPhaseOrchestrator:
             "kl_target_start": float(kl_target_start),
             "kl_target_end": float(kl_target_end),
             "kl_anchor_end": float(kl_anchor_end),
+            "kl_anchor_searched_end": float(kl_anchor_searched_end),
+            "anchor_states_used": float(n_anchor),
             "entropy_pre": float(entropy_pre),
             "entropy_post": float(entropy_post),
             "grad_norm": float(grad_norm_sum / max(grad_steps, 1))
@@ -1020,6 +1219,7 @@ class ExItPhaseOrchestrator:
         post_model: ActorCriticEntityTx,
         pre_actor_state: dict[str, dict[str, torch.Tensor]],
         eval_team_sizes: list[int],
+        mode_banks: dict[int, str | None] | None = None,
     ) -> tuple[dict[str, float], list[dict[str, Any]]]:
         """Run paired side-swapped raw-policy H2H of post vs pre across active modes."""
         pre_model = ActorCriticEntityTx(post_model.cfg).to(self.device)
@@ -1053,16 +1253,39 @@ class ExItPhaseOrchestrator:
         tot_opena = 0
         tot_openb = 0
 
+        eval_kw_cfg = max(
+            0.0, min(1.0, float(getattr(self.exit_cfg, "eval_kickoff_weight", 0.25)))
+        )
+
         try:
             for ts in eval_team_sizes:
+                ts_i = int(ts)
+                eval_snaps: list[ArenaSnapshot] | None = None
+                eval_kw: float | None = None
+                if eval_kw_cfg < 1.0 and mode_banks is not None:
+                    raw_bank = mode_banks.get(ts_i)
+                    resolved_bank = self._resolve_bank_path(raw_bank)
+                    if resolved_bank is not None:
+                        snaps_loaded, _ = load_snapshot_bank(str(resolved_bank))
+                        matching = [
+                            s
+                            for s in snaps_loaded
+                            if s.num_blue == ts_i and s.num_orange == ts_i
+                        ]
+                        if matching:
+                            eval_snaps = matching
+                            eval_kw = eval_kw_cfg
+
                 rep = eval_ctx.eval_models_h2h(
                     model_a=post_model,
                     model_b=pre_model,
-                    team_size=int(ts),
+                    team_size=ts_i,
                     seed_pairs=int(self.exit_cfg.eval_seed_pairs),
                     regulation_seconds=float(self.exit_cfg.eval_regulation_seconds),
                     base_seed=int(self._np_rng.integers(100000, 9000000)),
                     action_temp=float(self.exit_cfg.eval_temp),
+                    snapshot_bank=eval_snaps,
+                    kickoff_weight=eval_kw,
                     tick_skip=int(self.cfg.sim.tick_skip),
                     action_delay=int(self.cfg.sim.action_delay),
                     label_b=f"exit_r{self.round_idx:04d}_pre",
@@ -1181,6 +1404,13 @@ class ExItPhaseOrchestrator:
         # 3 & 4) Per-mode state collection + batched Sampled Gumbel MuZero search
         mode_allocs = self._resolve_mode_allocations(int(self.exit_cfg.num_states))
         active_modes = [ts for (ts, _, _, _) in mode_allocs]
+        mode_banks: dict[int, str | None] = {ts: bp for (ts, _, bp, _) in mode_allocs}
+
+        anchor_total_cfg = max(0, int(getattr(self.exit_cfg, "anchor_num_states", 8192)))
+        anchor_alloc_map: dict[int, int] = {}
+        if anchor_total_cfg > 0:
+            for a_ts, a_n, _, _ in self._resolve_mode_allocations(anchor_total_cfg):
+                anchor_alloc_map[int(a_ts)] = int(a_n)
 
         all_entities: list[torch.Tensor] = []
         all_emask: list[torch.Tensor] = []
@@ -1190,12 +1420,22 @@ class ExItPhaseOrchestrator:
         all_root_v: list[torch.Tensor] = []
         all_v_mix: list[torch.Tensor] = []
 
+        all_anc_entities: list[torch.Tensor] = []
+        all_anc_emask: list[torch.Tensor] = []
+        all_anc_amask: list[torch.Tensor] = []
+
         t_collect_s = 0.0
         t_search_s = 0.0
         cnt_goal_rewind = 0
         cnt_high_dv = 0
         cnt_uniform = 0
         cnt_fallback = 0
+        dv_triggers_tot = 0
+        dv_neg_tot = 0
+        dv_pos_tot = 0
+        dv_near_goal_tot = 0
+        dv_abs_sum_tot = 0.0
+        dv_rewind_sum_tot = 0.0
 
         w_roots_total = 0
         w_override_sum = 0.0
@@ -1222,18 +1462,25 @@ class ExItPhaseOrchestrator:
 
         for ts, mode_n_states, bank_path, kw in mode_allocs:
             t_c0 = time.perf_counter()
-            snaps, ego_lps, c_counts = self._collect_mode_states(
+            snaps, ego_lps, c_counts, anc_snaps, anc_lps = self._collect_mode_states(
                 model,
                 team_size=ts,
                 target_states=mode_n_states,
                 bank_path=bank_path,
                 kickoff_weight=kw,
+                anchor_target=anchor_alloc_map.get(int(ts), 0),
             )
             t_collect_s += time.perf_counter() - t_c0
-            cnt_goal_rewind += c_counts["goal_rewind"]
-            cnt_high_dv += c_counts["high_dv"]
-            cnt_uniform += c_counts["uniform"]
-            cnt_fallback += c_counts["fallback"]
+            cnt_goal_rewind += int(c_counts["goal_rewind"])
+            cnt_high_dv += int(c_counts["high_dv"])
+            cnt_uniform += int(c_counts["uniform"])
+            cnt_fallback += int(c_counts["fallback"])
+            dv_triggers_tot += int(c_counts["dv_triggers"])
+            dv_neg_tot += int(c_counts["dv_neg_count"])
+            dv_pos_tot += int(c_counts["dv_pos_count"])
+            dv_near_goal_tot += int(c_counts["dv_near_goal_count"])
+            dv_abs_sum_tot += float(c_counts["dv_abs_sum"])
+            dv_rewind_sum_tot += float(c_counts["dv_rewind_steps_sum"])
 
             if not snaps:
                 continue
@@ -1274,6 +1521,18 @@ class ExItPhaseOrchestrator:
                     snaps,
                     ego_lps,
                 )
+                if anc_snaps:
+                    a_ent_m, a_em_m, a_am_m = _extract_obs_from_snapshots(
+                        frontend.sim_grp,
+                        frontend.sim_buf,
+                        frontend.n_sim_arenas,
+                        2 * ts,
+                        anc_snaps,
+                        anc_lps,
+                    )
+                    all_anc_entities.append(a_ent_m)
+                    all_anc_emask.append(a_em_m)
+                    all_anc_amask.append(a_am_m)
                 tgt_m, qg_m, rv_m, vm_m, s_stats = frontend.solve_batch(
                     snaps, ego_lps, ent_m, em_m, am_m
                 )
@@ -1360,6 +1619,10 @@ class ExItPhaseOrchestrator:
             )
 
         # 5) PPG KL Refinement (actor-only, critic strictly frozen)
+        cat_anc_ent = torch.cat(all_anc_entities, dim=0) if all_anc_entities else None
+        cat_anc_em = torch.cat(all_anc_emask, dim=0) if all_anc_emask else None
+        cat_anc_am = torch.cat(all_anc_amask, dim=0) if all_anc_amask else None
+
         t_r0 = time.perf_counter()
         refine_stats = self._refine_actor_ppg(
             learner=learner,
@@ -1368,6 +1631,9 @@ class ExItPhaseOrchestrator:
             action_mask=kept_am,
             target_probs=kept_tgt,
             q_gain=kept_qg,
+            anchor_entities=cat_anc_ent,
+            anchor_entity_mask=cat_anc_em,
+            anchor_action_mask=cat_anc_am,
         )
         t_refine_s = time.perf_counter() - t_r0
         if hasattr(learner, "invalidate_step_graphs") and callable(learner.invalidate_step_graphs):
@@ -1421,6 +1687,7 @@ class ExItPhaseOrchestrator:
                 post_model=model,
                 pre_actor_state=pre_actor_state,
                 eval_team_sizes=eval_modes,
+                mode_banks=mode_banks,
             )
         t_eval_s = time.perf_counter() - t_e0
 
@@ -1505,6 +1772,8 @@ class ExItPhaseOrchestrator:
         v_mix_mean = float(cat_vm.mean().item()) if roots_collected > 0 else 0.0
         root_v_mean = float(cat_rv.mean().item()) if roots_collected > 0 else 0.0
         denom_r = float(max(w_roots_total, 1))
+        dv_denom = float(max(dv_triggers_tot, 1))
+        has_dv = dv_triggers_tot > 0
 
         return {
             "exit/round": float(self.round_idx),
@@ -1528,6 +1797,12 @@ class ExItPhaseOrchestrator:
             "exit/roots_high_dv": float(cnt_high_dv),
             "exit/roots_uniform": float(cnt_uniform),
             "exit/roots_fallback": float(cnt_fallback),
+            "exit/dv_triggers": float(dv_triggers_tot),
+            "exit/dv_neg_frac": float(dv_neg_tot / dv_denom) if has_dv else 0.0,
+            "exit/dv_pos_frac": float(dv_pos_tot / dv_denom) if has_dv else 0.0,
+            "exit/dv_near_goal_frac": float(dv_near_goal_tot / dv_denom) if has_dv else 0.0,
+            "exit/dv_mean_abs": float(dv_abs_sum_tot / dv_denom) if has_dv else 0.0,
+            "exit/dv_mean_rewind_steps": float(dv_rewind_sum_tot / dv_denom) if has_dv else 0.0,
             "exit/search_roots_per_sec": float(search_roots_per_sec),
             "exit/search_mean_q_gain": float(mean_q_gain),
             "exit/search_kept_mean_q_gain": float(kept_mean_q_gain),
@@ -1544,6 +1819,10 @@ class ExItPhaseOrchestrator:
             "exit/refine_kl_target_start": float(refine_stats["kl_target_start"]),
             "exit/refine_kl_target_end": float(refine_stats["kl_target_end"]),
             "exit/refine_kl_anchor_end": float(refine_stats["kl_anchor_end"]),
+            "exit/refine_kl_anchor_searched_end": float(
+                refine_stats.get("kl_anchor_searched_end", refine_stats["kl_anchor_end"])
+            ),
+            "exit/refine_anchor_states": float(refine_stats.get("anchor_states_used", 0.0)),
             "exit/refine_entropy_pre": float(refine_stats["entropy_pre"]),
             "exit/refine_entropy_post": float(refine_stats["entropy_post"]),
             "exit/refine_grad_norm": float(refine_stats["grad_norm"]),

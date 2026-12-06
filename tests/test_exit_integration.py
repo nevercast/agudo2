@@ -603,3 +603,68 @@ def test_full_save_and_resume_end_to_end_cpu_smoke(tmp_path: Path) -> None:
     assert len(exit_rows) == 2
     assert [int(r["step"]) for r in exit_rows] == [16, 32]
     assert any(r.get("exit/ppo_aux_kl_lambda", 0.0) > 0.0 for r in ppo_rows)
+
+
+def test_exit_dv_rewind_broad_anchor_and_eval_mix(tmp_path: Path) -> None:
+    """Verify pre-inflection |ΔV| rewind telemetry, broad on-policy PPG anchor, and defaults."""
+    defaults = ExItConfig()
+    assert defaults.collect_temp == pytest.approx(0.3)
+    assert defaults.collect_dv_rewind_steps == 8
+    assert defaults.refine_lr == pytest.approx(3.0e-5)
+    assert defaults.anchor_num_states == 8192
+    assert defaults.eval_kickoff_weight == pytest.approx(0.25)
+
+    out_dir = tmp_path / "dv_anchor_test"
+    ecfg = _make_fast_exit_cfg(
+        eval_enabled=False,
+        save_pre_post_checkpoints=False,
+    )
+    ecfg.num_states = 8
+    ecfg.collect_arenas = 2
+    ecfg.collect_max_steps_per_arena = 24
+    ecfg.collect_kickoff_skip_steps = 0
+    ecfg.collect_dv_window = 2
+    ecfg.collect_dv_threshold = 0.0  # Trigger on every eligible frame to verify rewind & physics stats
+    ecfg.collect_dv_rewind_steps = 4
+    ecfg.anchor_num_states = 16
+    ecfg.refine_epochs = 2
+    ecfg.refine_lr = 1e-3
+    ecfg.beta_clone = 1.0
+    cfg = _make_tiny_runner_cfg(out_dir, total_timesteps=8, exit_cfg=ecfg)
+    device = torch.device("cpu")
+    torch.manual_seed(777)
+    model = ActorCriticEntityTx(cfg.model).to(device)
+    learner = PPOLearner(model, cfg.ppo, device=device)
+
+    critic_before = {
+        k: v.detach().clone()
+        for k, v in model.state_dict().items()
+        if k.startswith("critic_")
+    }
+
+    orch = ExItPhaseOrchestrator(cfg, device, out_dir)
+    metrics = orch.run_phase(
+        learner=learner,
+        current_step=100,
+        current_iter=1,
+        exit_buffer=None,
+    )
+
+    # Pre-inflection |ΔV| rewind + physics diagnostics
+    assert metrics["exit/dv_triggers"] > 0.0
+    assert metrics["exit/dv_mean_rewind_steps"] > 0.0
+    assert metrics["exit/dv_neg_frac"] + metrics["exit/dv_pos_frac"] == pytest.approx(1.0, abs=1e-6)
+    assert 0.0 <= metrics["exit/dv_near_goal_frac"] <= 1.0
+    assert metrics["exit/dv_mean_abs"] >= 0.0
+
+    # Broad on-policy PPG anchor (including kickoffs)
+    import math
+
+    assert metrics["exit/refine_anchor_states"] > 0.0
+    assert "exit/refine_kl_anchor_searched_end" in metrics
+    assert math.isfinite(metrics["exit/refine_kl_anchor_end"])
+    assert math.isfinite(metrics["exit/refine_kl_anchor_searched_end"])
+
+    # Critic strictly frozen bit-for-bit
+    for k, v_before in critic_before.items():
+        assert torch.equal(model.state_dict()[k], v_before), f"Critic param {k} mutated!"

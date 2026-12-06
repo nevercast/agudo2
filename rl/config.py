@@ -168,7 +168,7 @@ class ExItConfig:
     collect_arenas: int = 64
     collect_team_sizes: list[int] | None = None
     collect_max_steps_per_arena: int = 1200
-    collect_temp: float = 0.7
+    collect_temp: float = 0.3
     collect_kickoff_skip_steps: int = 45
     collect_goal_rewind_steps: int = 45
     collect_high_dv_frac: float = 0.25
@@ -176,6 +176,7 @@ class ExItConfig:
     collect_capture_stride: int = 2
     collect_dv_threshold: float = 0.12
     collect_dv_window: int = 4
+    collect_dv_rewind_steps: int = 8  # Rewind ~0.53s before |ΔV| inflection (0 = legacy post-swing s_t)
 
     # Search
     action_mode: str = "sampled_factored8"
@@ -199,11 +200,12 @@ class ExItConfig:
     # PPG refinement
     refine_epochs: int = 4
     refine_batch_size: int = 512
-    refine_lr: float = 1.0e-4
+    refine_lr: float = 3.0e-5
     refine_weight_decay: float = 0.0
     refine_max_grad_norm: float = 0.5
     beta_clone: float = 1.0
     max_kl_from_pre: float = 0.06
+    anchor_num_states: int = 8192  # Broad on-policy PPG anchor states incl. kickoffs (0 = anchor on searched set only)
     q_gain_weighting: bool = False
     reset_ppo_actor_momentum_on_accept: bool = True
 
@@ -213,6 +215,7 @@ class ExItConfig:
     eval_regulation_seconds: float = 180.0
     eval_team_sizes: list[int] | None = None
     eval_temp: float = 0.0
+    eval_kickoff_weight: float = 0.25  # Mix tactical open-play starts with kickoffs when mode bank exists (1.0 = kickoffs only)
     rollback_on_regression: bool = True
     min_accept_winrate: float = 0.45
     save_pre_post_checkpoints: bool = True
