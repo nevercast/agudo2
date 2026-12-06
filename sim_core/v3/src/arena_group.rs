@@ -1129,6 +1129,102 @@ impl SimGroup {
         &self.shared.pad_sym
     }
 
+    /// Write raw contiguous state arrays for ALL arenas directly into caller-allocated f32 buffers:
+    ///   - `ball_ptr`: `[num_arenas, 9]` f32 (`pos[3], vel[3], ang_vel[3]`)
+    ///   - `cars_ptr`: `[num_arenas, players_per_arena, 32]` f32
+    ///                 (`team, pos[3], vel[3], ang_vel[3], fwd[3], right[3], up[3], boost,
+    ///                   is_on_ground, has_flip_or_jump, is_demoed, has_jumped, last_controls[8]`)
+    ///   - `pads_ptr`: `[num_arenas, 34, 2]` f32 (`is_active, cooldown` in canonical pad order)
+    ///
+    /// Eliminates Python dict creation (`get_arena_state`) for external-teacher obs builders.
+    pub fn fill_raw_states(
+        &self,
+        ball_ptr: usize,
+        cars_ptr: usize,
+        pads_ptr: usize,
+    ) -> Result<(), String> {
+        if self.job_in_flight {
+            return Err("SimGroup::fill_raw_states called while async step is in flight".into());
+        }
+        if ball_ptr == 0 || cars_ptr == 0 || pads_ptr == 0 {
+            return Err("SimGroup::fill_raw_states received null pointer".into());
+        }
+        let n_arenas = self.config.num_arenas;
+        let p_per = self.players_per_arena;
+        let pad_sym = &self.shared.pad_sym;
+
+        let ball_slice = unsafe { std::slice::from_raw_parts_mut(ball_ptr as *mut f32, n_arenas * 9) };
+        let cars_slice =
+            unsafe { std::slice::from_raw_parts_mut(cars_ptr as *mut f32, n_arenas * p_per * 32) };
+        let pads_slice =
+            unsafe { std::slice::from_raw_parts_mut(pads_ptr as *mut f32, n_arenas * NUM_BOOST_PADS * 2) };
+
+        for (w, &(start_a, _end_a)) in self.worker_bounds.iter().enumerate() {
+            let ws = self.workers[w].lock().unwrap();
+            for (local_i, slot) in ws.arenas.iter().enumerate() {
+                let a = start_a + local_i;
+                let bs = slot.arena.get_ball_state();
+                let b_off = a * 9;
+                let bp = bs.phys.pos.to_array();
+                let bv = bs.phys.vel.to_array();
+                let ba = bs.phys.ang_vel.to_array();
+                ball_slice[b_off..b_off + 3].copy_from_slice(&bp);
+                ball_slice[b_off + 3..b_off + 6].copy_from_slice(&bv);
+                ball_slice[b_off + 6..b_off + 9].copy_from_slice(&ba);
+
+                for i in 0..p_per {
+                    let cs = slot.arena.get_car_state(slot.ordered_car_idxs[i]);
+                    let c_off = (a * p_per + i) * 32;
+                    let on_ground = cs.is_on_ground();
+                    let actually_jumped = slot.car_actually_jumped[i];
+                    let has_double_jumped = !on_ground && cs.has_double_jumped;
+                    let has_flipped = !on_ground && cs.has_flipped;
+                    let air_time_since_jump = if on_ground || !actually_jumped {
+                        0.0
+                    } else {
+                        cs.air_time_since_jump
+                    };
+                    let has_flip_or_jump = on_ground
+                        || !actually_jumped
+                        || (!has_double_jumped && !has_flipped && air_time_since_jump < 1.25);
+                    let lc = cs.prev_controls();
+
+                    cars_slice[c_off] = if slot.car_teams[i] == Team::Blue { 0.0 } else { 1.0 };
+                    cars_slice[c_off + 1..c_off + 4].copy_from_slice(&cs.phys.pos.to_array());
+                    cars_slice[c_off + 4..c_off + 7].copy_from_slice(&cs.phys.vel.to_array());
+                    cars_slice[c_off + 7..c_off + 10].copy_from_slice(&cs.phys.ang_vel.to_array());
+                    cars_slice[c_off + 10..c_off + 13]
+                        .copy_from_slice(&cs.phys.rot_mat.x_axis.to_array());
+                    cars_slice[c_off + 13..c_off + 16]
+                        .copy_from_slice(&cs.phys.rot_mat.y_axis.to_array());
+                    cars_slice[c_off + 16..c_off + 19]
+                        .copy_from_slice(&cs.phys.rot_mat.z_axis.to_array());
+                    cars_slice[c_off + 19] = cs.boost;
+                    cars_slice[c_off + 20] = if on_ground { 1.0 } else { 0.0 };
+                    cars_slice[c_off + 21] = if has_flip_or_jump { 1.0 } else { 0.0 };
+                    cars_slice[c_off + 22] = if cs.is_demoed { 1.0 } else { 0.0 };
+                    cars_slice[c_off + 23] = if actually_jumped { 1.0 } else { 0.0 };
+                    cars_slice[c_off + 24] = lc.throttle;
+                    cars_slice[c_off + 25] = lc.steer;
+                    cars_slice[c_off + 26] = lc.pitch;
+                    cars_slice[c_off + 27] = lc.yaw;
+                    cars_slice[c_off + 28] = lc.roll;
+                    cars_slice[c_off + 29] = if lc.jump { 1.0 } else { 0.0 };
+                    cars_slice[c_off + 30] = if lc.boost { 1.0 } else { 0.0 };
+                    cars_slice[c_off + 31] = if lc.handbrake { 1.0 } else { 0.0 };
+                }
+
+                let p_off = a * NUM_BOOST_PADS * 2;
+                for k in 0..NUM_BOOST_PADS {
+                    let ps = slot.arena.get_boost_pad_state(pad_sym.canon_to_v3[k]);
+                    pads_slice[p_off + k * 2] = if ps.is_active() { 1.0 } else { 0.0 };
+                    pads_slice[p_off + k * 2 + 1] = ps.cooldown;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub const fn num_arenas(&self) -> usize {
         self.config.num_arenas
     }

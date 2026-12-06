@@ -24,6 +24,7 @@ import torch.nn.functional as F
 
 from rl.config import RewardConfig as PyRewardConfig
 from rl.curriculum.dataset import load_snapshot_bank
+from rl.distill.fast_obs import RawStateBuffers
 from rl.distill.losses import compute_anchor_kl_per_sample
 from rl.distill.teachers import DistillTeacher
 from rl.eval.bots import ACTION_TABLE_90
@@ -281,6 +282,10 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                 for lp in range(p_per):
                     train_slots.append(base + lp)
 
+        raw_buf: RawStateBuffers | None = None
+        if teacher.needs_arena_state and teacher_slots and hasattr(grp, "fill_raw_states"):
+            raw_buf = RawStateBuffers(grp, pin_memory=(device.type == "cuda"))
+
         groups.append(grp)
         buffers.append(buf)
         mode_layouts.append(
@@ -292,9 +297,13 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                 "n_zoo_arenas": n_zoo,
                 "n_mirror_arenas": n_mirror,
                 "train_slots": torch.tensor(train_slots, dtype=torch.long),
+                "train_flat_to_pos": {fp: pos for pos, fp in enumerate(train_slots)},
                 "teacher_slots": torch.tensor(teacher_slots, dtype=torch.long),
                 "teacher_arenas": teacher_arenas,
+                "teacher_arenas_t": torch.tensor(teacher_arenas, dtype=torch.long, device=device),
                 "teacher_lps": teacher_lps,
+                "teacher_lps_t": torch.tensor(teacher_lps, dtype=torch.long, device=device),
+                "raw_buf": raw_buf,
                 "zoo_slots": [torch.tensor(zs, dtype=torch.long) for zs in zoo_slots_by_model],
                 "teacher_probe_train_pos": torch.tensor(teacher_probe_train_pos, dtype=torch.long),
                 "global_offset": total_train_players,
@@ -355,64 +364,108 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
         iter_gf = 0
         iter_ga = 0
 
-        # 1) Rollout collection across all modes
+        # 1) Rollout collection across all modes (with fast raw_states + physics/GPU overlap!)
         for t in range(t_len):
-            # Gather observations & run inference for all modes
-            for g_idx, (grp, buf, lay) in enumerate(zip(groups, buffers, mode_layouts)):
+            step_inputs: list[dict[str, Any]] = []
+            # Phase A: capture current-step obs & raw_states for all modes, then immediately launch
+            # 7-tick physics first-half async so RocketSim runs in parallel with GPU inference!
+            for grp, buf, lay in zip(groups, buffers, mode_layouts):
                 ts_idx = lay["train_slots"]
-                off = lay["global_offset"]
-                nt = lay["n_train"]
-
                 ent_t = buf.entities[ts_idx].to(device=device, dtype=torch.float32, non_blocking=True)
                 em_t = buf.entity_mask[ts_idx].to(device=device, non_blocking=True)
                 am_t = buf.action_mask[ts_idx].to(device=device, non_blocking=True)
 
-                r_ent[t, off : off + nt] = ent_t
-                r_em[t, off : off + nt] = em_t
-                r_am[t, off : off + nt] = am_t
+                tch_slots = lay["teacher_slots"]
+                raw_dev = None
+                tch_states = None
+                tch_ent = tch_em = tch_am = None
+                if tch_slots.numel() > 0:
+                    tch_ent = buf.entities[tch_slots].clone()
+                    tch_em = buf.entity_mask[tch_slots].clone()
+                    tch_am = buf.action_mask[tch_slots].clone()
+                    raw_buf_m: RawStateBuffers | None = lay["raw_buf"]
+                    if raw_buf_m is not None:
+                        raw_buf_m.capture(grp)
+                        raw_dev = raw_buf_m.to_device(device)
+                    elif teacher.needs_arena_state:
+                        tch_states = [grp.get_arena_state(a) for a in lay["teacher_arenas"]]
+
+                zoo_obs = []
+                for z_slots in lay["zoo_slots"]:
+                    if z_slots.numel() == 0:
+                        zoo_obs.append(None)
+                    else:
+                        zoo_obs.append(
+                            (
+                                buf.entities[z_slots].to(device=device, dtype=torch.float32, non_blocking=True),
+                                buf.entity_mask[z_slots].to(device=device, non_blocking=True),
+                                buf.action_mask[z_slots].to(device=device, non_blocking=True),
+                            )
+                        )
+
+                grp.step_first_half_async()
+                step_inputs.append(
+                    {
+                        "ent_t": ent_t,
+                        "em_t": em_t,
+                        "am_t": am_t,
+                        "raw_dev": raw_dev,
+                        "tch_states": tch_states,
+                        "tch_ent": tch_ent,
+                        "tch_em": tch_em,
+                        "tch_am": tch_am,
+                        "zoo_obs": zoo_obs,
+                    }
+                )
+
+            # Phase B: run GPU inference (student + teacher + zoo) while C++/Rust steps 7 ticks
+            step_ctrls_ready: list[tuple[torch.Tensor, np.ndarray | None, list[torch.Tensor | None]]] = []
+            for lay, inp in zip(mode_layouts, step_inputs):
+                off = lay["global_offset"]
+                nt = lay["n_train"]
+                r_ent[t, off : off + nt] = inp["ent_t"]
+                r_em[t, off : off + nt] = inp["em_t"]
+                r_am[t, off : off + nt] = inp["am_t"]
 
                 acts_t, ctrls_cpu, lp_t = _sample_policy_batch(
-                    student, ent_t, em_t, am_t, device=device, use_bf16=use_bf16, table90_gpu=table90_gpu
+                    student, inp["ent_t"], inp["em_t"], inp["am_t"], device=device, use_bf16=use_bf16, table90_gpu=table90_gpu
                 )
                 r_act[t, off : off + nt] = acts_t
                 r_lp[t, off : off + nt] = lp_t
-                buf.controls[ts_idx] = ctrls_cpu
 
-                # Teacher opponent controls
-                tch_slots = lay["teacher_slots"]
-                if tch_slots.numel() > 0:
-                    tch_states = (
-                        [grp.get_arena_state(a) for a in lay["teacher_arenas"]]
-                        if teacher.needs_arena_state
-                        else None
-                    )
+                tch_ctrls: np.ndarray | None = None
+                if inp["tch_ent"] is not None:
                     tch_ctrls = teacher.act_batch_controls(
-                        entities=buf.entities[tch_slots],
-                        entity_mask=buf.entity_mask[tch_slots],
-                        action_mask=buf.action_mask[tch_slots],
-                        arena_states=tch_states,
-                        player_indices=lay["teacher_lps"] if tch_states is not None else None,
+                        entities=inp["tch_ent"],
+                        entity_mask=inp["tch_em"],
+                        action_mask=inp["tch_am"],
+                        arena_states=inp["tch_states"],
+                        player_indices=lay["teacher_lps_t"] if inp["raw_dev"] is not None else (lay["teacher_lps"] if inp["tch_states"] is not None else None),
+                        raw_states=inp["raw_dev"],
+                        arena_indices=lay["teacher_arenas_t"] if inp["raw_dev"] is not None else None,
                         temperature=0.0,
                     )
-                    buf.controls[tch_slots] = torch.from_numpy(tch_ctrls)
 
-                # Zoo / Anchor opponent controls
-                for zm, z_slots in zip(zoo_models, lay["zoo_slots"]):
-                    if z_slots.numel() == 0:
-                        continue
-                    ze = buf.entities[z_slots].to(device=device, dtype=torch.float32, non_blocking=True)
-                    zm_m = buf.entity_mask[z_slots].to(device=device, non_blocking=True)
-                    za = buf.action_mask[z_slots].to(device=device, non_blocking=True)
-                    _, z_ctrls, _ = _sample_policy_batch(
-                        zm, ze, zm_m, za, device=device, use_bf16=use_bf16, table90_gpu=table90_gpu
-                    )
-                    buf.controls[z_slots] = z_ctrls
+                zoo_ctrls: list[torch.Tensor | None] = []
+                for zm, z_pack in zip(zoo_models, inp["zoo_obs"]):
+                    if z_pack is None:
+                        zoo_ctrls.append(None)
+                    else:
+                        _, z_c, _ = _sample_policy_batch(
+                            zm, z_pack[0], z_pack[1], z_pack[2], device=device, use_bf16=use_bf16, table90_gpu=table90_gpu
+                        )
+                        zoo_ctrls.append(z_c)
+                step_ctrls_ready.append((ctrls_cpu, tch_ctrls, zoo_ctrls))
 
-                grp.step_first_half_async()
-
-            for grp in groups:
+            # Phase C: sync first half, apply controls, launch second half
+            for grp, buf, lay, (ctrls_cpu, tch_ctrls, zoo_ctrls) in zip(groups, buffers, mode_layouts, step_ctrls_ready):
                 grp.sync()
-            for grp in groups:
+                buf.controls[lay["train_slots"]] = ctrls_cpu
+                if tch_ctrls is not None:
+                    buf.controls[lay["teacher_slots"]] = torch.from_numpy(tch_ctrls)
+                for z_slots, z_c in zip(lay["zoo_slots"], zoo_ctrls):
+                    if z_c is not None:
+                        buf.controls[z_slots] = z_c
                 grp.step_second_half_async()
 
             for grp, buf, lay in zip(groups, buffers, mode_layouts):
@@ -442,9 +495,7 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
 
                 # Record truncation bootstrap states for trained players
                 if n_boot > 0:
-                    # Build local reverse lookup from flat player idx -> train pos
-                    ts_list = ts_idx.tolist()
-                    flat_to_pos = {fp: pos for pos, fp in enumerate(ts_list)}
+                    flat_to_pos = lay["train_flat_to_pos"]
                     b_idxs = buf.boot_indices[:n_boot].tolist()
                     for bi, fp in enumerate(b_idxs):
                         pos = flat_to_pos.get(fp)
@@ -533,13 +584,17 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
         mb_size = min(int(cfg.minibatch_size), max(n_samples, 1))
         kl_stop = 1.5 * float(cfg.target_kl) if cfg.target_kl > 0 else 0.0
 
-        sum_pg = sum_ent = sum_kl_anc = sum_approx_kl = sum_vloss = 0.0
+        sum_pg_t = torch.zeros((), dtype=torch.float32, device=device)
+        sum_ent_t = torch.zeros((), dtype=torch.float32, device=device)
+        sum_kl_anc_t = torch.zeros((), dtype=torch.float32, device=device)
+        sum_approx_kl_t = torch.zeros((), dtype=torch.float32, device=device)
+        sum_vloss_t = torch.zeros((), dtype=torch.float32, device=device)
         n_act_upd = n_crit_upd = 0
         stop_actor = actor_frozen
 
         for _ep in range(max(1, int(cfg.epochs))):
             perm = torch.randperm(n_samples, device=device)
-            ep_kl = 0.0
+            ep_kl_t = torch.zeros((), dtype=torch.float32, device=device)
             ep_steps = 0
             for s in range(0, n_samples, mb_size):
                 idx = perm[s : s + mb_size]
@@ -561,7 +616,7 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                 if cfg.max_grad_norm > 0:
                     torch.nn.utils.clip_grad_norm_(critic_params, cfg.max_grad_norm)
                 critic_opt.step()
-                sum_vloss += float(v_loss.item())
+                sum_vloss_t = sum_vloss_t + v_loss.detach()
                 n_crit_upd += 1
 
                 if stop_actor:
@@ -582,7 +637,7 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                     new_lp = log_p_all.gather(1, mb_a.long().unsqueeze(-1)).squeeze(-1)
                     legal = mb_am.bool()
                     probs = torch.where(legal, log_p_all.exp(), torch.zeros_like(log_p_all))
-                    ent_per = -torch.where(legal, probs * log_p_all.clamp_min(-100.0), torch.zeros_like(probs)).sum(-1)
+                    ent_per = (-torch.where(legal, probs * log_p_all.clamp_min(-100.0), torch.zeros_like(probs)).sum(-1))
                     kl_anc_per = compute_anchor_kl_per_sample(
                         lf, mb_anc, is_factored=False, action_mask90=mb_am, direction=cfg.kl_direction
                     )
@@ -603,17 +658,23 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                 actor_opt.step()
 
                 with torch.no_grad():
-                    approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
-                sum_pg += float(pg_loss.item())
-                sum_ent += float(entropy.item())
-                sum_kl_anc += float(kl_anc.item())
-                sum_approx_kl += approx_kl
+                    approx_kl_t = ((ratio - 1.0) - log_ratio).mean()
+                sum_pg_t = sum_pg_t + pg_loss.detach()
+                sum_ent_t = sum_ent_t + entropy.detach()
+                sum_kl_anc_t = sum_kl_anc_t + kl_anc.detach()
+                sum_approx_kl_t = sum_approx_kl_t + approx_kl_t
+                ep_kl_t = ep_kl_t + approx_kl_t
                 n_act_upd += 1
-                ep_kl += approx_kl
                 ep_steps += 1
-                if kl_stop > 0.0 and (ep_kl / ep_steps) > kl_stop:
+
+            # Sync once per epoch for KL early-stop (eliminates per-minibatch GPU-CPU stalls!)
+            if (not stop_actor) and kl_stop > 0.0 and ep_steps > 0:
+                if float((ep_kl_t / ep_steps).item()) > kl_stop:
                     stop_actor = True
-                    break
+
+        # Single batched GPU->CPU scalar sync at end of iteration
+        scalars = torch.stack([sum_pg_t, sum_ent_t, sum_kl_anc_t, sum_approx_kl_t, sum_vloss_t]).cpu().tolist()
+        sum_pg, sum_ent, sum_kl_anc, sum_approx_kl, sum_vloss = scalars
 
         timesteps += steps_per_iter
         iteration += 1

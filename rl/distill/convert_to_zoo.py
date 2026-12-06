@@ -476,6 +476,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--dagger-frames", type=int, default=400_000)
     ap.add_argument("--val-frames", type=int, default=40_000)
     ap.add_argument("--s1-epochs", type=int, default=5)
+    ap.add_argument("--s1-arenas", type=int, default=128, help="Concurrent SimGroup arenas for Stage 1 DAgger collection")
     ap.add_argument("--s1-batch-size", type=int, default=4096)
     ap.add_argument("--s1-lr", type=float, default=6e-4)
     ap.add_argument("--critic-epochs", type=int, default=6)
@@ -607,7 +608,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             lr=args.s1_lr,
             critic_epochs=args.critic_epochs,
             critic_batch_size=min(2048, args.s1_batch_size),
-            num_arenas=4 if args.smoke else 16,
+            num_arenas=4 if args.smoke else int(args.s1_arenas),
             sim_threads=sim_threads,
             snapshot_banks=snap_banks,
             device=str(device),

@@ -22,11 +22,19 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from rl.distill.fast_obs import (
+    build_chronos_obs_batch,
+    build_element_obs_batch,
+    build_london_obs_batch,
+    build_necto_obs_batch,
+    build_nexto_obs_batch,
+)
 from rl.distill.losses import (
     solve_entropy_capped_temperature,
     solve_entropy_capped_temperature_factored,
 )
 from rl.eval.bots import (
+    ACTION90_MIRROR_X_T,
     ACTION_TABLE_90,
     ChronosBot,
     ElementBot,
@@ -173,6 +181,137 @@ class DistillTeacher:
             self.entity_model = model
 
         self._m90_to_29 = M_90_TO_29.to(self.device)
+        self._action90_mirror_x = ACTION90_MIRROR_X_T.to(self.device)
+        self._use_bf16 = self.device.type == "cuda"
+
+    @torch.no_grad()
+    def _raw_logits90_external_fast(
+        self,
+        raw_states: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        arena_indices: torch.Tensor,
+        player_indices: torch.Tensor,
+        action_masks: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero-dict GPU-vectorized [B, 90] masked logits for Chronos, London, or Nexto."""
+        ball, cars, pads_cmn = raw_states
+        a_idx = arena_indices.to(self.device, dtype=torch.long, non_blocking=True)
+        p_idx = player_indices.to(self.device, dtype=torch.long, non_blocking=True)
+        am = action_masks.to(self.device, non_blocking=True).bool()
+
+        if self.name == "chronos":
+            x, mirror_x = build_chronos_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
+                logits = self.bot.policy(self.bot.shared_head(x))
+            logits = logits.float()
+            # Vectorized GPU un-mirror (replaces Python per-sample loop!)
+            logits = torch.where(
+                mirror_x.unsqueeze(-1),
+                logits.index_select(1, self._action90_mirror_x),
+                logits,
+            )
+            return logits.masked_fill(~am, NEG_INF_MASK_VALUE)
+
+        if self.name == "london":
+            x = build_london_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
+                logits = self.bot.policy(self.bot.shared_head(x))
+            return logits.float().masked_fill(~am, NEG_INF_MASK_VALUE)
+
+        if self.name == "nexto":
+            q, kv, m = build_nexto_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+            out, _ = self.bot.actor((q, kv, m))
+            logits = out.reshape(a_idx.shape[0], 90).float()
+            return logits.masked_fill(~am, NEG_INF_MASK_VALUE)
+
+        raise RuntimeError(f"_raw_logits90_external_fast called on non-90 teacher {self.name!r}")
+
+    @torch.no_grad()
+    def _raw_factored_external_fast(
+        self,
+        raw_states: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        arena_indices: torch.Tensor,
+        player_indices: torch.Tensor,
+        entities: torch.Tensor,
+        action_masks: torch.Tensor,
+        *,
+        h_max: float,
+        t_min: float,
+    ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Zero-dict GPU-vectorized entropy-capped [B, 29] probs + controls for Necto or Element."""
+        ball, cars, pads_cmn = raw_states
+        a_idx = arena_indices.to(self.device, dtype=torch.long, non_blocking=True)
+        p_idx = player_indices.to(self.device, dtype=torch.long, non_blocking=True)
+        bsz = int(a_idx.shape[0])
+        active = factored_active_axis_mask(entities.to(self.device), action_masks.to(self.device))
+
+        if self.name == "necto":
+            q, kv, m = build_necto_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+            out, _ = self.bot.actor((q, kv, m))
+            h0 = out[0].reshape(bsz, 3).float()
+            h1 = out[1].reshape(bsz, 3).float()
+            h2 = out[2].reshape(bsz, 2).float()
+            h3 = out[3].reshape(bsz, 2).float()
+            h4 = out[4].reshape(bsz, 2).float()
+
+            p0, p1, p2, p3, p4 = [F.softmax(h, dim=-1) for h in (h0, h1, h2, h3, h4)]
+            p_hb0, p_hb1 = p4[:, 0:1], p4[:, 1:2]
+            p_yaw3 = torch.cat([p_hb0 * p1[:, 0:1], p_hb1 + p_hb0 * p1[:, 1:2], p_hb0 * p1[:, 2:3]], dim=-1)
+            p_rol3 = torch.cat([p_hb1 * p1[:, 0:1], p_hb0 + p_hb1 * p1[:, 1:2], p_hb1 * p1[:, 2:3]], dim=-1)
+            raw_p29 = torch.cat(
+                [p0, _embed_3_to_5(p1), _embed_3_to_5(p0), _embed_3_to_5(p_yaw3), _embed_3_to_5(p_rol3), p2, p3, p4],
+                dim=-1,
+            )
+            pseudo_z = _probs29_to_pseudo_logits29(raw_p29)
+            probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
+                pseudo_z, active, h_max=h_max, t_min=t_min
+            )
+            a0, a1, a2, a3, a4 = [h.argmax(dim=-1).cpu().numpy() for h in (h0, h1, h2, h3, h4)]
+            th = (a0 - 1).astype(np.float32)
+            st_v = (a1 - 1).astype(np.float32)
+            hb = a4.astype(np.float32)
+            ctrls = np.stack(
+                [th, st_v, th, st_v * (1.0 - hb), st_v * hb, a2.astype(np.float32), a3.astype(np.float32), hb],
+                axis=-1,
+            )
+            return probs29, ctrls, temps, ent_b, ent_a
+
+        if self.name == "element":
+            x = build_element_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
+                cat_logits, ber_logits = self.bot.actor(x)
+            cat_logits = cat_logits.float()
+            ber_logits = ber_logits.float()
+            p_cat = F.softmax(cat_logits, dim=-1)
+            p_ber = F.softmax(ber_logits, dim=-1)
+            p_j0, p_j1 = p_ber[:, 0, 0:1], p_ber[:, 0, 1:2]
+            p_yaw3 = torch.cat(
+                [p_j0 * p_cat[:, 3, 0:1], p_j1 + p_j0 * p_cat[:, 3, 1:2], p_j0 * p_cat[:, 3, 2:3]],
+                dim=-1,
+            )
+            raw_p29 = torch.cat(
+                [
+                    p_cat[:, 0, :],
+                    _embed_3_to_5(p_cat[:, 1, :]),
+                    _embed_3_to_5(p_cat[:, 2, :]),
+                    _embed_3_to_5(p_yaw3),
+                    _embed_3_to_5(p_cat[:, 4, :]),
+                    p_ber[:, 0, :],
+                    p_ber[:, 1, :],
+                    p_ber[:, 2, :],
+                ],
+                dim=-1,
+            )
+            pseudo_z = _probs29_to_pseudo_logits29(raw_p29)
+            probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
+                pseudo_z, active, h_max=h_max, t_min=t_min
+            )
+            a_cat = cat_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
+            a_ber = ber_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
+            ctrls = np.concatenate([a_cat, a_ber], axis=1) + self.bot._ACTION_TRANS[None, :]
+            ctrls[ctrls[:, 5] > 0.0, 3] = 0.0
+            return probs29, ctrls.astype(np.float32), temps, ent_b, ent_a
+
+        raise RuntimeError(f"_raw_factored_external_fast called on unsupported teacher {self.name!r}")
 
     @torch.no_grad()
     def _raw_logits90_external(
@@ -315,7 +454,9 @@ class DistillTeacher:
         entity_mask: torch.Tensor,
         action_mask: torch.Tensor,
         arena_states: list[dict[str, Any]] | None = None,
-        player_indices: list[int] | None = None,
+        player_indices: list[int] | torch.Tensor | None = None,
+        raw_states: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        arena_indices: torch.Tensor | None = None,
         target_action_space: str = "factored8",
         h_max: float = 0.75,
         t_min: float = 0.02,
@@ -323,14 +464,25 @@ class DistillTeacher:
     ) -> TeacherOutput:
         """Compute per-state entropy-capped teacher target distribution and argmax controls."""
         want_factored = target_action_space == "factored8"
-        am_dev = action_mask.to(self.device)
-        ent_dev = entities.to(self.device, dtype=torch.float32)
-        em_dev = entity_mask.to(self.device)
+        am_dev = action_mask.to(self.device, non_blocking=True)
+        ent_dev = entities.to(self.device, dtype=torch.float32, non_blocking=True)
+        em_dev = entity_mask.to(self.device, non_blocking=True)
 
         if self.kind == "external":
-            assert arena_states is not None and player_indices is not None
+            use_fast = raw_states is not None and arena_indices is not None and player_indices is not None
             if self.is_action90_native:
-                logits90 = self._raw_logits90_external(arena_states, player_indices, am_dev)
+                if use_fast:
+                    assert raw_states is not None and arena_indices is not None and player_indices is not None
+                    p_idx_t = (
+                        player_indices
+                        if isinstance(player_indices, torch.Tensor)
+                        else torch.tensor(player_indices, dtype=torch.long, device=self.device)
+                    )
+                    logits90 = self._raw_logits90_external_fast(raw_states, arena_indices, p_idx_t, am_dev)
+                else:
+                    assert arena_states is not None and player_indices is not None
+                    p_list = player_indices.tolist() if isinstance(player_indices, torch.Tensor) else list(player_indices)
+                    logits90 = self._raw_logits90_external(arena_states, p_list, am_dev)
                 p90, temps, ent_b, ent_a = solve_entropy_capped_temperature(
                     logits90, am_dev.bool(), h_max=h_max, t_min=t_min
                 )
@@ -347,9 +499,22 @@ class DistillTeacher:
                 )
 
             # Factored external teacher (Necto / Element)
-            probs29, ctrls, temps, ent_b, ent_a = self._raw_factored_external(
-                arena_states, player_indices, ent_dev, am_dev, h_max=h_max, t_min=t_min
-            )
+            if use_fast:
+                assert raw_states is not None and arena_indices is not None and player_indices is not None
+                p_idx_t = (
+                    player_indices
+                    if isinstance(player_indices, torch.Tensor)
+                    else torch.tensor(player_indices, dtype=torch.long, device=self.device)
+                )
+                probs29, ctrls, temps, ent_b, ent_a = self._raw_factored_external_fast(
+                    raw_states, arena_indices, p_idx_t, ent_dev, am_dev, h_max=h_max, t_min=t_min
+                )
+            else:
+                assert arena_states is not None and player_indices is not None
+                p_list = player_indices.tolist() if isinstance(player_indices, torch.Tensor) else list(player_indices)
+                probs29, ctrls, temps, ent_b, ent_a = self._raw_factored_external(
+                    arena_states, p_list, ent_dev, am_dev, h_max=h_max, t_min=t_min
+                )
             logits90_opt: torch.Tensor | None = None
             if (not want_factored) or return_logits90:
                 active = factored_active_axis_mask(ent_dev, am_dev)
@@ -425,16 +590,71 @@ class DistillTeacher:
         entity_mask: torch.Tensor,
         action_mask: torch.Tensor,
         arena_states: list[dict[str, Any]] | None = None,
-        player_indices: list[int] | None = None,
+        player_indices: list[int] | torch.Tensor | None = None,
+        raw_states: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        arena_indices: torch.Tensor | None = None,
         temperature: float = 0.0,
         shared_gumbel: torch.Tensor | None = None,
     ) -> np.ndarray:
         """Fast batched controls [B, 8] float32 (deterministic when temperature <= 0; CRN-capable via shared_gumbel)."""
         if self.kind == "external":
+            use_fast = raw_states is not None and arena_indices is not None and player_indices is not None
+            if use_fast:
+                assert raw_states is not None and arena_indices is not None and player_indices is not None
+                p_idx_t = (
+                    player_indices
+                    if isinstance(player_indices, torch.Tensor)
+                    else torch.tensor(player_indices, dtype=torch.long, device=self.device)
+                )
+                if self.is_action90_native:
+                    logits90 = self._raw_logits90_external_fast(raw_states, arena_indices, p_idx_t, action_mask)
+                    if temperature <= 0.0:
+                        idxs = logits90.argmax(dim=-1).cpu().numpy().astype(np.int32)
+                    elif shared_gumbel is not None:
+                        lp = F.log_softmax(logits90 / float(temperature), dim=-1)
+                        idxs = (
+                            (lp + shared_gumbel.to(device=logits90.device, dtype=torch.float32))
+                            .argmax(dim=-1)
+                            .cpu()
+                            .numpy()
+                            .astype(np.int32)
+                        )
+                    else:
+                        probs = F.softmax(logits90 / float(temperature), dim=-1)
+                        idxs = torch.multinomial(probs, num_samples=1).squeeze(-1).cpu().numpy().astype(np.int32)
+                    return ACTION_TABLE_90[idxs].copy()
+
+                # Factored external teacher (necto / element) fast path
+                if temperature <= 0.0:
+                    _, ctrls, _, _, _ = self._raw_factored_external_fast(
+                        raw_states, arena_indices, p_idx_t, entities, action_mask, h_max=10.0, t_min=0.02
+                    )
+                    return ctrls
+                out = self.denoised_targets(
+                    entities=entities,
+                    entity_mask=entity_mask,
+                    action_mask=action_mask,
+                    raw_states=raw_states,
+                    arena_indices=arena_indices,
+                    player_indices=p_idx_t,
+                    target_action_space="discrete90",
+                    h_max=10.0,
+                    return_logits90=True,
+                )
+                assert out.logits90 is not None
+                if shared_gumbel is not None:
+                    lp = F.log_softmax(out.logits90 / float(temperature), dim=-1)
+                    idxs = (lp + shared_gumbel.to(device=lp.device, dtype=torch.float32)).argmax(dim=-1).numpy().astype(np.int32)
+                else:
+                    probs = F.softmax(out.logits90 / float(temperature), dim=-1)
+                    idxs = torch.multinomial(probs, num_samples=1).squeeze(-1).numpy().astype(np.int32)
+                return ACTION_TABLE_90[idxs].copy()
+
             assert arena_states is not None and player_indices is not None
+            p_list = player_indices.tolist() if isinstance(player_indices, torch.Tensor) else list(player_indices)
             if temperature <= 0.0:
                 _, ctrls = self.bot.act_batch_controls(
-                    arena_states, player_indices, action_mask, need_action90=False
+                    arena_states, p_list, action_mask, need_action90=False
                 )
                 return np.ascontiguousarray(ctrls, dtype=np.float32)
             # Sampled external actions (used by Stage 2 anti-bias opponent perturbation / ego temp)
@@ -443,7 +663,7 @@ class DistillTeacher:
                 entity_mask=entity_mask,
                 action_mask=action_mask,
                 arena_states=arena_states,
-                player_indices=player_indices,
+                player_indices=p_list,
                 target_action_space="discrete90",
                 h_max=10.0,
                 return_logits90=True,

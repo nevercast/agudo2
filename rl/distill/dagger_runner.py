@@ -25,6 +25,7 @@ import torch.nn.functional as F
 
 from rl.config import ModelConfig
 from rl.curriculum.dataset import load_snapshot_bank
+from rl.distill.fast_obs import RawStateBuffers
 from rl.distill.losses import (
     HLGaussCritic,
     compute_denoised_kl_discrete90,
@@ -242,12 +243,21 @@ def collect_dagger_shard(
 
     rec_flat_t = torch.tensor(rec_flat, dtype=torch.long)
     opp_flat_t = torch.tensor(opp_flat, dtype=torch.long) if opp_flat else None
+    q_flat_t = torch.cat([rec_flat_t, opp_flat_t], dim=0) if opp_flat_t is not None else rec_flat_t
+    q_arena_t = torch.tensor(rec_arena_of + opp_arena_of, dtype=torch.long, device=device)
+    q_lp_t = torch.tensor(rec_local_of + opp_local_of, dtype=torch.long, device=device)
+
+    raw_buf: RawStateBuffers | None = None
+    if teacher.needs_arena_state and hasattr(grp, "fill_raw_states"):
+        raw_buf = RawStateBuffers(grp, pin_memory=(device.type == "cuda"))
 
     # Determine stochastic vs greedy arenas among recorded slots
     n_stoch_arenas = int(round(num_arenas * stoch_frac)) if student is not None else 0
     stoch_arenas = set(range(n_stoch_arenas))
     rec_greedy_pos = [i for i, a in enumerate(rec_arena_of) if a not in stoch_arenas]
     rec_stoch_pos = [i for i, a in enumerate(rec_arena_of) if a in stoch_arenas]
+    gp_t = torch.tensor(rec_greedy_pos, dtype=torch.long) if rec_greedy_pos else None
+    sp_t = torch.tensor(rec_stoch_pos, dtype=torch.long) if rec_stoch_pos else None
 
     # Per-arena trajectory buffers for sparse-goal return attribution:
     # arena_segments[a] holds list of (global_row_idx, is_blue_bool) for current rally.
@@ -266,25 +276,42 @@ def collect_dagger_shard(
     use_bf16 = bool(cfg.use_bf16 and device.type == "cuda")
 
     for _step in range(n_steps):
+        # 1) Snapshot current-step obs & raw state, then overlap 7-tick physics first-half with GPU inference!
+        q_ent = buf.entities[q_flat_t]
+        q_em = buf.entity_mask[q_flat_t]
+        q_am = buf.action_mask[q_flat_t]
+        rec_ent = q_ent[:rec_per_step]
+        rec_em = q_em[:rec_per_step]
+        rec_am = q_am[:rec_per_step]
+
         states: list[dict[str, Any]] | None = None
-        if teacher.needs_arena_state:
+        raw_dev: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        if raw_buf is not None:
+            raw_buf.capture(grp)
+            raw_dev = raw_buf.to_device(device)
+        elif teacher.needs_arena_state:
             states = [grp.get_arena_state(a) for a in range(num_arenas)]
 
-        # Query teacher for recorded slots (and opponent slots in vs-teacher arenas)
-        q_flat_t = torch.cat([rec_flat_t, opp_flat_t], dim=0) if opp_flat_t is not None else rec_flat_t
+        # Overlap 7-tick Bullet physics step (uses previous controls) with GPU teacher + student forward!
+        grp.step_first_half_async()
+
         q_states = (
             [states[a] for a in rec_arena_of] + [states[a] for a in opp_arena_of]
             if states is not None
             else None
         )
-        q_lps = rec_local_of + opp_local_of if states is not None else None
+        q_lps_arg: list[int] | torch.Tensor | None = (
+            q_lp_t if raw_dev is not None else (rec_local_of + opp_local_of if states is not None else None)
+        )
 
         t_out = teacher.denoised_targets(
-            entities=buf.entities[q_flat_t],
-            entity_mask=buf.entity_mask[q_flat_t],
-            action_mask=buf.action_mask[q_flat_t],
+            entities=q_ent,
+            entity_mask=q_em,
+            action_mask=q_am,
             arena_states=q_states,
-            player_indices=q_lps,
+            player_indices=q_lps_arg,
+            raw_states=raw_dev,
+            arena_indices=q_arena_t if raw_dev is not None else None,
             target_action_space=cfg.action_space,
             h_max=cfg.h_max,
             t_min=cfg.t_min,
@@ -301,9 +328,9 @@ def collect_dagger_shard(
         n_ent_samples += rec_per_step
 
         end = cursor + rec_per_step
-        ent_out[cursor:end] = buf.entities[rec_flat_t].to(torch.bfloat16)
-        emask_out[cursor:end] = buf.entity_mask[rec_flat_t]
-        amask_out[cursor:end] = buf.action_mask[rec_flat_t]
+        ent_out[cursor:end] = rec_ent.to(torch.bfloat16)
+        emask_out[cursor:end] = rec_em
+        amask_out[cursor:end] = rec_am
         target_probs_out[cursor:end] = rec_probs.to(torch.bfloat16)
 
         for i in range(rec_per_step):
@@ -316,26 +343,21 @@ def collect_dagger_shard(
         if student is None:
             exec_ctrls[rec_flat] = rec_t_ctrls
         else:
-            ent_r = buf.entities[rec_flat_t]
-            em_r = buf.entity_mask[rec_flat_t]
-            am_r = buf.action_mask[rec_flat_t]
             stu_c = np.zeros((rec_per_step, 8), dtype=np.float32)
-            if rec_greedy_pos:
-                gp = torch.tensor(rec_greedy_pos, dtype=torch.long)
+            if gp_t is not None:
                 stu_c[rec_greedy_pos] = _student_act_batch(
-                    student, ent_r[gp], em_r[gp], am_r[gp], device=device, use_bf16=use_bf16, temperature=0.0
+                    student, rec_ent[gp_t], rec_em[gp_t], rec_am[gp_t], device=device, use_bf16=use_bf16, temperature=0.0
                 )
-                act_m_g = factored_active_axis_mask(ent_r[gp], am_r[gp]).numpy() > 0.5
+                act_m_g = factored_active_axis_mask(rec_ent[gp_t], rec_am[gp_t]).numpy() > 0.5
                 eq = np.all((np.abs(stu_c[rec_greedy_pos] - rec_t_ctrls[rec_greedy_pos]) < 0.25) | (~act_m_g), axis=-1)
                 agree_hits += int(eq.sum())
                 agree_total += int(eq.shape[0])
-            if rec_stoch_pos:
-                sp = torch.tensor(rec_stoch_pos, dtype=torch.long)
+            if sp_t is not None:
                 stu_c[rec_stoch_pos] = _student_act_batch(
                     student,
-                    ent_r[sp],
-                    em_r[sp],
-                    am_r[sp],
+                    rec_ent[sp_t],
+                    rec_em[sp_t],
+                    rec_am[sp_t],
                     device=device,
                     use_bf16=use_bf16,
                     temperature=cfg.stoch_temp,
@@ -345,9 +367,8 @@ def collect_dagger_shard(
         if opp_flat and opp_t_ctrls is not None:
             exec_ctrls[opp_flat] = opp_t_ctrls
 
-        buf.controls.copy_(torch.from_numpy(exec_ctrls))
-        grp.step_first_half_async()
         grp.sync()
+        buf.controls.copy_(torch.from_numpy(exec_ctrls))
         grp.step_second_half_async()
         grp.sync()
 

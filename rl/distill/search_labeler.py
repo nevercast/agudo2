@@ -30,6 +30,7 @@ import torch
 import torch.nn.functional as F
 
 from rl.curriculum.dataset import load_snapshot_bank
+from rl.distill.fast_obs import RawStateBuffers
 from rl.distill.losses import (
     HLGaussCritic,
     build_completed_q_target,
@@ -365,9 +366,15 @@ class SequentialHalvingSearcher:
                 "Rebuild sim_core v3 via `python scripts/build_sim_core.py --backend v3`."
             )
         self.coarse_grp.reset_all()
+        self.coarse_raw: RawStateBuffers | None = (
+            RawStateBuffers(self.coarse_grp, pin_memory=(device.type == "cuda"))
+            if (self.teacher.needs_arena_state and hasattr(self.coarse_grp, "fill_raw_states"))
+            else None
+        )
 
         self.deep_grp = None
         self.deep_buf = None
+        self.deep_raw: RawStateBuffers | None = None
         if self.deep_steps > 0:
             self.deep_grp, self.deep_buf = make_sim_group(
                 num_arenas=n_deep_arenas,
@@ -383,6 +390,8 @@ class SequentialHalvingSearcher:
                 use_direct_controls=True,
             )
             self.deep_grp.reset_all()
+            if self.teacher.needs_arena_state and hasattr(self.deep_grp, "fill_raw_states"):
+                self.deep_raw = RawStateBuffers(self.deep_grp, pin_memory=(device.type == "cuda"))
 
         self._rng = np.random.default_rng(cfg.seed + 7000 + self.team_size)
 
@@ -449,6 +458,11 @@ class SequentialHalvingSearcher:
         root_opp_model_idx: np.ndarray,
         *,
         override_ego_ctrls: np.ndarray | None = None,
+        raw_buf: RawStateBuffers | None = None,
+        raw_dev: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        ent_snap: torch.Tensor | None = None,
+        em_snap: torch.Tensor | None = None,
+        am_snap: torch.Tensor | None = None,
     ) -> np.ndarray:
         """Compute [n_arenas * p_per_arena, 8] controls with decoupled ego/opp policies and per-root CRN.
 
@@ -460,15 +474,21 @@ class SequentialHalvingSearcher:
         """
         p_per = self.p_per_arena
         total_p = n_arenas * p_per
+        ent_src = buf.entities if ent_snap is None else ent_snap
+        em_src = buf.entity_mask if em_snap is None else em_snap
+        am_src = buf.action_mask if am_snap is None else am_snap
 
         # Separate ego-team slots from opponent-team slots (grouped by (pool_idx, temp_is_pert))
         ego_entries: list[tuple[int, int, int]] = []  # (flat_p, root_id, team_car_i)
         opp_groups: dict[tuple[int, bool], list[tuple[int, int, int]]] = {}
+        need_teacher = (self.ego_policy_name == "teacher")
         for a in range(n_arenas):
             ego_is_blue = int(ego_lps[a]) < self.team_size
             is_pert = bool(opp_perturb[a])
             r_id = int(arena_root_ids[a])
             m_idx = int(root_opp_model_idx[r_id])
+            if 0 <= m_idx < len(self._opp_pool) and self._opp_pool[m_idx][0] == "teacher":
+                need_teacher = True
             base = a * p_per
             ego_car_i = 0
             opp_car_i = 0
@@ -480,6 +500,10 @@ class SequentialHalvingSearcher:
                 else:
                     ego_entries.append((base + lp, r_id, ego_car_i))
                     ego_car_i += 1
+
+        if raw_dev is None and need_teacher and raw_buf is not None:
+            raw_buf.capture(grp)
+            raw_dev = raw_buf.to_device(self.device)
 
         ctrls = np.zeros((total_p, 8), dtype=np.float32)
 
@@ -493,17 +517,31 @@ class SequentialHalvingSearcher:
                 if ego_temp > 0.0:
                     g_root = self._draw_crn_gumbel(self.team_size, self.teacher.sample_logit_dim)
                     g_ego = torch.from_numpy(np.stack([g_root[r_id, ci] for (_, r_id, ci) in ego_entries], axis=0))
-                states = [grp.get_arena_state(fp // p_per) for fp in ego_slots] if self.teacher.needs_arena_state else None
-                lps = [fp % p_per for fp in ego_slots] if states is not None else None
-                ctrls[ego_slots] = self.teacher.act_batch_controls(
-                    entities=buf.entities[idx_e],
-                    entity_mask=buf.entity_mask[idx_e],
-                    action_mask=buf.action_mask[idx_e],
-                    arena_states=states,
-                    player_indices=lps,
-                    temperature=ego_temp,
-                    shared_gumbel=g_ego,
-                )
+                if raw_dev is not None:
+                    a_idx_e = torch.tensor([fp // p_per for fp in ego_slots], dtype=torch.long, device=self.device)
+                    p_idx_e = torch.tensor([fp % p_per for fp in ego_slots], dtype=torch.long, device=self.device)
+                    ctrls[ego_slots] = self.teacher.act_batch_controls(
+                        entities=ent_src[idx_e],
+                        entity_mask=em_src[idx_e],
+                        action_mask=am_src[idx_e],
+                        raw_states=raw_dev,
+                        arena_indices=a_idx_e,
+                        player_indices=p_idx_e,
+                        temperature=ego_temp,
+                        shared_gumbel=g_ego,
+                    )
+                else:
+                    states = [grp.get_arena_state(fp // p_per) for fp in ego_slots] if self.teacher.needs_arena_state else None
+                    lps = [fp % p_per for fp in ego_slots] if states is not None else None
+                    ctrls[ego_slots] = self.teacher.act_batch_controls(
+                        entities=ent_src[idx_e],
+                        entity_mask=em_src[idx_e],
+                        action_mask=am_src[idx_e],
+                        arena_states=states,
+                        player_indices=lps,
+                        temperature=ego_temp,
+                        shared_gumbel=g_ego,
+                    )
             else:
                 if ego_temp > 0.0:
                     logit_dim = FACTORED_TOTAL_LOGITS if getattr(self.student, "is_factored", True) else NUM_ACTIONS
@@ -511,9 +549,9 @@ class SequentialHalvingSearcher:
                     g_ego = torch.from_numpy(np.stack([g_root[r_id, ci] for (_, r_id, ci) in ego_entries], axis=0))
                 ctrls[ego_slots] = _entity_act_controls(
                     self.student,
-                    buf.entities[idx_e],
-                    buf.entity_mask[idx_e],
-                    buf.action_mask[idx_e],
+                    ent_src[idx_e],
+                    em_src[idx_e],
+                    am_src[idx_e],
                     device=self.device,
                     use_bf16=self.use_bf16,
                     temperature=ego_temp,
@@ -532,17 +570,31 @@ class SequentialHalvingSearcher:
                 if opp_temp > 0.0:
                     g_root = self._draw_crn_gumbel(self.team_size, self.teacher.sample_logit_dim)
                     g_opp = torch.from_numpy(np.stack([g_root[r_id, ci] for (_, r_id, ci) in entries], axis=0))
-                states = [grp.get_arena_state(fp // p_per) for fp in slots] if self.teacher.needs_arena_state else None
-                lps = [fp % p_per for fp in slots] if states is not None else None
-                ctrls[slots] = self.teacher.act_batch_controls(
-                    entities=buf.entities[idx_o],
-                    entity_mask=buf.entity_mask[idx_o],
-                    action_mask=buf.action_mask[idx_o],
-                    arena_states=states,
-                    player_indices=lps,
-                    temperature=opp_temp,
-                    shared_gumbel=g_opp,
-                )
+                if raw_dev is not None:
+                    a_idx_o = torch.tensor([fp // p_per for fp in slots], dtype=torch.long, device=self.device)
+                    p_idx_o = torch.tensor([fp % p_per for fp in slots], dtype=torch.long, device=self.device)
+                    ctrls[slots] = self.teacher.act_batch_controls(
+                        entities=ent_src[idx_o],
+                        entity_mask=em_src[idx_o],
+                        action_mask=am_src[idx_o],
+                        raw_states=raw_dev,
+                        arena_indices=a_idx_o,
+                        player_indices=p_idx_o,
+                        temperature=opp_temp,
+                        shared_gumbel=g_opp,
+                    )
+                else:
+                    states = [grp.get_arena_state(fp // p_per) for fp in slots] if self.teacher.needs_arena_state else None
+                    lps = [fp % p_per for fp in slots] if states is not None else None
+                    ctrls[slots] = self.teacher.act_batch_controls(
+                        entities=ent_src[idx_o],
+                        entity_mask=em_src[idx_o],
+                        action_mask=am_src[idx_o],
+                        arena_states=states,
+                        player_indices=lps,
+                        temperature=opp_temp,
+                        shared_gumbel=g_opp,
+                    )
             else:
                 assert ent_model is not None
                 g_opp = None
@@ -552,9 +604,9 @@ class SequentialHalvingSearcher:
                     g_opp = torch.from_numpy(np.stack([g_root[r_id, ci] for (_, r_id, ci) in entries], axis=0))
                 ctrls[slots] = _entity_act_controls(
                     ent_model,
-                    buf.entities[idx_o],
-                    buf.entity_mask[idx_o],
-                    buf.action_mask[idx_o],
+                    ent_src[idx_o],
+                    em_src[idx_o],
+                    am_src[idx_o],
                     device=self.device,
                     use_bf16=self.use_bf16,
                     temperature=opp_temp,
@@ -637,8 +689,21 @@ class SequentialHalvingSearcher:
             coarse_done = np.zeros(n_coarse, dtype=bool)
             coarse_q = np.zeros(n_coarse, dtype=np.float32)
 
-            # 2) Stage 1: Coarse Prune (coarse_steps * tick_skip == 48 ticks)
+            # 2) Stage 1: Coarse Prune (coarse_steps * tick_skip == 48 ticks) with physics/GPU overlap
+            use_teacher_rollout = self.teacher.needs_arena_state and (
+                self.ego_policy_name == "teacher" or self.opp_policy_name in {"teacher", "zoo_mix"}
+            )
+            can_overlap_c = (not use_teacher_rollout) or (self.coarse_raw is not None)
             for step_i in range(self.coarse_steps):
+                ent_snap = self.coarse_buf.entities.clone() if can_overlap_c else None
+                em_snap = self.coarse_buf.entity_mask.clone() if can_overlap_c else None
+                am_snap = self.coarse_buf.action_mask.clone() if can_overlap_c else None
+                raw_dev_c = None
+                if use_teacher_rollout and self.coarse_raw is not None:
+                    self.coarse_raw.capture(self.coarse_grp)
+                    raw_dev_c = self.coarse_raw.to_device(self.device)
+                if can_overlap_c:
+                    self.coarse_grp.step_first_half_async()
                 ctrls = self._rollout_step_controls(
                     self.coarse_grp,
                     self.coarse_buf,
@@ -648,10 +713,16 @@ class SequentialHalvingSearcher:
                     arena_root_ids_c,
                     root_opp_model_idx,
                     override_ego_ctrls=cand_ctrls_c if step_i == 0 else None,
+                    raw_buf=self.coarse_raw,
+                    raw_dev=raw_dev_c,
+                    ent_snap=ent_snap,
+                    em_snap=em_snap,
+                    am_snap=am_snap,
                 )
-                self.coarse_buf.controls.copy_(torch.from_numpy(ctrls))
-                self.coarse_grp.step_first_half_async()
+                if not can_overlap_c:
+                    self.coarse_grp.step_first_half_async()
                 self.coarse_grp.sync()
+                self.coarse_buf.controls.copy_(torch.from_numpy(ctrls))
                 self.coarse_grp.step_second_half_async()
                 self.coarse_grp.sync()
 
@@ -723,7 +794,17 @@ class SequentialHalvingSearcher:
                 opp_pert_d = np.repeat(root_opp_pert, k_surv)
                 self.deep_grp.restore_snapshots(surv_snaps)
 
+                can_overlap_d = (not use_teacher_rollout) or (self.deep_raw is not None)
                 for step_i in range(self.deep_steps):
+                    ent_snap_d = self.deep_buf.entities.clone() if can_overlap_d else None
+                    em_snap_d = self.deep_buf.entity_mask.clone() if can_overlap_d else None
+                    am_snap_d = self.deep_buf.action_mask.clone() if can_overlap_d else None
+                    raw_dev_d = None
+                    if use_teacher_rollout and self.deep_raw is not None:
+                        self.deep_raw.capture(self.deep_grp)
+                        raw_dev_d = self.deep_raw.to_device(self.device)
+                    if can_overlap_d:
+                        self.deep_grp.step_first_half_async()
                     ctrls_d = self._rollout_step_controls(
                         self.deep_grp,
                         self.deep_buf,
@@ -733,10 +814,16 @@ class SequentialHalvingSearcher:
                         arena_root_ids_d,
                         root_opp_model_idx,
                         override_ego_ctrls=None,
+                        raw_buf=self.deep_raw,
+                        raw_dev=raw_dev_d,
+                        ent_snap=ent_snap_d,
+                        em_snap=em_snap_d,
+                        am_snap=am_snap_d,
                     )
-                    self.deep_buf.controls.copy_(torch.from_numpy(ctrls_d))
-                    self.deep_grp.step_first_half_async()
+                    if not can_overlap_d:
+                        self.deep_grp.step_first_half_async()
                     self.deep_grp.sync()
+                    self.deep_buf.controls.copy_(torch.from_numpy(ctrls_d))
                     self.deep_grp.step_second_half_async()
                     self.deep_grp.sync()
 
@@ -857,11 +944,24 @@ def collect_search_and_standard_data(
 
     prev_v = torch.zeros((total_p,), dtype=torch.float32)
     has_prev = torch.zeros((total_p,), dtype=torch.bool)
+    all_arenas_t = torch.tensor([a for a in range(num_arenas) for _ in range(p_per)], dtype=torch.long, device=device)
     all_lps = [lp for _a in range(num_arenas) for lp in range(p_per)]
+    all_lps_t = torch.tensor(all_lps, dtype=torch.long, device=device)
+    raw_buf: RawStateBuffers | None = (
+        RawStateBuffers(grp, pin_memory=(device.type == "cuda"))
+        if (teacher.needs_arena_state and hasattr(grp, "fill_raw_states"))
+        else None
+    )
     cursor = 0
 
     for _step in range(n_steps):
-        states = [grp.get_arena_state(a) for a in range(num_arenas)] if teacher.needs_arena_state else None
+        states = None
+        raw_dev = None
+        if raw_buf is not None:
+            raw_buf.capture(grp)
+            raw_dev = raw_buf.to_device(device)
+        elif teacher.needs_arena_state:
+            states = [grp.get_arena_state(a) for a in range(num_arenas)]
         q_states = [states[a] for a in range(num_arenas) for _ in range(p_per)] if states is not None else None
 
         t_out = teacher.denoised_targets(
@@ -869,7 +969,9 @@ def collect_search_and_standard_data(
             entity_mask=buf.entity_mask,
             action_mask=buf.action_mask,
             arena_states=q_states,
-            player_indices=all_lps if states is not None else None,
+            player_indices=all_lps_t if raw_dev is not None else (all_lps if states is not None else None),
+            raw_states=raw_dev,
+            arena_indices=all_arenas_t if raw_dev is not None else None,
             target_action_space="factored8" if is_factored else "discrete90",
             h_max=cfg.h_max,
             t_min=cfg.t_min,

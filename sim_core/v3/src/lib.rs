@@ -363,6 +363,17 @@ mod py_bindings {
             Ok(PyArenaSnapshot { inner: snap })
         }
 
+        fn fill_raw_states(
+            &self,
+            py: Python<'_>,
+            ball_ptr: usize,
+            cars_ptr: usize,
+            pads_ptr: usize,
+        ) -> PyResult<()> {
+            py.detach(|| self.inner.fill_raw_states(ball_ptr, cars_ptr, pads_ptr))
+                .map_err(map_err)
+        }
+
         fn get_arena_state<'py>(&self, py: Python<'py>, arena_idx: usize) -> PyResult<Bound<'py, PyDict>> {
             let snap = self.inner.capture_snapshot(arena_idx).map_err(map_err)?;
             let sym = self.inner.pad_symmetry();

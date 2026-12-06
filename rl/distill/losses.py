@@ -42,7 +42,7 @@ def solve_entropy_capped_temperature(
     *,
     h_max: float = 0.75,
     t_min: float = 0.02,
-    n_iters: int = 10,
+    n_iters: int = 7,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Solve per-state teacher temperature T(s) in [t_min, 1.0] via vectorized bisection.
 
@@ -50,18 +50,7 @@ def solve_entropy_capped_temperature(
         H(softmax(z_teacher / T(s))) = min(H(softmax(z_teacher)), h_max)
     (up to t_min clamp if the teacher distribution is flat/tied).
 
-    Args:
-        logits: [B, A] raw or masked teacher logits.
-        legal_mask: Optional [B, A] bool mask (defaults to `logits > -1e8`).
-        h_max: Maximum allowed target entropy in nats (typical: 0.6..0.9).
-        t_min: Minimum temperature floor to prevent overflow/one-hot collapse.
-        n_iters: Number of log-space bisection steps (10 gives <0.2% T error).
-
-    Returns:
-        probs:      [B, A] float32 sharpened target probabilities.
-        temps:      [B]    float32 solved per-state temperature T(s) in [t_min, 1.0].
-        ent_before: [B]    float32 teacher entropy at T=1.0.
-        ent_after:  [B]    float32 resulting target entropy at T(s).
+    Only bisects rows where H(T=1) > h_max and uses fused additive masking for fast GPU/CPU execution.
     """
     z = logits.float()
     if legal_mask is None:
@@ -74,34 +63,49 @@ def solve_entropy_capped_temperature(
     legal = torch.where(any_legal, legal, torch.ones_like(legal))
 
     # Shift legal logits per row for numerical stability before dividing by T
-    z_masked = z.masked_fill(~legal, NEG_INF_MASK_VALUE)
+    neg_add = torch.where(legal, torch.zeros_like(z), torch.full_like(z, NEG_INF_MASK_VALUE))
+    z_masked = z + neg_add
     z_max = z_masked.max(dim=-1, keepdim=True).values
-    z_shift = torch.where(legal, z_masked - z_max, torch.zeros_like(z_masked))
+    z_shift = torch.where(legal, z - z_max, torch.zeros_like(z))
 
-    ent_before = _categorical_entropy(z_shift, legal)
+    lp0 = F.log_softmax(z_shift + neg_add, dim=-1)
+    p0 = lp0.exp()
+    ent_before = (-(p0 * lp0.clamp_min(-100.0)).sum(dim=-1)).clamp_min(0.0)
     need_sharpen = ent_before > float(h_max)
 
-    log_t_min = math.log(max(1e-4, float(t_min)))
-    lo = torch.full((z.shape[0],), log_t_min, dtype=torch.float32, device=z.device)
-    hi = torch.zeros((z.shape[0],), dtype=torch.float32, device=z.device)  # log(1.0) = 0
-
+    temps = torch.ones((z.shape[0],), dtype=torch.float32, device=z.device)
     if bool(need_sharpen.any()):
+        z_sub = z_shift[need_sharpen]
+        neg_sub = neg_add[need_sharpen]
+        log_t_min = math.log(max(1e-4, float(t_min)))
+        lo = torch.full((z_sub.shape[0],), log_t_min, dtype=torch.float32, device=z.device)
+        hi = torch.zeros((z_sub.shape[0],), dtype=torch.float32, device=z.device)
         for _ in range(int(n_iters)):
             mid = 0.5 * (lo + hi)
             inv_t = torch.exp(-mid).unsqueeze(-1)
-            ent_mid = _categorical_entropy(z_shift * inv_t, legal)
+            lp_m = F.log_softmax(z_sub * inv_t + neg_sub, dim=-1)
+            ent_mid = (-(lp_m.exp() * lp_m.clamp_min(-100.0)).sum(dim=-1)).clamp_min(0.0)
             too_high = ent_mid > float(h_max)
             hi = torch.where(too_high, mid, hi)
             lo = torch.where(too_high, lo, mid)
+        t_sub = torch.exp(0.5 * (lo + hi)).clamp(min=float(t_min), max=1.0)
+        temps[need_sharpen] = t_sub
 
-    temps = torch.where(need_sharpen, torch.exp(0.5 * (lo + hi)), torch.ones_like(lo))
-    temps = temps.clamp(min=float(t_min), max=1.0)
+        scaled_sub = z_sub / t_sub.unsqueeze(-1) + neg_sub
+        lp_sub = F.log_softmax(scaled_sub, dim=-1)
+        p_sub = lp_sub.exp()
+        p_sub = p_sub / p_sub.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        ent_sub = (-(p_sub * lp_sub.clamp_min(-100.0)).sum(dim=-1)).clamp_min(0.0)
 
-    scaled = (z_shift / temps.unsqueeze(-1)).masked_fill(~legal, NEG_INF_MASK_VALUE)
-    log_p = F.log_softmax(scaled, dim=-1)
-    probs = torch.where(legal, log_p.exp(), torch.zeros_like(log_p))
-    probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-    ent_after = (-(probs * log_p.clamp_min(-100.0)).sum(dim=-1)).clamp_min(0.0)
+        probs = p0 / p0.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        probs = probs.clone()
+        probs[need_sharpen] = p_sub
+        ent_after = ent_before.clone()
+        ent_after[need_sharpen] = ent_sub
+    else:
+        probs = p0 / p0.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        ent_after = ent_before
+
     return probs, temps, ent_before, ent_after
 
 

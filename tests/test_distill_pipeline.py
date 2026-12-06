@@ -110,8 +110,8 @@ def test_entropy_capped_temperature_solver_categorical_and_factored():
     assert temps[1].item() == pytest.approx(1.0, abs=1e-5)
     assert ent_a[1].item() == pytest.approx(ent_b[1].item(), abs=1e-4)
 
-    # Row 2 (exact tie) hits t_min without NaN
-    assert temps[2].item() == pytest.approx(0.02, abs=1e-4)
+    # Row 2 (exact tie) converges to t_min floor without NaN
+    assert temps[2].item() == pytest.approx(0.02, abs=5e-4)
 
     # Factored8 solver check
     z29 = torch.randn(4, 29) * 1.0
@@ -360,6 +360,130 @@ def test_search_crn_opponent_perturbation_identical_within_root(tmp_path: Path):
         for a in range(1, 4):
             assert np.array_equal(ctrls_p[0], ctrls_p[a * 2])
             assert np.array_equal(ctrls_p[1], ctrls_p[a * 2 + 1])
+
+
+def test_fast_raw_obs_parity_all_5_external_bots():
+    """Verify RawStateBuffers + vectorized fast_obs match get_arena_state + reference Python builders to <1e-5."""
+    import numpy as np
+    from rl.distill.fast_obs import (
+        RawStateBuffers,
+        build_chronos_obs_batch,
+        build_element_obs_batch,
+        build_london_obs_batch,
+        build_necto_obs_batch,
+        build_nexto_obs_batch,
+    )
+    from rl.eval.bots import ChronosBot, ElementBot, LondonBot, NectoBot, NextoBot
+
+    tp = REPO_ROOT / "third_party_bots"
+    # Test multi-mode (1v1, 2v2, 3v3) for Chronos, Nexto, Necto + 1v1 for London, Element
+    for ts in (1, 2, 3):
+        n_arenas = 4
+        grp, buf = make_sim_group(
+            num_arenas=n_arenas,
+            team_size=ts,
+            base_seed=777 + ts,
+            num_threads=2,
+            tick_skip=8,
+            action_delay=7,
+            collision_meshes_dir=REPO_ROOT / "assets",
+            pin_memory=False,
+            use_direct_controls=True,
+        )
+        grp.reset_all()
+        # Step with varied non-zero controls so cars move, turn, jump, boost, and hit pads
+        rng = np.random.default_rng(100 + ts)
+        for _ in range(12):
+            c = np.zeros((n_arenas * 2 * ts, 8), dtype=np.float32)
+            c[:, 0] = rng.choice([-1.0, 0.0, 1.0], size=c.shape[0])
+            c[:, 1:5] = rng.choice([-1.0, 0.0, 1.0], size=(c.shape[0], 4))
+            c[:, 5:8] = rng.choice([0.0, 1.0], size=(c.shape[0], 3))
+            buf.controls.copy_(torch.from_numpy(c))
+            grp.step_first_half_async()
+            grp.sync()
+            grp.step_second_half_async()
+            grp.sync()
+
+        raw_buf = RawStateBuffers(grp, pin_memory=False)
+        raw_buf.capture(grp)
+        ball, cars, pads_cmn = raw_buf.to_device(torch.device("cpu"))
+        p_per = 2 * ts
+        a_idx = torch.tensor([a for a in range(n_arenas) for _ in range(p_per)], dtype=torch.long)
+        p_idx = torch.tensor([lp for _ in range(n_arenas) for lp in range(p_per)], dtype=torch.long)
+        sts = [grp.get_arena_state(a) for a in range(n_arenas)]
+
+        # 1) Chronos (1v1, 2v2, 3v3) + full DistillTeacher logits parity
+        if (tp / "chronos" / "policy.lt").is_file():
+            c_bot = ChronosBot(tp / "chronos", device="cpu")
+            fast_obs, fast_mx = build_chronos_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+            ref_obs_l, ref_mx_l = [], []
+            for a, lp in zip(a_idx.tolist(), p_idx.tolist()):
+                pa = np.asarray(sts[a]["cars"][lp]["last_controls"], dtype=np.float32)
+                o, mx = c_bot.build_obs_225(sts[a], lp, prev_action=pa)
+                ref_obs_l.append(o)
+                ref_mx_l.append(mx)
+            ref_obs = torch.from_numpy(np.stack(ref_obs_l, axis=0))
+            assert fast_mx.tolist() == ref_mx_l
+            assert torch.allclose(fast_obs, ref_obs, atol=1e-5), f"Chronos {ts}v{ts} max diff: {(fast_obs - ref_obs).abs().max()}"
+
+            tch = DistillTeacher("chronos", device="cpu", repo_root=REPO_ROOT)
+            out_fast = tch.denoised_targets(
+                entities=buf.entities, entity_mask=buf.entity_mask, action_mask=buf.action_mask,
+                raw_states=(ball, cars, pads_cmn), arena_indices=a_idx, player_indices=p_idx, return_logits90=True
+            )
+            out_ref = tch.denoised_targets(
+                entities=buf.entities, entity_mask=buf.entity_mask, action_mask=buf.action_mask,
+                arena_states=[sts[a] for a in a_idx.tolist()], player_indices=p_idx.tolist(), return_logits90=True
+            )
+            assert torch.allclose(out_fast.logits90, out_ref.logits90, atol=1e-4)
+            assert torch.allclose(out_fast.target_probs, out_ref.target_probs, atol=1e-4)
+
+        # 2) Nexto (1v1, 2v2, 3v3)
+        if (tp / "nexto" / "nexto-model.pt").is_file():
+            nx_bot = NextoBot(tp / "nexto" / "nexto-model.pt", device="cpu")
+            fq, fkv, fm = build_nexto_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+            rqs, rkvs, rms = [], [], []
+            for a, lp in zip(a_idx.tolist(), p_idx.tolist()):
+                pa = np.asarray(sts[a]["cars"][lp]["last_controls"], dtype=np.float32)
+                q, kv, m = nx_bot.build_obs(sts[a], lp, prev_action=pa)
+                rqs.append(q); rkvs.append(kv); rms.append(m)
+            assert torch.allclose(fq, torch.cat(rqs, dim=0), atol=1e-5)
+            assert torch.allclose(fkv, torch.cat(rkvs, dim=0), atol=1e-5)
+            assert torch.allclose(fm, torch.cat(rms, dim=0), atol=1e-5)
+
+        # 3) Necto (1v1, 2v2, 3v3)
+        if (tp / "necto" / "necto-model.pt").is_file():
+            nc_bot = NectoBot(tp / "necto" / "necto-model.pt", device="cpu")
+            fq, fkv, fm = build_necto_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+            rqs, rkvs, rms = [], [], []
+            for a, lp in zip(a_idx.tolist(), p_idx.tolist()):
+                pa = np.asarray(sts[a]["cars"][lp]["last_controls"], dtype=np.float32)
+                q, kv, m = nc_bot.build_obs(sts[a], lp, prev_action=pa)
+                rqs.append(q); rkvs.append(kv); rms.append(m)
+            assert torch.allclose(fq, torch.cat(rqs, dim=0), atol=1e-5)
+            assert torch.allclose(fkv, torch.cat(rkvs, dim=0), atol=1e-5)
+            assert torch.allclose(fm, torch.cat(rms, dim=0), atol=1e-5)
+
+        if ts == 1:
+            # 4) London (1v1)
+            if (tp / "redd" / "policy.lt").is_file():
+                l_bot = LondonBot(tp / "redd", device="cpu")
+                f_obs = build_london_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+                r_obs = torch.from_numpy(np.stack([
+                    l_bot.build_obs_109(sts[a], lp, prev_action=np.asarray(sts[a]["cars"][lp]["last_controls"], dtype=np.float32))
+                    for a, lp in zip(a_idx.tolist(), p_idx.tolist())
+                ], axis=0))
+                assert torch.allclose(f_obs, r_obs, atol=1e-5)
+
+            # 5) Element (1v1)
+            if (tp / "element" / "model.p").is_file():
+                e_bot = ElementBot(tp / "element" / "model.p", device="cpu")
+                f_obs = build_element_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+                r_obs = torch.from_numpy(np.stack([
+                    e_bot.build_obs_107(sts[a], lp, prev_action=np.asarray(sts[a]["cars"][lp]["last_controls"], dtype=np.float32))
+                    for a, lp in zip(a_idx.tolist(), p_idx.tolist())
+                ], axis=0))
+                assert torch.allclose(f_obs, r_obs, atol=1e-5)
 
 
 def test_anchor_kl_reverse_and_forward():
