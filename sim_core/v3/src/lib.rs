@@ -323,6 +323,16 @@ mod py_bindings {
             py.detach(|| self.inner.reset_all()).map_err(map_err)
         }
 
+        fn restore_snapshots(
+            &mut self,
+            py: Python<'_>,
+            snapshots: Vec<PyArenaSnapshot>,
+        ) -> PyResult<()> {
+            let snaps: Vec<ArenaSnapshot> = snapshots.into_iter().map(|s| s.inner).collect();
+            py.detach(|| self.inner.restore_snapshots(snaps))
+                .map_err(map_err)
+        }
+
         fn step_first_half_async(&mut self, py: Python<'_>) -> PyResult<()> {
             py.detach(|| self.inner.step_first_half_async())
                 .map_err(map_err)

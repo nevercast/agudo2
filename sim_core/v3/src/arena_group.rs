@@ -17,7 +17,7 @@ use crate::rewards::{
 };
 use crate::setters::{DeterministicRng, SetterPool, splitmix64};
 use crate::snapshot::{
-    ArenaSnapshot, BoostPadSymmetry, MAX_CARS, NUM_BOOST_PADS, capture_snapshot,
+    ArenaSnapshot, BoostPadSymmetry, MAX_CARS, NUM_BOOST_PADS, apply_snapshot, capture_snapshot,
 };
 
 static INIT_MUTEX: Mutex<()> = Mutex::new(());
@@ -337,6 +337,7 @@ struct WorkerState {
 enum JobKind {
     None,
     ResetAll,
+    RestoreSnapshots,
     FirstHalf,
     SecondHalf,
 }
@@ -363,6 +364,7 @@ struct SharedControl {
     max_no_touch_ticks: usize,
     max_episode_ticks: usize,
     setter_pool: Arc<SetterPool>,
+    restore_snapshots: Mutex<Arc<Vec<ArenaSnapshot>>>,
     pad_sym: Arc<BoostPadSymmetry>,
 }
 
@@ -471,6 +473,7 @@ impl SimGroup {
             max_no_touch_ticks,
             max_episode_ticks,
             setter_pool,
+            restore_snapshots: Mutex::new(Arc::new(Vec::new())),
             pad_sym,
         });
 
@@ -582,6 +585,9 @@ impl SimGroup {
                 let mut ws = worker_arc.lock().unwrap();
                 match job {
                     JobKind::ResetAll => Self::run_reset_chunk(&mut ws, &shared, &buffers),
+                    JobKind::RestoreSnapshots => {
+                        Self::run_restore_chunk(&mut ws, &shared, &buffers)
+                    }
                     JobKind::FirstHalf => Self::run_first_half_chunk(&mut ws, &shared),
                     JobKind::SecondHalf => {
                         Self::run_second_half_chunk(&mut ws, &shared, &buffers, step_counter)
@@ -674,6 +680,49 @@ impl SimGroup {
         let start_a = ws.start_arena;
         for (local_i, slot) in ws.arenas.iter_mut().enumerate() {
             Self::reset_single_arena(slot, start_a + local_i, shared, buffers);
+        }
+        Ok(())
+    }
+
+    fn run_restore_chunk(
+        ws: &mut WorkerState,
+        shared: &SharedControl,
+        buffers: &GroupBufferPointers,
+    ) -> Result<(), String> {
+        let snaps = Arc::clone(&*shared.restore_snapshots.lock().unwrap());
+        let p_per = shared.players_per_arena;
+        let start_a = ws.start_arena;
+        for (local_i, slot) in ws.arenas.iter_mut().enumerate() {
+            let global_a = start_a + local_i;
+            let snap = &snaps[global_a];
+            apply_snapshot(
+                &mut slot.arena,
+                &slot.ordered_car_idxs[..p_per],
+                &mut slot.car_actually_jumped[..p_per],
+                &mut slot.car_jump_times[..p_per],
+                &mut slot.car_flip_times[..p_per],
+                &mut slot.car_was_flipping[..p_per],
+                &shared.pad_sym,
+                snap,
+            )?;
+            slot.logical_tick_count = snap.tick_count;
+            slot.no_touch_ticks = 0;
+            slot.episode_ticks = 0;
+            slot.touched_step.fill(false);
+
+            let car_states: [&CarState; MAX_CARS] = std::array::from_fn(|i| {
+                let idx = if i < p_per { i } else { 0 };
+                slot.arena.get_car_state(slot.ordered_car_idxs[idx])
+            });
+            let ball_state = slot.arena.get_ball_state();
+            slot.reward_state.reset(
+                p_per,
+                &car_states[..p_per],
+                &slot.car_teams[..p_per],
+                ball_state,
+                &shared.config.reward,
+            );
+            slot.write_obs_and_masks(global_a, p_per, &shared.pad_sym, buffers);
         }
         Ok(())
     }
@@ -930,6 +979,43 @@ impl SimGroup {
             std::ptr::write_bytes(self.buffers.terminals as *mut i8, 0, self.num_players);
         }
         self.dispatch_job(JobKind::ResetAll);
+        self.wait_job()
+    }
+
+    /// Deterministically restore exact per-arena `ArenaSnapshot`s across all arenas (no mirror/swap).
+    pub fn restore_snapshots(&mut self, snapshots: Vec<ArenaSnapshot>) -> Result<(), String> {
+        if !self.buffers.is_complete() {
+            return Err("SimGroup::restore_snapshots called before bind_buffers".into());
+        }
+        if self.job_in_flight {
+            return Err("SimGroup::restore_snapshots called while async step is in flight".into());
+        }
+        if snapshots.len() != self.config.num_arenas {
+            return Err(format!(
+                "SimGroup::restore_snapshots expects {} snapshots, got {}",
+                self.config.num_arenas,
+                snapshots.len()
+            ));
+        }
+        for (i, snap) in snapshots.iter().enumerate() {
+            if usize::from(snap.num_blue) != self.config.team_size
+                || usize::from(snap.num_orange) != self.config.team_size
+            {
+                return Err(format!(
+                    "SimGroup::restore_snapshots: snapshot[{i}] lineup ({}v{}) mismatch with team_size={}",
+                    snap.num_blue, snap.num_orange, self.config.team_size
+                ));
+            }
+        }
+        unsafe {
+            std::ptr::write_bytes(self.buffers.rewards as *mut f32, 0, self.num_players * 2);
+            std::ptr::write_bytes(self.buffers.terminals as *mut i8, 0, self.num_players);
+        }
+        {
+            let mut guard = self.shared.restore_snapshots.lock().unwrap();
+            *guard = Arc::new(snapshots);
+        }
+        self.dispatch_job(JobKind::RestoreSnapshots);
         self.wait_job()
     }
 

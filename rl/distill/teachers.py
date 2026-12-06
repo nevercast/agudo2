@@ -1,0 +1,492 @@
+"""Unified Teacher interface for offline distillation into EntityTx.
+
+Supports:
+  - External RocketSim-native teachers: `nexto`, `necto`, `element`, `london`, `chronos`
+  - Legacy / native `EntityTx` checkpoint bundles (either `factored8` or `discrete90`)
+
+Provides:
+  - `denoised_targets(...)`: per-state entropy-capped target probabilities (in factored8 [B, 29]
+    or discrete90 [B, 90]) + teacher argmax controls [B, 8] + entropy diagnostics.
+  - `action90_logits(...)`: unified [B, 90] masked teacher logits for Stage 2 Gumbel search
+    (native 90-action logits for Nexto/London/Chronos/discrete90-EntityTx, or exact
+    factored log-likelihood projection onto ACTION_TABLE_90 for Necto/Element/factored8-EntityTx).
+  - `act_batch_controls(...)`: fast batched greedy/sampled controls for rollouts & Stage 3 PPO.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from rl.distill.losses import (
+    solve_entropy_capped_temperature,
+    solve_entropy_capped_temperature_factored,
+)
+from rl.eval.bots import (
+    ACTION_TABLE_90,
+    ChronosBot,
+    ElementBot,
+    LondonBot,
+    NectoBot,
+    NextoBot,
+)
+from rl.models import (
+    ActorCriticEntityTx,
+    FACTORED_OFFSETS,
+    FACTORED_TOTAL_LOGITS,
+    controls_to_factored_bins,
+    factored_active_axis_mask,
+    factored_bins_to_controls,
+    greedy_factored_controls,
+)
+from rl.models.heads import NEG_INF_MASK_VALUE
+from rl.zoo.bundle import load_checkpoint_bundle
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EXTERNAL_TEACHERS = frozenset({"necto", "nexto", "element", "london", "chronos"})
+MULTIMODE_TEACHERS = frozenset({"necto", "nexto", "chronos"})
+
+
+def build_m90_to_29() -> torch.Tensor:
+    """Constant [90, 29] matrix mapping Action90 probs -> exact factored8 marginals."""
+    bins90 = controls_to_factored_bins(torch.from_numpy(ACTION_TABLE_90.astype(np.float32)))  # [90, 8]
+    m = torch.zeros((90, FACTORED_TOTAL_LOGITS), dtype=torch.float32)
+    for a in range(90):
+        for k in range(8):
+            m[a, FACTORED_OFFSETS[k] + int(bins90[a, k].item())] = 1.0
+    return m
+
+
+M_90_TO_29: torch.Tensor = build_m90_to_29()
+BINS_90_TO_8: torch.Tensor = controls_to_factored_bins(
+    torch.from_numpy(ACTION_TABLE_90.astype(np.float32))
+).long()  # [90, 8]
+
+
+def _embed_3_to_5(p3: torch.Tensor) -> torch.Tensor:
+    z = torch.zeros_like(p3[:, 0:1])
+    return torch.cat([p3[:, 0:1], z, p3[:, 1:2], z, p3[:, 2:3]], dim=-1)
+
+
+def _probs29_to_pseudo_logits29(probs29: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Convert [B, 29] probabilities into [B, 29] log-probabilities (preserving zero-masked bins)."""
+    parts = []
+    for k in range(8):
+        s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
+        p = probs29[:, s:e].float()
+        # Keep exact zero bins strongly negative only when genuinely masked; otherwise log(max(p, eps))
+        lp = torch.log(p.clamp_min(eps))
+        parts.append(lp)
+    return torch.cat(parts, dim=-1)
+
+
+def probs29_to_action90_logits(
+    probs29: torch.Tensor,
+    action_mask90: torch.Tensor,
+    active_mask8: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Project factored8 [B, 29] probabilities onto Action90V2 [B, 90] joint log-likelihoods."""
+    device = probs29.device
+    bins90 = BINS_90_TO_8.to(device)  # [90, 8]
+    bsz = probs29.shape[0]
+    logits90 = torch.zeros((bsz, 90), dtype=torch.float32, device=device)
+    for k in range(8):
+        s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
+        p_k = probs29[:, s:e].float().clamp_min(eps)
+        p_k = p_k / p_k.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        lp_k = torch.log(p_k.clamp_min(eps))  # [B, D_k]
+        # Gather log prob for each of the 90 actions' bin on axis k -> [B, 90]
+        idx_k = bins90[:, k].unsqueeze(0).expand(bsz, 90)
+        contrib = lp_k.gather(1, idx_k)
+        if active_mask8 is not None:
+            contrib = contrib * active_mask8[:, k : k + 1].float().to(device)
+        logits90 = logits90 + contrib
+    legal = action_mask90.to(device).bool()
+    return logits90.masked_fill(~legal, NEG_INF_MASK_VALUE)
+
+
+@dataclass
+class TeacherOutput:
+    """Unified batch output from any teacher model."""
+
+    target_probs: torch.Tensor   # [B, 29] for factored8 student OR [B, 90] for discrete90 student
+    controls: np.ndarray         # [B, 8]  float32 teacher argmax controls
+    temps: torch.Tensor          # [B]     float32 solved per-state temperatures
+    ent_before: torch.Tensor     # [B]     float32 raw teacher entropy
+    ent_after: torch.Tensor      # [B]     float32 entropy-capped target entropy
+    logits90: torch.Tensor | None = None  # [B, 90] optional world-frame masked logits
+
+
+class DistillTeacher:
+    """Wraps any external bot or legacy EntityTx checkpoint bundle as a distillation teacher."""
+
+    def __init__(
+        self,
+        teacher_spec: str | Path,
+        *,
+        device: str | torch.device = "cpu",
+        repo_root: str | Path = REPO_ROOT,
+    ) -> None:
+        self.spec = str(teacher_spec)
+        self.device = torch.device(device)
+        self.repo_root = Path(repo_root)
+        key = self.spec.strip().lower()
+
+        if key in EXTERNAL_TEACHERS:
+            self.kind = "external"
+            self.name = key
+            self.supported_modes = [1, 2, 3] if key in MULTIMODE_TEACHERS else [1]
+            self.is_action90_native = key in {"nexto", "london", "chronos"}
+            self.needs_arena_state = True
+            tp = self.repo_root / "third_party_bots"
+            if key == "necto":
+                self.bot: Any = NectoBot(tp / "necto" / "necto-model.pt", device=self.device)
+            elif key == "nexto":
+                self.bot = NextoBot(tp / "nexto" / "nexto-model.pt", device=self.device)
+            elif key == "element":
+                self.bot = ElementBot(tp / "element" / "model.p", device=self.device)
+            elif key == "london":
+                self.bot = LondonBot(tp / "redd", device=self.device)
+            elif key == "chronos":
+                self.bot = ChronosBot(tp / "chronos", device=self.device)
+            self.entity_model: ActorCriticEntityTx | None = None
+        else:
+            p = Path(teacher_spec)
+            if not p.is_dir():
+                raise ValueError(
+                    f"Teacher spec {teacher_spec!r} is neither a known external bot "
+                    f"({sorted(EXTERNAL_TEACHERS)}) nor an existing EntityTx bundle directory."
+                )
+            model, meta, _ = load_checkpoint_bundle(p, device=self.device, load_train_state=False)
+            model.eval()
+            self.kind = "bundle"
+            self.name = meta.run_name or p.name
+            self.supported_modes = [1, 2, 3]
+            self.is_action90_native = not bool(getattr(model, "is_factored", True))
+            self.needs_arena_state = False
+            self.bot = None
+            self.entity_model = model
+
+        self._m90_to_29 = M_90_TO_29.to(self.device)
+
+    @torch.no_grad()
+    def _raw_logits90_external(
+        self,
+        arena_states: list[dict[str, Any]],
+        player_indices: list[int],
+        action_masks: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute world-frame [B, 90] masked logits for Nexto, London, or Chronos."""
+        bsz = len(arena_states)
+        am = action_masks.to(self.device).bool()
+        if self.name == "nexto":
+            qs, kvs, ms = [], [], []
+            for st, pidx in zip(arena_states, player_indices):
+                pa = np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
+                q, kv, m = self.bot.build_obs(st, pidx, prev_action=pa)
+                qs.append(q)
+                kvs.append(kv)
+                ms.append(m)
+            out, _ = self.bot.actor((torch.cat(qs, dim=0), torch.cat(kvs, dim=0), torch.cat(ms, dim=0)))
+            logits90 = out.reshape(bsz, 90).float().to(self.device)
+            return logits90.masked_fill(~am, NEG_INF_MASK_VALUE)
+
+        if self.name == "london":
+            obs_list = [
+                self.bot.build_obs_109(
+                    st, pidx, prev_action=np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
+                )
+                for st, pidx in zip(arena_states, player_indices)
+            ]
+            x = torch.from_numpy(np.stack(obs_list, axis=0)).to(self.device)
+            logits90 = self.bot.policy(self.bot.shared_head(x)).float()
+            return logits90.masked_fill(~am, NEG_INF_MASK_VALUE)
+
+        if self.name == "chronos":
+            logits90 = self.bot.act_batch_world_logits(arena_states, player_indices, action_masks)
+            return logits90.to(self.device).float().masked_fill(~am, NEG_INF_MASK_VALUE)
+
+        raise RuntimeError(f"_raw_logits90_external called on non-90 external teacher {self.name!r}")
+
+    @torch.no_grad()
+    def _raw_factored_external(
+        self,
+        arena_states: list[dict[str, Any]],
+        player_indices: list[int],
+        entities: torch.Tensor,
+        action_masks: torch.Tensor,
+        *,
+        h_max: float,
+        t_min: float,
+    ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute entropy-capped [B, 29] probabilities and argmax controls for Necto or Element."""
+        bsz = len(arena_states)
+        active = factored_active_axis_mask(entities.to(self.device), action_masks.to(self.device))
+
+        if self.name == "necto":
+            qs, kvs, ms = [], [], []
+            for st, pidx in zip(arena_states, player_indices):
+                pa = np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
+                q, kv, m = self.bot.build_obs(st, pidx, prev_action=pa)
+                qs.append(q)
+                kvs.append(kv)
+                ms.append(m)
+            out, _ = self.bot.actor((torch.cat(qs, dim=0), torch.cat(kvs, dim=0), torch.cat(ms, dim=0)))
+            h0 = out[0].reshape(bsz, 3).float().to(self.device)
+            h1 = out[1].reshape(bsz, 3).float().to(self.device)
+            h2 = out[2].reshape(bsz, 2).float().to(self.device)
+            h3 = out[3].reshape(bsz, 2).float().to(self.device)
+            h4 = out[4].reshape(bsz, 2).float().to(self.device)
+
+            # Build exact [B, 29] marginal probs at T=1.0 first, then cap per-state entropy
+            p0, p1, p2, p3, p4 = [F.softmax(h, dim=-1) for h in (h0, h1, h2, h3, h4)]
+            p_hb0, p_hb1 = p4[:, 0:1], p4[:, 1:2]
+            p_yaw3 = torch.cat([p_hb0 * p1[:, 0:1], p_hb1 + p_hb0 * p1[:, 1:2], p_hb0 * p1[:, 2:3]], dim=-1)
+            p_rol3 = torch.cat([p_hb1 * p1[:, 0:1], p_hb0 + p_hb1 * p1[:, 1:2], p_hb1 * p1[:, 2:3]], dim=-1)
+            raw_p29 = torch.cat(
+                [p0, _embed_3_to_5(p1), _embed_3_to_5(p0), _embed_3_to_5(p_yaw3), _embed_3_to_5(p_rol3), p2, p3, p4],
+                dim=-1,
+            )
+            pseudo_z = _probs29_to_pseudo_logits29(raw_p29)
+            probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
+                pseudo_z, active, h_max=h_max, t_min=t_min
+            )
+            a0, a1, a2, a3, a4 = [h.argmax(dim=-1).cpu().numpy() for h in (h0, h1, h2, h3, h4)]
+            th = (a0 - 1).astype(np.float32)
+            st_v = (a1 - 1).astype(np.float32)
+            hb = a4.astype(np.float32)
+            ctrls = np.stack(
+                [th, st_v, th, st_v * (1.0 - hb), st_v * hb, a2.astype(np.float32), a3.astype(np.float32), hb],
+                axis=-1,
+            )
+            return probs29, ctrls, temps, ent_b, ent_a
+
+        if self.name == "element":
+            obs_list = [
+                self.bot.build_obs_107(
+                    st, pidx, prev_action=np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
+                )
+                for st, pidx in zip(arena_states, player_indices)
+            ]
+            x = torch.from_numpy(np.stack(obs_list, axis=0)).to(self.device)
+            cat_logits, ber_logits = self.bot.actor(x)
+            p_cat = F.softmax(cat_logits.float(), dim=-1)  # [B, 5, 3]
+            p_ber = F.softmax(ber_logits.float(), dim=-1)  # [B, 3, 2]
+            p_j0, p_j1 = p_ber[:, 0, 0:1], p_ber[:, 0, 1:2]
+            p_yaw3 = torch.cat(
+                [p_j0 * p_cat[:, 3, 0:1], p_j1 + p_j0 * p_cat[:, 3, 1:2], p_j0 * p_cat[:, 3, 2:3]],
+                dim=-1,
+            )
+            raw_p29 = torch.cat(
+                [
+                    p_cat[:, 0, :],
+                    _embed_3_to_5(p_cat[:, 1, :]),
+                    _embed_3_to_5(p_cat[:, 2, :]),
+                    _embed_3_to_5(p_yaw3),
+                    _embed_3_to_5(p_cat[:, 4, :]),
+                    p_ber[:, 0, :],
+                    p_ber[:, 1, :],
+                    p_ber[:, 2, :],
+                ],
+                dim=-1,
+            )
+            pseudo_z = _probs29_to_pseudo_logits29(raw_p29)
+            probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
+                pseudo_z, active, h_max=h_max, t_min=t_min
+            )
+            a_cat = cat_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
+            a_ber = ber_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
+            ctrls = np.concatenate([a_cat, a_ber], axis=1) + self.bot._ACTION_TRANS[None, :]
+            ctrls[ctrls[:, 5] > 0.0, 3] = 0.0
+            return probs29, ctrls.astype(np.float32), temps, ent_b, ent_a
+
+        raise RuntimeError(f"_raw_factored_external called on unsupported teacher {self.name!r}")
+
+    @torch.no_grad()
+    def denoised_targets(
+        self,
+        *,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        arena_states: list[dict[str, Any]] | None = None,
+        player_indices: list[int] | None = None,
+        target_action_space: str = "factored8",
+        h_max: float = 0.75,
+        t_min: float = 0.02,
+        return_logits90: bool = False,
+    ) -> TeacherOutput:
+        """Compute per-state entropy-capped teacher target distribution and argmax controls."""
+        want_factored = target_action_space == "factored8"
+        am_dev = action_mask.to(self.device)
+        ent_dev = entities.to(self.device, dtype=torch.float32)
+        em_dev = entity_mask.to(self.device)
+
+        if self.kind == "external":
+            assert arena_states is not None and player_indices is not None
+            if self.is_action90_native:
+                logits90 = self._raw_logits90_external(arena_states, player_indices, am_dev)
+                p90, temps, ent_b, ent_a = solve_entropy_capped_temperature(
+                    logits90, am_dev.bool(), h_max=h_max, t_min=t_min
+                )
+                idxs = logits90.argmax(dim=-1).cpu().numpy().astype(np.int32)
+                ctrls = ACTION_TABLE_90[idxs].copy()
+                tgt = (p90 @ self._m90_to_29) if want_factored else p90
+                return TeacherOutput(
+                    target_probs=tgt.cpu(),
+                    controls=ctrls,
+                    temps=temps.cpu(),
+                    ent_before=ent_b.cpu(),
+                    ent_after=ent_a.cpu(),
+                    logits90=logits90.cpu() if return_logits90 else None,
+                )
+
+            # Factored external teacher (Necto / Element)
+            probs29, ctrls, temps, ent_b, ent_a = self._raw_factored_external(
+                arena_states, player_indices, ent_dev, am_dev, h_max=h_max, t_min=t_min
+            )
+            logits90_opt: torch.Tensor | None = None
+            if (not want_factored) or return_logits90:
+                active = factored_active_axis_mask(ent_dev, am_dev)
+                logits90_opt = probs29_to_action90_logits(probs29, am_dev, active_mask8=active)
+            if want_factored:
+                tgt = probs29
+            else:
+                assert logits90_opt is not None
+                tgt, temps, ent_b, ent_a = solve_entropy_capped_temperature(
+                    logits90_opt, am_dev.bool(), h_max=h_max, t_min=t_min
+                )
+            return TeacherOutput(
+                target_probs=tgt.cpu(),
+                controls=ctrls,
+                temps=temps.cpu(),
+                ent_before=ent_b.cpu(),
+                ent_after=ent_a.cpu(),
+                logits90=logits90_opt.cpu() if return_logits90 and logits90_opt is not None else None,
+            )
+
+        # Native EntityTx bundle teacher
+        assert self.entity_model is not None
+        logits = self.entity_model.actor_logits(ent_dev, em_dev, am_dev).float()
+        if getattr(self.entity_model, "is_factored", True):
+            active = factored_active_axis_mask(ent_dev, am_dev)
+            probs29, temps, ent_b, ent_a = solve_entropy_capped_temperature_factored(
+                logits, active, h_max=h_max, t_min=t_min
+            )
+            _, ctrls_t = greedy_factored_controls(logits)
+            ctrls = ctrls_t.cpu().numpy().astype(np.float32)
+            logits90_opt = None
+            if (not want_factored) or return_logits90:
+                logits90_opt = probs29_to_action90_logits(probs29, am_dev, active_mask8=active)
+            tgt = probs29 if want_factored else F.softmax(logits90_opt, dim=-1)  # type: ignore[arg-type]
+            return TeacherOutput(
+                target_probs=tgt.cpu(),
+                controls=ctrls,
+                temps=temps.cpu(),
+                ent_before=ent_b.cpu(),
+                ent_after=ent_a.cpu(),
+                logits90=logits90_opt.cpu() if return_logits90 and logits90_opt is not None else None,
+            )
+
+        # discrete90 EntityTx bundle teacher
+        p90, temps, ent_b, ent_a = solve_entropy_capped_temperature(
+            logits, am_dev.bool(), h_max=h_max, t_min=t_min
+        )
+        idxs = logits.argmax(dim=-1).cpu().numpy().astype(np.int32)
+        ctrls = ACTION_TABLE_90[idxs].copy()
+        tgt = (p90 @ self._m90_to_29) if want_factored else p90
+        return TeacherOutput(
+            target_probs=tgt.cpu(),
+            controls=ctrls,
+            temps=temps.cpu(),
+            ent_before=ent_b.cpu(),
+            ent_after=ent_a.cpu(),
+            logits90=logits.cpu() if return_logits90 else None,
+        )
+
+    @property
+    def sample_logit_dim(self) -> int:
+        """Logit dimension used when sampling with `shared_gumbel` in `act_batch_controls`."""
+        if self.kind == "external":
+            return 90
+        assert self.entity_model is not None
+        return FACTORED_TOTAL_LOGITS if getattr(self.entity_model, "is_factored", True) else 90
+
+    @torch.no_grad()
+    def act_batch_controls(
+        self,
+        *,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        arena_states: list[dict[str, Any]] | None = None,
+        player_indices: list[int] | None = None,
+        temperature: float = 0.0,
+        shared_gumbel: torch.Tensor | None = None,
+    ) -> np.ndarray:
+        """Fast batched controls [B, 8] float32 (deterministic when temperature <= 0; CRN-capable via shared_gumbel)."""
+        if self.kind == "external":
+            assert arena_states is not None and player_indices is not None
+            if temperature <= 0.0:
+                _, ctrls = self.bot.act_batch_controls(
+                    arena_states, player_indices, action_mask, need_action90=False
+                )
+                return np.ascontiguousarray(ctrls, dtype=np.float32)
+            # Sampled external actions (used by Stage 2 anti-bias opponent perturbation / ego temp)
+            out = self.denoised_targets(
+                entities=entities,
+                entity_mask=entity_mask,
+                action_mask=action_mask,
+                arena_states=arena_states,
+                player_indices=player_indices,
+                target_action_space="discrete90",
+                h_max=10.0,
+                return_logits90=True,
+            )
+            assert out.logits90 is not None
+            if shared_gumbel is not None:
+                lp = F.log_softmax(out.logits90 / float(temperature), dim=-1)
+                idxs = (lp + shared_gumbel.to(device=lp.device, dtype=torch.float32)).argmax(dim=-1).numpy().astype(np.int32)
+            else:
+                probs = F.softmax(out.logits90 / float(temperature), dim=-1)
+                idxs = torch.multinomial(probs, num_samples=1).squeeze(-1).numpy().astype(np.int32)
+            return ACTION_TABLE_90[idxs].copy()
+
+        assert self.entity_model is not None
+        ent_dev = entities.to(self.device, dtype=torch.float32)
+        em_dev = entity_mask.to(self.device)
+        am_dev = action_mask.to(self.device)
+        logits = self.entity_model.actor_logits(ent_dev, em_dev, am_dev).float()
+        if getattr(self.entity_model, "is_factored", True):
+            if temperature <= 0.0:
+                _, ctrls_t = greedy_factored_controls(logits)
+                return ctrls_t.cpu().numpy().astype(np.float32)
+            if shared_gumbel is not None:
+                g = shared_gumbel.to(device=self.device, dtype=torch.float32)
+                bins = []
+                for k in range(8):
+                    s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
+                    lp = F.log_softmax(logits[:, s:e] / float(temperature), dim=-1)
+                    bins.append((lp + g[:, s:e]).argmax(dim=-1))
+                return factored_bins_to_controls(torch.stack(bins, dim=-1)).cpu().numpy().astype(np.float32)
+            bins = []
+            for k in range(8):
+                s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
+                p = F.softmax(logits[:, s:e] / float(temperature), dim=-1)
+                bins.append(torch.multinomial(p, num_samples=1).squeeze(-1))
+            return factored_bins_to_controls(torch.stack(bins, dim=-1)).cpu().numpy().astype(np.float32)
+
+        if temperature <= 0.0:
+            idxs = logits.argmax(dim=-1).cpu().numpy().astype(np.int32)
+        elif shared_gumbel is not None:
+            lp = F.log_softmax(logits / float(temperature), dim=-1)
+            idxs = (lp + shared_gumbel.to(device=self.device, dtype=torch.float32)).argmax(dim=-1).cpu().numpy().astype(np.int32)
+        else:
+            probs = F.softmax(logits / float(temperature), dim=-1)
+            idxs = torch.multinomial(probs, num_samples=1).squeeze(-1).cpu().numpy().astype(np.int32)
+        return ACTION_TABLE_90[idxs].copy()
