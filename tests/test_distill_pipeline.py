@@ -980,3 +980,66 @@ def test_stage2_anti_forgetting_anchor_and_tightened_gate(tmp_path: Path):
     assert summary["train_epochs"][0]["anchor_kl"] >= 0.0
 
 
+def test_teacher_act_batch_controls_gpu_parity(tmp_path: Path):
+    """Verify zero-sync act_batch_controls_gpu matches act_batch_controls bit-for-bit (external & bundle)."""
+    from rl.distill.fast_obs import RawStateBuffers
+    from rl.zoo.bundle import save_checkpoint_bundle
+
+    grp, buf = make_sim_group(
+        num_arenas=2,
+        team_size=1,
+        base_seed=2468,
+        num_threads=1,
+        tick_skip=8,
+        action_delay=7,
+        collision_meshes_dir=REPO_ROOT / "assets",
+        pin_memory=False,
+        use_direct_controls=True,
+    )
+    grp.reset_all()
+
+    # 1) External action90-native fast path (Chronos)
+    if (REPO_ROOT / "third_party_bots" / "chronos" / "policy.lt").is_file():
+        tch = DistillTeacher("chronos", device="cpu", repo_root=REPO_ROOT)
+        raw_buf = RawStateBuffers(grp, pin_memory=False)
+        raw_buf.capture(grp)
+        raw_dev = raw_buf.to_device(torch.device("cpu"))
+        a_idx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+        p_idx = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+        c_np = tch.act_batch_controls(
+            entities=buf.entities,
+            entity_mask=buf.entity_mask,
+            action_mask=buf.action_mask,
+            raw_states=raw_dev,
+            arena_indices=a_idx,
+            player_indices=p_idx,
+            temperature=0.0,
+        )
+        c_gpu = tch.act_batch_controls_gpu(
+            entities=buf.entities,
+            entity_mask=buf.entity_mask,
+            action_mask=buf.action_mask,
+            raw_states=raw_dev,
+            arena_indices=a_idx,
+            player_indices=p_idx,
+            temperature=0.0,
+        )
+        assert torch.allclose(c_gpu, torch.from_numpy(c_np), atol=1e-6)
+
+    # 2) Native EntityTx bundle teacher
+    mcfg = ModelConfig(d_model=64, n_heads=4, n_layers=1, ffn_dim=128, action_space="factored8")
+    stu = ActorCriticEntityTx(mcfg)
+    stu.eval()
+    b_dir = tmp_path / "b_tch"
+    save_checkpoint_bundle(b_dir, stu, step=0, iteration=0, run_name="b_tch")
+    tch_b = DistillTeacher(b_dir, device="cpu", repo_root=REPO_ROOT)
+    cb_np = tch_b.act_batch_controls(
+        entities=buf.entities, entity_mask=buf.entity_mask, action_mask=buf.action_mask, temperature=0.0
+    )
+    cb_gpu = tch_b.act_batch_controls_gpu(
+        entities=buf.entities, entity_mask=buf.entity_mask, action_mask=buf.action_mask, temperature=0.0
+    )
+    assert torch.allclose(cb_gpu, torch.from_numpy(cb_np), atol=1e-6)
+
+
+

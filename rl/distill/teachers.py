@@ -195,6 +195,7 @@ class DistillTeacher:
         self.default_teacher_temp: float = float(DEFAULT_TEACHER_TEMP.get(self.name, 1.0))
         self._m90_to_29 = M_90_TO_29.to(self.device)
         self._action90_mirror_x = ACTION90_MIRROR_X_T.to(self.device)
+        self._action_table_90 = torch.from_numpy(ACTION_TABLE_90.astype(np.float32)).to(self.device)
 
     @torch.no_grad()
     def _raw_logits90_external_fast(
@@ -789,3 +790,69 @@ class DistillTeacher:
             probs = F.softmax(logits / float(temperature), dim=-1)
             idxs = torch.multinomial(probs, num_samples=1).squeeze(-1).cpu().numpy().astype(np.int32)
         return ACTION_TABLE_90[idxs].copy()
+
+    @torch.no_grad()
+    def act_batch_controls_gpu(
+        self,
+        *,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        arena_states: list[dict[str, Any]] | None = None,
+        player_indices: list[int] | torch.Tensor | None = None,
+        raw_states: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        arena_indices: torch.Tensor | None = None,
+        temperature: float = 0.0,
+    ) -> torch.Tensor:
+        """Zero-sync device-resident [B, 8] float32 controls on `self.device` for high-SPS Stage 3 rollouts."""
+        if self.kind == "external":
+            use_fast = raw_states is not None and arena_indices is not None and player_indices is not None
+            if use_fast and self.is_action90_native:
+                assert raw_states is not None and arena_indices is not None and player_indices is not None
+                p_idx_t = (
+                    player_indices
+                    if isinstance(player_indices, torch.Tensor)
+                    else torch.tensor(player_indices, dtype=torch.long, device=self.device)
+                )
+                logits90 = self._raw_logits90_external_fast(raw_states, arena_indices, p_idx_t, action_mask)
+                if temperature <= 0.0:
+                    idxs = logits90.argmax(dim=-1)
+                else:
+                    probs = F.softmax(logits90 / float(temperature), dim=-1)
+                    idxs = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                return self._action_table_90.index_select(0, idxs)
+
+            ctrls_np = self.act_batch_controls(
+                entities=entities,
+                entity_mask=entity_mask,
+                action_mask=action_mask,
+                arena_states=arena_states,
+                player_indices=player_indices,
+                raw_states=raw_states,
+                arena_indices=arena_indices,
+                temperature=temperature,
+            )
+            return torch.from_numpy(ctrls_np).to(device=self.device, dtype=torch.float32)
+
+        assert self.entity_model is not None
+        ent_dev = entities.to(self.device, dtype=torch.float32, non_blocking=True)
+        em_dev = entity_mask.to(self.device, non_blocking=True)
+        am_dev = action_mask.to(self.device, non_blocking=True)
+        logits = self.entity_model.actor_logits(ent_dev, em_dev, am_dev).float()
+        if getattr(self.entity_model, "is_factored", True):
+            if temperature <= 0.0:
+                _, ctrls_t = greedy_factored_controls(logits)
+                return ctrls_t
+            bins = []
+            for k in range(8):
+                s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
+                p = F.softmax(logits[:, s:e] / float(temperature), dim=-1)
+                bins.append(torch.multinomial(p, num_samples=1).squeeze(-1))
+            return factored_bins_to_controls(torch.stack(bins, dim=-1))
+
+        if temperature <= 0.0:
+            idxs = logits.argmax(dim=-1)
+        else:
+            probs = F.softmax(logits / float(temperature), dim=-1)
+            idxs = torch.multinomial(probs, num_samples=1).squeeze(-1)
+        return self._action_table_90.index_select(0, idxs)

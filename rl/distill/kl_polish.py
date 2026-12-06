@@ -138,11 +138,11 @@ def _sample_policy_batch(
     use_bf16: bool,
     table90_gpu: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sample actions & log_probs from an EntityTx model.
+    """Sample actions & log_probs from an EntityTx model without GPU->CPU sync.
 
     Returns:
-        actions_stored: [B, 8] int32 (factored8) OR [B] int32 (discrete90)
-        controls_cpu:   [B, 8] float32 RocketSim controls (for buf.controls)
+        actions_stored: [B, 8] int32 (factored8) OR [B] int32 (discrete90) on `device`
+        controls_dev:   [B, 8] float32 RocketSim controls on `device`
         log_probs:      [B]    float32 on `device`
     """
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(use_bf16 and device.type == "cuda")):
@@ -151,10 +151,10 @@ def _sample_policy_batch(
     if getattr(model, "is_factored", True):
         act_m = factored_active_axis_mask(ent, am)
         bins, ctrls, lp = sample_factored_gumbel_max(lf, act_m)
-        return bins, ctrls.cpu(), lp
+        return bins, ctrls, lp
     acts, lp = sample_masked_gumbel_max(lf)
     ctrls = table90_gpu.index_select(0, acts.long())
-    return acts, ctrls.cpu(), lp
+    return acts, ctrls, lp
 
 
 def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
@@ -286,6 +286,10 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
         if teacher.needs_arena_state and teacher_slots and hasattr(grp, "fill_raw_states"):
             raw_buf = RawStateBuffers(grp, pin_memory=(device.type == "cuda"))
 
+        train_slots_t = torch.tensor(train_slots, dtype=torch.long)
+        teacher_slots_t = torch.tensor(teacher_slots, dtype=torch.long)
+        zoo_slots_t = [torch.tensor(zs, dtype=torch.long) for zs in zoo_slots_by_model]
+
         groups.append(grp)
         buffers.append(buf)
         mode_layouts.append(
@@ -296,15 +300,19 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                 "n_teacher_arenas": n_t,
                 "n_zoo_arenas": n_zoo,
                 "n_mirror_arenas": n_mirror,
-                "train_slots": torch.tensor(train_slots, dtype=torch.long),
+                "train_slots": train_slots_t,
+                "train_slots_g": train_slots_t.to(device),
                 "train_flat_to_pos": {fp: pos for pos, fp in enumerate(train_slots)},
-                "teacher_slots": torch.tensor(teacher_slots, dtype=torch.long),
+                "teacher_slots": teacher_slots_t,
+                "teacher_slots_g": teacher_slots_t.to(device),
                 "teacher_arenas": teacher_arenas,
                 "teacher_arenas_t": torch.tensor(teacher_arenas, dtype=torch.long, device=device),
                 "teacher_lps": teacher_lps,
                 "teacher_lps_t": torch.tensor(teacher_lps, dtype=torch.long, device=device),
                 "raw_buf": raw_buf,
-                "zoo_slots": [torch.tensor(zs, dtype=torch.long) for zs in zoo_slots_by_model],
+                "zoo_slots": zoo_slots_t,
+                "zoo_slots_g": [zs.to(device) for zs in zoo_slots_t],
+                "ctrls_gpu": torch.zeros((n_arenas * p_per, 8), dtype=torch.float32, device=device),
                 "teacher_probe_train_pos": torch.tensor(teacher_probe_train_pos, dtype=torch.long),
                 "global_offset": total_train_players,
                 "n_train": len(train_slots),
@@ -364,25 +372,19 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
         iter_gf = 0
         iter_ga = 0
 
-        # 1) Rollout collection across all modes (with fast raw_states + physics/GPU overlap!)
+        # 1) Rollout collection across all modes (single pinned H2D + zero-sync GPU scatter + single D2H + physics overlap!)
         for t in range(t_len):
             step_inputs: list[dict[str, Any]] = []
-            # Phase A: capture current-step obs & raw_states for all modes, then immediately launch
-            # 7-tick physics first-half async so RocketSim runs in parallel with GPU inference!
+            # Phase A: single contiguous pinned H2D copy of obs & raw_states, then launch 7-tick physics async!
             for grp, buf, lay in zip(groups, buffers, mode_layouts):
-                ts_idx = lay["train_slots"]
-                ent_t = buf.entities[ts_idx].to(device=device, dtype=torch.float32, non_blocking=True)
-                em_t = buf.entity_mask[ts_idx].to(device=device, non_blocking=True)
-                am_t = buf.action_mask[ts_idx].to(device=device, non_blocking=True)
+                all_ent_g = buf.entities.to(device=device, dtype=torch.float32, non_blocking=True)
+                all_em_g = buf.entity_mask.to(device=device, non_blocking=True)
+                all_am_g = buf.action_mask.to(device=device, non_blocking=True)
 
-                tch_slots = lay["teacher_slots"]
+                tch_slots_g = lay["teacher_slots_g"]
                 raw_dev = None
                 tch_states = None
-                tch_ent = tch_em = tch_am = None
-                if tch_slots.numel() > 0:
-                    tch_ent = buf.entities[tch_slots].clone()
-                    tch_em = buf.entity_mask[tch_slots].clone()
-                    tch_am = buf.action_mask[tch_slots].clone()
+                if tch_slots_g.numel() > 0:
                     raw_buf_m: RawStateBuffers | None = lay["raw_buf"]
                     if raw_buf_m is not None:
                         raw_buf_m.capture(grp)
@@ -390,95 +392,86 @@ def run_stage3_kl_polish(cfg: KLPolishConfig) -> dict[str, Any]:
                     elif teacher.needs_arena_state:
                         tch_states = [grp.get_arena_state(a) for a in lay["teacher_arenas"]]
 
-                zoo_obs = []
-                for z_slots in lay["zoo_slots"]:
-                    if z_slots.numel() == 0:
-                        zoo_obs.append(None)
-                    else:
-                        zoo_obs.append(
-                            (
-                                buf.entities[z_slots].to(device=device, dtype=torch.float32, non_blocking=True),
-                                buf.entity_mask[z_slots].to(device=device, non_blocking=True),
-                                buf.action_mask[z_slots].to(device=device, non_blocking=True),
-                            )
-                        )
-
                 grp.step_first_half_async()
                 step_inputs.append(
                     {
-                        "ent_t": ent_t,
-                        "em_t": em_t,
-                        "am_t": am_t,
+                        "all_ent_g": all_ent_g,
+                        "all_em_g": all_em_g,
+                        "all_am_g": all_am_g,
                         "raw_dev": raw_dev,
                         "tch_states": tch_states,
-                        "tch_ent": tch_ent,
-                        "tch_em": tch_em,
-                        "tch_am": tch_am,
-                        "zoo_obs": zoo_obs,
                     }
                 )
 
-            # Phase B: run GPU inference (student + teacher + zoo) while C++/Rust steps 7 ticks
-            step_ctrls_ready: list[tuple[torch.Tensor, np.ndarray | None, list[torch.Tensor | None]]] = []
+            # Phase B: pipeline ALL GPU inference (student + teacher + zoo) with ZERO intermediate GPU->CPU syncs!
             for lay, inp in zip(mode_layouts, step_inputs):
+                all_ent_g = inp["all_ent_g"]
+                all_em_g = inp["all_em_g"]
+                all_am_g = inp["all_am_g"]
+                ts_idx_g = lay["train_slots_g"]
+                ctrls_gpu = lay["ctrls_gpu"]
                 off = lay["global_offset"]
                 nt = lay["n_train"]
-                r_ent[t, off : off + nt] = inp["ent_t"]
-                r_em[t, off : off + nt] = inp["em_t"]
-                r_am[t, off : off + nt] = inp["am_t"]
 
-                acts_t, ctrls_cpu, lp_t = _sample_policy_batch(
-                    student, inp["ent_t"], inp["em_t"], inp["am_t"], device=device, use_bf16=use_bf16, table90_gpu=table90_gpu
+                ent_t = all_ent_g.index_select(0, ts_idx_g)
+                em_t = all_em_g.index_select(0, ts_idx_g)
+                am_t = all_am_g.index_select(0, ts_idx_g)
+                r_ent[t, off : off + nt] = ent_t
+                r_em[t, off : off + nt] = em_t
+                r_am[t, off : off + nt] = am_t
+
+                acts_t, stu_ctrls_g, lp_t = _sample_policy_batch(
+                    student, ent_t, em_t, am_t, device=device, use_bf16=use_bf16, table90_gpu=table90_gpu
                 )
                 r_act[t, off : off + nt] = acts_t
                 r_lp[t, off : off + nt] = lp_t
+                ctrls_gpu.index_copy_(0, ts_idx_g, stu_ctrls_g)
 
-                tch_ctrls: np.ndarray | None = None
-                if inp["tch_ent"] is not None:
-                    tch_ctrls = teacher.act_batch_controls(
-                        entities=inp["tch_ent"],
-                        entity_mask=inp["tch_em"],
-                        action_mask=inp["tch_am"],
+                tch_idx_g = lay["teacher_slots_g"]
+                if tch_idx_g.numel() > 0:
+                    tch_ctrls_g = teacher.act_batch_controls_gpu(
+                        entities=all_ent_g.index_select(0, tch_idx_g),
+                        entity_mask=all_em_g.index_select(0, tch_idx_g),
+                        action_mask=all_am_g.index_select(0, tch_idx_g),
                         arena_states=inp["tch_states"],
                         player_indices=lay["teacher_lps_t"] if inp["raw_dev"] is not None else (lay["teacher_lps"] if inp["tch_states"] is not None else None),
                         raw_states=inp["raw_dev"],
                         arena_indices=lay["teacher_arenas_t"] if inp["raw_dev"] is not None else None,
                         temperature=0.0,
                     )
+                    ctrls_gpu.index_copy_(0, tch_idx_g, tch_ctrls_g)
 
-                zoo_ctrls: list[torch.Tensor | None] = []
-                for zm, z_pack in zip(zoo_models, inp["zoo_obs"]):
-                    if z_pack is None:
-                        zoo_ctrls.append(None)
-                    else:
-                        _, z_c, _ = _sample_policy_batch(
-                            zm, z_pack[0], z_pack[1], z_pack[2], device=device, use_bf16=use_bf16, table90_gpu=table90_gpu
+                for zm, z_idx_g in zip(zoo_models, lay["zoo_slots_g"]):
+                    if z_idx_g.numel() > 0:
+                        _, z_c_g, _ = _sample_policy_batch(
+                            zm,
+                            all_ent_g.index_select(0, z_idx_g),
+                            all_em_g.index_select(0, z_idx_g),
+                            all_am_g.index_select(0, z_idx_g),
+                            device=device,
+                            use_bf16=use_bf16,
+                            table90_gpu=table90_gpu,
                         )
-                        zoo_ctrls.append(z_c)
-                step_ctrls_ready.append((ctrls_cpu, tch_ctrls, zoo_ctrls))
+                        ctrls_gpu.index_copy_(0, z_idx_g, z_c_g)
 
-            # Phase C: sync first half, apply controls, launch second half
-            for grp, buf, lay, (ctrls_cpu, tch_ctrls, zoo_ctrls) in zip(groups, buffers, mode_layouts, step_ctrls_ready):
+            # Phase C: sync first half, ONE single contiguous D2H controls copy per mode, launch second half
+            for grp, buf, lay in zip(groups, buffers, mode_layouts):
                 grp.sync()
-                buf.controls[lay["train_slots"]] = ctrls_cpu
-                if tch_ctrls is not None:
-                    buf.controls[lay["teacher_slots"]] = torch.from_numpy(tch_ctrls)
-                for z_slots, z_c in zip(lay["zoo_slots"], zoo_ctrls):
-                    if z_c is not None:
-                        buf.controls[z_slots] = z_c
+                buf.controls.copy_(lay["ctrls_gpu"])
                 grp.step_second_half_async()
 
             for grp, buf, lay in zip(groups, buffers, mode_layouts):
                 n_boot = grp.sync()
                 ts_idx = lay["train_slots"]
+                ts_idx_g = lay["train_slots_g"]
                 off = lay["global_offset"]
                 nt = lay["n_train"]
 
-                rew_sel = buf.rewards[ts_idx].to(device=device, non_blocking=True)
-                term_sel = buf.terminals[ts_idx].to(device=device, non_blocking=True)
-                r_rew[t, off : off + nt, 0] = rew_sel[:, 0]
+                rew_all_g = buf.rewards.to(device=device, non_blocking=True)
+                term_all_g = buf.terminals.to(device=device, non_blocking=True)
+                r_rew[t, off : off + nt, 0] = rew_all_g.index_select(0, ts_idx_g)[:, 0]
                 r_rew[t, off : off + nt, 1] = 0.0  # Pure sparse goals only
-                r_term[t, off : off + nt] = term_sel
+                r_term[t, off : off + nt] = term_all_g.index_select(0, ts_idx_g)
 
                 # Track Student vs Teacher goals
                 probes = lay["teacher_probe_train_pos"]
