@@ -489,7 +489,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Stage 2 knobs
     ap.add_argument("--s2-rollout-frames", type=int, default=100_000)
     ap.add_argument("--s2-gate-frac", type=float, default=0.125)
+    ap.add_argument("--s2-gate-dv-thresh", type=float, default=0.15)
     ap.add_argument("--s2-gate-entropy-thresh", type=float, default=2.80)
+    ap.add_argument("--s2-gate-ball-prox", type=float, default=500.0)
     ap.add_argument("--s2-max-roots", type=int, default=8_000)
     ap.add_argument("--s2-candidates", type=int, default=64)
     ap.add_argument("--s2-survivors", type=int, default=16)
@@ -503,7 +505,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--s2-ego-rollout-temp", type=float, default=0.0)
     ap.add_argument("--s2-beta", type=float, default=2.0)
     ap.add_argument("--s2-delta-margin", type=float, default=0.02)
-    ap.add_argument("--s2-epochs", type=int, default=4)
+    ap.add_argument("--s2-epochs", type=int, default=2)
+    ap.add_argument("--s2-lr", type=float, default=1e-4)
+    ap.add_argument("--s2-search-weight", type=float, default=0.15)
+    ap.add_argument("--s2-anchor-kl-weight", type=float, default=0.25)
+    ap.add_argument("--s2-anchor-kl-dir", choices=["forward", "reverse", "blend"], default="forward")
 
     # Stage 3 knobs
     ap.add_argument("--s3-total-steps", type=int, default=50_000_000)
@@ -645,7 +651,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             modes=modes,
             rollout_frames_per_mode=args.s2_rollout_frames,
             target_gate_fraction=args.s2_gate_frac,
+            gate_dv_thresh=args.s2_gate_dv_thresh,
             gate_entropy_thresh=args.s2_gate_entropy_thresh,
+            gate_ball_prox_uu=args.s2_gate_ball_prox,
             max_search_roots_per_mode=args.s2_max_roots,
             num_candidates=args.s2_candidates,
             num_survivors=args.s2_survivors,
@@ -664,6 +672,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             beta=args.s2_beta,
             reverse_kl_weight=args.reverse_kl_weight,
             epochs=args.s2_epochs,
+            lr=args.s2_lr,
+            search_loss_weight=args.s2_search_weight,
+            anchor_kl_weight=args.s2_anchor_kl_weight,
+            anchor_kl_direction=args.s2_anchor_kl_dir,
             batch_size=min(2048, args.s1_batch_size),
             collect_arenas=4 if args.smoke else 16,
             sim_threads=sim_threads,

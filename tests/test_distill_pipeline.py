@@ -905,3 +905,78 @@ def test_chronos_fixed_temp_matches_softkl_suite():
     ref_p29 = ref_p90 @ M_90_TO_29
     assert torch.allclose(out.target_probs, ref_p29, atol=1e-6)
 
+
+def test_stage2_anti_forgetting_anchor_and_tightened_gate(tmp_path: Path):
+    """Verify Stage 2 tightened 1v1 gate defaults, capped prox score, trigger components, and anchor-KL logging."""
+    from rl.distill.search_labeler import run_stage2_search_distill
+    from rl.zoo.bundle import save_checkpoint_bundle
+
+    scfg = SearchConfig(teacher="chronos", init_bundle="", out_dir=str(tmp_path))
+    assert scfg.epochs == 2
+    assert scfg.lr == pytest.approx(1e-4)
+    assert scfg.search_loss_weight == pytest.approx(0.15)
+    assert scfg.anchor_kl_weight == pytest.approx(0.25)
+    assert scfg.anchor_kl_direction == "forward"
+    assert scfg.gate_dv_thresh == pytest.approx(0.15)
+    assert scfg.gate_ball_prox_uu == pytest.approx(500.0)
+    assert scfg.gate_5050_ego_uu == pytest.approx(850.0)
+
+    # Mid-distance possession (ego 700 uu from ball, opp 2000 uu away, dV=0.10, H=2.4) should NOT trigger
+    ent = torch.zeros(3, ENTITY_COUNT, ENTITY_DIM)
+    em = torch.ones(3, ENTITY_COUNT, dtype=torch.uint8)
+    em[:, 2:4] = 0  # 1v1: no teammates
+    em[:, 5:7] = 0  # 1v1: only opponent slot 4 is valid
+    scale = torch.tensor([4096.0, 5120.0, 2044.0])
+    # Row 0: routine 700uu possession -> False
+    ent[0, 0, 0:3] = torch.tensor([0.0, 0.0, 20.0]) / scale
+    ent[0, 1, 0:3] = torch.tensor([700.0, 0.0, 100.0]) / scale
+    ent[0, 4, 0:3] = torch.tensor([2700.0, 0.0, 20.0]) / scale
+    # Row 1: tight 50/50 challenge (ego 700uu, opp 700uu) -> True via 5050
+    ent[1, 0, 0:3] = torch.tensor([0.0, 0.0, 20.0]) / scale
+    ent[1, 1, 0:3] = torch.tensor([700.0, 0.0, 100.0]) / scale
+    ent[1, 4, 0:3] = torch.tensor([1400.0, 0.0, 20.0]) / scale
+    # Row 2: close dribble (100uu) with zero dV -> prox score capped at 2.0 (doesn't drown out shots/dV)
+    ent[2, 0, 0:3] = torch.tensor([0.0, 0.0, 20.0]) / scale
+    ent[2, 1, 0:3] = torch.tensor([100.0, 0.0, 100.0]) / scale
+    ent[2, 4, 0:3] = torch.tensor([2700.0, 0.0, 20.0]) / scale
+
+    dv = torch.tensor([0.10, 0.01, 0.0])
+    h = torch.tensor([2.4, 1.0, 0.0])
+    trig, score, comps = compute_frame_gate_mask_and_scores(ent, em, dv, h, scfg, return_components=True)
+    assert trig.tolist() == [False, True, True]
+    assert comps["5050"].tolist() == [False, True, False]
+    assert comps["prox"].tolist() == [False, False, True]
+    assert score[2].item() <= 2.01  # Prox score strictly capped at 2.0
+
+    # End-to-end Stage 2 tiny smoke with anchor_kl_weight > 0 logs anchor_kl & trigger_rates
+    mcfg = ModelConfig(d_model=64, n_heads=4, n_layers=1, ffn_dim=128, action_space="factored8")
+    stu = ActorCriticEntityTx(mcfg)
+    stu.eval()
+    init_b = tmp_path / "init_b"
+    save_checkpoint_bundle(init_b, stu, step=0, iteration=0, run_name="init")
+    cfg_run = SearchConfig(
+        teacher=str(init_b),
+        init_bundle=str(init_b),
+        out_dir=str(tmp_path / "s2_out"),
+        modes=[1],
+        rollout_frames_per_mode=64,
+        max_search_roots_per_mode=4,
+        num_candidates=4,
+        num_survivors=2,
+        coarse_ticks=8,
+        deep_ticks=8,
+        search_batch_roots=2,
+        epochs=2,
+        batch_size=32,
+        anchor_kl_weight=0.25,
+        collect_arenas=2,
+        sim_threads=1,
+        device="cpu",
+    )
+    summary = run_stage2_search_distill(cfg_run)
+    assert "trigger_rates" in summary["mode_search_logs"]["1v1"]
+    assert len(summary["train_epochs"]) == 2
+    assert "anchor_kl" in summary["train_epochs"][0]
+    assert summary["train_epochs"][0]["anchor_kl"] >= 0.0
+
+

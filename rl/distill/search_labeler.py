@@ -34,6 +34,7 @@ from rl.distill.fast_obs import RawStateBuffers
 from rl.distill.losses import (
     HLGaussCritic,
     build_completed_q_target,
+    compute_anchor_kl_per_sample,
     compute_cross_entropy_target,
     compute_denoised_kl_discrete90,
     compute_denoised_kl_factored8,
@@ -72,17 +73,17 @@ class SearchConfig:
     repo_root: str = str(REPO_ROOT)
     modes: list[int] | None = None
 
-    # Rollout & Frame Gating (targets 10-15% of frames)
+    # Rollout & Frame Gating (targets 10-25% raw trigger -> top-k budget)
     rollout_frames_per_mode: int = 100_000
     target_gate_fraction: float = 0.125
     max_search_roots_per_mode: int = 8_000
-    gate_dv_thresh: float = 0.08
+    gate_dv_thresh: float = 0.15
     gate_entropy_thresh: float = 2.80       # Above Chronos/Nexto routine H~2.3-2.6 so gate focuses on true tactical spikes
-    gate_ball_prox_uu: float = 950.0
-    gate_5050_ego_uu: float = 1500.0
-    gate_5050_opp_uu: float = 1200.0
-    gate_shot_y_uu: float = 3200.0
-    gate_shot_vy_uu: float = 400.0
+    gate_ball_prox_uu: float = 500.0
+    gate_5050_ego_uu: float = 850.0
+    gate_5050_opp_uu: float = 850.0
+    gate_shot_y_uu: float = 3400.0
+    gate_shot_vy_uu: float = 600.0
 
     # Two-Stage Sequential Halving (64 @ 48 ticks -> 16 @ 128 ticks)
     num_candidates: int = 64
@@ -110,12 +111,14 @@ class SearchConfig:
     v_mix_root_weight: float = 0.5
     reverse_kl_weight: float = 0.0
 
-    # Mixed-minibatch distillation optimization
-    epochs: int = 4
+    # Mixed-minibatch distillation optimization (calibrated to refine without overwriting Stage 1)
+    epochs: int = 2
     batch_size: int = 2048
-    lr: float = 3e-4
+    lr: float = 1e-4
     weight_decay: float = 1e-4
-    search_loss_weight: float = 0.50        # 0.5 CE(search) + 0.5 DenoisedKL(standard)
+    search_loss_weight: float = 0.15        # 0.15 CE(search) + 0.85 DenoisedKL(standard) + anchor_kl_weight * KL(init || stu)
+    anchor_kl_weight: float = 0.25          # Frozen init_bundle anchor KL on standard frames (prevents catastrophic forgetting)
+    anchor_kl_direction: str = "forward"    # forward (mass-covering) | reverse | blend
 
     # Curriculum / runtime
     collect_arenas: int = 16
@@ -217,7 +220,9 @@ def compute_frame_gate_mask_and_scores(
     delta_v: torch.Tensor,
     entropy: torch.Tensor,
     cfg: SearchConfig,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    return_components: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
     """Vectorized critical-frame gate using EntityObs geometry, |Delta V|, and teacher entropy.
 
     Returns:
@@ -251,14 +256,23 @@ def compute_frame_gate_mask_and_scores(
     )
 
     triggered = trig_dv | trig_ent | trig_prox | trig_5050 | trig_shot
-    # Priority score combines normalized value swing, entropy, and proximity
+    # Priority score combines normalized value swing, entropy, capped proximity, 50/50, and shot/save
+    prox_score = (float(cfg.gate_ball_prox_uu) / ego_ball_dist.clamp_min(250.0)).clamp_max(2.0)
     score = (
         (delta_v.abs() / max(1e-3, float(cfg.gate_dv_thresh)))
         + 0.5 * (entropy / max(1e-3, float(cfg.gate_entropy_thresh)))
-        + (float(cfg.gate_ball_prox_uu) / ego_ball_dist.clamp_min(150.0))
+        + prox_score
         + trig_5050.float() * 1.5
         + trig_shot.float() * 1.5
     )
+    if return_components:
+        return triggered, score, {
+            "dv": trig_dv,
+            "ent": trig_ent,
+            "prox": trig_prox,
+            "5050": trig_5050,
+            "shot": trig_shot,
+        }
     return triggered, score
 
 
@@ -968,6 +982,7 @@ def collect_search_and_standard_data(
         else None
     )
     cursor = 0
+    trig_counts: dict[str, int] = {"dv": 0, "ent": 0, "prox": 0, "5050": 0, "shot": 0}
 
     for _step in range(n_steps):
         states = None
@@ -999,9 +1014,11 @@ def collect_search_and_standard_data(
 
         cur_v = eval_value_batch(critic, buf.entities, buf.entity_mask, device=device, use_bf16=use_bf16)
         dv = torch.where(has_prev, cur_v - prev_v, torch.zeros_like(cur_v))
-        triggered, scores = compute_frame_gate_mask_and_scores(
-            buf.entities, buf.entity_mask, dv, t_out.ent_before, cfg
+        triggered, scores, trig_comp = compute_frame_gate_mask_and_scores(
+            buf.entities, buf.entity_mask, dv, t_out.ent_before, cfg, return_components=True
         )
+        for ck, cm in trig_comp.items():
+            trig_counts[ck] += int(cm.sum().item())
 
         # Store standard frames
         end = cursor + total_p
@@ -1067,6 +1084,7 @@ def collect_search_and_standard_data(
         "logits90": torch.stack([it[6] for it in gated_items], dim=0) if gated_items else torch.empty((0, NUM_ACTIONS)),
         "root_v": torch.tensor([it[7] for it in gated_items], dtype=torch.float32),
         "raw_triggered": raw_triggered,
+        "trigger_rates": {k: round(v / max(total_frames, 1), 4) for k, v in trig_counts.items()},
         "selected_roots": len(gated_items),
         "total_rollout_frames": total_frames,
     }
@@ -1175,6 +1193,7 @@ def run_stage2_search_distill(cfg: SearchConfig) -> dict[str, Any]:
         mode_search_logs[mode] = {
             "rollout_frames": gated["total_rollout_frames"],
             "raw_triggered": gated["raw_triggered"],
+            "trigger_rates": gated.get("trigger_rates", {}),
             "searched_roots": n_roots,
             "gate_ratio": round(n_roots / max(gated["total_rollout_frames"], 1), 4),
             "wall_s": mode_wall,
@@ -1207,7 +1226,24 @@ def run_stage2_search_distill(cfg: SearchConfig) -> dict[str, Any]:
 
     n_std = int(std_e.shape[0])
 
-    # Mixed-minibatch distillation: 0.5 * CE(student, pi_target_search) + 0.5 * DenoisedKL(student, teacher)
+    # Precompute frozen init_bundle anchor logits on standard frames in fp32 (prevents catastrophic forgetting
+    # of a strong Stage 1 policy when refining on a small set of searched roots).
+    w_anc = float(max(0.0, cfg.anchor_kl_weight))
+    std_anc_logits: torch.Tensor | None = None
+    if w_anc > 0.0 and n_std > 0:
+        student.eval()
+        anc_dim = FACTORED_TOTAL_LOGITS if is_factored else NUM_ACTIONS
+        std_anc_logits = torch.empty((n_std, anc_dim), dtype=torch.bfloat16)
+        anc_bs = min(4096, max(n_std, 1))
+        with torch.no_grad():
+            for s in range(0, n_std, anc_bs):
+                e = min(s + anc_bs, n_std)
+                eb = std_e[s:e].to(device=device, dtype=torch.float32)
+                mb = std_m[s:e].to(device=device)
+                ab = std_a[s:e].to(device=device)
+                std_anc_logits[s:e] = student.actor_logits(eb, mb, ab).float().to(torch.bfloat16).cpu()
+
+    # Mixed-minibatch distillation: w_sr * CE(search) + (1 - w_sr) * DenoisedKL(std) + w_anc * AnchorKL(init, stu)
     for p in student.critic_trunk.parameters():
         p.requires_grad_(False)
     for p in student.critic_head.parameters():
@@ -1231,12 +1267,17 @@ def run_stage2_search_distill(cfg: SearchConfig) -> dict[str, Any]:
 
     w_sr = float(cfg.search_loss_weight) if has_search else 0.0
     w_std = 1.0 - w_sr
+    # Scale searched-root minibatch size proportionally to steps_per_ep so each searched root is visited ~1-2x per
+    # epoch instead of being memorized ~100x over the standard frames.
+    sr_bs = min(n_sr, min(bs, max(128, math.ceil(n_sr / steps_per_ep)))) if n_sr > 0 else 0
     epoch_logs: list[dict[str, float]] = []
 
     for ep in range(1, max(1, int(cfg.epochs)) + 1):
         student.train()
         perm_std = torch.randperm(n_std)
-        ep_sr_loss = ep_std_loss = ep_tot = 0.0
+        perm_sr = torch.randperm(n_sr) if n_sr > 0 else None
+        sr_cursor = 0
+        ep_sr_loss = ep_std_loss = ep_anc_loss = ep_tot = 0.0
         n_mb = 0
 
         for s in range(0, n_std, bs):
@@ -1254,13 +1295,31 @@ def run_stage2_search_distill(cfg: SearchConfig) -> dict[str, Any]:
                     logits_s, p_s, act_s, reverse_weight=cfg.reverse_kl_weight
                 )
             else:
+                act_s = None
                 loss_std, _ = compute_denoised_kl_discrete90(
                     logits_s, p_s, a_s, reverse_weight=cfg.reverse_kl_weight
                 )
 
-            if has_search and sr_e is not None and sr_m is not None and sr_a is not None and sr_p is not None:
-                sr_bs = min(bs, n_sr)
-                idx_sr = torch.randint(0, n_sr, (sr_bs,))
+            loss = w_std * loss_std
+            if std_anc_logits is not None:
+                anc_s = std_anc_logits[idx_std].to(device=device, dtype=torch.float32)
+                loss_anc = compute_anchor_kl_per_sample(
+                    logits_s,
+                    anc_s,
+                    is_factored=is_factored,
+                    active_mask8=act_s,
+                    action_mask90=a_s,
+                    direction=cfg.anchor_kl_direction,
+                ).mean()
+                loss = loss + w_anc * loss_anc
+                ep_anc_loss += float(loss_anc.item())
+
+            if has_search and sr_e is not None and sr_m is not None and sr_a is not None and sr_p is not None and perm_sr is not None:
+                if sr_cursor + sr_bs > n_sr:
+                    perm_sr = torch.randperm(n_sr)
+                    sr_cursor = 0
+                idx_sr = perm_sr[sr_cursor : sr_cursor + sr_bs]
+                sr_cursor += sr_bs
                 e_r = sr_e[idx_sr].to(device=device, dtype=torch.float32)
                 m_r = sr_m[idx_sr].to(device=device)
                 a_r = sr_a[idx_sr].to(device=device)
@@ -1271,10 +1330,8 @@ def run_stage2_search_distill(cfg: SearchConfig) -> dict[str, Any]:
                 loss_sr = compute_cross_entropy_target(
                     logits_r, p_r, is_factored=is_factored, active_mask8=act_r, action_mask90=a_r
                 )
-                loss = w_sr * loss_sr + w_std * loss_std
+                loss = loss + w_sr * loss_sr
                 ep_sr_loss += float(loss_sr.item())
-            else:
-                loss = loss_std
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -1292,6 +1349,7 @@ def run_stage2_search_distill(cfg: SearchConfig) -> dict[str, Any]:
                 "total_loss": round(ep_tot / max(n_mb, 1), 4),
                 "search_ce": round(ep_sr_loss / max(n_mb, 1), 4),
                 "std_kl": round(ep_std_loss / max(n_mb, 1), 4),
+                "anchor_kl": round(ep_anc_loss / max(n_mb, 1), 4),
             }
         )
 
@@ -1304,7 +1362,7 @@ def run_stage2_search_distill(cfg: SearchConfig) -> dict[str, Any]:
         run_name=f"distill-s2-{teacher.name}-final",
         parent_policy_hash=init_meta.policy_hash,
     )
-    del std_e, std_m, std_a, std_p, sr_e, sr_m, sr_a, sr_p
+    del std_e, std_m, std_a, std_p, sr_e, sr_m, sr_a, sr_p, std_anc_logits
     gc.collect()
 
     summary = {
