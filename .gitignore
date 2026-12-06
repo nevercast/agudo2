@@ -24,6 +24,11 @@ __pycache__/
 # Archives & data
 agudo-main.zip
 data/
+!player/vis/data/
+!player/vis/data/*.obj
+player/vis/data/*cache*.npy
+player/vis/data/*cache*.npz
+player/vis/rsv_settings.json
 runs/
 checkpoints/
 wandb/

@@ -50,6 +50,7 @@ SimConfig = _sim_core.SimConfig
 GroupBufferPointers = _sim_core.GroupBufferPointers
 ArenaSnapshot = _sim_core.ArenaSnapshot
 SimGroup = _sim_core.SimGroup
+MatchSim = getattr(_sim_core, "MatchSim", None)
 
 
 @dataclass
@@ -175,6 +176,7 @@ __all__ = [
     "GroupBufferPointers",
     "GroupBuffers",
     "MAX_CARS",
+    "MatchSim",
     "NUM_ACTIONS",
     "NUM_BOOST_PADS",
     "RewardConfig",

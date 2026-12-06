@@ -23,6 +23,15 @@ dev = [
     "ruff>=0.6",
     "nanobind>=2.2",
 ]
+player = [
+    "moderngl>=5.8,<6",
+    "moderngl-window>=2.4",
+    "PyOpenGL>=3.1",
+    "pyrr>=0.10",
+    "pywavefront>=1.3",
+    "PyQt5>=5.15",
+    "Pillow>=10.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
