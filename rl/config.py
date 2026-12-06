@@ -177,6 +177,7 @@ class ExItConfig:
     collect_dv_threshold: float = 0.12
     collect_dv_window: int = 4
     collect_dv_rewind_steps: int = 8  # Rewind ~0.53s before |ΔV| inflection (0 = legacy post-swing s_t)
+    collect_dv_rewind_prob: float = 0.65  # Prob of rewinding to s_{t-k} vs keeping AT-swing s_t (0.65 = 65% prevent / 35% save+rebound)
 
     # Search
     action_mode: str = "sampled_factored8"

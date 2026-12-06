@@ -534,6 +534,7 @@ class ExItPhaseOrchestrator:
         dv_near_goal_count = 0
         dv_abs_sum = 0.0
         dv_rewind_steps_sum = 0.0
+        dv_rewound_count = 0
 
         try:
             resolved_bank = self._resolve_bank_path(bank_path)
@@ -562,6 +563,9 @@ class ExItPhaseOrchestrator:
             dv_window = max(1, int(getattr(self.exit_cfg, "collect_dv_window", 4)))
             dv_threshold = float(getattr(self.exit_cfg, "collect_dv_threshold", 0.12))
             dv_rewind_steps = max(0, int(getattr(self.exit_cfg, "collect_dv_rewind_steps", 8)))
+            dv_rewind_prob = max(
+                0.0, min(1.0, float(getattr(self.exit_cfg, "collect_dv_rewind_prob", 0.65)))
+            )
             collect_temp = float(self.exit_cfg.collect_temp)
             use_bf16 = bool(self.exit_cfg.search_use_bf16 and self.device.type == "cuda")
 
@@ -667,10 +671,19 @@ class ExItPhaseOrchestrator:
                                 if ball_y_uu >= 3200.0:
                                     dv_near_goal_count += 1
 
-                                # Rewind ~dv_rewind_steps before the surprise so search sees the decision moment
+                                # Sample pre-inflection rewind with prob dv_rewind_prob, else keep AT-swing s_t
                                 chosen_snap: ArenaSnapshot | None = None
                                 rewind_used = 0
-                                if dv_rewind_steps > 0 and rings[a]:
+                                do_rewind = (
+                                    dv_rewind_steps > 0
+                                    and dv_rewind_prob > 0.0
+                                    and bool(rings[a])
+                                    and (
+                                        dv_rewind_prob >= 1.0
+                                        or float(self._np_rng.random()) < dv_rewind_prob
+                                    )
+                                )
+                                if do_rewind:
                                     target_step_r = st_a - dv_rewind_steps
                                     earlier = [
                                         (step_r, s_r)
@@ -689,6 +702,8 @@ class ExItPhaseOrchestrator:
                                         snap_now = sim_grp.capture_snapshot(a)
                                     chosen_snap = snap_now
                                     rewind_used = 0
+                                elif rewind_used > 0:
+                                    dv_rewound_count += 1
 
                                 dv_rewind_steps_sum += float(rewind_used)
                                 dv_seen = _reservoir_append(
@@ -834,6 +849,7 @@ class ExItPhaseOrchestrator:
             "dv_near_goal_count": float(dv_near_goal_count),
             "dv_abs_sum": float(dv_abs_sum),
             "dv_rewind_steps_sum": float(dv_rewind_steps_sum),
+            "dv_rewound_count": float(dv_rewound_count),
         }
         return snaps_out, lps_out, counts, anchor_snaps, anchor_lps
 
@@ -1436,6 +1452,7 @@ class ExItPhaseOrchestrator:
         dv_near_goal_tot = 0
         dv_abs_sum_tot = 0.0
         dv_rewind_sum_tot = 0.0
+        dv_rewound_tot = 0
 
         w_roots_total = 0
         w_override_sum = 0.0
@@ -1481,6 +1498,7 @@ class ExItPhaseOrchestrator:
             dv_near_goal_tot += int(c_counts["dv_near_goal_count"])
             dv_abs_sum_tot += float(c_counts["dv_abs_sum"])
             dv_rewind_sum_tot += float(c_counts["dv_rewind_steps_sum"])
+            dv_rewound_tot += int(c_counts.get("dv_rewound_count", 0.0))
 
             if not snaps:
                 continue
@@ -1803,6 +1821,7 @@ class ExItPhaseOrchestrator:
             "exit/dv_near_goal_frac": float(dv_near_goal_tot / dv_denom) if has_dv else 0.0,
             "exit/dv_mean_abs": float(dv_abs_sum_tot / dv_denom) if has_dv else 0.0,
             "exit/dv_mean_rewind_steps": float(dv_rewind_sum_tot / dv_denom) if has_dv else 0.0,
+            "exit/dv_rewound_frac": float(dv_rewound_tot / dv_denom) if has_dv else 0.0,
             "exit/search_roots_per_sec": float(search_roots_per_sec),
             "exit/search_mean_q_gain": float(mean_q_gain),
             "exit/search_kept_mean_q_gain": float(kept_mean_q_gain),

@@ -610,6 +610,7 @@ def test_exit_dv_rewind_broad_anchor_and_eval_mix(tmp_path: Path) -> None:
     defaults = ExItConfig()
     assert defaults.collect_temp == pytest.approx(0.3)
     assert defaults.collect_dv_rewind_steps == 8
+    assert defaults.collect_dv_rewind_prob == pytest.approx(0.65)
     assert defaults.refine_lr == pytest.approx(3.0e-5)
     assert defaults.anchor_num_states == 8192
     assert defaults.eval_kickoff_weight == pytest.approx(0.25)
@@ -653,6 +654,7 @@ def test_exit_dv_rewind_broad_anchor_and_eval_mix(tmp_path: Path) -> None:
     # Pre-inflection |ΔV| rewind + physics diagnostics
     assert metrics["exit/dv_triggers"] > 0.0
     assert metrics["exit/dv_mean_rewind_steps"] > 0.0
+    assert 0.0 < metrics["exit/dv_rewound_frac"] <= 1.0
     assert metrics["exit/dv_neg_frac"] + metrics["exit/dv_pos_frac"] == pytest.approx(1.0, abs=1e-6)
     assert 0.0 <= metrics["exit/dv_near_goal_frac"] <= 1.0
     assert metrics["exit/dv_mean_abs"] >= 0.0
