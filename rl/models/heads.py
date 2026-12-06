@@ -158,6 +158,346 @@ def _logits29_to_padded8x5(logits29: torch.Tensor) -> torch.Tensor:
     return padded40.view(bsz, 8, 5)
 
 
+def _probs29_to_padded8x5(probs29: torch.Tensor) -> torch.Tensor:
+    """Pack [..., 29] factored probabilities into [..., 8, 5] with 0.0 padding for unused bins.
+
+    Uses pure slice + cat (zero index tensors, zero H2D copies, CUDA-Graph & torch.compile safe).
+    """
+    prefix = probs29.shape[:-1]
+    zeros = torch.zeros((*prefix, 3), dtype=probs29.dtype, device=probs29.device)
+    padded40 = torch.cat(
+        [
+            probs29[..., 0:3],
+            zeros[..., :2],
+            probs29[..., 3:23],
+            probs29[..., 23:25],
+            zeros,
+            probs29[..., 25:27],
+            zeros,
+            probs29[..., 27:29],
+            zeros,
+        ],
+        dim=-1,
+    )
+    return padded40.view(*prefix, 8, 5)
+
+
+def _padded8x5_to_probs29(p8x5: torch.Tensor) -> torch.Tensor:
+    """Unpack [..., 8, 5] factored probabilities into [..., 29] (pure slice + cat, CUDA-Graph safe)."""
+    return torch.cat(
+        [
+            p8x5[..., 0, :3],
+            p8x5[..., 1, :5],
+            p8x5[..., 2, :5],
+            p8x5[..., 3, :5],
+            p8x5[..., 4, :5],
+            p8x5[..., 5, :2],
+            p8x5[..., 6, :2],
+            p8x5[..., 7, :2],
+        ],
+        dim=-1,
+    )
+
+
+@torch.no_grad()
+def project_sampled_factored8_to_marginals29(
+    prior_logits29: torch.Tensor,
+    active_mask8: torch.Tensor,
+    cand_bins8: torch.Tensor,
+    cand_log_priors: torch.Tensor | None,
+    cand_valid: torch.Tensor,
+    visit_counts: torch.Tensor,
+    q_values: torch.Tensor,
+    root_v: torch.Tensor,
+    *,
+    c_visit: float = 50.0,
+    c_scale: float = 1.0,
+    rescale_values: bool = False,
+    value_scale_eps: float = 1e-8,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
+    """Exact prior-completed full-space Danihelka marginal projection (sampled_factored8 -> 29).
+
+    Given a factored prior pi_theta(a) = prod_{d in D_act} pi_theta^(d)(a_d) over the full
+    joint space A(s) (up to 15,000 actions) and m sampled candidates S with search visits N_j
+    and empirical Q-values q_j, computes the exact M-projection (minimum forward-KL projection)
+    of the full-space Danihelka et al. (ICLR 2022) Completed-Q improved policy onto the
+    factored8 policy family.
+
+    All internal probability and log-space normalization math runs in `float64` with row-max
+    log-space shifting to eliminate `fp32 exp` overflow (even at |Delta_j| > 1000) and `0/0`
+    degenerate normalization when Z_S = 1.
+
+    Returns:
+        target_probs29: [B, 29] float32 exact improved factored marginals (or [29] if 1D input).
+        q_gain:         [B]     float32 exact Theorem 1 full-space Completed-Q gain >= 0.
+        v_mix:          [B]     float32 exact Danihelka Eq. 33 mixed value.
+        stats:          dict with mean_q_gain, expected_q_gain, v_mix_mean, mean_z_m,
+                        mean_max_visit, mean_kl_to_prior, override_rate.
+    """
+    _ = cand_log_priors  # Exact float64 candidate log-priors are recomputed from prior_logits29.
+
+    squeeze_out = prior_logits29.ndim == 1
+    if squeeze_out:
+        z_in = prior_logits29.unsqueeze(0)
+        act_in = active_mask8.unsqueeze(0)
+        bins_in = cand_bins8.unsqueeze(0)
+        val_in = cand_valid.unsqueeze(0)
+        vis_in = visit_counts.unsqueeze(0)
+        q_in = q_values.unsqueeze(0)
+        rv_in = (
+            root_v.reshape(1)
+            if isinstance(root_v, torch.Tensor)
+            else torch.tensor([float(root_v)], device=prior_logits29.device)
+        )
+    else:
+        z_in = prior_logits29
+        act_in = active_mask8
+        bins_in = cand_bins8
+        val_in = cand_valid
+        vis_in = visit_counts
+        q_in = q_values
+        rv_in = root_v
+
+    bsz = z_in.shape[0]
+    device = z_in.device
+    if bsz == 0:
+        empty_p = torch.empty((0, FACTORED_TOTAL_LOGITS), dtype=torch.float32, device=device)
+        empty_1d = torch.empty((0,), dtype=torch.float32, device=device)
+        return empty_p, empty_1d, empty_1d.clone(), {
+            "mean_q_gain": 0.0,
+            "expected_q_gain": 0.0,
+            "v_mix_mean": 0.0,
+            "mean_z_m": 0.0,
+            "mean_max_visit": 0.0,
+            "mean_kl_to_prior": 0.0,
+            "override_rate": 0.0,
+        }
+
+    k_slots = bins_in.shape[1]
+
+    # 1) Exact float64 prior marginals pi_theta^(d)(b) and log pi_theta^(d)(b)
+    padded_z = _logits29_to_padded8x5(z_in.to(torch.float64))  # [B, 8, 5]
+    bin_in_range = torch.tensor(
+        [[b < d for b in range(5)] for d in FACTORED_DIMS],
+        dtype=torch.bool,
+        device=device,
+    ).unsqueeze(0)  # [1, 8, 5]
+    legal_pad = (padded_z > -1e8) & bin_in_range
+    any_legal = legal_pad.any(dim=-1, keepdim=True)
+    legal_pad = torch.where(any_legal, legal_pad, bin_in_range)
+
+    z_masked = padded_z.masked_fill(~legal_pad, -float("inf"))
+    z_max = z_masked.max(dim=-1, keepdim=True).values
+    z_shift = torch.where(legal_pad, padded_z - z_max, torch.full_like(padded_z, -float("inf")))
+    log_pi_d = F.log_softmax(z_shift, dim=-1)
+    log_pi_d = torch.where(legal_pad, log_pi_d, torch.full_like(log_pi_d, -float("inf")))
+    pi_d = torch.where(legal_pad, log_pi_d.exp(), torch.zeros_like(log_pi_d))
+    pi_d = pi_d / pi_d.sum(dim=-1, keepdim=True).clamp_min(1e-300)
+
+    act_bool = act_in.to(device=device) > 0.5  # [B, 8]
+    act_f64 = act_bool.to(torch.float64)
+
+    # 2) Validate & canonicalize cand_bins8 (inactive axes -> 0) and merge duplicate active-axis slots
+    bins_raw = bins_in.to(device=device, dtype=torch.long)  # [B, K, 8]
+    dims_t = torch.tensor(FACTORED_DIMS, dtype=torch.long, device=device).view(1, 1, 8)
+    in_bounds = (bins_raw >= 0) & (bins_raw < dims_t)
+    bins_clamped = bins_raw.clamp(min=0, max=4)
+    legal_exp = legal_pad.unsqueeze(1).expand(bsz, k_slots, 8, 5)
+    cand_bin_legal = legal_exp.gather(3, bins_clamped.unsqueeze(-1)).squeeze(-1)  # [B, K, 8]
+    cand_active_legal = ((~act_bool.unsqueeze(1)) | (in_bounds & cand_bin_legal)).all(dim=-1)  # [B, K]
+
+    valid = val_in.to(device=device, dtype=torch.bool) & cand_active_legal  # [B, K]
+    canon_bins = torch.where(
+        act_bool.unsqueeze(1) & valid.unsqueeze(-1),
+        bins_clamped,
+        torch.zeros_like(bins_clamped),
+    )  # [B, K, 8]
+
+    n_vis_raw = vis_in.to(device=device, dtype=torch.float64).clamp_min(0.0)
+    n_vis_raw = torch.where(valid, n_vis_raw, torch.zeros_like(n_vis_raw))
+    q_raw = q_in.to(device=device, dtype=torch.float64)
+    vis_raw_mask = valid & (n_vis_raw > 0.0)
+    q_sanitized = torch.where(vis_raw_mask, q_raw, torch.zeros_like(q_raw))
+    w_raw = n_vis_raw * q_sanitized
+
+    if k_slots > 0:
+        shifts = torch.tensor([0, 3, 6, 9, 12, 15, 18, 21], dtype=torch.long, device=device).view(1, 1, 8)
+        keys = (canon_bins << shifts).sum(dim=-1)  # [B, K]
+        same = valid.unsqueeze(2) & valid.unsqueeze(1) & (keys.unsqueeze(2) == keys.unsqueeze(1))  # [B, K, K]
+        slot_idx = torch.arange(k_slots, device=device)
+        earlier = slot_idx.view(1, k_slots, 1) < slot_idx.view(1, 1, k_slots)
+        has_earlier_dup = (same & earlier).any(dim=1)  # [B, K]
+        is_canon = valid & (~has_earlier_dup)
+
+        same_f64 = same.to(torch.float64)
+        merged_n = (same_f64 * n_vis_raw.unsqueeze(1)).sum(dim=2)
+        merged_w = (same_f64 * w_raw.unsqueeze(1)).sum(dim=2)
+
+        valid = is_canon
+        n_vis = torch.where(valid, merged_n, torch.zeros_like(merged_n))
+        visited = valid & (n_vis > 0.0)
+        merged_q = torch.where(visited, merged_w / n_vis.clamp_min(1e-300), torch.zeros_like(merged_w))
+    else:
+        n_vis = n_vis_raw
+        visited = valid & (n_vis > 0.0)
+        merged_q = q_sanitized
+
+    # 3) Exact float64 full-space candidate prior log p_j and p_j
+    log_pi_exp = log_pi_d.unsqueeze(1).expand(bsz, k_slots, 8, 5)
+    sel_log_pi = log_pi_exp.gather(3, canon_bins.unsqueeze(-1)).squeeze(-1)  # [B, K, 8]
+    sel_log_pi_act = torch.where(
+        act_bool.unsqueeze(1) & valid.unsqueeze(-1),
+        sel_log_pi,
+        torch.zeros_like(sel_log_pi),
+    )
+    log_p_cand = torch.where(valid, sel_log_pi_act.sum(dim=-1), torch.full((bsz, k_slots), -float("inf"), dtype=torch.float64, device=device))
+    p_cand = torch.where(valid, log_p_cand.exp(), torch.zeros_like(log_p_cand))
+
+    # Exact combinatorial check for full-space coverage (S == A(s) <=> n_valid == |A(s)|)
+    n_leg_d = legal_pad.sum(dim=-1)  # [B, 8] int64
+    full_card = torch.where(act_bool, n_leg_d, torch.ones_like(n_leg_d)).prod(dim=-1)  # [B] int64
+    n_valid = valid.sum(dim=-1)  # [B] int64
+    full_covered = n_valid >= full_card
+
+    z_s = p_cand.sum(dim=-1).clamp(0.0, 1.0)  # [B]
+    comp_mass = torch.where(full_covered, torch.zeros_like(z_s), (1.0 - z_s).clamp_min(0.0))  # [B]
+
+    # 4) Exact Danihelka Eq. 33 v_mix in float64 via log-space softmax over visited candidates
+    has_visited = visited.any(dim=-1)  # [B]
+    sum_n = n_vis.sum(dim=-1)  # [B]
+    v_root = rv_in.to(device=device, dtype=torch.float64).reshape(bsz)
+
+    if k_slots > 0:
+        vis_lp = torch.where(visited, log_p_cand, torch.full_like(log_p_cand, -float("inf")))
+        vis_lp_max = vis_lp.max(dim=-1, keepdim=True).values
+        vis_lp_shift = torch.where(visited, vis_lp - vis_lp_max, torch.full_like(vis_lp, -float("inf")))
+        vis_w = torch.where(visited, vis_lp_shift.exp(), torch.zeros_like(vis_lp))
+        vis_w_sum = vis_w.sum(dim=-1, keepdim=True)
+        p_tilde = torch.where(
+            has_visited.unsqueeze(-1),
+            vis_w / vis_w_sum.clamp_min(1e-300),
+            torch.zeros_like(vis_w),
+        )
+        weighted_q = (p_tilde * merged_q).sum(dim=-1)
+        v_mix = torch.where(has_visited, (v_root + sum_n * weighted_q) / (1.0 + sum_n), v_root)
+        max_visit = n_vis.max(dim=-1, keepdim=True).values  # [B, 1]
+    else:
+        v_mix = v_root
+        max_visit = torch.zeros((bsz, 1), dtype=torch.float64, device=device)
+
+    # 5) Full-space Completed Q and Delta_j = sigma(q_hat_j) - sigma(v_mix)
+    q_hat = torch.where(visited, merged_q, v_mix.unsqueeze(-1))  # [B, K]
+    scale = (float(c_visit) + max_visit) * float(c_scale)  # [B, 1]
+
+    if rescale_values and k_slots > 0:
+        q_vis_min = torch.where(visited, merged_q, torch.full_like(merged_q, float("inf"))).min(dim=-1, keepdim=True).values
+        q_vis_max = torch.where(visited, merged_q, torch.full_like(merged_q, -float("inf"))).max(dim=-1, keepdim=True).values
+        has_unvisited_full = (~full_covered) | (valid & (~visited)).any(dim=-1)
+        vmix_col = v_mix.unsqueeze(-1)
+        min_q = torch.where(has_unvisited_full.unsqueeze(-1), torch.minimum(q_vis_min, vmix_col), q_vis_min)
+        max_q = torch.where(has_unvisited_full.unsqueeze(-1), torch.maximum(q_vis_max, vmix_col), q_vis_max)
+        min_q = torch.where(has_visited.unsqueeze(-1), min_q, vmix_col)
+        max_q = torch.where(has_visited.unsqueeze(-1), max_q, vmix_col)
+        span = max_q - min_q
+        eps = float(value_scale_eps)
+        diff_q = torch.where(
+            span >= eps,
+            (q_hat - vmix_col) / span.clamp_min(eps),
+            torch.zeros_like(q_hat),
+        )
+        delta = torch.where(visited, scale * diff_q, torch.zeros_like(q_hat))
+    else:
+        delta = torch.where(visited, scale * (q_hat - v_mix.unsqueeze(-1)), torch.zeros_like(q_hat))
+
+    # 6) Row-max log-space full-space Gibbs normalization (zero exp overflow, zero 0/0 at Z_S = 1)
+    log_comp_mass = torch.where(
+        comp_mass > 0.0,
+        torch.log(comp_mass.clamp_min(1e-300)),
+        torch.full_like(comp_mass, -float("inf")),
+    )  # [B]
+    if k_slots > 0:
+        cand_log_u = torch.where(valid, log_p_cand + delta, torch.full_like(log_p_cand, -float("inf")))  # [B, K]
+        cand_max = cand_log_u.max(dim=-1).values
+        l_max = torch.maximum(log_comp_mass, cand_max)  # [B]
+        u_cand = torch.where(valid, (cand_log_u - l_max.unsqueeze(-1)).exp(), torch.zeros_like(cand_log_u))
+        u_comp = torch.where(comp_mass > 0.0, (log_comp_mass - l_max).exp(), torch.zeros_like(comp_mass))
+        w_tilde = (u_comp + u_cand.sum(dim=-1)).clamp_min(1e-300)  # [B]
+        w_full = u_cand / w_tilde.unsqueeze(-1)  # [B, K]
+    else:
+        l_max = log_comp_mass
+        w_tilde = torch.ones((bsz,), dtype=torch.float64, device=device)
+        w_full = torch.zeros((bsz, 0), dtype=torch.float64, device=device)
+
+    # 7) Exact per-axis marginal projection via complement mass + candidate scatter
+    idx_bdK = canon_bins.transpose(1, 2)  # [B, 8, K]
+    s_cand = torch.zeros((bsz, 8, 5), dtype=torch.float64, device=device)
+    cand_contrib = torch.zeros((bsz, 8, 5), dtype=torch.float64, device=device)
+    if k_slots > 0:
+        s_cand.scatter_add_(dim=2, index=idx_bdK, src=p_cand.unsqueeze(1).expand(bsz, 8, k_slots))
+        cand_contrib.scatter_add_(dim=2, index=idx_bdK, src=w_full.unsqueeze(1).expand(bsz, 8, k_slots))
+
+    m_comp = (pi_d - s_cand).clamp_min(0.0)
+    m_comp = torch.where(legal_pad & (comp_mass.view(bsz, 1, 1) > 0.0), m_comp, torch.zeros_like(m_comp))
+    comp_contrib = torch.where(
+        m_comp > 0.0,
+        (torch.log(m_comp.clamp_min(1e-300)) - l_max.view(bsz, 1, 1)).exp() / w_tilde.view(bsz, 1, 1),
+        torch.zeros_like(m_comp),
+    )
+
+    pi_imp_d = comp_contrib + cand_contrib
+    pi_imp_d = torch.where(legal_pad, pi_imp_d.clamp_min(0.0), torch.zeros_like(pi_imp_d))
+    row_sum = pi_imp_d.sum(dim=-1, keepdim=True)
+    pi_imp_d = torch.where(row_sum > 0.0, pi_imp_d / row_sum.clamp_min(1e-300), pi_d)
+
+    # Exact identity shortcut when no candidate has nonzero Delta_j (guarantees 0 drift even on ties)
+    no_change = (~has_visited) if k_slots == 0 else ((~has_visited) | (delta == 0.0).all(dim=-1))
+    pi_imp_d = torch.where(no_change.view(bsz, 1, 1), pi_d, pi_imp_d)
+    # Inactive axes identically equal pi_theta^(d) (sum=1.0, 0 KL gradient)
+    pi_imp_d = torch.where(act_bool.unsqueeze(-1), pi_imp_d, pi_d)
+
+    # 8) Exact Theorem 1 full-space Completed-Q gain & diagnostics
+    if k_slots > 0:
+        q_gain_f64 = torch.where(
+            valid,
+            (w_full - p_cand) * (q_hat - v_mix.unsqueeze(-1)),
+            torch.zeros_like(w_full),
+        ).sum(dim=-1)
+        q_gain_f64 = torch.where(no_change, torch.zeros_like(q_gain_f64), q_gain_f64.clamp_min(0.0))
+    else:
+        q_gain_f64 = torch.zeros((bsz,), dtype=torch.float64, device=device)
+
+    pos_imp = legal_pad & (pi_imp_d > 0.0)
+    log_imp_d = torch.where(pos_imp, torch.log(pi_imp_d.clamp_min(1e-300)), torch.zeros_like(pi_imp_d))
+    kl_d = torch.where(pos_imp, pi_imp_d * (log_imp_d - log_pi_d), torch.zeros_like(pi_imp_d)).sum(dim=-1).clamp_min(0.0)
+    kl_per_row = (kl_d * act_f64).sum(dim=-1)
+
+    prior_argmax = pi_d.masked_fill(~legal_pad, -1.0).argmax(dim=-1)
+    imp_argmax = pi_imp_d.masked_fill(~legal_pad, -1.0).argmax(dim=-1)
+    overridden = ((imp_argmax != prior_argmax) & act_bool).any(dim=-1)
+
+    mean_q_gain = float(q_gain_f64.mean().item())
+    stats: dict[str, float] = {
+        "mean_q_gain": mean_q_gain,
+        "expected_q_gain": mean_q_gain,
+        "v_mix_mean": float(v_mix.mean().item()),
+        "mean_z_m": float(z_s.mean().item()),
+        "mean_max_visit": float(max_visit.mean().item()),
+        "mean_kl_to_prior": float(kl_per_row.mean().item()),
+        "override_rate": float(overridden.to(torch.float64).mean().item()),
+    }
+
+    target_probs29 = _padded8x5_to_probs29(pi_imp_d).to(torch.float32)
+    q_gain_f32 = q_gain_f64.to(torch.float32)
+    v_mix_f32 = v_mix.to(torch.float32)
+
+    if squeeze_out:
+        target_probs29 = target_probs29.squeeze(0)
+        q_gain_f32 = q_gain_f32.squeeze(0)
+        v_mix_f32 = v_mix_f32.squeeze(0)
+
+    return target_probs29, q_gain_f32, v_mix_f32, stats
+
+
 def factored_bins_to_controls(bins: torch.Tensor) -> torch.Tensor:
     """Convert [..., 8] integer bin indices into exact [..., 8] float32 RocketSim controls."""
     scale, offset = _bin_scale_offset(bins.device)

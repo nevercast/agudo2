@@ -156,6 +156,78 @@ class LeagueConfig:
 
 
 @dataclass
+class ExItConfig:
+    # Schedule
+    enabled: bool = False
+    interval_steps: int = 250_000_000
+    first_trigger_step: int | None = None
+    max_phases: int = 0
+
+    # State collection
+    num_states: int = 8192
+    collect_arenas: int = 64
+    collect_team_sizes: list[int] | None = None
+    collect_max_steps_per_arena: int = 1200
+    collect_temp: float = 0.7
+    collect_kickoff_skip_steps: int = 45
+    collect_goal_rewind_steps: int = 45
+    collect_high_dv_frac: float = 0.25
+    collect_goal_rewind_frac: float = 0.35
+    collect_capture_stride: int = 2
+    collect_dv_threshold: float = 0.12
+    collect_dv_window: int = 4
+
+    # Search
+    action_mode: str = "sampled_factored8"
+    num_candidates: int = 8
+    num_simulations: int = 32
+    edge_steps: int = 10
+    action_hold_steps: int = 1
+    search_gamma: float | None = None
+    proposal_temp: float = 1.5
+    c_visit: float = 50.0
+    c_scale: float = 1.0
+    rescale_values: bool = False
+    search_batch_roots: int = 256
+    search_max_sim_arenas: int = 512
+    search_sim_threads: int = 0
+    search_use_bf16: bool = True
+    search_compile_cuda: bool = False
+    critic_path: str | None = None
+    min_q_gain: float = 1e-4
+
+    # PPG refinement
+    refine_epochs: int = 4
+    refine_batch_size: int = 512
+    refine_lr: float = 1.0e-4
+    refine_weight_decay: float = 0.0
+    refine_max_grad_norm: float = 0.5
+    beta_clone: float = 1.0
+    max_kl_from_pre: float = 0.06
+    q_gain_weighting: bool = False
+    reset_ppo_actor_momentum_on_accept: bool = True
+
+    # H2H grading & gate
+    eval_enabled: bool = True
+    eval_seed_pairs: int = 15
+    eval_regulation_seconds: float = 180.0
+    eval_team_sizes: list[int] | None = None
+    eval_temp: float = 0.0
+    rollback_on_regression: bool = True
+    min_accept_winrate: float = 0.45
+    save_pre_post_checkpoints: bool = True
+
+    # PPO Aux KL (strictly inert when 0.0 or enabled=False)
+    ppo_aux_kl_lambda: float = 0.0
+    ppo_aux_batch_size: int = 512
+    ppo_aux_buffer_capacity: int = 16384
+    ppo_aux_ttl_steps: int = 100_000_000
+    ppo_aux_decay_with_age: bool = True
+    ppo_aux_min_q_gain: float = 1e-4
+    persist_buffer_in_checkpoint: bool = True
+
+
+@dataclass
 class TrainConfig:
     run_name: str = "agudo2-p1-1v1"
     output_dir: str = "runs/agudo2-p1-1v1"
@@ -179,6 +251,7 @@ class TrainConfig:
     ppo: PPOConfig = field(default_factory=PPOConfig)
     curriculum: CurriculumConfig = field(default_factory=CurriculumConfig)
     league: LeagueConfig = field(default_factory=LeagueConfig)
+    exit: ExItConfig = field(default_factory=ExItConfig)
 
 
 @dataclass
@@ -215,6 +288,7 @@ _NESTED_MAP: dict[str, type] = {
     "ppo": PPOConfig,
     "curriculum": CurriculumConfig,
     "league": LeagueConfig,
+    "exit": ExItConfig,
 }
 
 

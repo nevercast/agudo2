@@ -681,6 +681,45 @@ class AsyncPPORunner:
                 cfg.ppo.kl_prior_bundle, device=self.device, load_train_state=False
             )
 
+        # Optional PPG-style periodic MuZero ExIt orchestrator & aux KL replay buffer (100% inert when disabled)
+        exit_cfg = getattr(cfg, "exit", None)
+        exit_enabled = bool(exit_cfg is not None and exit_cfg.enabled)
+        self.exit_phase: Any | None = None
+        self.exit_buffer: Any | None = None
+        learner_exit_kwargs: dict[str, Any] = {}
+        if exit_enabled:
+            from rl.ppo.exit_buffer import ExItReplayBuffer
+            from rl.ppo.exit_phase import ExItPhaseOrchestrator
+
+            self.exit_phase = ExItPhaseOrchestrator(cfg, self.device, self.output_dir)
+            if (
+                float(exit_cfg.ppo_aux_kl_lambda) > 0.0
+                and int(exit_cfg.ppo_aux_buffer_capacity) > 0
+            ):
+                exit_action_mode = str(
+                    getattr(exit_cfg, "action_mode", "sampled_factored8")
+                ).strip().lower()
+                target_dim = (
+                    29
+                    if (self.is_factored and exit_action_mode == "sampled_factored8")
+                    else int(cfg.model.num_actions)
+                )
+                self.exit_buffer = ExItReplayBuffer(
+                    capacity=int(exit_cfg.ppo_aux_buffer_capacity),
+                    device=self.device,
+                    target_dim=target_dim,
+                    use_bf16=bool(cfg.ppo.use_bf16 and self.is_cuda),
+                    ttl_steps=int(exit_cfg.ppo_aux_ttl_steps),
+                    min_q_gain=float(exit_cfg.ppo_aux_min_q_gain),
+                    seed=int(cfg.seed) + 909,
+                )
+                learner_exit_kwargs = {
+                    "exit_buffer": self.exit_buffer,
+                    "exit_aux_kl_lambda": float(exit_cfg.ppo_aux_kl_lambda),
+                    "exit_aux_batch_size": int(exit_cfg.ppo_aux_batch_size),
+                    "exit_aux_decay_with_age": bool(exit_cfg.ppo_aux_decay_with_age),
+                }
+
         # Build or resume live learner model + optimizers
         self.timesteps = 0
         self.iteration = 0
@@ -717,6 +756,7 @@ class AsyncPPORunner:
                 kl_prior_model=kl_prior_model,
                 step_dt=step_dt,
                 warmup_origin_step=self.timesteps if reset_critic else 0,
+                **learner_exit_kwargs,
             )
             if train_state:
                 if train_state.get("actor_optimizer"):
@@ -724,6 +764,12 @@ class AsyncPPORunner:
                 if not reset_critic and train_state.get("critic_optimizer"):
                     self.learner.critic_optimizer.load_state_dict(train_state["critic_optimizer"])
                 self.learner.invalidate_step_graphs()
+                extra_state = train_state.get("extra")
+                if isinstance(extra_state, dict):
+                    if self.exit_phase is not None and "exit_phase" in extra_state:
+                        self.exit_phase.load_state_dict(extra_state["exit_phase"])
+                    if self.exit_buffer is not None and "exit_buffer" in extra_state:
+                        self.exit_buffer.load_state_dict(extra_state["exit_buffer"])
             soften_temp = float(cfg.ppo.soften_action_logits)
             jump_boost = float(cfg.ppo.jump_logit_bias_boost)
             if soften_temp > 1.0 or jump_boost != 0.0:
@@ -797,6 +843,7 @@ class AsyncPPORunner:
                 phi_replay_weight=phi_replay_weight,
                 kl_prior_model=kl_prior_model,
                 step_dt=step_dt,
+                **learner_exit_kwargs,
             )
             if init_train_state:
                 if init_train_state.get("actor_optimizer"):
@@ -1330,6 +1377,15 @@ class AsyncPPORunner:
         save_step = self.timesteps if step_override is None else int(step_override)
         save_iter = self.iteration if iter_override is None else int(iter_override)
         bundle_dir = target_dir if target_dir is not None else (self.checkpoints_dir / f"step_{save_step:012d}")
+        extra_state: dict[str, Any] | None = None
+        if self.exit_phase is not None:
+            extra_state = {
+                "exit_phase": self.exit_phase.state_dict(),
+            }
+            if self.exit_buffer is not None and bool(
+                getattr(self.cfg.exit, "persist_buffer_in_checkpoint", True)
+            ):
+                extra_state["exit_buffer"] = self.exit_buffer.state_dict()
         payload = snapshot_checkpoint_payload(
             self.learner.model,
             step=save_step,
@@ -1337,6 +1393,7 @@ class AsyncPPORunner:
             run_name=self.cfg.run_name,
             actor_optimizer=self.learner.actor_optimizer,
             critic_optimizer=self.learner.critic_optimizer,
+            extra_state=extra_state,
             parent_policy_hash=self._parent_policy_hash,
         )
 
@@ -1726,6 +1783,104 @@ class AsyncPPORunner:
                         self.save_checkpoint(async_io=True)
                     self._maybe_update_league(self.iteration, self.timesteps, wall_s=row["wall_s"])
                     _check_sps_watchdog(self.iteration, row["perf/overall_sps"])
+
+                if self.exit_phase is not None and self.exit_phase.should_trigger(self.timesteps):
+                    # 1) Drain all async learner, checkpoint I/O, and SimGroup work before ExIt phase
+                    _finalize_pending()
+                    self._drain_checkpoint_io(announce=False)
+                    for g in range(self.num_groups):
+                        if self._second_half_in_flight[g]:
+                            self.groups[g].sync()
+                            self._second_half_in_flight[g] = False
+                    if self.is_cuda:
+                        if self.infer_stream is not None:
+                            self.infer_stream.synchronize()
+                        if self.learn_stream is not None:
+                            self.learn_stream.synchronize()
+
+                    # 2) Run periodic PPG-ExIt phase (collect -> search -> actor KL refine -> H2H gate)
+                    exit_metrics = self.exit_phase.run_phase(
+                        learner=self.learner,
+                        current_step=self.timesteps,
+                        current_iter=self.iteration,
+                        exit_buffer=self.exit_buffer,
+                        parent_policy_hash=self._parent_policy_hash,
+                    )
+
+                    # 3) Invalidate captured learner CUDA graphs (defense-in-depth after ExIt) & sync actor weights
+                    self.learner.invalidate_step_graphs()
+                    if self.is_cuda:
+                        torch.cuda.synchronize(self.device)
+                    self._sync_actor_weights_to_infer()
+                    if self.is_cuda and self.infer_stream is not None:
+                        self.infer_stream.synchronize()
+
+                    # 4) Reset SPS watchdog timers/streak so ExIt wall time never false-triggers
+                    last_finalize_wall = time.perf_counter()
+                    low_sps_streak = 0
+
+                    # 5) Record exit_metrics to metrics.jsonl & print crisp summary
+                    exit_row: dict[str, Any] = {
+                        "event": "exit_phase",
+                        "step": int(self.timesteps),
+                        "iter": int(self.iteration),
+                        "timesteps": float(self.timesteps),
+                        "iteration": float(self.iteration),
+                        "wall_s": prior_wall_s + (time.perf_counter() - start_wall),
+                        **exit_metrics,
+                    }
+                    self._record_metrics(exit_row)
+                    acc_val = float(exit_metrics.get("exit/accepted", 1.0))
+                    status_lbl = "ACCEPTED" if acc_val >= 0.5 else "ROLLED_BACK"
+                    n_states = int(
+                        exit_metrics.get(
+                            "exit/roots_collected",
+                            exit_metrics.get(
+                                "exit/num_states", exit_metrics.get("exit/collected_states", 0)
+                            ),
+                        )
+                    )
+                    n_kept = int(exit_metrics.get("exit/roots_kept", n_states))
+                    q_gain = float(
+                        exit_metrics.get(
+                            "exit/search_mean_q_gain", exit_metrics.get("exit/mean_q_gain", 0.0)
+                        )
+                    )
+                    kl_pre = float(
+                        exit_metrics.get(
+                            "exit/refine_kl_anchor_end",
+                            exit_metrics.get(
+                                "exit/refine_kl_from_pre", exit_metrics.get("exit/kl_from_pre", 0.0)
+                            ),
+                        )
+                    )
+                    eval_on = float(exit_metrics.get("exit/eval_enabled", 1.0)) >= 0.5
+                    wr = exit_metrics.get(
+                        "exit/h2h_win_rate",
+                        exit_metrics.get(
+                            "exit/h2h_winrate", exit_metrics.get("exit/eval_winrate", float("nan"))
+                        ),
+                    )
+                    h2h_n = int(exit_metrics.get("exit/h2h_games", 0))
+                    wall_exit = float(
+                        exit_metrics.get(
+                            "exit/time_total_s",
+                            exit_metrics.get(
+                                "exit/phase_wall_s", exit_metrics.get("exit/total_wall_s", 0.0)
+                            ),
+                        )
+                    )
+                    wr_str = (
+                        f" h2h_wr={float(wr):.3f}({h2h_n}g)"
+                        if (eval_on and h2h_n > 0 and wr == wr)
+                        else (f" h2h_wr={float(wr):.3f}" if (eval_on and wr == wr) else "")
+                    )
+                    print(
+                        f"[EXIT step={self.timesteps:,} iter={self.iteration}] {status_lbl} | "
+                        f"roots={n_kept}/{n_states} q_gain={q_gain:+.4f} kl_pre={kl_pre:.4f}"
+                        f"{wr_str} wall={wall_exit:.1f}s",
+                        flush=True,
+                    )
 
             # Drain final 1-lag async update & any background checkpoint, then save final bundle synchronously
             _finalize_pending()

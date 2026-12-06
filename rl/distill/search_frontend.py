@@ -52,9 +52,11 @@ from rl.eval.bots import ACTION_TABLE_90
 from rl.models import (
     ActorCriticEntityTx,
     FACTORED_OFFSETS,
+    FACTORED_TOTAL_LOGITS,
     factored_active_axis_mask,
     factored_bins_to_controls,
     greedy_factored_controls,
+    project_sampled_factored8_to_marginals29,
 )
 from rl.models.heads import NEG_INF_MASK_VALUE, _logits29_to_padded8x5
 from rl.zoo.bundle import load_checkpoint_bundle
@@ -72,7 +74,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 class MuZeroFrontendConfig:
     """Configuration for test-time Gumbel / Sampled MuZero search wrapping EntityTx."""
 
-    bundle_path: str
+    bundle_path: str = ""                    # Optional when an in-memory `model` is passed to MuZeroSearchFrontend
     critic_path: str | None = None          # Optional standalone HLGaussCritic; None -> model's native v_sparse
     repo_root: str = str(REPO_ROOT)
     team_size: int = 1
@@ -101,9 +103,11 @@ class MuZeroFrontendConfig:
 
     # Runtime
     max_batch_roots: int = 32               # Max simultaneous roots batched into SimGroup
+    max_sim_arenas: int = 512               # Cap on internal RocketSim SimGroup arenas
     sim_threads: int = 0
     device: str = "auto"
     seed: int = 20260908
+    use_bf16: bool = False                  # BF16 autocast on CUDA actor passes only (critic & completed-Q stay FP32/FP64)
     compile_cuda: bool = False              # Optional torch.compile on CUDA (kept off by default for zero warmup delay)
 
 
@@ -115,14 +119,14 @@ def _resolve_device(device: str) -> torch.device:
 
 
 @torch.no_grad()
-def _propose_factored8_candidates(
+def _propose_factored8_candidates_with_bins(
     logits29: torch.Tensor,
     active_mask8: torch.Tensor,
     *,
     num_candidates: int,
     proposal_temp: float = 1.0,
     rng_gen: torch.Generator | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample up to `num_candidates` distinct native factored8 actions per state (Sampled MuZero).
 
     Slot 0 is ALWAYS the exact deterministic greedy action of the base policy, so search
@@ -134,9 +138,10 @@ def _propose_factored8_candidates(
         active_mask8: [B, 8]  fp32 active physics axis mask.
 
     Returns:
-        cand_controls:   [B, K, 8] float32 RocketSim controls for each candidate.
-        cand_log_priors: [B, K]    float32 exact active-axis joint log-probabilities under logits29.
-        cand_valid:      [B, K]    bool mask (True for distinct candidates; False for padded slots).
+        cand_bins:       [B, K, 8] int64   factored bin indices for each candidate (CPU).
+        cand_controls:   [B, K, 8] float32 RocketSim controls for each candidate (CPU).
+        cand_log_priors: [B, K]    float32 exact active-axis joint log-probabilities under logits29 (CPU).
+        cand_valid:      [B, K]    bool    mask (True for distinct candidates; False for padded slots) (CPU).
     """
     bsz = logits29.shape[0]
     k_max = max(1, int(num_candidates))
@@ -213,7 +218,78 @@ def _propose_factored8_candidates(
     out_ctrls = factored_bins_to_controls(out_bins_t).float()  # [B, K, 8] CPU float32
     out_jlp_t = torch.from_numpy(out_jlp)                      # [B, K] CPU float32
     out_valid_t = torch.from_numpy(out_valid)                  # [B, K] CPU bool
-    return out_ctrls, out_jlp_t, out_valid_t
+    return out_bins_t, out_ctrls, out_jlp_t, out_valid_t
+
+
+@torch.no_grad()
+def _propose_factored8_candidates(
+    logits29: torch.Tensor,
+    active_mask8: torch.Tensor,
+    *,
+    num_candidates: int,
+    proposal_temp: float = 1.0,
+    rng_gen: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Backward-compatible wrapper returning `(cand_controls, cand_log_priors, cand_valid)`."""
+    _, out_ctrls, out_jlp, out_valid = _propose_factored8_candidates_with_bins(
+        logits29,
+        active_mask8,
+        num_candidates=num_candidates,
+        proposal_temp=proposal_temp,
+        rng_gen=rng_gen,
+    )
+    return out_ctrls, out_jlp, out_valid
+
+
+@torch.no_grad()
+def _action90_per_sample_diagnostics(
+    prior_lp: torch.Tensor,
+    legal_mask: torch.Tensor,
+    visit_counts: torch.Tensor,
+    q_values: torch.Tensor,
+    root_v: torch.Tensor,
+    pi_target: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute exact per-sample `(q_gain [B], v_mix [B], kl_to_prior [B])` for action90 mode."""
+    z = prior_lp.to(torch.float64)
+    legal = legal_mask.bool() & (z > -1e8)
+    any_leg = legal.any(dim=-1, keepdim=True)
+    legal = torch.where(any_leg, legal, torch.ones_like(legal))
+
+    z_masked = z.masked_fill(~legal, -float("inf"))
+    z_max = z_masked.max(dim=-1, keepdim=True).values
+    z_shift = torch.where(legal, z - z_max, torch.full_like(z, -float("inf")))
+    log_prior = F.log_softmax(z_shift, dim=-1)
+    log_prior = torch.where(legal, log_prior, torch.full_like(log_prior, -float("inf")))
+    prior_p = torch.where(legal, log_prior.exp(), torch.zeros_like(log_prior))
+    prior_p = prior_p / prior_p.sum(dim=-1, keepdim=True).clamp_min(1e-300)
+
+    n_vis = torch.where(legal, visit_counts.to(torch.float64).clamp_min(0.0), torch.zeros_like(z))
+    visited = (n_vis > 0.0) & legal
+    has_visited = visited.any(dim=-1)
+    sum_n = n_vis.sum(dim=-1)
+    q_clean = torch.where(visited, q_values.to(torch.float64), torch.zeros_like(z))
+    v_root = root_v.to(torch.float64).reshape(z.shape[0])
+
+    vis_lp = torch.where(visited, log_prior, torch.full_like(log_prior, -float("inf")))
+    vis_max = vis_lp.max(dim=-1, keepdim=True).values
+    vis_w = torch.where(visited, (vis_lp - vis_max).exp(), torch.zeros_like(vis_lp))
+    p_tilde = torch.where(
+        has_visited.unsqueeze(-1),
+        vis_w / vis_w.sum(dim=-1, keepdim=True).clamp_min(1e-300),
+        torch.zeros_like(vis_w),
+    )
+    weighted_q = (p_tilde * q_clean).sum(dim=-1)
+    v_mix = torch.where(has_visited, (v_root + sum_n * weighted_q) / (1.0 + sum_n), v_root)
+
+    completed_q = torch.where(visited, q_clean, v_mix.unsqueeze(-1))
+    pi_t = pi_target.to(torch.float64)
+    q_gain = torch.where(legal, (pi_t - prior_p) * completed_q, torch.zeros_like(completed_q)).sum(dim=-1).clamp_min(0.0)
+
+    pos = legal & (pi_t > 0.0)
+    log_t = torch.where(pos, torch.log(pi_t.clamp_min(1e-300)), torch.zeros_like(pi_t))
+    kl = torch.where(pos, pi_t * (log_t - log_prior), torch.zeros_like(pi_t)).sum(dim=-1).clamp_min(0.0)
+    return q_gain.to(torch.float32), v_mix.to(torch.float32), kl.to(torch.float32)
 
 
 class _FrontendNode:
@@ -286,6 +362,23 @@ def _backprop(path: list[tuple[_FrontendNode, int]], leaf_value: float) -> None:
         node.q_values[slot] = w_new / n_new
 
 
+@dataclass
+class _SearchChunkResult:
+    cand_controls: torch.Tensor
+    prior_lp: torch.Tensor
+    legal_mask: torch.Tensor
+    root_v: torch.Tensor
+    visit_counts: torch.Tensor
+    q_values: torch.Tensor
+    active_slots: list[list[int]]
+    max_depths: list[int]
+    interior_visits: int
+    terminal_hits: int
+    prior_logits29: torch.Tensor | None = None
+    active_mask8: torch.Tensor | None = None
+    cand_bins8: torch.Tensor | None = None
+
+
 class MuZeroSearchFrontend:
     """Attachable test-time Gumbel / Sampled MuZero lookahead frontend for EntityTx models."""
 
@@ -301,6 +394,11 @@ class MuZeroSearchFrontend:
         self.device = _resolve_device(cfg.device)
         if self.device.type == "cuda":
             torch.set_float32_matmul_precision("high")
+        self._use_bf16 = (
+            bool(cfg.use_bf16)
+            and self.device.type == "cuda"
+            and bool(torch.cuda.is_bf16_supported())
+        )
         self.team_size = int(cfg.team_size)
         self.p_per_arena = 2 * self.team_size
         self.action_mode = str(cfg.action_mode).strip().lower()
@@ -308,6 +406,8 @@ class MuZeroSearchFrontend:
             raise ValueError(f"Unsupported action_mode={cfg.action_mode!r}; expected 'sampled_factored8' or 'action90'")
 
         if model is None:
+            if not str(cfg.bundle_path or "").strip():
+                raise ValueError("MuZeroFrontendConfig.bundle_path is required when model is None")
             model, meta, _ = load_checkpoint_bundle(cfg.bundle_path, device=self.device, load_train_state=False)
             self.bundle_meta = meta
         else:
@@ -340,7 +440,11 @@ class MuZeroSearchFrontend:
         self.max_batch_roots = max(1, int(cfg.max_batch_roots))
 
         # Size internal RocketSim v3 SimGroup to step all root candidates in parallel
-        self.n_sim_arenas = max(self.m_cands, min(512, self.max_batch_roots * self.m_cands))
+        # and choose chunk_roots = min(max_batch_roots, max_sim_arenas // 2) for 100% Phase-3 utilization.
+        max_sim = max(self.m_cands, int(cfg.max_sim_arenas))
+        self.max_sim_arenas = max_sim
+        self.chunk_roots = max(1, min(self.max_batch_roots, max(1, max_sim // 2)))
+        self.n_sim_arenas = max(self.m_cands, min(max_sim, self.max_batch_roots * self.m_cands))
         threads = int(cfg.sim_threads) if cfg.sim_threads > 0 else max(1, os.cpu_count() or 4)
         self.sim_grp, self.sim_buf = make_sim_group(
             num_arenas=self.n_sim_arenas,
@@ -361,44 +465,87 @@ class MuZeroSearchFrontend:
         self._rng = np.random.default_rng(int(cfg.seed) + 991)
         self._torch_gen = torch.Generator(device=self.device)
         self._torch_gen.manual_seed(int(cfg.seed) + 1337)
+        self._cpu_gen = torch.Generator()
+        self._cpu_gen.manual_seed(int(cfg.seed) + 2718)
         if cfg.compile_cuda and self.device.type == "cuda" and hasattr(torch, "compile"):
             self._actor_fn = torch.compile(self.model.actor_logits)
         else:
             self._actor_fn = self.model.actor_logits
+
+    def close(self) -> None:
+        """Release internal RocketSim SimGroup worker threads and pinned buffers cleanly."""
+        sim_grp = getattr(self, "sim_grp", None)
+        if sim_grp is not None:
+            try:
+                sim_grp.sync()
+            except Exception:
+                pass
+        del sim_grp
+        self.sim_grp = None  # type: ignore[assignment]
+        self.sim_buf = None  # type: ignore[assignment]
+
+    def __enter__(self) -> "MuZeroSearchFrontend":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     @property
     def seconds_per_edge(self) -> float:
         return float(self.edge_steps * int(self.cfg.tick_skip)) / 120.0
 
     @torch.no_grad()
-    def _eval_policy_and_value(
+    def _eval_policy_and_value_full(
         self,
         ent: torch.Tensor,
         em: torch.Tensor,
         am: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Evaluate candidate controls [B, K, 8], log-priors [B, K], legal_mask [B, K], and V(s) [B] in fp32."""
+        *,
+        return_root_extras: bool = False,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Evaluate candidate controls [B, K, 8], log-priors [B, K], legal_mask [B, K], and V(s) [B].
+
+        BF16 autocast is restricted strictly to CUDA actor forward passes when `use_bf16=True`;
+        critic evaluation and candidate/prior math always execute in FP32.
+        """
         e_dev = ent.to(device=self.device, dtype=torch.float32, non_blocking=True)
         m_dev = em.to(device=self.device, non_blocking=True)
         a_dev = am.to(device=self.device, non_blocking=True)
 
-        logits = self._actor_fn(e_dev, m_dev, a_dev).float()
-        if isinstance(self.critic, HLGaussCritic):
-            v = self.critic.predict_value(e_dev, m_dev).float().clamp(-1.0, 1.0).cpu()
+        if self._use_bf16:
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+                logits = self._actor_fn(e_dev, m_dev, a_dev)
+            logits = logits.float()
         else:
-            v, _ = self.critic.critic_values(e_dev, m_dev)
-            v = v.float().clamp(-1.0, 1.0).cpu()
+            logits = self._actor_fn(e_dev, m_dev, a_dev).float()
+
+        with torch.amp.autocast(device_type=self.device.type, enabled=False):
+            if isinstance(self.critic, HLGaussCritic):
+                v = self.critic.predict_value(e_dev, m_dev).float().clamp(-1.0, 1.0).cpu()
+            else:
+                v, _ = self.critic.critic_values(e_dev, m_dev)
+                v = v.float().clamp(-1.0, 1.0).cpu()
 
         if self.action_mode == "sampled_factored8":
             act_m = factored_active_axis_mask(e_dev, a_dev)
-            ctrls, log_priors, valid = _propose_factored8_candidates(
+            bins, ctrls, log_priors, valid = _propose_factored8_candidates_with_bins(
                 logits,
                 act_m,
                 num_candidates=self.m_cands,
                 proposal_temp=float(self.cfg.proposal_temp),
                 rng_gen=self._torch_gen,
             )
-            return ctrls, log_priors, valid, v
+            if return_root_extras:
+                return ctrls, log_priors, valid, v, logits.cpu(), act_m.cpu(), bins
+            return ctrls, log_priors, valid, v, None, None, None
 
         # action90 mode
         if self.is_factored:
@@ -412,7 +559,20 @@ class MuZeroSearchFrontend:
         z90_masked = z90.masked_fill(~legal, NEG_INF_MASK_VALUE)
         lp90 = F.log_softmax(z90_masked, dim=-1).masked_fill(~legal, NEG_INF_MASK_VALUE)
         ctrls90 = self._table90_t.unsqueeze(0).expand(ent.shape[0], NUM_ACTIONS, 8)
-        return ctrls90, lp90, legal, v
+        return ctrls90, lp90, legal, v, None, None, None
+
+    @torch.no_grad()
+    def _eval_policy_and_value(
+        self,
+        ent: torch.Tensor,
+        em: torch.Tensor,
+        am: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluate candidate controls [B, K, 8], log-priors [B, K], legal_mask [B, K], and V(s) [B] in fp32."""
+        ctrls, log_priors, valid, v, _, _, _ = self._eval_policy_and_value_full(
+            ent, em, am, return_root_extras=False
+        )
+        return ctrls, log_priors, valid, v
 
     @torch.no_grad()
     def _act_model_controls(
@@ -428,7 +588,12 @@ class MuZeroSearchFrontend:
         m_dev = em if em.device == self.device else em.to(device=self.device, non_blocking=True)
         a_dev = am if am.device == self.device else am.to(device=self.device, non_blocking=True)
         fn = self._actor_fn if model is self.model else model.actor_logits
-        lf = fn(e_dev, m_dev, a_dev).float()
+        if self._use_bf16:
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+                lf = fn(e_dev, m_dev, a_dev)
+            lf = lf.float()
+        else:
+            lf = fn(e_dev, m_dev, a_dev).float()
         if getattr(model, "is_factored", True):
             if temperature <= 0.0:
                 _, ctrls = greedy_factored_controls(lf)
@@ -437,14 +602,14 @@ class MuZeroSearchFrontend:
             for k in range(8):
                 s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
                 probs = F.softmax(lf[:, s:e] / float(temperature), dim=-1)
-                bins.append(torch.multinomial(probs, num_samples=1).squeeze(-1))
+                bins.append(torch.multinomial(probs, num_samples=1, generator=self._torch_gen).squeeze(-1))
             return factored_bins_to_controls(torch.stack(bins, dim=-1)).cpu().numpy().astype(np.float32)
 
         if temperature <= 0.0:
             idxs = lf.argmax(dim=-1).cpu().numpy().astype(np.int32)
         else:
             probs = F.softmax(lf / float(temperature), dim=-1)
-            idxs = torch.multinomial(probs, num_samples=1).squeeze(-1).cpu().numpy().astype(np.int32)
+            idxs = torch.multinomial(probs, num_samples=1, generator=self._torch_gen).squeeze(-1).cpu().numpy().astype(np.int32)
         return ACTION_TABLE_90[idxs].copy()
 
     def _rank_and_halve_root(
@@ -732,6 +897,125 @@ class MuZeroSearchFrontend:
         return interior_visits, term_hits
 
     @torch.no_grad()
+    def _search_chunk(
+        self,
+        snapshots: list[ArenaSnapshot],
+        ego_lps: list[int],
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        *,
+        need_root_extras: bool = False,
+    ) -> _SearchChunkResult:
+        """Run batched Gumbel Sequential Halving + interior MCTS on one chunk of roots."""
+        if self.sim_grp is None or self.sim_buf is None:
+            raise RuntimeError("MuZeroSearchFrontend has been closed")
+
+        r_cnt = len(snapshots)
+        (
+            b_ctrls,
+            b_prior,
+            b_legal,
+            b_rv,
+            b_logits29,
+            b_act_m,
+            b_bins8,
+        ) = self._eval_policy_and_value_full(
+            entities,
+            entity_mask,
+            action_mask,
+            return_root_extras=need_root_extras,
+        )
+
+        # Sample Gumbel(0, 1) noise for root Sequential Halving (isolated CPU generator)
+        u = torch.empty_like(b_prior).uniform_(1e-6, 1.0 - 1e-6, generator=self._cpu_gen)
+        gumbel_noise = -torch.log(-torch.log(u))
+
+        roots: list[_FrontendNode] = []
+        active_slots: list[list[int]] = []
+        schedules: list[list[tuple[int, int, int]]] = []
+
+        for r in range(r_cnt):
+            roots.append(
+                _FrontendNode(
+                    snapshot=snapshots[r],
+                    ego_lp=int(ego_lps[r]),
+                    depth=0,
+                    is_terminal=False,
+                    cand_controls=b_ctrls[r],
+                    prior_logits=b_prior[r],
+                    legal_mask=b_legal[r],
+                    value=float(b_rv[r].item()),
+                    num_slots=self.num_slots,
+                )
+            )
+            if self.action_mode == "sampled_factored8":
+                # All valid sampled candidates (already <= m_cands, slot 0 = base greedy)
+                c_list = torch.nonzero(b_legal[r], as_tuple=False).squeeze(-1).tolist()
+            else:
+                # Gumbel-Top-m over legal Action90 actions
+                g_keys = (b_prior[r] + gumbel_noise[r]).masked_fill(~b_legal[r], -1e9)
+                k_take = min(self.m_cands, int(b_legal[r].sum().item()))
+                c_list = torch.topk(g_keys, k=max(1, k_take)).indices.tolist()
+            c_list = [int(a) for a in c_list][: self.num_simulations]
+            if not c_list:
+                c_list = [0]
+            active_slots.append(c_list)
+            schedules.append(_sequential_halving_schedule(len(c_list), self.num_simulations))
+
+        root_opp_pert = self._rng.random(r_cnt) < float(self.cfg.opp_perturb_frac)
+        chunk_depths = [0] * r_cnt
+        total_interior = 0
+        total_term_hits = 0
+
+        max_phases = max((len(sc) for sc in schedules), default=0)
+        for phase_idx in range(max_phases):
+            max_rounds = 0
+            for sc in schedules:
+                if phase_idx < len(sc):
+                    _, n_full, extra_top = sc[phase_idx]
+                    max_rounds = max(max_rounds, n_full + (1 if extra_top > 0 else 0))
+            for round_i in range(max_rounds):
+                wave_pairs: list[tuple[int, int]] = []
+                for r in range(r_cnt):
+                    sc = schedules[r]
+                    if phase_idx >= len(sc):
+                        continue
+                    _, n_full, extra_top = sc[phase_idx]
+                    if round_i < n_full:
+                        for s_id in active_slots[r]:
+                            wave_pairs.append((r, s_id))
+                    elif round_i == n_full and extra_top > 0:
+                        for s_id in active_slots[r][:extra_top]:
+                            wave_pairs.append((r, s_id))
+                if wave_pairs:
+                    iv, th = self._run_wave(roots, wave_pairs, root_opp_pert, chunk_depths)
+                    total_interior += iv
+                    total_term_hits += th
+
+            for r in range(r_cnt):
+                if phase_idx < len(schedules[r]) - 1 and len(active_slots[r]) > 1:
+                    active_slots[r] = self._rank_and_halve_root(roots[r], active_slots[r], gumbel_noise[r])
+
+        chunk_N = torch.stack([rt.visit_counts for rt in roots], dim=0)
+        chunk_Q = torch.stack([rt.q_values for rt in roots], dim=0)
+        return _SearchChunkResult(
+            cand_controls=b_ctrls,
+            prior_lp=b_prior,
+            legal_mask=b_legal,
+            root_v=b_rv,
+            visit_counts=chunk_N,
+            q_values=chunk_Q,
+            active_slots=active_slots,
+            max_depths=chunk_depths,
+            interior_visits=total_interior,
+            terminal_hits=total_term_hits,
+            prior_logits29=b_logits29,
+            active_mask8=b_act_m,
+            cand_bins8=b_bins8,
+        )
+
+    @torch.no_grad()
     def act_batch(
         self,
         snapshots: list[ArenaSnapshot],
@@ -746,17 +1030,6 @@ class MuZeroSearchFrontend:
         if n_total == 0:
             return torch.empty((0, 8), dtype=torch.float32), {}
 
-        cand_ctrls_all, prior_lp_all, legal_all, root_v_all = self._eval_policy_and_value(
-            entities, entity_mask, action_mask
-        )
-
-        # In sampled_factored8, slot 0 is guaranteed to be exact base greedy action;
-        # in action90, base greedy is argmax(prior_lp_all).
-        if self.action_mode == "sampled_factored8":
-            base_greedy_slot = torch.zeros((n_total,), dtype=torch.long)
-        else:
-            base_greedy_slot = prior_lp_all.argmax(dim=-1)
-
         out_ctrls = torch.empty((n_total, 8), dtype=torch.float32)
         all_max_depths: list[int] = []
         total_overrides = 0
@@ -764,111 +1037,51 @@ class MuZeroSearchFrontend:
         total_term_hits = 0
         q_gain_sum = 0.0
 
-        chunk = self.max_batch_roots
+        chunk = self.chunk_roots
         for c_start in range(0, n_total, chunk):
             c_end = min(c_start + chunk, n_total)
             r_cnt = c_end - c_start
 
-            b_ctrls = cand_ctrls_all[c_start:c_end]  # [r_cnt, K, 8]
-            b_prior = prior_lp_all[c_start:c_end]    # [r_cnt, K]
-            b_legal = legal_all[c_start:c_end]       # [r_cnt, K]
-            b_rv = root_v_all[c_start:c_end]         # [r_cnt]
-
-            # Sample Gumbel(0, 1) noise for root Sequential Halving
-            u = torch.empty_like(b_prior).uniform_(1e-6, 1.0 - 1e-6)
-            gumbel_noise = -torch.log(-torch.log(u))
-
-            roots: list[_FrontendNode] = []
-            active_slots: list[list[int]] = []
-            schedules: list[list[tuple[int, int, int]]] = []
-
-            for r in range(r_cnt):
-                roots.append(
-                    _FrontendNode(
-                        snapshot=snapshots[c_start + r],
-                        ego_lp=int(ego_lps[c_start + r]),
-                        depth=0,
-                        is_terminal=False,
-                        cand_controls=b_ctrls[r],
-                        prior_logits=b_prior[r],
-                        legal_mask=b_legal[r],
-                        value=float(b_rv[r].item()),
-                        num_slots=self.num_slots,
-                    )
-                )
-                if self.action_mode == "sampled_factored8":
-                    # All valid sampled candidates (already <= m_cands, slot 0 = base greedy)
-                    c_list = torch.nonzero(b_legal[r], as_tuple=False).squeeze(-1).tolist()
-                else:
-                    # Gumbel-Top-m over legal Action90 actions
-                    g_keys = (b_prior[r] + gumbel_noise[r]).masked_fill(~b_legal[r], -1e9)
-                    k_take = min(self.m_cands, int(b_legal[r].sum().item()))
-                    c_list = torch.topk(g_keys, k=max(1, k_take)).indices.tolist()
-                c_list = [int(a) for a in c_list][: self.num_simulations]
-                if not c_list:
-                    c_list = [0]
-                active_slots.append(c_list)
-                schedules.append(_sequential_halving_schedule(len(c_list), self.num_simulations))
-
-            root_opp_pert = self._rng.random(r_cnt) < float(self.cfg.opp_perturb_frac)
-            chunk_depths = [0] * r_cnt
-
-            max_phases = max((len(sc) for sc in schedules), default=0)
-            for phase_idx in range(max_phases):
-                max_rounds = 0
-                for sc in schedules:
-                    if phase_idx < len(sc):
-                        _, n_full, extra_top = sc[phase_idx]
-                        max_rounds = max(max_rounds, n_full + (1 if extra_top > 0 else 0))
-                for round_i in range(max_rounds):
-                    wave_pairs: list[tuple[int, int]] = []
-                    for r in range(r_cnt):
-                        sc = schedules[r]
-                        if phase_idx >= len(sc):
-                            continue
-                        _, n_full, extra_top = sc[phase_idx]
-                        if round_i < n_full:
-                            for s_id in active_slots[r]:
-                                wave_pairs.append((r, s_id))
-                        elif round_i == n_full and extra_top > 0:
-                            for s_id in active_slots[r][:extra_top]:
-                                wave_pairs.append((r, s_id))
-                    if wave_pairs:
-                        iv, th = self._run_wave(roots, wave_pairs, root_opp_pert, chunk_depths)
-                        total_interior += iv
-                        total_term_hits += th
-
-                for r in range(r_cnt):
-                    if phase_idx < len(schedules[r]) - 1 and len(active_slots[r]) > 1:
-                        active_slots[r] = self._rank_and_halve_root(roots[r], active_slots[r], gumbel_noise[r])
-
-            all_max_depths.extend(chunk_depths)
+            res = self._search_chunk(
+                snapshots[c_start:c_end],
+                ego_lps[c_start:c_end],
+                entities[c_start:c_end],
+                entity_mask[c_start:c_end],
+                action_mask[c_start:c_end],
+                need_root_extras=False,
+            )
+            all_max_depths.extend(res.max_depths)
+            total_interior += res.interior_visits
+            total_term_hits += res.terminal_hits
 
             # Final root action selection using exact Completed-Q improved policy (Danihelka et al. 2022)
-            chunk_N = torch.stack([rt.visit_counts for rt in roots], dim=0)
-            chunk_Q = torch.stack([rt.q_values for rt in roots], dim=0)
             pi_imp, b_stats = build_completed_q_target(
-                b_prior,
-                b_legal,
-                chunk_N,
-                chunk_Q,
-                b_rv,
+                res.prior_lp,
+                res.legal_mask,
+                res.visit_counts,
+                res.q_values,
+                res.root_v,
                 c_visit=float(self.cfg.c_visit),
                 c_scale=float(self.cfg.c_scale),
                 rescale_values=bool(self.cfg.rescale_values),
             )
             q_gain_sum += float(b_stats.get("expected_q_gain", 0.0)) * float(r_cnt)
 
+            if self.action_mode == "sampled_factored8":
+                base_greedy_slot = torch.zeros((r_cnt,), dtype=torch.long)
+            else:
+                base_greedy_slot = res.prior_lp.argmax(dim=-1)
+
             if self.cfg.greedy_root_selection:
                 chosen = pi_imp.argmax(dim=-1)
             else:
                 # Winner of Gumbel Sequential Halving (Alg. 1)
-                chosen = torch.tensor([active_slots[r][0] for r in range(r_cnt)], dtype=torch.long)
+                chosen = torch.tensor([res.active_slots[r][0] for r in range(r_cnt)], dtype=torch.long)
 
             for r in range(r_cnt):
                 ch_s = int(chosen[r].item())
-                out_ctrls[c_start + r] = b_ctrls[r, ch_s]
-                if ch_s != int(base_greedy_slot[c_start + r].item()):
+                out_ctrls[c_start + r] = res.cand_controls[r, ch_s]
+                if ch_s != int(base_greedy_slot[r].item()):
                     total_overrides += 1
 
         wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -885,4 +1098,136 @@ class MuZeroSearchFrontend:
             "interior_visits_per_root": float(total_interior) / max(n_total, 1),
             "terminal_hits": float(total_term_hits),
             "wall_ms": wall_ms,
+        }
+
+    @torch.no_grad()
+    def solve_batch(
+        self,
+        snapshots: list[ArenaSnapshot],
+        ego_lps: list[int],
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
+        """Run batched Gumbel / Sampled MuZero search and return exact improved policy targets.
+
+        Returns (all CPU float32 tensors):
+            target_probs: [B, 29] in `sampled_factored8` (exact prior-completed full-space
+                          Danihelka marginals via `project_sampled_factored8_to_marginals29`),
+                          or [B, 90] in `action90` (via `build_completed_q_target`).
+            q_gain:       [B] exact Theorem 1 full-space Completed-Q gain >= 0.
+            root_v:       [B] root value estimate v_pi(s).
+            v_mix:        [B] exact Danihelka Eq. 33 mixed value.
+            stats:        dict[str, float] of search & projection diagnostics.
+        """
+        t0 = time.perf_counter()
+        n_total = len(snapshots)
+        target_dim = FACTORED_TOTAL_LOGITS if self.action_mode == "sampled_factored8" else NUM_ACTIONS
+        if n_total == 0:
+            empty_p = torch.empty((0, target_dim), dtype=torch.float32)
+            empty_1d = torch.empty((0,), dtype=torch.float32)
+            return empty_p, empty_1d, empty_1d.clone(), empty_1d.clone(), {}
+
+        out_probs = torch.empty((n_total, target_dim), dtype=torch.float32)
+        out_q_gain = torch.empty((n_total,), dtype=torch.float32)
+        out_root_v = torch.empty((n_total,), dtype=torch.float32)
+        out_v_mix = torch.empty((n_total,), dtype=torch.float32)
+
+        all_max_depths: list[int] = []
+        total_interior = 0
+        total_term_hits = 0
+        z_m_sum = 0.0
+        max_visit_sum = 0.0
+        kl_prior_sum = 0.0
+        override_sum = 0.0
+
+        chunk = self.chunk_roots
+        for c_start in range(0, n_total, chunk):
+            c_end = min(c_start + chunk, n_total)
+            r_cnt = c_end - c_start
+
+            res = self._search_chunk(
+                snapshots[c_start:c_end],
+                ego_lps[c_start:c_end],
+                entities[c_start:c_end],
+                entity_mask[c_start:c_end],
+                action_mask[c_start:c_end],
+                need_root_extras=(self.action_mode == "sampled_factored8"),
+            )
+            all_max_depths.extend(res.max_depths)
+            total_interior += res.interior_visits
+            total_term_hits += res.terminal_hits
+
+            if self.action_mode == "sampled_factored8":
+                assert res.prior_logits29 is not None
+                assert res.active_mask8 is not None
+                assert res.cand_bins8 is not None
+                chunk_probs, chunk_q_gain, chunk_v_mix, p_stats = project_sampled_factored8_to_marginals29(
+                    res.prior_logits29,
+                    res.active_mask8,
+                    res.cand_bins8,
+                    res.prior_lp,
+                    res.legal_mask,
+                    res.visit_counts,
+                    res.q_values,
+                    res.root_v,
+                    c_visit=float(self.cfg.c_visit),
+                    c_scale=float(self.cfg.c_scale),
+                    rescale_values=bool(self.cfg.rescale_values),
+                )
+                z_m_sum += float(p_stats["mean_z_m"]) * float(r_cnt)
+                max_visit_sum += float(p_stats["mean_max_visit"]) * float(r_cnt)
+                kl_prior_sum += float(p_stats["mean_kl_to_prior"]) * float(r_cnt)
+                override_sum += float(p_stats["override_rate"]) * float(r_cnt)
+            else:
+                chunk_probs, b_stats = build_completed_q_target(
+                    res.prior_lp,
+                    res.legal_mask,
+                    res.visit_counts,
+                    res.q_values,
+                    res.root_v,
+                    c_visit=float(self.cfg.c_visit),
+                    c_scale=float(self.cfg.c_scale),
+                    rescale_values=bool(self.cfg.rescale_values),
+                )
+                chunk_q_gain, chunk_v_mix, chunk_kl = _action90_per_sample_diagnostics(
+                    res.prior_lp,
+                    res.legal_mask,
+                    res.visit_counts,
+                    res.q_values,
+                    res.root_v,
+                    chunk_probs,
+                )
+                z_m_sum += 1.0 * float(r_cnt)
+                max_visit_sum += float(b_stats.get("mean_max_visit", 0.0)) * float(r_cnt)
+                kl_prior_sum += float(chunk_kl.sum().item())
+                override_sum += float(b_stats.get("override_rate", 0.0)) * float(r_cnt)
+
+            out_probs[c_start:c_end] = chunk_probs.cpu().float()
+            out_q_gain[c_start:c_end] = chunk_q_gain.cpu().float()
+            out_root_v[c_start:c_end] = res.root_v.cpu().float()
+            out_v_mix[c_start:c_end] = chunk_v_mix.cpu().float()
+
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        mean_depth = float(np.mean(all_max_depths)) if all_max_depths else 0.0
+        max_depth = float(max(all_max_depths)) if all_max_depths else 0.0
+        mean_q_gain = float(out_q_gain.mean().item())
+        return out_probs, out_q_gain, out_root_v, out_v_mix, {
+            "roots": float(n_total),
+            "mean_q_gain": mean_q_gain,
+            "expected_q_gain": mean_q_gain,
+            "v_mix_mean": float(out_v_mix.mean().item()),
+            "root_v_mean": float(out_root_v.mean().item()),
+            "mean_z_m": z_m_sum / max(n_total, 1),
+            "mean_max_visit": max_visit_sum / max(n_total, 1),
+            "mean_kl_to_prior": kl_prior_sum / max(n_total, 1),
+            "override_rate": override_sum / max(n_total, 1),
+            "mean_tree_depth": mean_depth,
+            "max_tree_depth": max_depth,
+            "mean_lookahead_s": mean_depth * self.seconds_per_edge,
+            "max_lookahead_s": max_depth * self.seconds_per_edge,
+            "interior_visits_per_root": float(total_interior) / max(n_total, 1),
+            "terminal_hits": float(total_term_hits),
+            "wall_ms": wall_ms,
+            "roots_per_sec": float(n_total) / max(wall_ms / 1000.0, 1e-6),
         }

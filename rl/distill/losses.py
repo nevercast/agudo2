@@ -27,6 +27,7 @@ from rl.models.heads import (
     FACTORED_TOTAL_LOGITS,
     NEG_INF_MASK_VALUE,
     _logits29_to_padded8x5,
+    _probs29_to_padded8x5,
     factored_active_axis_mask,
 )
 
@@ -301,6 +302,73 @@ def solve_entropy_capped_temperature_factored(
 # ---------------------------------------------------------------------------
 # 2. Policy Distillation & Anchor KL Losses (Rusu et al., 2016; Schmitt et al., 2018)
 # ---------------------------------------------------------------------------
+
+
+def factored8_forward_kl_per_sample(
+    student_logits29: torch.Tensor,
+    target_probs29: torch.Tensor,
+    active_mask8: torch.Tensor,
+) -> torch.Tensor:
+    """Vectorized per-sample Forward KL [B] for factored8 (CUDA-Graph & torch.compile safe).
+
+    Computes sum_{d in active} KL(target_probs^(d) || softmax(student_logits^(d)))
+    with zero Python loops, zero `.item()` host syncs, and clean masking of illegal
+    or zero-mass target bins (zero `0 * -inf = NaN` in forward or backward).
+    """
+    z = student_logits29.float()
+    pad_z = _logits29_to_padded8x5(z)                                  # [B, 8, 5]
+    pad_p = _probs29_to_padded8x5(target_probs29.float())              # [B, 8, 5]
+    act_m = active_mask8.float()                                       # [B, 8]
+
+    # On-device valid bin slot mask (1 for real bins of each head, 0 for padded slots)
+    valid_slot = _probs29_to_padded8x5(torch.ones_like(z)) > 0.5       # [B, 8, 5]
+    legal = (pad_z > -1e8) & valid_slot
+    any_leg = legal.any(dim=-1, keepdim=True)
+    legal = torch.where(any_leg, legal, valid_slot)
+
+    log_q = F.log_softmax(pad_z.masked_fill(~legal, NEG_INF_MASK_VALUE), dim=-1)
+
+    t_raw = torch.where(legal, pad_p.clamp_min(0.0), torch.zeros_like(pad_p))
+    t_sum = t_raw.sum(dim=-1, keepdim=True)
+    n_leg = legal.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+    t_p = torch.where(t_sum > 1e-8, t_raw / t_sum.clamp_min(1e-8), legal.float() / n_leg)
+
+    log_p = torch.log(t_p.clamp_min(1e-8))
+    pos = legal & (t_p > 1e-8)
+    fwd_h = torch.where(
+        pos,
+        t_p * (log_p - log_q.clamp_min(-100.0)),
+        torch.zeros_like(t_p),
+    ).sum(dim=-1).clamp_min(0.0)                                       # [B, 8]
+    return (fwd_h * act_m).sum(dim=-1)                                 # [B]
+
+
+def discrete90_forward_kl_per_sample(
+    student_logits90: torch.Tensor,
+    target_probs90: torch.Tensor,
+    action_mask90: torch.Tensor,
+) -> torch.Tensor:
+    """Per-sample Forward KL [B] for discrete90 (CUDA-Graph & torch.compile safe, zero .item())."""
+    logits = student_logits90.float()
+    legal = action_mask90.bool() & (logits > -1e8)
+    any_leg = legal.any(dim=-1, keepdim=True)
+    legal = torch.where(any_leg, legal, torch.ones_like(legal))
+
+    log_q = F.log_softmax(logits.masked_fill(~legal, NEG_INF_MASK_VALUE), dim=-1)
+
+    t_raw = torch.where(legal, target_probs90.float().clamp_min(0.0), torch.zeros_like(logits))
+    t_sum = t_raw.sum(dim=-1, keepdim=True)
+    n_leg = legal.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+    t_p = torch.where(t_sum > 1e-8, t_raw / t_sum.clamp_min(1e-8), legal.float() / n_leg)
+
+    log_p = torch.log(t_p.clamp_min(1e-8))
+    pos = legal & (t_p > 1e-8)
+    return (
+        torch.where(pos, t_p * (log_p - log_q.clamp_min(-100.0)), torch.zeros_like(t_p))
+        .sum(dim=-1)
+        .clamp_min(0.0)
+    )
+
 
 def compute_denoised_kl_factored8(
     student_logits29: torch.Tensor,

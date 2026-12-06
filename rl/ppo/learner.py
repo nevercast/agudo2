@@ -16,6 +16,8 @@ from rl.models import (
     evaluate_factored_actions,
     factored_active_axis_mask,
 )
+from rl.models.entity_tx import NUM_DYNAMIC_TOKENS, PAD_FEATURE_DIM
+from rl.models.heads import NEG_INF_MASK_VALUE, _logits29_to_padded8x5
 from rl.ppo.buffer import RolloutSlot
 from rl.ppo.gae import (
     TERMINAL_NORMAL,
@@ -65,6 +67,10 @@ class PPOLearner:
         kl_prior_model: ActorCriticEntityTx | None = None,
         step_dt: float = 8.0 / 120.0,
         warmup_origin_step: int = 0,
+        exit_buffer: Any | None = None,
+        exit_aux_kl_lambda: float = 0.0,
+        exit_aux_batch_size: int = 512,
+        exit_aux_decay_with_age: bool = True,
     ) -> None:
         self.model = model.to(device)
         self.is_factored = bool(getattr(model, "is_factored", False))
@@ -74,6 +80,13 @@ class PPOLearner:
         self.use_bf16 = bool(cfg.use_bf16 and self.is_cuda)
         self.step_dt = float(step_dt)
         self.warmup_origin_step = int(warmup_origin_step)
+        self._exit_buffer = exit_buffer
+        self._exit_aux_kl_lambda = float(exit_aux_kl_lambda)
+        self._exit_aux_batch_size = max(1, int(exit_aux_batch_size))
+        self._exit_aux_decay_with_age = bool(exit_aux_decay_with_age)
+        self._exit_aux_active = bool(
+            exit_buffer is not None and self._exit_aux_kl_lambda > 0.0
+        )
         self.phi_replay_weight = float(phi_replay_weight)
         self.phi_replay_model: nn.Module | None = None
         if phi_replay_model is not None and self.phi_replay_weight > 0.0:
@@ -127,8 +140,9 @@ class PPOLearner:
         self._actor_lp_eval_fn = self._raw_actor_lp_fwd
         self._gae_fn = compute_two_head_gae
         self._compile_mode = str(getattr(cfg, "compile_learner_mode", "default") or "default")
-        if cfg.compile_learner and self.is_cuda:
-            c_kw: dict[str, Any] = {}
+        self._compile_learner = bool(cfg.compile_learner and self.is_cuda)
+        c_kw: dict[str, Any] = {}
+        if self._compile_learner:
             if self._compile_mode != "default":
                 c_kw["mode"] = self._compile_mode
             self._actor_loss_fn = torch.compile(self._raw_actor_loss, **c_kw)
@@ -136,6 +150,33 @@ class PPOLearner:
             self._critic_loss_fn = torch.compile(self._raw_critic_loss, **c_kw)
             self._critic_eval_fn = torch.compile(self._raw_critic_fwd, **c_kw)
             self._actor_lp_eval_fn = torch.compile(self._raw_actor_lp_fwd, **c_kw)
+
+        # Optional PPO-phase ExIt auxiliary forward-KL (100% inert when inactive: zero allocs/compiles)
+        self._lambda_exit_buf: torch.Tensor | None = None
+        self._exit_aux_kl_fn = None
+        self._factored8_kl_fn = None
+        self._discrete90_kl_fn = None
+        self._exit_bins90_t: torch.Tensor | None = None
+        if self._exit_aux_active:
+            from rl.distill.losses import (
+                discrete90_forward_kl_per_sample,
+                factored8_forward_kl_per_sample,
+            )
+
+            self._factored8_kl_fn = factored8_forward_kl_per_sample
+            self._discrete90_kl_fn = discrete90_forward_kl_per_sample
+            if self.is_factored and int(getattr(exit_buffer, "target_dim", 29)) == 90:
+                from rl.distill.teachers import BINS_90_TO_8
+
+                # Device-resident [8, 90] table avoids CPU->GPU copy inside CUDA-graph capture
+                self._exit_bins90_t = BINS_90_TO_8.t().contiguous().to(self.device)
+            self._lambda_exit_buf = torch.zeros((), dtype=torch.float32, device=self.device)
+            if self._compile_learner:
+                c_kw_exit = dict(c_kw)
+                c_kw_exit["dynamic"] = False
+                self._exit_aux_kl_fn = torch.compile(self._raw_exit_aux_kl_loss, **c_kw_exit)
+            else:
+                self._exit_aux_kl_fn = self._raw_exit_aux_kl_loss
 
         # Reusable 0-d GPU scalar buffers (avoids repeated tiny H2D allocs)
         self._ent_coef_buf = torch.zeros((), dtype=torch.float32, device=self.device)
@@ -153,6 +194,15 @@ class PPOLearner:
         self._use_step_graphs = bool(getattr(cfg, "use_learner_cuda_graph", True) and self.is_cuda)
         self._step_graph_state: dict[str, Any] | None = None
         self._fallback_graph_stream: torch.cuda.Stream | None = None
+
+    @torch.no_grad()
+    def reset_actor_momentum_inplace(self) -> None:
+        """Zero Adam first-moment (`exp_avg`) on actor params in-place, preserving `exp_avg_sq`
+        and tensor storage addresses so captured learner CUDA graphs remain valid."""
+        for p in self.actor_params:
+            st = self.actor_optimizer.state.get(p)
+            if st is not None and "exp_avg" in st:
+                st["exp_avg"].zero_()
 
     def invalidate_step_graphs(self) -> None:
         """Drop captured learner minibatch CUDA graphs (call after optimizer.load_state_dict)."""
@@ -428,6 +478,210 @@ class PPOLearner:
         else:
             g.replay()
         return st["out_pg"], st["out_ent"], st["out_kl"], st["out_clip"]
+
+    def _ensure_exit_aux_graph_buffers(self, st: dict[str, Any]) -> None:
+        """Lazily allocate static CUDA-graph buffers for ExIt aux KL ONLY when active & eff_lambda > 0."""
+        bs = int(self._exit_aux_batch_size)
+        if "s_aux_dyn" in st and st.get("s_aux_bs") == bs:
+            return
+        buf = self._exit_buffer
+        assert buf is not None
+        dev = self.device
+        obs_dtype = getattr(buf, "obs_dtype", torch.bfloat16 if self.use_bf16 else torch.float32)
+        for attr in ("dyn", "_dyn", "dyn_entities"):
+            t = getattr(buf, attr, None)
+            if isinstance(t, torch.Tensor):
+                obs_dtype = t.dtype
+                break
+        entity_dim = int(self.model.cfg.entity_dim)
+        num_actions = int(self.model.cfg.num_actions)
+        target_dim = int(getattr(buf, "target_dim", 29 if self.is_factored else num_actions))
+        pad_shape = (
+            tuple(st["s_pads"].shape[1:])
+            if st.get("s_pads") is not None
+            else (34, PAD_FEATURE_DIM)
+        )
+        st["s_aux_bs"] = bs
+        st["s_aux_dyn"] = torch.empty((bs, NUM_DYNAMIC_TOKENS, entity_dim), dtype=obs_dtype, device=dev)
+        st["s_aux_pad"] = torch.empty((bs, *pad_shape), dtype=obs_dtype, device=dev)
+        st["s_aux_emask"] = torch.empty((bs, NUM_DYNAMIC_TOKENS), dtype=torch.uint8, device=dev)
+        st["s_aux_amask"] = torch.empty((bs, num_actions), dtype=torch.uint8, device=dev)
+        st["s_aux_probs"] = torch.empty((bs, target_dim), dtype=torch.float32, device=dev)
+        st["out_exit_kl"] = torch.zeros((), dtype=torch.float32, device=dev)
+        st["actor_exit_graph"] = None
+        st["actor_exit_warmup"] = 0
+
+    def _run_graphed_actor_exit_step(
+        self, st: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dedicated CUDA-graphed actor step combining PPO loss + ExIt aux forward KL."""
+        micro_bs = int(st["micro_bs"])
+        accum = int(st["accum"])
+        assert self._exit_aux_kl_fn is not None and self._lambda_exit_buf is not None
+
+        def _body() -> None:
+            self.actor_optimizer.zero_grad(set_to_none=False)
+            if accum == 1:
+                loss, pg, ent, kl, cf = self._actor_loss_fn(
+                    st["s_ent"],
+                    st["s_emask"],
+                    st["s_amask"],
+                    st["s_act"],
+                    st["s_olp"],
+                    st["s_adv"],
+                    self._ent_coef_buf,
+                    st["s_w"],
+                    st["s_pads"],
+                )
+                loss.backward()
+            else:
+                pg = ent = kl = cf = None
+                s_pads = st["s_pads"]
+                for k in range(accum):
+                    a = k * micro_bs
+                    b = a + micro_bs
+                    loss, k_pg, k_ent, k_kl, k_cf = self._actor_loss_fn(
+                        st["s_ent"][a:b],
+                        st["s_emask"][a:b],
+                        st["s_amask"][a:b],
+                        st["s_act"][a:b],
+                        st["s_olp"][a:b],
+                        st["s_adv"][a:b],
+                        self._ent_coef_buf,
+                        st["s_w"][a:b],
+                        s_pads[a:b] if s_pads is not None else None,
+                    )
+                    loss.backward()
+                    pg = k_pg if pg is None else (pg + k_pg)
+                    ent = k_ent if ent is None else (ent + k_ent)
+                    kl = k_kl if kl is None else (kl + k_kl)
+                    cf = k_cf if cf is None else (cf + k_cf)
+            aux_loss, aux_kl = self._exit_aux_kl_fn(
+                st["s_aux_dyn"],
+                st["s_aux_pad"],
+                st["s_aux_emask"],
+                st["s_aux_amask"],
+                st["s_aux_probs"],
+                self._lambda_exit_buf,
+            )
+            aux_loss.backward()
+            if self.cfg.max_grad_norm > 0:
+                torch.nn.utils.clip_grad_norm_(self.actor_params, self.cfg.max_grad_norm)
+            self.actor_optimizer.step()
+            st["out_pg"].copy_(pg)
+            st["out_ent"].copy_(ent)
+            st["out_kl"].copy_(kl)
+            st["out_clip"].copy_(cf)
+            st["out_exit_kl"].copy_(aux_kl)
+
+        g = st["actor_exit_graph"]
+        if g is not None:
+            g.replay()
+            return st["out_pg"], st["out_ent"], st["out_kl"], st["out_clip"], st["out_exit_kl"]
+
+        if st["actor_exit_warmup"] < 2:
+            _body()
+            st["actor_exit_warmup"] += 1
+            return st["out_pg"], st["out_ent"], st["out_kl"], st["out_clip"], st["out_exit_kl"]
+
+        cur_stream = torch.cuda.current_stream(self.device)
+        use_fb = cur_stream == torch.cuda.default_stream(self.device)
+        if use_fb:
+            if self._fallback_graph_stream is None:
+                self._fallback_graph_stream = torch.cuda.Stream(device=self.device)
+            cap_stream = self._fallback_graph_stream
+            cap_stream.wait_stream(cur_stream)
+        else:
+            cap_stream = cur_stream
+
+        cap_stream.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=cap_stream):
+            _body()
+        st["actor_exit_graph"] = g
+        if use_fb:
+            with torch.cuda.stream(cap_stream):
+                g.replay()
+            cur_stream.wait_stream(cap_stream)
+        else:
+            g.replay()
+        return st["out_pg"], st["out_ent"], st["out_kl"], st["out_clip"], st["out_exit_kl"]
+
+    def _raw_exit_aux_kl_loss(
+        self,
+        dyn: torch.Tensor,
+        pad: torch.Tensor,
+        emask: torch.Tensor,
+        amask: torch.Tensor,
+        target_probs: torch.Tensor,
+        lambda_buf: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with self._autocast():
+            logits = self.model.actor_logits(dyn, emask, amask, pads=pad)
+        if target_probs.shape[-1] == 90 or not self.is_factored:
+            kl_fn = self._discrete90_kl_fn
+            if kl_fn is None:
+                from rl.distill.losses import discrete90_forward_kl_per_sample
+
+                kl_fn = discrete90_forward_kl_per_sample
+            if self.is_factored and target_probs.shape[-1] == 90:
+                active_mask = factored_active_axis_mask(dyn, amask)
+                if self._exit_bins90_t is not None:
+                    z = logits.float()
+                    padded = _logits29_to_padded8x5(z)
+                    legal_bins = padded > -1e8
+                    any_leg = legal_bins.any(dim=-1, keepdim=True)
+                    legal_bins = torch.where(any_leg, legal_bins, torch.ones_like(legal_bins))
+                    lp8x5 = F.log_softmax(
+                        padded.masked_fill(~legal_bins, NEG_INF_MASK_VALUE), dim=-1
+                    )
+                    idx = self._exit_bins90_t.unsqueeze(0).expand(z.shape[0], 8, 90)
+                    gathered = lp8x5.gather(2, idx)
+                    act = active_mask.to(dtype=torch.float32).unsqueeze(-1)
+                    gathered = torch.where(act > 0.0, gathered * act, torch.zeros_like(gathered))
+                    logits = gathered.sum(dim=1).masked_fill(~amask.bool(), NEG_INF_MASK_VALUE)
+                else:
+                    from rl.distill.teachers import factored29_logits_to_action90_logits
+
+                    logits = factored29_logits_to_action90_logits(
+                        logits, amask, active_mask8=active_mask
+                    )
+            kl_per = kl_fn(logits, target_probs, amask)
+        else:
+            kl_fn = self._factored8_kl_fn
+            if kl_fn is None:
+                from rl.distill.losses import factored8_forward_kl_per_sample
+
+                kl_fn = factored8_forward_kl_per_sample
+            active_mask = factored_active_axis_mask(dyn, amask)
+            kl_per = kl_fn(logits, target_probs, active_mask)
+        mean_kl = kl_per.mean()
+        loss = lambda_buf * mean_kl
+        return loss, mean_kl.detach()
+
+    @torch.no_grad()
+    def _exit_buffer_stats(self, current_step: int) -> tuple[int, float]:
+        """Return `(fresh_count, mean_age_steps)` for logging at end of PPO update."""
+        buf = self._exit_buffer
+        if buf is None:
+            return 0, 0.0
+        fresh_n = int(buf.fresh_count(current_step))
+        if fresh_n <= 0:
+            return 0, 0.0
+        mean_age_fn = getattr(buf, "mean_age_steps", None)
+        if callable(mean_age_fn):
+            return fresh_n, float(mean_age_fn(current_step))
+        created = getattr(buf, "created_step", None)
+        if isinstance(created, torch.Tensor):
+            fresh_idx = getattr(buf, "_fresh_indices", None)
+            if isinstance(fresh_idx, torch.Tensor) and int(fresh_idx.numel()) > 0:
+                ages = (int(current_step) - created.index_select(0, fresh_idx)).clamp_min(0)
+                return fresh_n, float(ages.float().mean().item())
+            size = int(getattr(buf, "size", 0))
+            if size > 0:
+                ages = (int(current_step) - created[:size]).clamp_min(0)
+                return fresh_n, float(ages.float().mean().item())
+        return fresh_n, 0.0
 
     def _get_full_mb_weights(self, mb_size: int) -> torch.Tensor:
         if self._cached_full_w is None or self._cached_full_w[0] != mb_size:
@@ -828,6 +1082,7 @@ class PPOLearner:
         ent_coef_override: float | None = None,
         train_player_mask: torch.Tensor | None = None,
         compute_plasticity: bool = False,
+        current_step: int | None = None,
     ) -> dict[str, float]:
         t0 = time.perf_counter()
         self.model.train()
@@ -1067,6 +1322,22 @@ class PPOLearner:
         self._kl_prior_coef_buf.fill_(cur_kl_prior_coef)
         kl_prior_coef_t = self._kl_prior_coef_buf
 
+        eff_step = int(timesteps) if current_step is None else int(current_step)
+        eff_exit_lambda = 0.0
+        exit_aux_step_active = False
+        if self._exit_aux_active and self._exit_buffer is not None and not actor_frozen:
+            eff_exit_lambda = float(
+                self._exit_buffer.effective_lambda(
+                    self._exit_aux_kl_lambda,
+                    eff_step,
+                    decay_with_age=self._exit_aux_decay_with_age,
+                )
+            )
+            if eff_exit_lambda > 0.0:
+                assert self._lambda_exit_buf is not None
+                self._lambda_exit_buf.fill_(eff_exit_lambda)
+                exit_aux_step_active = True
+
         # APPO / V-trace 1-lag decoupling (compiled static-shape actor log-prob pass, zero host sync)
         behavior_kl_t = torch.zeros((), dtype=torch.float32, device=self.device)
         behavior_rho_mean_t = torch.ones((), dtype=torch.float32, device=self.device)
@@ -1112,6 +1383,11 @@ class PPOLearner:
         sum_clip_frac = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_vs_loss = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_vh_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_exit_aux_kl: torch.Tensor | None = (
+            torch.zeros((), dtype=torch.float32, device=self.device)
+            if exit_aux_step_active
+            else None
+        )
         actor_updates = 0
         critic_updates = 0
         actor_stopped = actor_frozen
@@ -1217,6 +1493,28 @@ class PPOLearner:
                             approx_kl = k_kl if approx_kl is None else (approx_kl + k_kl)
                             clip_frac = k_cf if clip_frac is None else (clip_frac + k_cf)
                             kl_prior = k_klp if kl_prior is None else (kl_prior + k_klp)
+                        if exit_aux_step_active:
+                            assert (
+                                self._exit_buffer is not None
+                                and self._exit_aux_kl_fn is not None
+                                and self._lambda_exit_buf is not None
+                                and sum_exit_aux_kl is not None
+                            )
+                            aux_dyn, aux_pad, aux_emask, aux_amask, aux_probs = (
+                                self._exit_buffer.sample(
+                                    self._exit_aux_batch_size, current_step=eff_step
+                                )
+                            )
+                            aux_loss, aux_kl = self._exit_aux_kl_fn(
+                                aux_dyn,
+                                aux_pad,
+                                aux_emask,
+                                aux_amask,
+                                aux_probs,
+                                self._lambda_exit_buf,
+                            )
+                            aux_loss.backward()
+                            sum_exit_aux_kl += aux_kl
                         if self.cfg.max_grad_norm > 0:
                             torch.nn.utils.clip_grad_norm_(self.actor_params, self.cfg.max_grad_norm)
                         self.actor_optimizer.step()
@@ -1228,7 +1526,23 @@ class PPOLearner:
                         torch.index_select(train_actions, 0, idx, out=step_st["s_act"])
                         torch.index_select(train_old_lp, 0, idx, out=step_st["s_olp"])
                         torch.index_select(pol_adv, 0, idx, out=step_st["s_adv"])
-                        pg_loss, entropy, approx_kl, clip_frac = self._run_graphed_actor_step(step_st)
+                        if exit_aux_step_active:
+                            assert self._exit_buffer is not None and sum_exit_aux_kl is not None
+                            self._ensure_exit_aux_graph_buffers(step_st)
+                            self._exit_buffer.sample_into(
+                                step_st["s_aux_dyn"],
+                                step_st["s_aux_pad"],
+                                step_st["s_aux_emask"],
+                                step_st["s_aux_amask"],
+                                step_st["s_aux_probs"],
+                                current_step=eff_step,
+                            )
+                            pg_loss, entropy, approx_kl, clip_frac, aux_kl = (
+                                self._run_graphed_actor_exit_step(step_st)
+                            )
+                            sum_exit_aux_kl += aux_kl
+                        else:
+                            pg_loss, entropy, approx_kl, clip_frac = self._run_graphed_actor_step(step_st)
                 else:
                     mb_ent = train_entities[idx]
                     mb_emask = train_emask[idx]
@@ -1323,6 +1637,28 @@ class PPOLearner:
                             entropy = k_ent_v if entropy is None else (entropy + k_ent_v)
                             approx_kl = k_kl if approx_kl is None else (approx_kl + k_kl)
                             clip_frac = k_cf if clip_frac is None else (clip_frac + k_cf)
+                    if exit_aux_step_active:
+                        assert (
+                            self._exit_buffer is not None
+                            and self._exit_aux_kl_fn is not None
+                            and self._lambda_exit_buf is not None
+                            and sum_exit_aux_kl is not None
+                        )
+                        aux_dyn, aux_pad, aux_emask, aux_amask, aux_probs = (
+                            self._exit_buffer.sample(
+                                self._exit_aux_batch_size, current_step=eff_step
+                            )
+                        )
+                        aux_loss, aux_kl = self._exit_aux_kl_fn(
+                            aux_dyn,
+                            aux_pad,
+                            aux_emask,
+                            aux_amask,
+                            aux_probs,
+                            self._lambda_exit_buf,
+                        )
+                        aux_loss.backward()
+                        sum_exit_aux_kl += aux_kl
                     if self.cfg.max_grad_norm > 0:
                         torch.nn.utils.clip_grad_norm_(self.actor_params, self.cfg.max_grad_norm)
                     self.actor_optimizer.step()
@@ -1409,6 +1745,10 @@ class PPOLearner:
         ]
         if phi_replay_mean_t is not None and phi_replay_pbrs_std_t is not None:
             scalar_tensors.extend([phi_replay_mean_t, phi_replay_pbrs_std_t])
+        exit_aux_idx = -1
+        if exit_aux_step_active and sum_exit_aux_kl is not None:
+            exit_aux_idx = len(scalar_tensors)
+            scalar_tensors.append(sum_exit_aux_kl)
 
         vals_cpu = torch.stack(scalar_tensors).detach().cpu().tolist()
         (
@@ -1467,6 +1807,15 @@ class PPOLearner:
         if phi_replay_mean_t is not None and phi_replay_pbrs_std_t is not None:
             metrics["ppo/phi_replay_mean"] = float(vals_cpu[15])
             metrics["ppo/phi_replay_pbrs_std"] = float(vals_cpu[16])
+        if self._exit_aux_active and self._exit_buffer is not None:
+            v_exit_aux_kl = float(vals_cpu[exit_aux_idx]) if exit_aux_idx >= 0 else 0.0
+            fresh_n, mean_age = self._exit_buffer_stats(eff_step)
+            metrics["exit/ppo_aux_kl_loss"] = (
+                v_exit_aux_kl / denom_a if exit_aux_step_active else 0.0
+            )
+            metrics["exit/ppo_aux_kl_lambda"] = float(eff_exit_lambda)
+            metrics["exit/buffer_size"] = float(fresh_n)
+            metrics["exit/buffer_mean_age_steps"] = float(mean_age)
 
         if compute_plasticity:
             with torch.no_grad(), self._autocast():
