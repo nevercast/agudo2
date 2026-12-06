@@ -19,9 +19,22 @@ interface PositionedNode {
 
 const NODE_W = 224;
 const NODE_H = 74;
-const COL_GAP = 72;
+const COL_GAP = 104;
 const ROW_GAP = 24;
 const ISLAND_GAP = 42;
+
+function formatEdgeLabel(relation: string, branchStep?: number | null): string {
+  const shortRel =
+    relation === 'init_from_bundle'
+      ? 'branch'
+      : relation === 'init_actor_from_bundle'
+        ? 'actor'
+        : relation || 'branch';
+  if (branchStep != null && branchStep > 0) {
+    return `${shortRel} @ ${formatSteps(branchStep)}`;
+  }
+  return shortRel;
+}
 
 export const LineageView: React.FC<LineageViewProps> = ({
   lineage,
@@ -35,7 +48,12 @@ export const LineageView: React.FC<LineageViewProps> = ({
     const nodes = lineage?.nodes ?? [];
     const edges = lineage?.edges ?? [];
     if (nodes.length === 0) {
-      return { placed: [] as PositionedNode[], edges: [] as Array<{ x1: number; y1: number; x2: number; y2: number; relation: string }>, width: 640, height: 320 };
+      return {
+        placed: [] as PositionedNode[],
+        edges: [] as Array<{ x1: number; y1: number; x2: number; y2: number; label: string; isMidRun: boolean }>,
+        width: 640,
+        height: 320,
+      };
     }
 
     const byId = new Map<string, LineageNode>();
@@ -101,12 +119,18 @@ export const LineageView: React.FC<LineageViewProps> = ({
         const src = placedMap.get(e.source);
         const dst = placedMap.get(e.target);
         if (!src || !dst) return null;
+        const isMidRun =
+          e.branch_step != null &&
+          e.branch_step > 0 &&
+          src.node.step > 0 &&
+          e.branch_step < src.node.step * 0.98;
         return {
           x1: src.x + NODE_W,
           y1: src.y + NODE_H / 2,
           x2: dst.x,
           y2: dst.y + NODE_H / 2,
-          relation: e.relation,
+          label: formatEdgeLabel(e.relation, e.branch_step),
+          isMidRun,
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -162,16 +186,26 @@ export const LineageView: React.FC<LineageViewProps> = ({
               const d = `M ${e.x1} ${e.y1} C ${midX} ${e.y1}, ${midX} ${e.y2}, ${e.x2} ${e.y2}`;
               return (
                 <g key={`edge-${i}`}>
-                  <path d={d} fill="none" stroke="#2E3340" strokeWidth={1.5} />
-                  {e.relation && (
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke={e.isMidRun ? '#B86A14' : '#2E3340'}
+                    strokeDasharray={e.isMidRun ? '4 3' : undefined}
+                    strokeWidth={1.5}
+                  />
+                  {e.label && (
                     <text
                       x={midX}
                       y={(e.y1 + e.y2) / 2 - 5}
                       textAnchor="middle"
-                      fill="#5A6270"
+                      fill={e.isMidRun ? '#F59E2D' : '#6F7785'}
+                      stroke="#08090B"
+                      strokeWidth={3}
+                      paintOrder="stroke"
                       fontSize={9}
+                      className="tabular"
                     >
-                      {e.relation}
+                      {e.label}
                     </text>
                   )}
                 </g>

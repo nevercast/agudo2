@@ -20,7 +20,9 @@ from rl.eval.domain import (
     fit_bradley_terry,
 )
 from rl.telemetry import (
+    HardwareMonitor,
     TelemetryClient,
+    _parse_nvidia_smi_line,
     checkpoint_dict_from_bundle,
     push_diag_probes,
     push_eval_matches,
@@ -248,3 +250,50 @@ def test_telemetry_client_end_to_end_live_http(tmp_path: Path) -> None:
     finally:
         server.should_exit = True
         t.join(timeout=3.0)
+
+
+def test_hardware_monitor_parsing_and_throttling(monkeypatch: pytest.MonkeyPatch) -> None:
+    parsed = _parse_nvidia_smi_line("84, 412.5, 575.0, 2840, 64, 4301, 32607")
+    assert parsed["hw/gpu_util_pct"] == 84.0
+    assert parsed["hw/gpu_power_w"] == 412.5
+    assert parsed["hw/gpu_power_limit_w"] == 575.0
+    assert parsed["hw/gpu_power_pct"] == pytest.approx(71.7, abs=0.1)
+    assert parsed["hw/gpu_clock_mhz"] == 2840.0
+    assert parsed["hw/gpu_temp_c"] == 64.0
+    assert parsed["hw/gpu_mem_used_gb"] == pytest.approx(4301 / 1024.0, abs=0.02)
+    assert parsed["hw/gpu_mem_total_gb"] == pytest.approx(32607 / 1024.0, abs=0.02)
+
+    # Handles [N/A] power limits gracefully without crashing
+    partial = _parse_nvidia_smi_line("50, [N/A], [N/A], 1800, 52, 2048, 24576")
+    assert partial["hw/gpu_util_pct"] == 50.0
+    assert "hw/gpu_power_w" not in partial
+    assert partial["hw/gpu_clock_mhz"] == 1800.0
+
+    # Verify throttling and cgroup-style CPU calculation
+    fake_clock = [100.0]
+    monkeypatch.setattr("rl.telemetry.time.monotonic", lambda: fake_clock[0])
+    mon = HardwareMonitor(sample_interval_s=5.0)
+    mon._cpu_cores = 16.0
+    mon._use_cgroup_cpu = True
+    mon._prev_cpu_s = 10.0
+    mon._prev_cpu_wall = 100.0
+    monkeypatch.setattr("rl.telemetry._read_cgroup_cpu_usage_s", lambda: 80.0)
+    monkeypatch.setattr("rl.telemetry._read_ram_gb", lambda: (18.5, 64.0))
+    monkeypatch.setattr(mon, "_sample_gpu", lambda: dict(parsed))
+
+    fake_clock[0] = 105.0  # +5s wall, +70s CPU => 14.0 active cores => 87.5% of 16 vCPUs
+    first = mon.sample_if_due()
+    assert first["hw/cpu_cores"] == 16.0
+    assert first["hw/cpu_cores_active"] == pytest.approx(14.0, abs=0.05)
+    assert first["hw/cpu_util_pct"] == pytest.approx(87.5, abs=0.1)
+    assert first["hw/ram_used_gb"] == 18.5
+    assert first["hw/gpu_power_w"] == 412.5
+
+    # Within interval -> throttled (returns empty dict)
+    fake_clock[0] = 107.0
+    assert mon.sample_if_due() == {}
+
+    # Past interval -> samples again
+    fake_clock[0] = 110.5
+    second = mon.sample_if_due()
+    assert second["hw/gpu_clock_mhz"] == 2840.0

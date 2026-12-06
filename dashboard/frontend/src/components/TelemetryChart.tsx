@@ -5,6 +5,7 @@ export interface ChartPoint {
   x: number;
   y: number | null;
   iter?: number;
+  label?: string;
 }
 
 export interface MultiSeriesSpec {
@@ -20,6 +21,7 @@ export interface ChartMarker {
   id: string | number;
   x: number;
   label: string;
+  color?: string;
   highlighted?: boolean;
 }
 
@@ -35,6 +37,7 @@ export interface TelemetryChartProps {
   referenceLineLeft?: { value: number; label?: string };
   markers?: ChartMarker[];
   highlighted?: boolean;
+  showPoints?: boolean;
 }
 
 function niceTicks(min: number, max: number, count = 4): number[] {
@@ -121,6 +124,7 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
   referenceLineLeft,
   markers = [],
   highlighted = false,
+  showPoints = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 560, h: 228 });
@@ -142,6 +146,18 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
   }, []);
 
   const hasRightAxis = series.some((s) => s.axis === 'right');
+  const leftAxisColors = Array.from(
+    new Set(series.filter((s) => (s.axis ?? 'left') === 'left').map((s) => s.color))
+  );
+  const rightAxisColors = Array.from(
+    new Set(series.filter((s) => s.axis === 'right').map((s) => s.color))
+  );
+  const leftTickFill =
+    hasRightAxis && leftAxisColors.length === 1 ? leftAxisColors[0] : '#5A6270';
+  const leftTickOpacity = hasRightAxis && leftAxisColors.length === 1 ? 0.85 : 1;
+  const rightTickFill =
+    hasRightAxis && rightAxisColors.length === 1 ? rightAxisColors[0] : '#5A6270';
+  const rightTickOpacity = hasRightAxis && rightAxisColors.length === 1 ? 0.72 : 1;
   const padL = 50;
   const padR = hasRightAxis ? 48 : 16;
   const padT = 14;
@@ -201,14 +217,6 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
           if (v != null && Number.isFinite(v)) {
             if (v < mn) mn = v;
             if (v > mx) mx = v;
-          }
-        }
-        if (emaAlpha > 0) {
-          for (const v of sd.raw) {
-            if (v != null && Number.isFinite(v)) {
-              if (v < mn) mn = v;
-              if (v > mx) mx = v;
-            }
           }
         }
       }
@@ -366,7 +374,11 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
                   : defaultFormatAxis(lastVal)
                 : '—';
             return (
-              <span key={sd.spec.id} className="legend-item">
+              <span
+                key={sd.spec.id}
+                className="legend-item"
+                title={emaAlpha > 0 ? `${sd.spec.label} (EMA ${emaAlpha} latest)` : `${sd.spec.label} (raw latest)`}
+              >
                 <span className="legend-swatch" style={{ backgroundColor: sd.spec.color }} />
                 <span>{sd.spec.label}</span>
                 <span className="mono" style={{ color: '#EAECEF' }}>
@@ -398,6 +410,11 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
           </div>
         ) : (
           <svg width={size.w} height={size.h} style={{ display: 'block' }}>
+            <defs>
+              <clipPath id={`clip-${title.replace(/[^a-z0-9]/gi, '')}-${size.w}`}>
+                <rect x={padL} y={padT} width={plotW} height={plotH} />
+              </clipPath>
+            </defs>
             {leftTicks.map((t) => {
               const y = toY(t, 'left');
               return (
@@ -415,7 +432,8 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
                     x={padL - 7}
                     y={y + 3}
                     textAnchor="end"
-                    fill="#5A6270"
+                    fill={leftTickFill}
+                    fillOpacity={leftTickOpacity}
                     fontSize={10}
                     className="tabular"
                   >
@@ -433,7 +451,8 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
                   x={padL + plotW + 7}
                   y={y + 3}
                   textAnchor="start"
-                  fill="#5A6270"
+                  fill={rightTickFill}
+                  fillOpacity={rightTickOpacity}
                   fontSize={10}
                   className="tabular"
                 >
@@ -490,7 +509,10 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
                     x={padL + plotW - 4}
                     y={toY(referenceLineLeft.value, 'left') - 4}
                     textAnchor="end"
-                    fill="#8B929E"
+                    fill="#9AA2B1"
+                    stroke="#101216"
+                    strokeWidth={3.5}
+                    paintOrder="stroke"
                     fontSize={10}
                   >
                     {referenceLineLeft.label}
@@ -502,6 +524,7 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
             {/* Alert vertical crossing markers */}
             {visibleMarkers.map((m) => {
               const mx = toX(m.x);
+              const mkColor = m.highlighted ? '#FFB443' : (m.color ?? '#F59E2D');
               return (
                 <g key={`mk-${m.id}`}>
                   <line
@@ -509,16 +532,19 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
                     x2={mx}
                     y1={padT}
                     y2={padT + plotH}
-                    stroke={m.highlighted ? '#FFB443' : '#F59E2D'}
+                    stroke={mkColor}
                     strokeDasharray={m.highlighted ? undefined : '3 3'}
                     strokeWidth={m.highlighted ? 1.6 : 1}
-                    strokeOpacity={m.highlighted ? 0.95 : 0.65}
+                    strokeOpacity={m.highlighted ? 0.95 : 0.72}
                   />
                   <text
                     x={mx + (mx > padL + plotW * 0.72 ? -5 : 5)}
                     y={padT + 10}
                     textAnchor={mx > padL + plotW * 0.72 ? 'end' : 'start'}
-                    fill="#FFB443"
+                    fill={mkColor}
+                    stroke="#101216"
+                    strokeWidth={3}
+                    paintOrder="stroke"
                     fontSize={10}
                   >
                     {m.label}
@@ -527,34 +553,58 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
               );
             })}
 
-            {emaAlpha > 0 &&
-              prepared.map((sd) => {
-                const path = buildPath(sd.pts, sd.raw, sd.spec.axis ?? 'left');
-                return path ? (
-                  <path
-                    key={`raw-${sd.spec.id}`}
-                    d={path}
-                    fill="none"
-                    stroke={sd.spec.color}
-                    strokeOpacity={0.2}
-                    strokeWidth={1}
-                  />
-                ) : null;
-              })}
+            {emaAlpha > 0 && (
+              <g clipPath={`url(#clip-${title.replace(/[^a-z0-9]/gi, '')}-${size.w})`}>
+                {prepared.map((sd) => {
+                  const path = buildPath(sd.pts, sd.raw, sd.spec.axis ?? 'left');
+                  const rawOpacity = sd.pts.length > 300 ? 0.1 : 0.16;
+                  return path ? (
+                    <path
+                      key={`raw-${sd.spec.id}`}
+                      d={path}
+                      fill="none"
+                      stroke={sd.spec.color}
+                      strokeOpacity={rawOpacity}
+                      strokeWidth={1}
+                    />
+                  ) : null;
+                })}
+              </g>
+            )}
 
             {prepared.map((sd) => {
               const path = buildPath(sd.pts, sd.smooth, sd.spec.axis ?? 'left');
-              return path ? (
-                <path
-                  key={`line-${sd.spec.id}`}
-                  d={path}
-                  fill="none"
-                  stroke={sd.spec.color}
-                  strokeWidth={1.65}
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                />
-              ) : null;
+              const axis = sd.spec.axis ?? 'left';
+              return (
+                <g key={`line-${sd.spec.id}`}>
+                  {path && (
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke={sd.spec.color}
+                      strokeWidth={1.65}
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+                  )}
+                  {showPoints &&
+                    sd.pts.map((pt, i) => {
+                      const v = sd.smooth[i];
+                      if (v == null || !Number.isFinite(v) || !Number.isFinite(pt.x)) return null;
+                      return (
+                        <circle
+                          key={`pt-${sd.spec.id}-${i}`}
+                          cx={toX(pt.x)}
+                          cy={toY(v, axis)}
+                          r={3.2}
+                          fill={sd.spec.color}
+                          stroke="#08090B"
+                          strokeWidth={1.2}
+                        />
+                      );
+                    })}
+                </g>
+              );
             })}
 
             {dragStartPx !== null && dragCurrPx !== null && Math.abs(dragCurrPx - dragStartPx) > 4 && (
@@ -610,7 +660,14 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
             }
           >
             <div className="chart-tooltip-x">
-              {xMode === 'wall' ? formatDuration(hoverXVal) : formatSteps(hoverXVal)}
+              {(() => {
+                const matched = hoverMatches.find((hm) => hm.pt)?.pt;
+                const xStr =
+                  xMode === 'wall'
+                    ? formatDuration(matched ? matched.x : hoverXVal)
+                    : formatSteps(matched ? matched.x : hoverXVal);
+                return matched?.label ? `${matched.label} · ${xStr}` : xStr;
+              })()}
             </div>
             {hoverMatches.map((hm) => {
               const formatted =

@@ -665,8 +665,9 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                         seconds, goals_for, goals_against, mean_speed, sup_pct, bst_pct,
                         jump_pct, hb_pct, air_pct, high_air_pct, wall_or_high_pct,
                         has_flipped_pct, aerial_touches_z250, approx_touches,
-                        mean_touch_dv, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        mean_touch_dv, action_exact8_pct, action_axis_pct, action_l1_sim_pct,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(dedup_key) DO UPDATE SET
                         mean_speed = excluded.mean_speed,
                         sup_pct = excluded.sup_pct,
@@ -675,6 +676,9 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                         high_air_pct = excluded.high_air_pct,
                         aerial_touches_z250 = excluded.aerial_touches_z250,
                         mean_touch_dv = excluded.mean_touch_dv,
+                        action_exact8_pct = COALESCE(excluded.action_exact8_pct, diag_probes.action_exact8_pct),
+                        action_axis_pct = COALESCE(excluded.action_axis_pct, diag_probes.action_axis_pct),
+                        action_l1_sim_pct = COALESCE(excluded.action_l1_sim_pct, diag_probes.action_l1_sim_pct),
                         goals_for = excluded.goals_for,
                         goals_against = excluded.goals_against
                     """,
@@ -700,6 +704,9 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                         p.get("aerial_touches_z250"),
                         p.get("approx_touches"),
                         p.get("mean_touch_dv"),
+                        p.get("action_exact8_pct"),
+                        p.get("action_axis_pct"),
+                        p.get("action_l1_sim_pct"),
                         created_at,
                     ),
                 )

@@ -77,6 +77,7 @@ export interface RunSummary {
   heartbeat_age_s: number | null;
   latest: Record<string, number>;
   plasticity: Record<string, number>;
+  hardware?: Record<string, number>;
 }
 
 export interface AlertMarker {
@@ -102,6 +103,7 @@ export interface RunCompareEntry {
   parent_run_id: string | null;
   parent_policy_hash: string | null;
   parent_relation: string;
+  parent_step?: number | null;
   total_rows: number;
   returned_rows: number;
   summary: RunSummary;
@@ -246,6 +248,7 @@ export interface LineageEdge {
   source: string;
   target: string;
   relation: string;
+  branch_step?: number | null;
 }
 
 export interface LineageResponse {
@@ -333,6 +336,9 @@ export interface DiagSummaryRow {
   high_air_pct: number | null;
   aerial_touches_z250: number | null;
   mean_touch_dv: number | null;
+  closest_bot?: string | null;
+  closest_exact8_pct?: number | null;
+  closest_l1_sim_pct?: number | null;
   goals_for: number | null;
   goals_against: number | null;
 }
@@ -341,6 +347,9 @@ export interface DiagProbeRow extends DiagSummaryRow {
   id: number;
   opponent: string;
   seconds: number | null;
+  action_exact8_pct?: number | null;
+  action_axis_pct?: number | null;
+  action_l1_sim_pct?: number | null;
   created_at: string;
 }
 

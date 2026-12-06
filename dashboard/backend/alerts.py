@@ -185,14 +185,15 @@ def evaluate_alerts_for_run(
             if rid not in last_events:
                 last_events[rid] = (_parse_iso(ev["triggered_at"]), int(ev["iteration"]))
 
-    latest = recent[-1]
     now_ts = datetime.now(timezone.utc).timestamp()
     global_wh = db.get_setting("default_webhook_url", default_webhook_url) or default_webhook_url
 
     triggered_events: list[dict[str, Any]] = []
 
-    def _compute_point_value(idx: int, rule: dict[str, Any]) -> tuple[float | None, float | None]:
-        pt = recent[idx]
+    def _compute_point_value(
+        series: list[dict[str, Any]], idx: int, rule: dict[str, Any]
+    ) -> tuple[float | None, float | None]:
+        pt = series[idx]
         mkey = rule["metric_key"]
         val = _extract_metric(pt, mkey)
         if val is None:
@@ -206,7 +207,7 @@ def evaluate_alerts_for_run(
         target_wall = pt["wall_s"] - win_s
         min_span_s = max(10.0, win_s * 0.5)
         base_pt = None
-        for cand in recent[:idx]:
+        for cand in series[:idx]:
             if cand["wall_s"] <= target_wall:
                 base_pt = cand
             else:
@@ -235,21 +236,27 @@ def evaluate_alerts_for_run(
 
     for rule in matching_rules:
         rid = int(rule["id"])
+        mkey = rule["metric_key"]
+        series = [pt for pt in recent if _extract_metric(pt, mkey) is not None]
+        if not series:
+            continue
+        metric_latest = series[-1]
+
         min_wall = float(rule["min_elapsed_seconds"] or 0.0)
         min_steps = float(rule["min_steps"] or 0.0)
-        if latest["wall_s"] < min_wall or latest["timesteps"] < min_steps:
+        if metric_latest["wall_s"] < min_wall or metric_latest["timesteps"] < min_steps:
             continue
 
         cooldown = float(rule["cooldown_seconds"] or 0.0)
         if rid in last_events:
             last_ts, last_iter = last_events[rid]
-            if last_iter == latest["iteration"]:
+            if last_iter >= metric_latest["iteration"]:
                 continue
             if cooldown > 0 and (now_ts - last_ts) < cooldown:
                 continue
 
         needed_hits = max(1, min(max_hits, int(rule["consecutive_hits"] or 1)))
-        if len(recent) < needed_hits:
+        if len(series) < needed_hits:
             continue
 
         cond = rule["condition_type"]
@@ -259,11 +266,11 @@ def evaluate_alerts_for_run(
         latest_base: float | None = None
 
         for offset in range(needed_hits):
-            idx = len(recent) - 1 - offset
-            if recent[idx]["wall_s"] < min_wall or recent[idx]["timesteps"] < min_steps:
+            idx = len(series) - 1 - offset
+            if series[idx]["wall_s"] < min_wall or series[idx]["timesteps"] < min_steps:
                 all_hit = False
                 break
-            obs, base = _compute_point_value(idx, rule)
+            obs, base = _compute_point_value(series, idx, rule)
             if obs is None or not _matches_cond(obs, cond, threshold):
                 all_hit = False
                 break
@@ -285,8 +292,8 @@ def evaluate_alerts_for_run(
         }.get(cond, cond)
         msg = (
             f"{rule['name']}: {rule['metric_key']} {op_label} {threshold:g}{unit} "
-            f"(observed {latest_obs:.4g}{unit} at iter {latest['iteration']}, "
-            f"{latest['timesteps'] / 1e6:.2f}M steps)"
+            f"(observed {latest_obs:.4g}{unit} at iter {metric_latest['iteration']}, "
+            f"{metric_latest['timesteps'] / 1e6:.2f}M steps)"
         )
         now_iso = utc_now_iso()
         wh_url = (rule.get("webhook_url") or "").strip() or global_wh
@@ -305,9 +312,9 @@ def evaluate_alerts_for_run(
                     run_id,
                     rule["metric_key"],
                     now_iso,
-                    latest["iteration"],
-                    latest["timesteps"],
-                    latest["wall_s"],
+                    metric_latest["iteration"],
+                    metric_latest["timesteps"],
+                    metric_latest["wall_s"],
                     latest_obs,
                     latest_base,
                     msg,
@@ -323,9 +330,9 @@ def evaluate_alerts_for_run(
             "run_id": run_id,
             "metric_key": rule["metric_key"],
             "triggered_at": now_iso,
-            "iteration": latest["iteration"],
-            "timesteps": latest["timesteps"],
-            "wall_s": latest["wall_s"],
+            "iteration": metric_latest["iteration"],
+            "timesteps": metric_latest["timesteps"],
+            "wall_s": metric_latest["wall_s"],
             "observed_value": latest_obs,
             "baseline_value": latest_base,
             "message": msg,

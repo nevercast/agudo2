@@ -147,6 +147,9 @@ CREATE TABLE IF NOT EXISTS diag_probes (
     aerial_touches_z250 INTEGER,
     approx_touches INTEGER,
     mean_touch_dv REAL,
+    action_exact8_pct REAL,
+    action_axis_pct REAL,
+    action_l1_sim_pct REAL,
     created_at TEXT NOT NULL
 );
 
@@ -216,14 +219,22 @@ class TelemetryDB:
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA cache_size = -8000")
         return conn
 
     def _init_schema(self) -> None:
         with self.write_conn() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA_SQL)
+            # Idempotent additive migrations for existing SQLite volumes
+            diag_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(diag_probes)").fetchall()
+            }
+            for col in ("action_exact8_pct", "action_axis_pct", "action_l1_sim_pct"):
+                if col not in diag_cols:
+                    conn.execute(f"ALTER TABLE diag_probes ADD COLUMN {col} REAL")
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:

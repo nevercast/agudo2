@@ -21,6 +21,11 @@ const COMMON_METRICS = [
   'league/main_winrate_vs_zoo',
   'ppo/goals_per_min',
   'ppo/clip_fraction',
+  'hw/gpu_temp_c',
+  'hw/gpu_power_w',
+  'hw/gpu_clock_mhz',
+  'hw/gpu_util_pct',
+  'hw/cpu_util_pct',
 ];
 
 export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({

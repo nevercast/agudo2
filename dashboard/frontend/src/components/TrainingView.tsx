@@ -36,7 +36,73 @@ function chartMatchesMetric(chartKey: string, metricKey: string | undefined): bo
   if (chartKey === 'league') return metricKey.includes('winrate') || metricKey.includes('zoo');
   if (chartKey === 'stability') return metricKey.includes('kl') || metricKey.includes('entropy');
   if (chartKey === 'throughput') return metricKey.includes('sps');
+  if (chartKey === 'hw_power') {
+    return (
+      metricKey.startsWith('hw/gpu_power') ||
+      metricKey.startsWith('hw/gpu_clock') ||
+      metricKey.startsWith('hw/gpu_temp')
+    );
+  }
+  if (chartKey === 'hw_util') {
+    return (
+      metricKey.startsWith('hw/gpu_util') ||
+      metricKey.startsWith('hw/cpu_') ||
+      metricKey.startsWith('hw/ram_') ||
+      metricKey.startsWith('hw/gpu_mem')
+    );
+  }
   return false;
+}
+
+function formatHwHeaderSummary(hw: Record<string, number> | undefined): string {
+  if (!hw) return '';
+  const parts: string[] = [];
+  if (typeof hw['hw/gpu_util_pct'] === 'number') {
+    parts.push(`GPU ${Math.round(hw['hw/gpu_util_pct'])}%`);
+  }
+  if (typeof hw['hw/gpu_power_w'] === 'number') {
+    const pwr = Math.round(hw['hw/gpu_power_w']);
+    const lim = hw['hw/gpu_power_limit_w'];
+    parts.push(typeof lim === 'number' && lim > 0 ? `${pwr}/${Math.round(lim)}W` : `${pwr}W`);
+  }
+  if (typeof hw['hw/gpu_clock_mhz'] === 'number') {
+    parts.push(`${Math.round(hw['hw/gpu_clock_mhz']).toLocaleString()} MHz`);
+  }
+  if (typeof hw['hw/gpu_temp_c'] === 'number') {
+    parts.push(`${Math.round(hw['hw/gpu_temp_c'])}°C`);
+  }
+  if (typeof hw['hw/gpu_mem_used_gb'] === 'number') {
+    const used = hw['hw/gpu_mem_used_gb'].toFixed(1);
+    const tot = hw['hw/gpu_mem_total_gb'];
+    parts.push(typeof tot === 'number' && tot > 0 ? `VRAM ${used}/${tot.toFixed(0)}G` : `VRAM ${used}G`);
+  }
+  if (typeof hw['hw/cpu_util_pct'] === 'number') {
+    const cpuPct = Math.round(hw['hw/cpu_util_pct']);
+    const act = hw['hw/cpu_cores_active'];
+    const cor = hw['hw/cpu_cores'];
+    if (typeof act === 'number' && typeof cor === 'number' && cor > 0) {
+      parts.push(`CPU ${cpuPct}% (${act.toFixed(1)}/${cor.toFixed(0)}c)`);
+    } else {
+      parts.push(`CPU ${cpuPct}%`);
+    }
+  }
+  return parts.join(' · ');
+}
+
+function stripCommonRunPrefix(names: string[]): string[] {
+  if (names.length < 2) return names;
+  let prefix = names[0];
+  for (let i = 1; i < names.length; i++) {
+    while (prefix.length > 0 && !names[i].startsWith(prefix)) {
+      prefix = prefix.slice(0, -1);
+    }
+  }
+  // Snap prefix back to a clean delimiter (- or _) so we never split mid-word
+  const cut = Math.max(prefix.lastIndexOf('-'), prefix.lastIndexOf('_'));
+  if (cut < 3) return names;
+  const trimmed = prefix.slice(0, cut + 1);
+  const res = names.map((n) => n.slice(trimmed.length));
+  return res.every((r) => r.length >= 3) ? res : names;
 }
 
 export const TrainingView: React.FC<TrainingViewProps> = ({
@@ -50,7 +116,9 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
 }) => {
   const [xMode, setXMode] = useState<'steps' | 'wall'>('steps');
   const [emaAlpha, setEmaAlpha] = useState<number>(0.1);
+  const [chainLineage, setChainLineage] = useState<boolean>(false);
   const [zoomXRange, setZoomXRange] = useState<[number, number] | null>(null);
+  const [hwOpen, setHwOpen] = useState<boolean>(false);
   const [configOpen, setConfigOpen] = useState<boolean>(false);
 
   const runs: RunCompareEntry[] = useMemo(() => {
@@ -104,41 +172,104 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
   const getX = (row: Record<string, number | undefined>) =>
     xMode === 'wall' ? Number(row.wall_s ?? 0) : Number(row.timesteps ?? row.iteration ?? 0);
 
+  // Short legend labels with shared prefix stripped in multi-run mode
+  const shortRunNames = isMulti
+    ? stripCommonRunPrefix(runs.map((r) => r.display_name))
+    : runs.map((r) => r.display_name);
+
+  // Compute lineage X offsets when comparing parent + child runs
+  const runById = new Map(runs.map((r) => [r.run_id, r]));
+  const lineageOffsetFor = (run: RunCompareEntry, visited = new Set<string>()): number => {
+    if (!run.parent_run_id || visited.has(run.run_id)) return 0;
+    const parent = runById.get(run.parent_run_id);
+    if (!parent) return 0;
+    visited.add(run.run_id);
+    const parentBase = lineageOffsetFor(parent, visited);
+    if (xMode === 'wall') {
+      return parentBase + Number(parent.summary.wall_s ?? 0);
+    }
+    const stepOff =
+      run.parent_step != null && run.parent_step > 0
+        ? run.parent_step
+        : Number(parent.summary.timesteps ?? 0);
+    return parentBase + stepOff;
+  };
+  const lineageOffsets = new Map(runs.map((r) => [r.run_id, lineageOffsetFor(r)]));
+  const hasLineageChain = isMulti && runs.some((r) => (lineageOffsets.get(r.run_id) ?? 0) > 0);
+  const effectiveChain = chainLineage && hasLineageChain;
+
+  // Compute shared overlap span across compared runs (for one-click Fit Overlap)
+  const runMaxXs = runs
+    .map((r) => (r.rows.length > 0 ? getX(r.rows[r.rows.length - 1]) : 0))
+    .filter((v) => v > 0);
+  const minRunSpan = runMaxXs.length >= 2 ? Math.min(...runMaxXs) : 0;
+  const maxRunSpan = runMaxXs.length >= 2 ? Math.max(...runMaxXs) : 0;
+  const canFitOverlap = isMulti && !effectiveChain && minRunSpan > 0 && maxRunSpan > minRunSpan * 1.2;
+
   const buildRunSeries = (
     metricKey: string,
-    opts?: { axis?: 'left' | 'right'; scale?: number; format?: (v: number) => string; suffix?: string }
+    opts?: {
+      axis?: 'left' | 'right';
+      scale?: number;
+      format?: (v: number) => string;
+      suffix?: string;
+      skipWarmupIters?: number;
+      sparse?: boolean;
+    }
   ): MultiSeriesSpec[] => {
     const scale = opts?.scale ?? 1;
-    return runs.map((r, idx) => ({
-      id: `${r.run_id}:${metricKey}`,
-      label: isMulti ? `${r.display_name}${opts?.suffix ? ` ${opts.suffix}` : ''}` : opts?.suffix || metricKey,
-      color: RUN_PALETTE[idx % RUN_PALETTE.length],
-      axis: opts?.axis ?? 'left',
-      format: opts?.format,
-      points: r.rows.map((row) => {
-        const raw = row[metricKey];
-        return {
-          x: getX(row),
-          y: typeof raw === 'number' && Number.isFinite(raw) ? raw * scale : null,
-          iter: row.iteration,
-        };
-      }),
-    }));
+    const skipWarmup = opts?.skipWarmupIters ?? 0;
+    const sparse = opts?.sparse ?? false;
+    return runs.map((r, idx) => {
+      const xOff = effectiveChain ? (lineageOffsets.get(r.run_id) ?? 0) : 0;
+      let srcRows =
+        skipWarmup > 0 && r.rows.length > skipWarmup + 3
+          ? r.rows.filter((row) => (row.iteration ?? 0) > skipWarmup)
+          : r.rows;
+      if (sparse) {
+        srcRows = srcRows.filter((row) => {
+          const raw = row[metricKey];
+          return typeof raw === 'number' && Number.isFinite(raw);
+        });
+      }
+      return {
+        id: `${r.run_id}:${metricKey}`,
+        label: isMulti
+          ? `${shortRunNames[idx]}${opts?.suffix ? ` ${opts.suffix}` : ''}`
+          : opts?.suffix || metricKey,
+        color: RUN_PALETTE[idx % RUN_PALETTE.length],
+        axis: opts?.axis ?? 'left',
+        format: opts?.format,
+        points: srcRows.map((row) => {
+          const raw = row[metricKey];
+          return {
+            x: getX(row) + xOff,
+            y: typeof raw === 'number' && Number.isFinite(raw) ? raw * scale : null,
+            iter: row.iteration,
+          };
+        }),
+      };
+    });
   };
 
   const markersForChart = (chartKey: string): ChartMarker[] => {
     const out: ChartMarker[] = [];
-    for (const r of runs) {
+    runs.forEach((r, idx) => {
+      const xOff = effectiveChain ? (lineageOffsets.get(r.run_id) ?? 0) : 0;
+      const runColor = RUN_PALETTE[idx % RUN_PALETTE.length];
       for (const m of r.alert_markers ?? []) {
         if (!chartMatchesMetric(chartKey, m.metric_key)) continue;
+        // Hide acknowledged alerts unless explicitly focused from the Alerts drawer
+        if (m.acknowledged && focusedAlert?.id !== m.id) continue;
         out.push({
           id: m.id,
-          x: xMode === 'wall' ? m.wall_s : m.timesteps,
+          x: (xMode === 'wall' ? m.wall_s : m.timesteps) + xOff,
           label: m.rule_name,
+          color: runColor,
           highlighted: focusedAlert?.id === m.id,
         });
       }
-    }
+    });
     return out;
   };
 
@@ -189,16 +320,19 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
   const throughputSeries: MultiSeriesSpec[] = isMulti
     ? buildRunSeries('perf/overall_sps', {
         format: (v) => Math.round(v).toLocaleString(),
+        skipWarmupIters: 2,
       })
     : [
         ...buildRunSeries('perf/overall_sps', {
           suffix: 'overall',
           format: (v) => Math.round(v).toLocaleString(),
+          skipWarmupIters: 2,
         }),
         {
           ...buildRunSeries('perf/collect_sps', {
             suffix: 'collect',
             format: (v) => Math.round(v).toLocaleString(),
+            skipWarmupIters: 2,
           })[0],
           color: '#D8DCE3',
         },
@@ -206,10 +340,78 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
           ...buildRunSeries('perf/consume_sps', {
             suffix: 'consume',
             format: (v) => Math.round(v).toLocaleString(),
+            skipWarmupIters: 2,
           })[0],
           color: '#8B929E',
         },
       ];
+
+  const hasHardware = runs.some(
+    (r) =>
+      Object.keys(r.summary.hardware ?? {}).length > 0 ||
+      r.rows.some((row) =>
+        Object.keys(row).some((k) => k.startsWith('hw/') && typeof row[k] === 'number')
+      )
+  );
+  const effectiveHwOpen = hwOpen || Boolean(focusedAlert?.metric_key?.startsWith('hw/'));
+  const primaryHw = primary.summary.hardware ?? {};
+  const primaryTdpLimit =
+    typeof primaryHw['hw/gpu_power_limit_w'] === 'number' && primaryHw['hw/gpu_power_limit_w'] > 0
+      ? primaryHw['hw/gpu_power_limit_w']
+      : null;
+  const hwHeaderSummary = isMulti
+    ? `${runs.filter((r) => Object.keys(r.summary.hardware ?? {}).length > 0).length}/${runs.length} runs reporting`
+    : formatHwHeaderSummary(primaryHw);
+
+  const hwPowerSeries: MultiSeriesSpec[] = !hasHardware
+    ? []
+    : isMulti
+      ? buildRunSeries('hw/gpu_power_w', {
+          format: (v) => `${Math.round(v)} W`,
+          sparse: true,
+        })
+      : [
+          ...buildRunSeries('hw/gpu_power_w', {
+            axis: 'left',
+            suffix: 'power',
+            format: (v) => `${Math.round(v)} W`,
+            sparse: true,
+          }),
+          {
+            ...buildRunSeries('hw/gpu_clock_mhz', {
+              axis: 'right',
+              suffix: 'clock',
+              format: (v) => `${Math.round(v).toLocaleString()} MHz`,
+              sparse: true,
+            })[0],
+            color: '#D8DCE3',
+          },
+        ];
+
+  const hwUtilSeries: MultiSeriesSpec[] = !hasHardware
+    ? []
+    : isMulti
+      ? buildRunSeries('hw/cpu_util_pct', {
+          format: (v) => `${v.toFixed(1)}%`,
+          sparse: true,
+        })
+      : [
+          ...buildRunSeries('hw/gpu_util_pct', {
+            axis: 'left',
+            suffix: 'GPU',
+            format: (v) => `${v.toFixed(0)}%`,
+            sparse: true,
+          }),
+          {
+            ...buildRunSeries('hw/cpu_util_pct', {
+              axis: 'right',
+              suffix: 'CPU',
+              format: (v) => `${v.toFixed(1)}%`,
+              sparse: true,
+            })[0],
+            color: '#D8DCE3',
+          },
+        ];
 
   return (
     <>
@@ -399,11 +601,40 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
 
       {/* Chart Controls */}
       <div className="section-toolbar">
-        <div className="section-label">{isMulti ? 'Overlaid Metrics' : 'Metrics'}</div>
+        <div className="section-label">
+          {isMulti
+            ? effectiveChain
+              ? 'Chained Lineage Metrics'
+              : 'Overlaid Metrics'
+            : 'Metrics'}
+        </div>
         <div className="toolbar-group">
           {zoomXRange && (
             <button type="button" className="btn-control" onClick={() => setZoomXRange(null)}>
               Reset Zoom
+            </button>
+          )}
+          {canFitOverlap && (
+            <button
+              type="button"
+              className={`btn-control ${zoomXRange && Math.abs(zoomXRange[1] - minRunSpan) < minRunSpan * 0.02 ? 'active' : ''}`}
+              onClick={() => setZoomXRange([0, minRunSpan])}
+              title="Zoom X-axis to the shared step/time range of the shortest compared run"
+            >
+              Fit Overlap
+            </button>
+          )}
+          {hasLineageChain && (
+            <button
+              type="button"
+              className={`btn-control ${effectiveChain ? 'active' : ''}`}
+              onClick={() => {
+                setChainLineage((prev) => !prev);
+                setZoomXRange(null);
+              }}
+              title="Offset child runs to continue directly from their parent's branch step"
+            >
+              Chain Lineage
             </button>
           )}
           <div className="segmented" role="group" aria-label="X Axis">
@@ -503,6 +734,317 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
         />
       </div>
 
+      {/* Collapsible Hardware Telemetry (GPU Power/TDP, Clocks, Temp, VRAM, Container CPU & RAM) */}
+      {hasHardware && (
+        <div className="accordion-card">
+          <button
+            type="button"
+            className="accordion-trigger"
+            onClick={() => setHwOpen((prev) => !prev)}
+            aria-expanded={effectiveHwOpen}
+          >
+            <span>Hardware Telemetry</span>
+            <span
+              className="muted-text mono tabular"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}
+            >
+              {hwHeaderSummary && <span style={{ color: '#D8DCE3' }}>{hwHeaderSummary}</span>}
+              <span>{effectiveHwOpen ? '− Collapse' : '+ Expand'}</span>
+            </span>
+          </button>
+
+          {effectiveHwOpen && (
+            <div
+              style={{
+                padding: '14px 16px 16px',
+                borderTop: '1px solid #232730',
+                background: '#08090B',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '14px',
+              }}
+            >
+              {!isMulti ? (
+                <div className="bm-stats-4">
+                  <div className="kpi-card">
+                    <div className="kpi-label">
+                      <span>GPU Load &amp; Clock</span>
+                      {primary.gpu_name && (
+                        <span className="dim-text" style={{ textTransform: 'none', fontWeight: 400 }}>
+                          {primary.gpu_name.replace(/^NVIDIA\s+/i, '')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="kpi-value">
+                      {primaryHw['hw/gpu_util_pct'] != null
+                        ? `${Math.round(primaryHw['hw/gpu_util_pct'])}%`
+                        : '—'}
+                    </div>
+                    <div className="kpi-meta">
+                      <span>
+                        {primaryHw['hw/gpu_clock_mhz'] != null
+                          ? `${Math.round(primaryHw['hw/gpu_clock_mhz']).toLocaleString()} MHz`
+                          : 'Clock —'}
+                      </span>
+                      <span>
+                        {primaryHw['hw/gpu_temp_c'] != null
+                          ? `${Math.round(primaryHw['hw/gpu_temp_c'])}°C`
+                          : 'Temp —'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="kpi-card">
+                    <div className="kpi-label">Power / TDP</div>
+                    <div className="kpi-value">
+                      {primaryHw['hw/gpu_power_w'] != null
+                        ? `${Math.round(primaryHw['hw/gpu_power_w'])} W`
+                        : '—'}
+                      {primaryTdpLimit != null && (
+                        <span className="muted-text" style={{ fontSize: '14px', fontWeight: 500 }}>
+                          {' '}
+                          / {Math.round(primaryTdpLimit)}W
+                        </span>
+                      )}
+                    </div>
+                    {primaryHw['hw/gpu_power_pct'] != null && (
+                      <div className="progress-track">
+                        <div
+                          className="progress-fill"
+                          style={{ width: `${Math.min(100, Math.max(0, primaryHw['hw/gpu_power_pct']))}%` }}
+                        />
+                      </div>
+                    )}
+                    <div className="kpi-meta">
+                      <span>
+                        {primaryHw['hw/gpu_power_pct'] != null
+                          ? `${primaryHw['hw/gpu_power_pct'].toFixed(0)}% of TDP`
+                          : 'TDP —'}
+                      </span>
+                      <span>
+                        {primaryTdpLimit != null && primaryHw['hw/gpu_power_w'] != null
+                          ? `${Math.max(0, Math.round(primaryTdpLimit - primaryHw['hw/gpu_power_w']))}W headroom`
+                          : ''}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="kpi-card">
+                    <div className="kpi-label">CPU Load</div>
+                    <div className="kpi-value">
+                      {primaryHw['hw/cpu_util_pct'] != null
+                        ? `${primaryHw['hw/cpu_util_pct'].toFixed(0)}%`
+                        : '—'}
+                    </div>
+                    {primaryHw['hw/cpu_util_pct'] != null && (
+                      <div className="progress-track">
+                        <div
+                          className="progress-fill"
+                          style={{
+                            width: `${Math.min(100, Math.max(0, primaryHw['hw/cpu_util_pct']))}%`,
+                            background: '#D8DCE3',
+                          }}
+                        />
+                      </div>
+                    )}
+                    <div className="kpi-meta">
+                      <span>
+                        {primaryHw['hw/cpu_cores_active'] != null && primaryHw['hw/cpu_cores'] != null
+                          ? `${primaryHw['hw/cpu_cores_active'].toFixed(1)} / ${primaryHw['hw/cpu_cores'].toFixed(0)} vCPU`
+                          : primaryHw['hw/cpu_cores'] != null
+                            ? `${primaryHw['hw/cpu_cores'].toFixed(0)} vCPU`
+                            : 'vCPU —'}
+                      </span>
+                      <span>
+                        {primaryHw['hw/ram_used_gb'] != null
+                          ? primaryHw['hw/ram_total_gb'] != null
+                            ? `RAM ${primaryHw['hw/ram_used_gb'].toFixed(1)}/${primaryHw['hw/ram_total_gb'].toFixed(0)}G`
+                            : `RAM ${primaryHw['hw/ram_used_gb'].toFixed(1)}G`
+                          : ''}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="kpi-card">
+                    <div className="kpi-label">VRAM</div>
+                    <div className="kpi-value">
+                      {primaryHw['hw/gpu_mem_used_gb'] != null
+                        ? `${primaryHw['hw/gpu_mem_used_gb'].toFixed(1)} GB`
+                        : '—'}
+                      {primaryHw['hw/gpu_mem_total_gb'] != null && (
+                        <span className="muted-text" style={{ fontSize: '14px', fontWeight: 500 }}>
+                          {' '}
+                          / {primaryHw['hw/gpu_mem_total_gb'].toFixed(0)}G
+                        </span>
+                      )}
+                    </div>
+                    {primaryHw['hw/gpu_mem_used_gb'] != null &&
+                      primaryHw['hw/gpu_mem_total_gb'] != null &&
+                      primaryHw['hw/gpu_mem_total_gb'] > 0 && (
+                        <div className="progress-track">
+                          <div
+                            className="progress-fill"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                (100 * primaryHw['hw/gpu_mem_used_gb']) /
+                                  primaryHw['hw/gpu_mem_total_gb']
+                              )}%`,
+                              background: '#8B929E',
+                            }}
+                          />
+                        </div>
+                      )}
+                    <div className="kpi-meta">
+                      <span>
+                        {primaryHw['hw/gpu_mem_used_gb'] != null &&
+                        primaryHw['hw/gpu_mem_total_gb'] != null &&
+                        primaryHw['hw/gpu_mem_total_gb'] > 0
+                          ? `${(
+                              (100 * primaryHw['hw/gpu_mem_used_gb']) /
+                              primaryHw['hw/gpu_mem_total_gb']
+                            ).toFixed(0)}% used`
+                          : ''}
+                      </span>
+                      <span>
+                        {primaryHw['hw/gpu_mem_used_gb'] != null &&
+                        primaryHw['hw/gpu_mem_total_gb'] != null
+                          ? `${Math.max(
+                              0,
+                              primaryHw['hw/gpu_mem_total_gb'] - primaryHw['hw/gpu_mem_used_gb']
+                            ).toFixed(1)}G free`
+                          : ''}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="table-card">
+                  <div className="table-scroll">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Run</th>
+                          <th>GPU</th>
+                          <th className="num">GPU Util</th>
+                          <th className="num">Power / TDP</th>
+                          <th className="num">SM Clock</th>
+                          <th className="num">Temp</th>
+                          <th className="num">VRAM</th>
+                          <th className="num">CPU Util</th>
+                          <th className="num">vCPU Active</th>
+                          <th className="num">RAM</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {runs.map((r, idx) => {
+                          const hw = r.summary.hardware ?? {};
+                          return (
+                            <tr key={r.run_id}>
+                              <td>
+                                <span
+                                  className="run-pill-swatch"
+                                  style={{
+                                    display: 'inline-block',
+                                    marginRight: '8px',
+                                    backgroundColor: RUN_PALETTE[idx % RUN_PALETTE.length],
+                                  }}
+                                />
+                                <span className="mono">{r.display_name}</span>
+                              </td>
+                              <td className="muted-text">
+                                {r.gpu_name ? r.gpu_name.replace(/^NVIDIA\s+/i, '') : '—'}
+                              </td>
+                              <td className="num">
+                                {hw['hw/gpu_util_pct'] != null
+                                  ? `${Math.round(hw['hw/gpu_util_pct'])}%`
+                                  : '—'}
+                              </td>
+                              <td className="num">
+                                {hw['hw/gpu_power_w'] != null
+                                  ? hw['hw/gpu_power_limit_w'] != null
+                                    ? `${Math.round(hw['hw/gpu_power_w'])}/${Math.round(hw['hw/gpu_power_limit_w'])}W`
+                                    : `${Math.round(hw['hw/gpu_power_w'])}W`
+                                  : '—'}
+                              </td>
+                              <td className="num">
+                                {hw['hw/gpu_clock_mhz'] != null
+                                  ? `${Math.round(hw['hw/gpu_clock_mhz']).toLocaleString()} MHz`
+                                  : '—'}
+                              </td>
+                              <td className="num">
+                                {hw['hw/gpu_temp_c'] != null
+                                  ? `${Math.round(hw['hw/gpu_temp_c'])}°C`
+                                  : '—'}
+                              </td>
+                              <td className="num">
+                                {hw['hw/gpu_mem_used_gb'] != null
+                                  ? hw['hw/gpu_mem_total_gb'] != null
+                                    ? `${hw['hw/gpu_mem_used_gb'].toFixed(1)}/${hw['hw/gpu_mem_total_gb'].toFixed(0)}G`
+                                    : `${hw['hw/gpu_mem_used_gb'].toFixed(1)}G`
+                                  : '—'}
+                              </td>
+                              <td className="num">
+                                {hw['hw/cpu_util_pct'] != null
+                                  ? `${hw['hw/cpu_util_pct'].toFixed(0)}%`
+                                  : '—'}
+                              </td>
+                              <td className="num">
+                                {hw['hw/cpu_cores_active'] != null && hw['hw/cpu_cores'] != null
+                                  ? `${hw['hw/cpu_cores_active'].toFixed(1)}/${hw['hw/cpu_cores'].toFixed(0)}`
+                                  : '—'}
+                              </td>
+                              <td className="num">
+                                {hw['hw/ram_used_gb'] != null
+                                  ? hw['hw/ram_total_gb'] != null
+                                    ? `${hw['hw/ram_used_gb'].toFixed(1)}/${hw['hw/ram_total_gb'].toFixed(0)}G`
+                                    : `${hw['hw/ram_used_gb'].toFixed(1)}G`
+                                  : '—'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              <div className="charts-grid">
+                <TelemetryChart
+                  title={isMulti ? 'GPU Power (W)' : 'GPU Power & Clock'}
+                  xMode={xMode}
+                  emaAlpha={emaAlpha}
+                  zoomXRange={zoomXRange}
+                  onZoomXChange={setZoomXRange}
+                  referenceLineLeft={
+                    !isMulti && primaryTdpLimit != null
+                      ? { value: primaryTdpLimit, label: `TDP ${Math.round(primaryTdpLimit)}W` }
+                      : undefined
+                  }
+                  series={hwPowerSeries}
+                  markers={markersForChart('hw_power')}
+                  highlighted={chartMatchesMetric('hw_power', focusedAlert?.metric_key)}
+                />
+
+                <TelemetryChart
+                  title={isMulti ? 'CPU Utilization (%)' : 'Compute Utilization'}
+                  xMode={xMode}
+                  emaAlpha={emaAlpha}
+                  zoomXRange={zoomXRange}
+                  onZoomXChange={setZoomXRange}
+                  leftDomain={[0, 100]}
+                  rightDomain={!isMulti ? [0, 100] : undefined}
+                  series={hwUtilSeries}
+                  markers={markersForChart('hw_util')}
+                  highlighted={chartMatchesMetric('hw_util', focusedAlert?.metric_key)}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Multi-Run Config Diff OR Single-Run Collapsible Config */}
       {isMulti ? (
         <div className="table-card">
@@ -521,31 +1063,71 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>Parameter</th>
-                    {runs.map((r, idx) => (
-                      <th key={r.run_id} className="num">
-                        <span
-                          className="run-pill-swatch"
-                          style={{
-                            display: 'inline-block',
-                            marginRight: '6px',
-                            backgroundColor: RUN_PALETTE[idx % RUN_PALETTE.length],
-                          }}
-                        />
-                        {r.display_name}
-                      </th>
-                    ))}
+                    <th style={runs.length === 2 ? { width: '24%' } : undefined}>Parameter</th>
+                    {runs.map((r, idx) => {
+                      const isTwo = runs.length === 2;
+                      const alignStyle: React.CSSProperties | undefined = isTwo
+                        ? idx === 0
+                          ? {
+                              width: '38%',
+                              textAlign: 'right',
+                              paddingRight: '20px',
+                              borderRight: '1px solid #232730',
+                            }
+                          : {
+                              width: '38%',
+                              textAlign: 'left',
+                              paddingLeft: '20px',
+                            }
+                        : undefined;
+                      return (
+                        <th
+                          key={r.run_id}
+                          className={isTwo && idx === 1 ? undefined : 'num'}
+                          style={alignStyle}
+                        >
+                          <span
+                            className="run-pill-swatch"
+                            style={{
+                              display: 'inline-block',
+                              marginRight: '6px',
+                              backgroundColor: RUN_PALETTE[idx % RUN_PALETTE.length],
+                            }}
+                          />
+                          {r.display_name}
+                        </th>
+                      );
+                    })}
                   </tr>
                 </thead>
                 <tbody>
                   {(compareData?.config_diff ?? []).map((row) => (
                     <tr key={row.key}>
                       <td className="mono muted-text">{row.key}</td>
-                      {runs.map((r) => (
-                        <td key={r.run_id} className="num mono">
-                          {renderVal(row.values[r.run_id])}
-                        </td>
-                      ))}
+                      {runs.map((r, idx) => {
+                        const isTwo = runs.length === 2;
+                        const cellStyle: React.CSSProperties | undefined = isTwo
+                          ? idx === 0
+                            ? {
+                                textAlign: 'right',
+                                paddingRight: '20px',
+                                borderRight: '1px solid #232730',
+                              }
+                            : {
+                                textAlign: 'left',
+                                paddingLeft: '20px',
+                              }
+                          : undefined;
+                        return (
+                          <td
+                            key={r.run_id}
+                            className={isTwo && idx === 1 ? 'mono' : 'num mono'}
+                            style={cellStyle}
+                          >
+                            {renderVal(row.values[r.run_id])}
+                          </td>
+                        );
+                      })}
                     </tr>
                   ))}
                 </tbody>

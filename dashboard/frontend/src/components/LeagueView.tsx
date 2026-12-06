@@ -46,14 +46,14 @@ export const LeagueView: React.FC<LeagueViewProps> = ({
   const [sharedOnly, setSharedOnly] = useState<boolean>(false);
   const [search, setSearch] = useState<string>('');
 
-  // Multi-run matrix sort
-  const [matrixSortKey, setMatrixSortKey] = useState<MatrixSortKey>('shared');
-  const [matrixSortAsc, setMatrixSortAsc] = useState<boolean>(false);
+  // Multi-run matrix sort (hardest opponent first: lowest Mean WR ascending)
+  const [matrixSortKey, setMatrixSortKey] = useState<MatrixSortKey>('mean_winrate');
+  const [matrixSortAsc, setMatrixSortAsc] = useState<boolean>(true);
 
-  // Per-run PFSP detail sort & active run
+  // Per-run PFSP detail sort & active run (hardest opponent first: lowest Agudo WR ascending)
   const [detailRunId, setDetailRunId] = useState<string>('');
-  const [poolSortKey, setPoolSortKey] = useState<PoolSortKey>('pfsp_weight');
-  const [poolSortAsc, setPoolSortAsc] = useState<boolean>(false);
+  const [poolSortKey, setPoolSortKey] = useState<PoolSortKey>('ema_winrate');
+  const [poolSortAsc, setPoolSortAsc] = useState<boolean>(true);
 
   // Opponent history curve (works for single run OR overlaid multi-run!)
   const [selectedOppId, setSelectedOppId] = useState<string | null>(null);
@@ -220,7 +220,9 @@ export const LeagueView: React.FC<LeagueViewProps> = ({
     if (matrixSortKey === key) setMatrixSortAsc((p) => !p);
     else {
       setMatrixSortKey(key);
-      setMatrixSortAsc(key === 'entry_id' || key === 'kind');
+      setMatrixSortAsc(
+        key === 'entry_id' || key === 'kind' || key === 'mean_winrate' || key.startsWith('run:')
+      );
     }
   };
 
@@ -231,7 +233,7 @@ export const LeagueView: React.FC<LeagueViewProps> = ({
     if (poolSortKey === key) setPoolSortAsc((p) => !p);
     else {
       setPoolSortKey(key);
-      setPoolSortAsc(key === 'entry_id' || key === 'kind');
+      setPoolSortAsc(key === 'entry_id' || key === 'kind' || key === 'ema_winrate');
     }
   };
 

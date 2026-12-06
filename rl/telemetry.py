@@ -213,6 +213,290 @@ def _sanitize_row(row: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
+def _detect_cgroup_cpu_quota() -> float:
+    """Detect effective allocated vCPU count (respects RunPod Docker cgroup v1/v2 quotas)."""
+    cores = float(os.cpu_count() or 1)
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            cores = min(cores, float(len(os.sched_getaffinity(0))))
+        except OSError:
+            pass
+    # cgroup v2
+    cg2_max = Path("/sys/fs/cgroup/cpu.max")
+    if cg2_max.is_file():
+        try:
+            parts = cg2_max.read_text(encoding="utf-8").strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                q, p = float(parts[0]), float(parts[1])
+                if q > 0 and p > 0:
+                    cores = min(cores, q / p)
+        except (OSError, ValueError):
+            pass
+    # cgroup v1
+    cg1_q = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    cg1_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    if cg1_q.is_file() and cg1_p.is_file():
+        try:
+            q = float(cg1_q.read_text(encoding="utf-8").strip())
+            p = float(cg1_p.read_text(encoding="utf-8").strip())
+            if q > 0 and p > 0:
+                cores = min(cores, q / p)
+        except (OSError, ValueError):
+            pass
+    return max(1.0, cores)
+
+
+def _read_cgroup_cpu_usage_s() -> float | None:
+    """Return cumulative container CPU seconds (cgroup v2/v1), or None outside Linux cgroups."""
+    cg2 = Path("/sys/fs/cgroup/cpu.stat")
+    if cg2.is_file():
+        try:
+            for line in cg2.read_text(encoding="utf-8").splitlines():
+                if line.startswith("usage_usec "):
+                    return float(line.split()[1]) * 1e-6
+        except (OSError, ValueError, IndexError):
+            pass
+    cg1 = Path("/sys/fs/cgroup/cpuacct/cpuacct.usage")
+    if cg1.is_file():
+        try:
+            return float(cg1.read_text(encoding="utf-8").strip()) * 1e-9
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _read_ram_gb() -> tuple[float | None, float | None]:
+    """Return `(ram_used_gb, ram_total_gb)` using Linux cgroup limits or `/proc/meminfo`."""
+    gib = float(1024 ** 3)
+    used_b: float | None = None
+    total_b: float | None = None
+
+    # cgroup v2 memory
+    cg2_cur = Path("/sys/fs/cgroup/memory.current")
+    cg2_max = Path("/sys/fs/cgroup/memory.max")
+    if cg2_cur.is_file():
+        try:
+            used_b = float(cg2_cur.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            pass
+    if cg2_max.is_file():
+        try:
+            raw = cg2_max.read_text(encoding="utf-8").strip()
+            if raw != "max":
+                val = float(raw)
+                if 0 < val < (1 << 50):
+                    total_b = val
+        except (OSError, ValueError):
+            pass
+
+    # Fallback / fill total from /proc/meminfo
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file() and (used_b is None or total_b is None):
+        try:
+            kv: dict[str, float] = {}
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if ":" not in line:
+                    continue
+                k, rest = line.split(":", 1)
+                parts = rest.strip().split()
+                if parts:
+                    kv[k.strip()] = float(parts[0]) * 1024.0
+            mtot = kv.get("MemTotal")
+            mavail = kv.get("MemAvailable", kv.get("MemFree"))
+            if total_b is None and mtot:
+                total_b = mtot
+            if used_b is None and mtot is not None and mavail is not None:
+                used_b = max(0.0, mtot - mavail)
+        except (OSError, ValueError):
+            pass
+
+    return (
+        round(used_b / gib, 2) if used_b is not None else None,
+        round(total_b / gib, 2) if total_b is not None else None,
+    )
+
+
+def _parse_nvidia_smi_line(line: str) -> dict[str, float]:
+    """Parse one CSV line from `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`."""
+    parts = [p.strip() for p in line.strip().split(",")]
+    if len(parts) < 7:
+        return {}
+
+    def _pf(s: str) -> float | None:
+        try:
+            v = float(s)
+            return v if (v == v and v not in (float("inf"), float("-inf"))) else None
+        except ValueError:
+            return None
+
+    util = _pf(parts[0])
+    pwr = _pf(parts[1])
+    pwr_lim = _pf(parts[2])
+    clk = _pf(parts[3])
+    temp = _pf(parts[4])
+    mem_used_mib = _pf(parts[5])
+    mem_tot_mib = _pf(parts[6])
+
+    out: dict[str, float] = {}
+    if util is not None:
+        out["hw/gpu_util_pct"] = round(util, 1)
+    if pwr is not None:
+        out["hw/gpu_power_w"] = round(pwr, 1)
+    if pwr_lim is not None and pwr_lim > 0:
+        out["hw/gpu_power_limit_w"] = round(pwr_lim, 1)
+        if pwr is not None:
+            out["hw/gpu_power_pct"] = round(100.0 * pwr / pwr_lim, 1)
+    if clk is not None:
+        out["hw/gpu_clock_mhz"] = round(clk, 0)
+    if temp is not None:
+        out["hw/gpu_temp_c"] = round(temp, 1)
+    if mem_used_mib is not None:
+        out["hw/gpu_mem_used_gb"] = round(mem_used_mib / 1024.0, 2)
+    if mem_tot_mib is not None and mem_tot_mib > 0:
+        out["hw/gpu_mem_total_gb"] = round(mem_tot_mib / 1024.0, 2)
+    return out
+
+
+class HardwareMonitor:
+    """Zero-SPS-overhead GPU + cgroup-aware CPU/RAM sampler for the telemetry daemon thread."""
+
+    def __init__(self, *, sample_interval_s: float = 5.0) -> None:
+        self.sample_interval_s = max(1.0, float(sample_interval_s))
+        self._last_sample_ts = 0.0
+        self._cpu_cores = _detect_cgroup_cpu_quota()
+        self._prev_cpu_s: float | None = None
+        self._prev_cpu_wall: float | None = None
+        self._use_cgroup_cpu = _read_cgroup_cpu_usage_s() is not None
+        self._nvml_handle: Any = None
+        self._nvml_mod: Any = None
+        self._nvidia_smi_available = True
+        self._init_nvml()
+        self._prime_cpu()
+
+    def _init_nvml(self) -> None:
+        try:
+            import pynvml  # type: ignore
+
+            pynvml.nvmlInit()
+            vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+            gpu_idx = 0
+            if vis and vis.split(",")[0].strip().isdigit():
+                gpu_idx = int(vis.split(",")[0].strip())
+            self._nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(gpu_idx)
+            self._nvml_mod = pynvml
+        except Exception:
+            self._nvml_handle = None
+            self._nvml_mod = None
+
+    def _prime_cpu(self) -> None:
+        now = time.monotonic()
+        if self._use_cgroup_cpu:
+            self._prev_cpu_s = _read_cgroup_cpu_usage_s()
+        else:
+            t = os.times()
+            self._prev_cpu_s = float(t.user + t.system)
+        self._prev_cpu_wall = now
+
+    def _sample_gpu(self) -> dict[str, float]:
+        if self._nvml_handle is not None and self._nvml_mod is not None:
+            nvml = self._nvml_mod
+            h = self._nvml_handle
+            out: dict[str, float] = {}
+            try:
+                util = nvml.nvmlDeviceGetUtilizationRates(h)
+                out["hw/gpu_util_pct"] = round(float(util.gpu), 1)
+            except Exception:
+                pass
+            try:
+                pwr_w = float(nvml.nvmlDeviceGetPowerUsage(h)) / 1000.0
+                out["hw/gpu_power_w"] = round(pwr_w, 1)
+                lim_w = float(nvml.nvmlDeviceGetEnforcedPowerLimit(h)) / 1000.0
+                if lim_w > 0:
+                    out["hw/gpu_power_limit_w"] = round(lim_w, 1)
+                    out["hw/gpu_power_pct"] = round(100.0 * pwr_w / lim_w, 1)
+            except Exception:
+                pass
+            try:
+                clk = float(nvml.nvmlDeviceGetClockInfo(h, nvml.NVML_CLOCK_GRAPHICS))
+                out["hw/gpu_clock_mhz"] = round(clk, 0)
+            except Exception:
+                pass
+            try:
+                temp = float(nvml.nvmlDeviceGetTemperature(h, nvml.NVML_TEMPERATURE_GPU))
+                out["hw/gpu_temp_c"] = round(temp, 1)
+            except Exception:
+                pass
+            try:
+                mem = nvml.nvmlDeviceGetMemoryInfo(h)
+                gib = float(1024 ** 3)
+                out["hw/gpu_mem_used_gb"] = round(float(mem.used) / gib, 2)
+                out["hw/gpu_mem_total_gb"] = round(float(mem.total) / gib, 2)
+            except Exception:
+                pass
+            if out:
+                return out
+
+        if not self._nvidia_smi_available:
+            return {}
+        try:
+            vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+            cmd = [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,power.draw,power.limit,clocks.current.graphics,temperature.gpu,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ]
+            if vis and vis.split(",")[0].strip().isdigit():
+                cmd.extend(["-i", vis.split(",")[0].strip()])
+            raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2.0)
+            first_line = raw.decode("utf-8", errors="ignore").strip().splitlines()[0]
+            return _parse_nvidia_smi_line(first_line)
+        except FileNotFoundError:
+            self._nvidia_smi_available = False
+            return {}
+        except Exception:
+            return {}
+
+    def _sample_cpu_ram(self) -> dict[str, float]:
+        out: dict[str, float] = {"hw/cpu_cores": round(self._cpu_cores, 2)}
+        now = time.monotonic()
+        cur_cpu: float | None
+        if self._use_cgroup_cpu:
+            cur_cpu = _read_cgroup_cpu_usage_s()
+        else:
+            t = os.times()
+            cur_cpu = float(t.user + t.system)
+
+        if cur_cpu is not None and self._prev_cpu_s is not None and self._prev_cpu_wall is not None:
+            dt = now - self._prev_cpu_wall
+            if dt >= 0.25:
+                d_cpu = max(0.0, cur_cpu - self._prev_cpu_s)
+                active_cores = d_cpu / dt
+                util_pct = min(100.0, (active_cores / max(self._cpu_cores, 1e-6)) * 100.0)
+                out["hw/cpu_cores_active"] = round(active_cores, 2)
+                out["hw/cpu_util_pct"] = round(util_pct, 1)
+                self._prev_cpu_s = cur_cpu
+                self._prev_cpu_wall = now
+
+        ram_used, ram_tot = _read_ram_gb()
+        if ram_used is not None:
+            out["hw/ram_used_gb"] = ram_used
+        if ram_tot is not None:
+            out["hw/ram_total_gb"] = ram_tot
+        return out
+
+    def sample(self) -> dict[str, float]:
+        self._last_sample_ts = time.monotonic()
+        data = self._sample_cpu_ram()
+        data.update(self._sample_gpu())
+        return data
+
+    def sample_if_due(self) -> dict[str, float]:
+        now = time.monotonic()
+        if self._last_sample_ts > 0.0 and (now - self._last_sample_ts) < self.sample_interval_s:
+            return {}
+        return self.sample()
+
+
 class TelemetryClient:
     """Async background telemetry shipper for `AsyncPPORunner`."""
 
@@ -226,6 +510,8 @@ class TelemetryClient:
         max_batch_rows: int = 12,
         max_queue_size: int = 256,
         timeout_s: float = 8.0,
+        sample_hardware: bool = True,
+        hw_sample_interval_s: float = 5.0,
     ) -> None:
         self.run_id = str(run_id).strip()
         self.base_url, self.token = resolve_telemetry_config(url=url, token=token)
@@ -233,6 +519,11 @@ class TelemetryClient:
         self.flush_interval_s = max(0.25, float(flush_interval_s))
         self.max_batch_rows = max(1, int(max_batch_rows))
         self.timeout_s = float(timeout_s)
+        self._hw_monitor = (
+            HardwareMonitor(sample_interval_s=hw_sample_interval_s)
+            if (self.enabled and sample_hardware)
+            else None
+        )
 
         self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(
             maxsize=max(16, int(max_queue_size))
@@ -284,6 +575,10 @@ class TelemetryClient:
             batch = list(pending_metrics)
             pending_metrics.clear()
             last_flush = time.monotonic()
+            if self._hw_monitor is not None and batch:
+                hw = self._hw_monitor.sample_if_due()
+                if hw:
+                    batch[-1] = {**batch[-1], **hw}
             ok, err = _post_json(
                 self.base_url,
                 metrics_path,

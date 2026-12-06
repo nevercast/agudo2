@@ -707,3 +707,146 @@ def test_settings_and_online_sqlite_backup(tmp_path: Path) -> None:
             assert row is not None and row[0] == "backup_run"
         finally:
             conn.close()
+
+
+def test_diag_probes_action_similarity_and_closest_bot(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    hdr = _ingest_headers()
+
+    payload = {
+        "checkpoint": {
+            "policy_hash": "hash_sim_2b",
+            "name": "agudo@2B",
+            "run_id": "run_sim",
+            "step": 2_000_000_000,
+        },
+        "mode": "1v1",
+        "deterministic": True,
+        "probes": [
+            {
+                "opponent": "external_nexto",
+                "seconds": 120.0,
+                "goals_for": 4,
+                "goals_against": 5,
+                "mean_speed": 1400.0,
+                "supersonic_pct": 7.5,
+                "boost_act_pct": 21.0,
+                "air_pct": 29.0,
+                "high_air_pct": 2.5,
+                "aerial_touches_z250": 3,
+                "mean_touch_dv": 1950.0,
+                "action_exact8_pct": 34.5,
+                "action_axis_pct": 78.4,
+                "action_l1_sim_pct": 88.3,
+            },
+            {
+                "opponent": "external_necto",
+                "seconds": 120.0,
+                "goals_for": 6,
+                "goals_against": 2,
+                "mean_speed": 1360.0,
+                "supersonic_pct": 6.0,
+                "boost_act_pct": 19.5,
+                "air_pct": 28.0,
+                "high_air_pct": 2.0,
+                "aerial_touches_z250": 2,
+                "mean_touch_dv": 1910.0,
+                "action_exact8_pct": 36.2,
+                "action_axis_pct": 79.1,
+                "action_l1_sim_pct": 88.1,
+            },
+        ],
+    }
+    res = client.post("/api/v1/ingest/evals/diag", headers=hdr, json=payload)
+    assert res.status_code == 200 and res.json()["ingested"] == 2
+
+    bm = client.get("/api/v1/benchmarks?mode=1v1").json()
+    assert len(bm["diag_summaries"]) == 1
+    s = bm["diag_summaries"][0]
+    assert s["closest_bot"] == "necto"
+    assert abs(s["closest_exact8_pct"] - 36.2) < 1e-6
+    assert abs(s["closest_l1_sim_pct"] - 88.1) < 1e-6
+    by_opp = {p["opponent"]: p for p in bm["diag_probes"]}
+    assert abs(by_opp["external_nexto"]["action_exact8_pct"] - 34.5) < 1e-6
+    assert abs(by_opp["external_nexto"]["action_l1_sim_pct"] - 88.3) < 1e-6
+
+
+def test_compare_extracts_latest_hardware_summary_and_alerts(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    hdr = _ingest_headers()
+
+    client.post(
+        "/api/v1/ingest/runs/start",
+        headers=hdr,
+        json={"run_id": "hw_run_1", "gpu_name": "NVIDIA GeForce RTX 5090"},
+    )
+    # Create an alert rule on hw/gpu_temp_c
+    rule_r = client.post(
+        "/api/v1/alerts/rules",
+        json={
+            "name": "GPU Thermal High",
+            "metric_key": "hw/gpu_temp_c",
+            "condition_type": "gt",
+            "threshold": 80.0,
+            "min_elapsed_seconds": 0,
+            "min_steps": 0,
+            "consecutive_hits": 1,
+            "cooldown_seconds": 60,
+        },
+    )
+    assert rule_r.status_code == 200
+
+    # Row 1 & 2 carry sparse hw/* snapshots; row 3 has only RL metrics
+    rows = [
+        {
+            "iteration": 1,
+            "timesteps": 100_000,
+            "wall_s": 5.0,
+            "perf/overall_sps": 320_000.0,
+            "hw/gpu_util_pct": 82.0,
+            "hw/gpu_power_w": 410.0,
+            "hw/gpu_power_limit_w": 575.0,
+            "hw/gpu_power_pct": 71.3,
+            "hw/gpu_clock_mhz": 2820.0,
+            "hw/gpu_temp_c": 65.0,
+            "hw/cpu_util_pct": 94.0,
+            "hw/cpu_cores": 16.0,
+            "hw/cpu_cores_active": 15.0,
+        },
+        {
+            "iteration": 2,
+            "timesteps": 200_000,
+            "wall_s": 10.0,
+            "perf/overall_sps": 315_000.0,
+            "hw/gpu_util_pct": 86.0,
+            "hw/gpu_power_w": 445.0,
+            "hw/gpu_power_limit_w": 575.0,
+            "hw/gpu_power_pct": 77.4,
+            "hw/gpu_clock_mhz": 2865.0,
+            "hw/gpu_temp_c": 83.0,
+            "hw/cpu_util_pct": 96.5,
+            "hw/cpu_cores": 16.0,
+            "hw/cpu_cores_active": 15.4,
+        },
+        {
+            "iteration": 3,
+            "timesteps": 300_000,
+            "wall_s": 12.0,
+            "perf/overall_sps": 318_000.0,
+        },
+    ]
+    res = client.post(
+        "/api/v1/ingest/runs/hw_run_1/metrics",
+        headers=hdr,
+        json={"rows": rows, "dispatch_webhooks": False},
+    )
+    assert res.status_code == 200
+    assert res.json()["alerts_triggered"] == 1
+
+    cmp = client.get("/api/v1/runs/compare?run_ids=hw_run_1").json()
+    hw = cmp["runs"]["hw_run_1"]["summary"]["hardware"]
+    assert hw["hw/gpu_power_w"] == 445.0
+    assert hw["hw/gpu_clock_mhz"] == 2865.0
+    assert hw["hw/gpu_temp_c"] == 83.0
+    assert hw["hw/cpu_util_pct"] == 96.5
+    assert hw["hw/cpu_cores_active"] == 15.4

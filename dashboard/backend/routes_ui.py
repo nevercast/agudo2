@@ -38,22 +38,28 @@ def _parse_iso_ts(iso: str | None) -> float:
         return 0.0
 
 
-def _downsample(rows: list[dict[str, Any]], max_points: int) -> list[dict[str, Any]]:
-    if max_points <= 0 or len(rows) <= max_points:
-        return rows
+def _downsample_indices(n: int, max_points: int) -> list[int]:
+    if max_points <= 0 or n <= max_points:
+        return list(range(n))
     if max_points <= 2:
-        return [rows[0], rows[-1]]
-    step = (len(rows) - 1) / float(max_points - 1)
+        return [0, n - 1]
+    step = (n - 1) / float(max_points - 1)
     seen: set[int] = set()
-    out: list[dict[str, Any]] = []
+    out: list[int] = []
     for i in range(max_points):
         idx = round(i * step)
         if idx not in seen:
             seen.add(idx)
-            out.append(rows[idx])
-    if out[-1] is not rows[-1]:
-        out[-1] = rows[-1]
+            out.append(idx)
+    if out[-1] != n - 1:
+        out[-1] = n - 1
     return out
+
+
+def _downsample(rows: list[dict[str, Any]], max_points: int) -> list[dict[str, Any]]:
+    if max_points <= 0 or len(rows) <= max_points:
+        return rows
+    return [rows[i] for i in _downsample_indices(len(rows), max_points)]
 
 
 def _flatten_config(cfg: dict[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -94,11 +100,17 @@ def _compute_run_status(row: dict[str, Any], stale_seconds: int) -> tuple[str, f
 
 
 def _compute_run_summary_from_rows(
-    run: dict[str, Any], rows: list[dict[str, Any]], stale_seconds: int
+    run: dict[str, Any],
+    rows: list[dict[str, Any]],
+    stale_seconds: int,
+    *,
+    total_count: int | None = None,
+    extra_sparse_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     eff_status, hb_age = _compute_run_status(run, stale_seconds)
     target_ts = run.get("total_timesteps")
     max_wall = run.get("max_wall_seconds")
+    count = total_count if total_count is not None else len(rows)
 
     if not rows:
         return {
@@ -116,11 +128,12 @@ def _compute_run_summary_from_rows(
             "heartbeat_age_s": hb_age,
             "latest": {},
             "plasticity": {},
+            "hardware": {},
         }
 
     latest = rows[-1]
     timesteps = float(latest.get("timesteps", 0.0) or 0.0)
-    iteration = int(latest.get("iteration", len(rows)) or len(rows))
+    iteration = int(latest.get("iteration", count) or count)
     wall_s = float(latest.get("wall_s", 0.0) or 0.0)
 
     window = rows[1:] if len(rows) > 1 else rows
@@ -156,6 +169,8 @@ def _compute_run_summary_from_rows(
         progress_pct = None
         progress_basis = None
 
+    sparse_scan = extra_sparse_rows if extra_sparse_rows is not None else rows
+
     plasticity: dict[str, float] = {}
     plast_keys = (
         "plasticity/actor_dormant_frac",
@@ -163,15 +178,38 @@ def _compute_run_summary_from_rows(
         "plasticity/critic_dormant_frac",
         "plasticity/critic_effective_rank",
     )
-    for row in reversed(rows):
+    for row in reversed(sparse_scan):
         for k in plast_keys:
             if k not in plasticity and isinstance(row.get(k), (int, float)):
                 plasticity[k] = float(row[k])
         if len(plasticity) == len(plast_keys):
             break
 
+    hardware: dict[str, float] = {}
+    hw_keys = (
+        "hw/gpu_util_pct",
+        "hw/gpu_power_w",
+        "hw/gpu_power_limit_w",
+        "hw/gpu_power_pct",
+        "hw/gpu_clock_mhz",
+        "hw/gpu_temp_c",
+        "hw/gpu_mem_used_gb",
+        "hw/gpu_mem_total_gb",
+        "hw/cpu_util_pct",
+        "hw/cpu_cores",
+        "hw/cpu_cores_active",
+        "hw/ram_used_gb",
+        "hw/ram_total_gb",
+    )
+    for row in reversed(sparse_scan):
+        for k in hw_keys:
+            if k not in hardware and isinstance(row.get(k), (int, float)):
+                hardware[k] = float(row[k])
+        if len(hardware) == len(hw_keys):
+            break
+
     return {
-        "count": len(rows),
+        "count": count,
         "iteration": iteration,
         "timesteps": timesteps,
         "target_timesteps": target_ts,
@@ -185,6 +223,7 @@ def _compute_run_summary_from_rows(
         "heartbeat_age_s": hb_age,
         "latest": latest,
         "plasticity": plasticity,
+        "hardware": hardware,
     }
 
 
@@ -400,17 +439,19 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     cfg_obj = {}
                 configs_by_run[rid] = cfg_obj
 
-                mrows = conn.execute(
+                iter_rows = conn.execute(
                     """
-                    SELECT iteration, timesteps, wall_s, metrics_json
+                    SELECT iteration
                     FROM metric_points
                     WHERE run_id = ?
                     ORDER BY iteration ASC
                     """,
                     (rid,),
                 ).fetchall()
-                parsed_rows: list[dict[str, Any]] = []
-                for mr in mrows:
+                all_iters = [int(r["iteration"]) for r in iter_rows]
+                total_rows = len(all_iters)
+
+                def _parse_metric_row(mr: Any) -> dict[str, Any]:
                     try:
                         obj = json.loads(mr["metrics_json"])
                     except json.JSONDecodeError:
@@ -418,10 +459,61 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     obj["iteration"] = int(mr["iteration"])
                     obj["timesteps"] = float(mr["timesteps"])
                     obj["wall_s"] = float(mr["wall_s"])
-                    parsed_rows.append(obj)
+                    return obj
 
-                summary = _compute_run_summary_from_rows(run, parsed_rows, cfg.stale_seconds)
-                sampled = _downsample(parsed_rows, max_points)
+                sampled: list[dict[str, Any]] = []
+                tail_rows: list[dict[str, Any]] = []
+                sparse_rows: list[dict[str, Any]] = []
+
+                if total_rows > 0:
+                    sampled_idx = _downsample_indices(total_rows, max_points)
+                    sampled_iters = [all_iters[i] for i in sampled_idx]
+                    tail_sps_iters = all_iters[-13:]
+                    needed_iters = sorted(set(sampled_iters) | set(tail_sps_iters))
+
+                    by_iter: dict[int, dict[str, Any]] = {}
+                    chunk_size = 800
+                    for start in range(0, len(needed_iters), chunk_size):
+                        chunk = needed_iters[start : start + chunk_size]
+                        placeholders = ",".join("?" for _ in chunk)
+                        mrows = conn.execute(
+                            f"""
+                            SELECT iteration, timesteps, wall_s, metrics_json
+                            FROM metric_points
+                            WHERE run_id = ? AND iteration IN ({placeholders})
+                            """,
+                            (rid, *chunk),
+                        ).fetchall()
+                        for mr in mrows:
+                            it = int(mr["iteration"])
+                            by_iter[it] = _parse_metric_row(mr)
+
+                    sampled = [by_iter[it] for it in sampled_iters if it in by_iter]
+                    tail_rows = [by_iter[it] for it in tail_sps_iters if it in by_iter]
+
+                    # Bounded tail scan (<= 250 rows) for sparse plasticity/* and hw/* summaries
+                    tail_raw = conn.execute(
+                        """
+                        SELECT iteration, timesteps, wall_s, metrics_json
+                        FROM metric_points
+                        WHERE run_id = ?
+                        ORDER BY iteration DESC
+                        LIMIT 250
+                        """,
+                        (rid,),
+                    ).fetchall()
+                    for tr in reversed(tail_raw):
+                        raw_json = tr["metrics_json"] or ""
+                        if '"hw/' in raw_json or '"plasticity/' in raw_json:
+                            sparse_rows.append(_parse_metric_row(tr))
+
+                summary = _compute_run_summary_from_rows(
+                    run,
+                    tail_rows,
+                    cfg.stale_seconds,
+                    total_count=total_rows,
+                    extra_sparse_rows=sparse_rows if sparse_rows else tail_rows,
+                )
 
                 ev_rows = conn.execute(
                     """
@@ -436,21 +528,36 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     (rid,),
                 ).fetchall()
 
+                parent_step: float | None = None
+                resolved_parent_run_id = run["parent_run_id"]
+                if run.get("parent_policy_hash"):
+                    pcp = conn.execute(
+                        "SELECT step, run_id FROM checkpoints WHERE policy_hash = ? LIMIT 1",
+                        (run["parent_policy_hash"],),
+                    ).fetchone()
+                    if pcp:
+                        parent_step = float(pcp["step"] or 0)
+                        if not resolved_parent_run_id and pcp["run_id"]:
+                            resolved_parent_run_id = pcp["run_id"]
+
                 series_by_run[rid] = {
                     "run_id": rid,
                     "display_name": run["display_name"],
                     "experiment_group": run["experiment_group"],
                     "gpu_name": run["gpu_name"],
                     "git_sha": run["git_sha"],
-                    "parent_run_id": run["parent_run_id"],
+                    "parent_run_id": resolved_parent_run_id,
                     "parent_policy_hash": run["parent_policy_hash"],
                     "parent_relation": run["parent_relation"],
-                    "total_rows": len(parsed_rows),
+                    "parent_step": parent_step,
+                    "total_rows": total_rows,
                     "returned_rows": len(sampled),
                     "summary": summary,
                     "config": cfg_obj,
                     "rows": sampled,
-                    "alert_markers": [dict(e) for e in ev_rows],
+                    "alert_markers": [
+                        {**dict(e), "acknowledged": bool(e["acknowledged"])} for e in ev_rows
+                    ],
                 }
 
         return {
@@ -800,11 +907,14 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     best_ph = run_cps[0]["policy_hash"]
 
             parent_node_id: str | None = None
+            parent_step: int | None = None
+            pcp = cp_by_hash.get(r["parent_policy_hash"]) if r.get("parent_policy_hash") else None
+            if pcp is not None:
+                parent_step = int(pcp.get("step", 0) or 0)
             if r.get("parent_run_id") and r["parent_run_id"] in run_ids_visible:
                 parent_node_id = f"run:{r['parent_run_id']}"
-            elif r.get("parent_policy_hash"):
-                pcp = cp_by_hash.get(r["parent_policy_hash"])
-                if pcp and pcp.get("run_id") and pcp["run_id"] in run_ids_visible:
+            elif pcp is not None:
+                if pcp.get("run_id") and pcp["run_id"] in run_ids_visible:
                     parent_node_id = f"run:{pcp['run_id']}"
                 elif f"cp:{r['parent_policy_hash']}" in node_ids:
                     parent_node_id = f"cp:{r['parent_policy_hash']}"
@@ -825,6 +935,7 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     "zoo_winrate": lm.get("zoo_winrate"),
                     "parent_node_id": parent_node_id,
                     "parent_relation": r.get("parent_relation") or "",
+                    "parent_step": parent_step,
                 }
             )
 
@@ -836,6 +947,7 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                         "source": pid,
                         "target": n["id"],
                         "relation": n.get("parent_relation") or "branch",
+                        "branch_step": n.get("parent_step"),
                     }
                 )
 
@@ -1099,19 +1211,25 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                 }
             )
 
-        # Mechanics diagnostics
-        filtered_diag = [
-            d for d in diag_rows if not filter_hashes or d["policy_hash"] in filter_hashes
-        ]
-        diag_probes_out = [
-            {
-                **d,
-                "deterministic": None if d["deterministic"] is None else bool(d["deterministic"]),
-                "checkpoint_name": cps.get(d["policy_hash"], {}).get("name", d["policy_hash"][:12]),
-                "step": int(cps.get(d["policy_hash"], {}).get("step", 0) or 0),
-            }
-            for d in filtered_diag
-        ]
+        # Mechanics diagnostics (keep latest row per checkpoint+eval_mode+opponent so re-probes stay clean)
+        seen_probe_keys: set[tuple[str, bool | None, str]] = set()
+        diag_probes_out: list[dict[str, Any]] = []
+        for d in diag_rows:
+            if filter_hashes and d["policy_hash"] not in filter_hashes:
+                continue
+            det_val = None if d["deterministic"] is None else bool(d["deterministic"])
+            pkey = (str(d["policy_hash"]), det_val, str(d["opponent"]))
+            if pkey in seen_probe_keys:
+                continue
+            seen_probe_keys.add(pkey)
+            diag_probes_out.append(
+                {
+                    **d,
+                    "deterministic": det_val,
+                    "checkpoint_name": cps.get(d["policy_hash"], {}).get("name", d["policy_hash"][:12]),
+                    "step": int(cps.get(d["policy_hash"], {}).get("step", 0) or 0),
+                }
+            )
 
         grouped_diag: dict[tuple[str, bool | None], list[dict[str, Any]]] = {}
         for p in diag_probes_out:
@@ -1126,6 +1244,15 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
             def _tot(k: str) -> int | None:
                 vals = [int(x[k]) for x in items if isinstance(x.get(k), (int, float))]
                 return sum(vals) if vals else None
+
+            sim_items = [
+                x for x in items if isinstance(x.get("action_exact8_pct"), (int, float))
+            ]
+            closest = (
+                max(sim_items, key=lambda x: (float(x["action_exact8_pct"]), float(x.get("action_l1_sim_pct") or 0.0)))
+                if sim_items
+                else None
+            )
 
             c = cps.get(ph, {"name": ph[:12], "step": 0, "run_id": None})
             diag_summaries.append(
@@ -1143,6 +1270,17 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     "high_air_pct": _avg("high_air_pct"),
                     "aerial_touches_z250": _tot("aerial_touches_z250"),
                     "mean_touch_dv": _avg("mean_touch_dv"),
+                    "closest_bot": (
+                        str(closest["opponent"]).replace("external_", "") if closest is not None else None
+                    ),
+                    "closest_exact8_pct": (
+                        float(closest["action_exact8_pct"]) if closest is not None else None
+                    ),
+                    "closest_l1_sim_pct": (
+                        float(closest["action_l1_sim_pct"])
+                        if (closest is not None and isinstance(closest.get("action_l1_sim_pct"), (int, float)))
+                        else None
+                    ),
                     "goals_for": _tot("goals_for"),
                     "goals_against": _tot("goals_against"),
                 }

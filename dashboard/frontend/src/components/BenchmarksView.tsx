@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { formatInteger, formatPct, formatSteps } from '../format';
+import { RUN_PALETTE, formatInteger, formatPct, formatSteps } from '../format';
 import type { BenchmarksResponse, LeaderboardEntry } from '../types';
+import { TelemetryChart, type MultiSeriesSpec } from './TelemetryChart';
 
 interface BenchmarksViewProps {
   benchmarks: BenchmarksResponse | null;
@@ -35,8 +36,10 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
   const [focusedPolicyHash, setFocusedPolicyHash] = useState<string>('');
   const [anchorSortKey, setAnchorSortKey] = useState<AnchorSortKey>('elo');
   const [anchorSortAsc, setAnchorSortAsc] = useState<boolean>(false);
+  const [diagView, setDiagView] = useState<'table' | 'charts'>('charts');
   const [diagMode, setDiagMode] = useState<'summary' | 'probes'>('summary');
   const [detFilter, setDetFilter] = useState<'all' | 'det' | 'stoch'>('all');
+  const [diagZoom, setDiagZoom] = useState<[number, number] | null>(null);
 
   const leaderboard = benchmarks?.leaderboard ?? [];
   const anchors = benchmarks?.anchors ?? [];
@@ -121,6 +124,44 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
     if (detFilter === 'all') return rows;
     return rows.filter((r) => (detFilter === 'det' ? r.deterministic === true : r.deterministic === false));
   }, [benchmarks, detFilter]);
+
+  const diagSummaryAsc = useMemo(
+    () =>
+      [...filteredDiagSummaries].sort(
+        (a, b) => a.step - b.step || a.checkpoint_name.localeCompare(b.checkpoint_name)
+      ),
+    [filteredDiagSummaries]
+  );
+
+  const diagProbesByOpp = useMemo(() => {
+    const grouped = new Map<string, typeof filteredDiagProbes>();
+    for (const p of filteredDiagProbes) {
+      const list = grouped.get(p.opponent) ?? [];
+      list.push(p);
+      grouped.set(p.opponent, list);
+    }
+    for (const list of grouped.values()) {
+      list.sort((a, b) => a.step - b.step || a.checkpoint_name.localeCompare(b.checkpoint_name));
+    }
+    return Array.from(grouped.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [filteredDiagProbes]);
+
+  const buildProbeOppSeries = (
+    pickVal: (p: (typeof filteredDiagProbes)[number]) => number | null,
+    fmt: (v: number) => string
+  ): MultiSeriesSpec[] =>
+    diagProbesByOpp.map(([opp, pts], idx) => ({
+      id: `opp-${opp}`,
+      label: opp.replace(/^(external_|cheese_)/, ''),
+      color: RUN_PALETTE[idx % RUN_PALETTE.length],
+      axis: 'left',
+      format: fmt,
+      points: pts.map((p) => ({
+        x: p.step,
+        y: pickVal(p),
+        label: p.checkpoint_name,
+      })),
+    }));
 
   if (!benchmarks && loading) {
     return <div className="empty-state">Loading benchmarks…</div>;
@@ -477,6 +518,27 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
       <div className="section-toolbar">
         <div className="section-label">Mechanics & Speed Progression</div>
         <div className="toolbar-group">
+          {diagView === 'charts' && diagZoom && (
+            <button type="button" className="btn-control" onClick={() => setDiagZoom(null)}>
+              Reset zoom
+            </button>
+          )}
+          <div className="segmented" role="group" aria-label="Mechanics display mode">
+            <button
+              type="button"
+              className={`seg-btn ${diagView === 'charts' ? 'active' : ''}`}
+              onClick={() => setDiagView('charts')}
+            >
+              Charts
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${diagView === 'table' ? 'active' : ''}`}
+              onClick={() => setDiagView('table')}
+            >
+              Table
+            </button>
+          </div>
           <div className="segmented">
             <button
               type="button"
@@ -519,7 +581,204 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
         </div>
       </div>
 
-      <div className="table-card">
+      {diagView === 'charts' ? (
+        (diagMode === 'summary' ? diagSummaryAsc : filteredDiagProbes).length === 0 ? (
+          <div className="table-card">
+            <div className="empty-state" style={{ border: 'none' }}>
+              No mechanics diagnostic probes recorded yet.
+            </div>
+          </div>
+        ) : diagMode === 'summary' ? (
+          <div className="charts-grid">
+            <TelemetryChart
+              title="Speed & Supersonic"
+              xMode="steps"
+              emaAlpha={0}
+              showPoints
+              zoomXRange={diagZoom}
+              onZoomXChange={setDiagZoom}
+              series={[
+                {
+                  id: 'diag-speed',
+                  label: 'Mean Speed',
+                  color: '#F59E2D',
+                  axis: 'left',
+                  format: (v) => `${Math.round(v)}`,
+                  points: diagSummaryAsc.map((d) => ({
+                    x: d.step,
+                    y: d.mean_speed,
+                    label: d.checkpoint_name,
+                  })),
+                },
+                {
+                  id: 'diag-sup',
+                  label: 'Supersonic',
+                  color: '#D8DCE3',
+                  axis: 'right',
+                  format: (v) => `${v.toFixed(1)}%`,
+                  points: diagSummaryAsc.map((d) => ({
+                    x: d.step,
+                    y: d.sup_pct,
+                    label: d.checkpoint_name,
+                  })),
+                },
+              ]}
+            />
+            <TelemetryChart
+              title="Aerial Mechanics"
+              xMode="steps"
+              emaAlpha={0}
+              showPoints
+              zoomXRange={diagZoom}
+              onZoomXChange={setDiagZoom}
+              series={[
+                {
+                  id: 'diag-high-air',
+                  label: 'High Air',
+                  color: '#F59E2D',
+                  axis: 'left',
+                  format: (v) => `${v.toFixed(2)}%`,
+                  points: diagSummaryAsc.map((d) => ({
+                    x: d.step,
+                    y: d.high_air_pct,
+                    label: d.checkpoint_name,
+                  })),
+                },
+                {
+                  id: 'diag-z250',
+                  label: 'Aerial z>250',
+                  color: '#D8DCE3',
+                  axis: 'right',
+                  format: (v) => `${Math.round(v)}`,
+                  points: diagSummaryAsc.map((d) => ({
+                    x: d.step,
+                    y: d.aerial_touches_z250,
+                    label: d.checkpoint_name,
+                  })),
+                },
+              ]}
+            />
+            <TelemetryChart
+              title="Air & Boost Usage"
+              xMode="steps"
+              emaAlpha={0}
+              showPoints
+              zoomXRange={diagZoom}
+              onZoomXChange={setDiagZoom}
+              series={[
+                {
+                  id: 'diag-air',
+                  label: 'Air',
+                  color: '#F59E2D',
+                  axis: 'left',
+                  format: (v) => `${v.toFixed(1)}%`,
+                  points: diagSummaryAsc.map((d) => ({
+                    x: d.step,
+                    y: d.air_pct,
+                    label: d.checkpoint_name,
+                  })),
+                },
+                {
+                  id: 'diag-boost',
+                  label: 'Boost',
+                  color: '#D8DCE3',
+                  axis: 'right',
+                  format: (v) => `${v.toFixed(1)}%`,
+                  points: diagSummaryAsc.map((d) => ({
+                    x: d.step,
+                    y: d.bst_pct,
+                    label: d.checkpoint_name,
+                  })),
+                },
+              ]}
+            />
+            <TelemetryChart
+              title="Contact & Scoring"
+              xMode="steps"
+              emaAlpha={0}
+              showPoints
+              zoomXRange={diagZoom}
+              onZoomXChange={setDiagZoom}
+              series={[
+                {
+                  id: 'diag-touch-dv',
+                  label: 'Touch ΔV',
+                  color: '#F59E2D',
+                  axis: 'left',
+                  format: (v) => `${Math.round(v)}`,
+                  points: diagSummaryAsc.map((d) => ({
+                    x: d.step,
+                    y: d.mean_touch_dv,
+                    label: d.checkpoint_name,
+                  })),
+                },
+                {
+                  id: 'diag-gdiff',
+                  label: 'Goal Diff',
+                  color: '#D8DCE3',
+                  axis: 'right',
+                  format: (v) => `${v >= 0 ? '+' : ''}${Math.round(v)}`,
+                  points: diagSummaryAsc.map((d) => ({
+                    x: d.step,
+                    y:
+                      d.goals_for != null && d.goals_against != null
+                        ? d.goals_for - d.goals_against
+                        : null,
+                    label: d.checkpoint_name,
+                  })),
+                },
+              ]}
+            />
+          </div>
+        ) : (
+          <div className="charts-grid">
+            <TelemetryChart
+              title="Mean Speed by Opponent"
+              xMode="steps"
+              emaAlpha={0}
+              showPoints
+              zoomXRange={diagZoom}
+              onZoomXChange={setDiagZoom}
+              series={buildProbeOppSeries((p) => p.mean_speed, (v) => `${Math.round(v)}`)}
+            />
+            <TelemetryChart
+              title="Aerial z>250 by Opponent"
+              xMode="steps"
+              emaAlpha={0}
+              showPoints
+              zoomXRange={diagZoom}
+              onZoomXChange={setDiagZoom}
+              series={buildProbeOppSeries((p) => p.aerial_touches_z250, (v) => `${Math.round(v)}`)}
+            />
+            <TelemetryChart
+              title="High Air % by Opponent"
+              xMode="steps"
+              emaAlpha={0}
+              showPoints
+              zoomXRange={diagZoom}
+              onZoomXChange={setDiagZoom}
+              series={buildProbeOppSeries((p) => p.high_air_pct, (v) => `${v.toFixed(2)}%`)}
+            />
+            <TelemetryChart
+              title="Goal Diff (F−A) by Opponent"
+              xMode="steps"
+              emaAlpha={0}
+              showPoints
+              zoomXRange={diagZoom}
+              onZoomXChange={setDiagZoom}
+              referenceLineLeft={{ value: 0, label: '0' }}
+              series={buildProbeOppSeries(
+                (p) =>
+                  p.goals_for != null && p.goals_against != null
+                    ? p.goals_for - p.goals_against
+                    : null,
+                (v) => `${v >= 0 ? '+' : ''}${Math.round(v)}`
+              )}
+            />
+          </div>
+        )
+      ) : (
+        <div className="table-card">
         {(diagMode === 'summary' ? filteredDiagSummaries : filteredDiagProbes).length === 0 ? (
           <div className="empty-state" style={{ border: 'none' }}>
             No mechanics diagnostic probes recorded yet.
@@ -540,6 +799,14 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
                   <th className="num">High Air</th>
                   <th className="num">Aerial z&gt;250</th>
                   <th className="num">Touch ΔV</th>
+                  {diagMode === 'summary' ? (
+                    <th className="num">Closest Bot</th>
+                  ) : (
+                    <>
+                      <th className="num">Action Ex8</th>
+                      <th className="num">L1 Sim</th>
+                    </>
+                  )}
                   <th className="num">Goals (F–A)</th>
                 </tr>
               </thead>
@@ -561,6 +828,25 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
                         <td className="num">{formatPct(d.high_air_pct, 2, false)}</td>
                         <td className="num">{formatInteger(d.aerial_touches_z250)}</td>
                         <td className="num">{d.mean_touch_dv != null ? Math.round(d.mean_touch_dv) : '—'}</td>
+                        <td
+                          className="num mono"
+                          title={
+                            d.closest_l1_sim_pct != null
+                              ? `Masked L1 similarity: ${d.closest_l1_sim_pct.toFixed(1)}%`
+                              : undefined
+                          }
+                        >
+                          {d.closest_bot ? (
+                            <>
+                              {d.closest_bot}{' '}
+                              <span className="dim-text">
+                                {formatPct(d.closest_exact8_pct ?? null, 1, false)}
+                              </span>
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
                         <td className="num">
                           {d.goals_for ?? '—'}–{d.goals_against ?? '—'}
                         </td>
@@ -583,6 +869,8 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
                         <td className="num">{formatPct(p.high_air_pct, 2, false)}</td>
                         <td className="num">{formatInteger(p.aerial_touches_z250)}</td>
                         <td className="num">{p.mean_touch_dv != null ? Math.round(p.mean_touch_dv) : '—'}</td>
+                        <td className="num">{formatPct(p.action_exact8_pct ?? null, 1, false)}</td>
+                        <td className="num">{formatPct(p.action_l1_sim_pct ?? null, 1, false)}</td>
                         <td className="num">
                           {p.goals_for ?? '—'}–{p.goals_against ?? '—'}
                         </td>
@@ -593,6 +881,7 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
           </div>
         )}
       </div>
+      )}
     </>
   );
 };
