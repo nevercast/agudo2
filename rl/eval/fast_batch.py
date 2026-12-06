@@ -94,7 +94,7 @@ class BatchedEvalContext:
         *,
         device: str = "auto",
         sim_threads: int = 0,
-        use_bf16: bool = True,
+        use_bf16: bool = False,
         repo_root: str | Path = REPO_ROOT,
     ) -> None:
         self.device = _resolve_device(device)
