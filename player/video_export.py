@@ -95,9 +95,10 @@ def export_replay_mp4(
             renderer.config.apply_preset(preset_key)
         renderer.samples = max(0, int(msaa))
         renderer.config.gfx_aa = renderer.samples
+        renderer.hq_post_fx = (preset_key == "high")
+        chosen_map = map_name or replay.map_name or "obsidian"
+        renderer.initial_map = chosen_map
         renderer.init_gl(ctx)
-
-        chosen_map = map_name or replay.map_name or "paris"
         if chosen_map != renderer.map_name:
             renderer.set_map(chosen_map, save=False)
 

@@ -437,3 +437,169 @@ def default_bot_id(specs: list[BotSpec], prefer: tuple[str, ...] = ("ckpt:checkp
         if candidate in by_id:
             return candidate
     return specs[0].bot_id if specs else "script:atba"
+
+
+_RLGYM_NEXTO_ELO: dict[str, float] = {
+    "1v1": 1102.0,
+    "2v2": 1596.0,
+    "3v3": 1512.0,
+}
+_EXT_BOT_TO_LEDGER_NAME: dict[str, str] = {
+    "ext:chronos": "external_chronos",
+    "ext:ripple": "external_ripple",
+    "ext:nexto": "external_nexto",
+    "ext:necto": "external_necto",
+    "ext:london": "external_london",
+    "ext:element": "external_element",
+    "ext:tensorbot": "external_tensorbot",
+}
+_LEDGER_ELO_CACHE: dict[tuple[str, str], dict[str, float]] = {}
+
+
+def _load_gauntlet_elo_table(repo_root: Path, mode: str) -> dict[str, float]:
+    """Load re-anchored Gauntlet Elo ratings (anchored to external_nexto for `mode`) from runs/**/ledger.sqlite."""
+    key = (str(repo_root.resolve()), mode)
+    cached = _LEDGER_ELO_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    import sqlite3
+
+    anchor_elo = _RLGYM_NEXTO_ELO.get(mode, 1596.0)
+    runs_dir = repo_root / "runs"
+    elo_map: dict[str, float] = {}
+    if not runs_dir.is_dir():
+        _LEDGER_ELO_CACHE[key] = elo_map
+        return elo_map
+
+    # Priority order: newest 8-anchor ledger first, then Phase-C fixed-nexto, then 6-anchor, then any others
+    preferred = [
+        runs_dir / "gauntlet_8anchor_5b_ledger" / "ledger.sqlite",
+        runs_dir / "phase_c_eval" / "gauntlet_fixed_nexto_ledger" / "ledger.sqlite",
+        runs_dir / "gauntlet_6anchor_ledger" / "ledger.sqlite",
+    ]
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+    for p in preferred:
+        if p.is_file():
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                ordered.append(rp)
+    for p in sorted(runs_dir.rglob("ledger.sqlite")):
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            ordered.append(rp)
+
+    for db_path in ordered:
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            cur = con.cursor()
+            cands = {
+                str(r[0]): (str(r[1]), int(r[2] or 0), str(r[3] or ""))
+                for r in cur.execute("SELECT policy_hash, name, step, source_run_id FROM candidates")
+            }
+            row = cur.execute("SELECT body FROM ratings ORDER BY rowid DESC LIMIT 1").fetchone()
+            con.close()
+            if not row or not row[0]:
+                continue
+            rats = json.loads(row[0])
+            # Find external_nexto in this ledger to rebase all ratings onto consistent RLGym mode Elo
+            nexto_raw: float | None = None
+            for h, info in rats.items():
+                nm = cands.get(h, ("", 0, ""))[0]
+                if nm == "external_nexto":
+                    nexto_raw = float(info.get("elo", 0.0))
+                    break
+            if nexto_raw is None:
+                continue
+            shift = anchor_elo - nexto_raw
+            for h, info in rats.items():
+                nm, stp, run_id = cands.get(h, ("", 0, ""))
+                if not nm:
+                    continue
+                val = float(info.get("elo", 0.0)) + shift
+                if not math.isfinite(val) or val < -500.0 or val > 4000.0:
+                    continue
+                if nm not in elo_map:
+                    elo_map[nm] = val
+                if run_id and stp > 0:
+                    rk = f"{run_id}@step{stp}"
+                    if rk not in elo_map:
+                        elo_map[rk] = val
+        except Exception:
+            continue
+
+    _LEDGER_ELO_CACHE[key] = elo_map
+    return elo_map
+
+
+def resolve_bot_telemetry(
+    bot_id: str,
+    spec: BotSpec | None,
+    *,
+    repo_root: str | Path | None = None,
+    mode: str = "2v2",
+) -> tuple[int | None, float | None, str]:
+    """Return `(steps, estimated_elo, category)` for a bot slot (omitting unavailable fields as None)."""
+    root = Path(repo_root) if repo_root is not None else REPO_ROOT
+    category = spec.category if spec is not None else (
+        "Agudo2" if (bot_id.startswith("ckpt:") or bot_id.startswith("custom:")) else
+        "External Neural" if bot_id.startswith("ext:") else "Scripted"
+    )
+    steps: int | None = None
+    elo: float | None = None
+    run_name = ""
+
+    if spec is not None and spec.path and (bot_id.startswith("ckpt:") or bot_id.startswith("custom:")):
+        meta_path = Path(spec.path) / "meta.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                st = int(meta.get("step", 0) or 0)
+                if st > 0:
+                    steps = st
+                run_name = str(meta.get("run_name", "") or "")
+                for ek in ("elo", "gauntlet_elo", "estimated_elo"):
+                    if meta.get(ek) is not None:
+                        ev = float(meta[ek])
+                        if math.isfinite(ev):
+                            elo = ev
+                            break
+            except Exception:
+                pass
+
+    if elo is None:
+        elo_table = _load_gauntlet_elo_table(root, mode)
+        if bot_id in _EXT_BOT_TO_LEDGER_NAME:
+            lname = _EXT_BOT_TO_LEDGER_NAME[bot_id]
+            if lname in elo_table:
+                elo = elo_table[lname]
+            elif bot_id == "ext:nexto":
+                elo = _RLGYM_NEXTO_ELO.get(mode, 1596.0)
+        elif run_name and steps is not None:
+            exact_key = f"{run_name}@step{steps}"
+            if exact_key in elo_table:
+                elo = elo_table[exact_key]
+            else:
+                # Match same run_name within +-2% step tolerance
+                prefix = f"{run_name}@step"
+                best_diff = float("inf")
+                best_val: float | None = None
+                for k, v in elo_table.items():
+                    if k.startswith(prefix):
+                        try:
+                            ks = int(k[len(prefix):])
+                        except ValueError:
+                            continue
+                        diff = abs(ks - steps)
+                        if diff <= max(500_000, int(0.02 * steps)) and diff < best_diff:
+                            best_diff = diff
+                            best_val = v
+                if best_val is not None:
+                    elo = best_val
+
+    if elo is not None:
+        elo = round(float(elo), 1)
+    return steps, elo, category

@@ -10,7 +10,14 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
-from player.bot_registry import BotSpec, REPO_ROOT, _SharedEntityTxView, discover_bots, instantiate_bot
+from player.bot_registry import (
+    BotSpec,
+    REPO_ROOT,
+    _SharedEntityTxView,
+    discover_bots,
+    instantiate_bot,
+    resolve_bot_telemetry,
+)
 from player.replay import GoalMarker, MatchReplay, PlayerInfo
 from rl.eval.bots import ACTION_TABLE_90, COMMON_BOOST_LOCATIONS, EntityTxPolicy, policy_act_controls
 from rl.eval.runner import policy_cadence
@@ -42,7 +49,7 @@ class MatchConfig:
     replay_fps: float = 60.0
     seed: int = 42
     deterministic: bool = True
-    map_name: str = "paris"
+    map_name: str = "obsidian"
     collision_meshes_dir: str = str(REPO_ROOT / "assets")
     default_tick_skip: int = 8
     default_action_delay: int = 7
@@ -99,6 +106,36 @@ def _round3_unit(v: tuple[float, float, float]) -> list[float]:
     return [round(float(v[0]), 4), round(float(v[1]), 4), round(float(v[2]), 4)]
 
 
+def _ball_on_target_for_team(
+    ball_pos: tuple[float, float, float],
+    ball_vel: tuple[float, float, float],
+    defender_team: int,
+    *,
+    max_time: float = 3.2,
+    min_speed: float = 350.0,
+) -> bool:
+    """Return True if the ball's ballistic trajectory heads into `defender_team`'s goal mouth."""
+    bx, by, bz = float(ball_pos[0]), float(ball_pos[1]), float(ball_pos[2])
+    vx, vy, vz = float(ball_vel[0]), float(ball_vel[1]), float(ball_vel[2])
+    spd = math.hypot(vx, vy, vz)
+    if spd < min_speed:
+        return False
+    # Blue defends y = -5120, Orange defends y = +5120
+    goal_y = -5120.0 if defender_team == 0 else 5120.0
+    dy = goal_y - by
+    if dy * vy <= 0.0:
+        return False
+    t_hit = dy / vy
+    if t_hit <= 0.0 or t_hit > max_time:
+        return False
+    x_hit = bx + vx * t_hit
+    if abs(x_hit) > 1020.0:
+        return False
+    z_hit = bz + vz * t_hit - 0.5 * 650.0 * t_hit * t_hit
+    # Allow ground bounce for rolling/low shots; reject shots sailing well over the crossbar (642 uu)
+    return z_hit <= 740.0
+
+
 def _state_to_vis_frame(
     state: dict[str, Any],
     pad_map: list[int],
@@ -112,6 +149,7 @@ def _state_to_vis_frame(
     ball_hidden: bool = False,
     goal_celebration: dict[str, Any] | None = None,
     touched_flags: list[bool] | None = None,
+    player_stats: list[dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     ball = state["ball"]
     cars_out: list[dict[str, Any]] = []
@@ -176,6 +214,8 @@ def _state_to_vis_frame(
         frame["ball_hidden"] = True
     if goal_celebration is not None:
         frame["goal_celebration"] = goal_celebration
+    if player_stats is not None:
+        frame["player_stats"] = player_stats
     return frame
 
 
@@ -280,6 +320,7 @@ def simulate_match(
     cadences: list[tuple[int, int]] = []
     players_info: list[PlayerInfo] = []
 
+    mode_key = f"{max(num_blue, num_orange)}v{max(num_blue, num_orange)}"
     for idx, bid in enumerate(all_bot_ids):
         if cancel_check is not None and cancel_check():
             raise InterruptedError("Match simulation cancelled")
@@ -301,12 +342,16 @@ def simulate_match(
             )
         )
         display_name = spec.display_name if spec is not None else getattr(pol, "name", bid)
+        bot_steps, bot_elo, bot_cat = resolve_bot_telemetry(bid, spec, repo_root=root, mode=mode_key)
         players_info.append(
             PlayerInfo(
                 slot_index=idx,
                 team=team,
                 bot_id=bid,
                 display_name=display_name,
+                steps=bot_steps,
+                elo=bot_elo,
+                category=bot_cat,
             )
         )
 
@@ -382,11 +427,24 @@ def simulate_match(
     ticks_since_go = 0
     celebration_goal_pos = [0.0, 0.0, 200.0]
     celebration_scorer_text = ""
+    celebration_scorer_name = ""
+    celebration_speed_kph = 0.0
+    celebration_team = 0
 
     active_ctrl = [zero_ctrl.copy() for _ in range(num_players)]
     pending_ctrl: list[np.ndarray | None] = [None] * num_players
     apply_at_tick = [-1] * num_players
     touched_accum = [False] * num_players
+
+    # Live per-player match statistics (goals, assists, saves, shots)
+    player_stats: list[dict[str, int]] = [
+        {"goals": 0, "assists": 0, "saves": 0, "shots": 0} for _ in range(num_players)
+    ]
+    touch_history: list[tuple[float, int, int]] = []  # (sim_t, player_idx, team)
+    last_shot_time = [-10.0] * num_players
+    last_save_time = [-10.0] * num_players
+    shot_threat_team: int = -1   # defending team currently facing an on-target shot (-1 = none)
+    shot_threat_time: float = -10.0
 
     sim_tick_counter = 0
     last_progress_wall = t_wall_start
@@ -416,6 +474,7 @@ def simulate_match(
             ball_hidden=ball_hidden,
             goal_celebration=goal_cel,
             touched_flags=list(touched_accum),
+            player_stats=[dict(s) for s in player_stats],
         )
         replay.append_frame(frame)
         if on_chunk is not None:
@@ -441,6 +500,10 @@ def simulate_match(
             apply_at_tick[i] = -1
             touched_accum[i] = False
         sim.set_controls(zero_all_list)
+        touch_history.clear()
+        nonlocal shot_threat_team, shot_threat_time
+        shot_threat_team = -1
+        shot_threat_time = -10.0
         phase = "countdown" if countdown_ticks > 0 else "live"
         phase_ticks = 0
         kickoff_ball_live = False
@@ -519,7 +582,13 @@ def simulate_match(
                     sim.get_state(),
                     hud=celebration_scorer_text,
                     ball_hidden=True,
-                    goal_cel={"pos": celebration_goal_pos, "time_left": round(rem, 3)},
+                    goal_cel={
+                        "pos": celebration_goal_pos,
+                        "time_left": round(rem, 3),
+                        "scorer": celebration_scorer_name,
+                        "speed_kph": celebration_speed_kph,
+                        "team": celebration_team,
+                    },
                 )
 
             if phase_ticks >= celebration_ticks:
@@ -628,12 +697,44 @@ def simulate_match(
         )
         if need_state_now:
             step_state = sim.get_state()
+            sim_now_s = sim_tick_counter / float(TICKS_PER_SECOND)
+            bpos_now = step_state["ball"]["pos"]
+            bvel_now = step_state["ball"]["vel"]
             for i, c in enumerate(step_state["cars"]):
                 if c.get("ball_touched"):
                     touched_accum[i] = True
+                    p_team = players_info[i].team
+                    if (not touch_history) or touch_history[-1][1] != i or (sim_now_s - touch_history[-1][0]) > 0.15:
+                        touch_history.append((sim_now_s, i, p_team))
+                        if len(touch_history) > 12:
+                            del touch_history[:-12]
+                    # Check Save: defender intercepts active opponent shot threat near their own goal
+                    own_sign = -1.0 if p_team == 0 else 1.0
+                    if (
+                        shot_threat_team == p_team
+                        and (sim_now_s - shot_threat_time) <= 2.6
+                        and float(bpos_now[1]) * own_sign >= 1800.0
+                        and not _ball_on_target_for_team(bpos_now, bvel_now, p_team, max_time=2.5, min_speed=250.0)
+                    ):
+                        if (sim_now_s - last_save_time[i]) >= 2.0:
+                            player_stats[i]["saves"] += 1
+                            last_save_time[i] = sim_now_s
+                        shot_threat_team = -1
+                    # Check Shot: attacker hits ball on target into opponent goal
+                    opp_team = 1 - p_team
+                    if _ball_on_target_for_team(bpos_now, bvel_now, opp_team):
+                        if (sim_now_s - last_shot_time[i]) >= 2.2:
+                            player_stats[i]["shots"] += 1
+                            last_shot_time[i] = sim_now_s
+                        shot_threat_team = opp_team
+                        shot_threat_time = sim_now_s
+                    elif shot_threat_team == opp_team:
+                        shot_threat_team = -1
+            if shot_threat_team >= 0 and (sim_now_s - shot_threat_time) > 3.2:
+                shot_threat_team = -1
             if not kickoff_ball_live:
-                bx, by, _ = step_state["ball"]["pos"]
-                bvx, bvy, _ = step_state["ball"]["vel"]
+                bx, by, _ = bpos_now
+                bvx, bvy, _ = bvel_now
                 if any(touched_accum) or abs(bx) > 5.0 or abs(by) > 5.0 or (bvx * bvx + bvy * bvy) > 25.0:
                     kickoff_ball_live = True
 
@@ -654,12 +755,38 @@ def simulate_match(
             else:
                 score_orange += 1
 
-            # Determine credited scorer name (last player on scoring team, else team name)
+            # Determine credited scorer & assist from touch history / last_touch_player
+            sim_now_s = sim_tick_counter / float(TICKS_PER_SECOND)
+            scorer_idx: int | None = None
             last_p = step_state.get("last_touch_player")
             if last_p is not None and 0 <= int(last_p) < num_players and players_info[int(last_p)].team == scored_team:
-                scorer_name = players_info[int(last_p)].display_name
+                scorer_idx = int(last_p)
+            else:
+                for _ts, pidx, pteam in reversed(touch_history):
+                    if pteam == scored_team:
+                        scorer_idx = pidx
+                        break
+
+            if scorer_idx is not None:
+                scorer_name = players_info[scorer_idx].display_name
+                player_stats[scorer_idx]["goals"] += 1
+                # Ensure every credited goal also counts as a shot if it hadn't triggered a shot recently
+                if (sim_now_s - last_shot_time[scorer_idx]) >= 3.5:
+                    player_stats[scorer_idx]["shots"] += 1
+                    last_shot_time[scorer_idx] = sim_now_s
+                # Credit assist to the most recent different teammate who touched the ball within 6.0s
+                for ts, pidx, pteam in reversed(touch_history):
+                    if (sim_now_s - ts) > 6.0:
+                        break
+                    if pteam == scored_team and pidx != scorer_idx:
+                        player_stats[pidx]["assists"] += 1
+                        break
             else:
                 scorer_name = "Blue Team" if scored_team == 0 else "Orange Team"
+
+            bpos = step_state["ball"]["pos"]
+            bvel = step_state["ball"]["vel"]
+            goal_speed_kph = round(math.hypot(float(bvel[0]), float(bvel[1]), float(bvel[2])) * 0.036, 1)
 
             clock_str = f"OT +{_format_clock(_current_clock_display())}" if is_overtime else _format_clock(_current_clock_display())
             goal_marker = GoalMarker(
@@ -670,6 +797,7 @@ def simulate_match(
                 score_orange=score_orange,
                 clock_text=clock_str,
                 is_overtime=is_overtime,
+                ball_speed_kph=goal_speed_kph,
             )
             replay.append_goal(goal_marker)
             if on_chunk is not None:
@@ -678,10 +806,23 @@ def simulate_match(
             replay.estimated_duration += float(config.goal_celebration_seconds + config.kickoff_countdown_seconds)
 
             # Emit the exact goal-crossing frame so BeautifulVis's event detector triggers the goal explosion!
-            bpos = step_state["ball"]["pos"]
             celebration_goal_pos = [round(float(bpos[0]), 2), round(float(bpos[1]), 2), round(float(bpos[2]), 2)]
-            celebration_scorer_text = f"{'BLUE' if scored_team == 0 else 'ORANGE'} SCORED! — {scorer_name}"
-            _record_frame(step_state, hud=celebration_scorer_text)
+            celebration_scorer_name = scorer_name
+            celebration_speed_kph = goal_speed_kph
+            celebration_team = int(scored_team)
+            celebration_scorer_text = f"{'BLUE' if scored_team == 0 else 'ORANGE'} SCORED — {scorer_name}"
+            shot_threat_team = -1
+            _record_frame(
+                step_state,
+                hud=celebration_scorer_text,
+                goal_cel={
+                    "pos": celebration_goal_pos,
+                    "time_left": round(float(config.goal_celebration_seconds), 3),
+                    "scorer": celebration_scorer_name,
+                    "speed_kph": celebration_speed_kph,
+                    "team": celebration_team,
+                },
+            )
 
             # Blast cars radially away from goal explosion and enter celebration phase
             sim.apply_goal_explosion(float(bpos[0]), float(bpos[1]), float(bpos[2]))

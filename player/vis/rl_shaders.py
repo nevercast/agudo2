@@ -355,7 +355,7 @@ void main() {
             // ---- per-map field style (the valley keeps the markings above as they are) ----
             if (mapId == 1) {                        // Forbidden Temple: full team-colour zones (were 12% -> washed out)
                 dark *= 0.5; zone *= 0.4;
-            } else if (mapId == 2) {                 // Parc de Paris: striped turf, white lines, a small centre disc
+            } else if (mapId == 2 || mapId == 4) {   // Parc de Paris & Agudo Obsidian: striped turf, clean lines, small centre disc
                 float pw = aline(q.y, 11.0) * step(0.5, fract(q.x / 300.0 + 0.25));         // dashed halfway line
                 pw = max(pw, aline(r - 1080.0, 11.0));
                 pw = max(pw, 0.8 * aline(r - 2900.0, 10.0));
@@ -366,7 +366,7 @@ void main() {
                 white = pw;
                 fill = 1.0 - smoothstep(160.0 - fwidth(r), 160.0 + fwidth(r), r);
                 dark = 0.0; zone = 0.0;
-                col *= 0.88 + 0.20 * step(0.5, fract(r / 760.0));                           // mowing rings
+                col *= 0.86 + 0.22 * step(0.5, fract(r / 760.0));                           // mowing rings
             }
             if (mapId == 3) {
                 // Orbit: dark metal deck plates, a faint cyan light grid, every marking a neon line
@@ -388,9 +388,16 @@ void main() {
                 col *= 1.0 - 0.18 * zone;
                 col = mix(col, tc, fill * 0.92);
                 col = mix(col, col * 0.25, dark * fill);
-                col = mix(col, vec3(0.80, 0.83, 0.80), white * 0.8);
-                emis += tc * fill * (1.0 - dark) * 0.12;
-                spec = 0.03;
+                vec3 lineCol = mapId == 4 ? vec3(0.84, 0.88, 0.94) : vec3(0.80, 0.83, 0.80);
+                col = mix(col, lineCol, white * 0.84);
+                emis += tc * fill * (1.0 - dark) * (mapId == 4 ? 0.22 : 0.12);
+                if (mapId == 4) {
+                    // Subtle brushed-silver sheen on overcast rain-kissed stadium turf
+                    emis += lineCol * white * 0.06;
+                    spec = 0.11;
+                } else {
+                    spec = 0.03;
+                }
             }
             if (mapId == 1) {
                 // centre medallion (cream disc, red ring, dark red core) and a Greek-key band around it in the
@@ -497,7 +504,8 @@ void main() {
     lit += SUN_COL * spec * pow(max(dot(n, H), 0.0), 30.0) * (1.0 - sh);
     lit += emis;
     float dist = length(camPos - p);
-    lit = mix(lit, vec3(0.30, 0.20, 0.22), smoothstep(5000.0, 16000.0, dist) * 0.35);
+    vec3 hazeCol = mix(uSkyHor, uSkyMid, 0.45) * 0.65;
+    lit = mix(lit, hazeCol, smoothstep(5000.0, 16000.0, dist) * 0.35);
     f_color = vec4(to_srgb(lit) * (passMode == 1 ? alpha : 1.0), alpha);   // premultiplied in pass 1
 }
 '''
@@ -684,27 +692,36 @@ void main() {
     vec3 V = normalize(camPos - v_pos);
     if (dot(n, V) < 0.0) n = -n;                    // thin double-sided parts (wing, fins)
     vec3 base; float ks; float gloss; float env; vec3 emis = vec3(0.0);
-    if (v_mat == 0)      { base = bodyCol;                   ks = 0.32; gloss = 55.0;  env = 0.22; }
-    else if (v_mat == 1) { base = vec3(0.028, 0.029, 0.032); ks = 0.35; gloss = 35.0;  env = 0.25; }
-    else if (v_mat == 2) { base = vec3(0.018, 0.018, 0.019); ks = 0.06; gloss = 10.0;  env = 0.02;
-                           emis = glowCol * wheelGlow * 1.4; }
-    else if (v_mat == 3) { base = vec3(0.50, 0.52, 0.56);    ks = 0.60; gloss = 70.0;  env = 0.40;
-                           emis = glowCol * wheelGlow * 0.8; }
-    else if (v_mat == 4) { base = vec3(0.010, 0.012, 0.016); ks = 0.0;  gloss = 1.0;   env = 0.0;  }  // glass: fully matte
-    else if (v_mat == 5) { base = vec3(0.9);                 ks = 0.3;  gloss = 60.0;  env = 0.2;
-                           emis = vec3(1.0, 0.95, 0.80) * 1.6; }
-    else if (v_mat == 6) { base = vec3(0.5, 0.02, 0.02);     ks = 0.3;  gloss = 60.0;  env = 0.2;
-                           emis = vec3(1.0, 0.06, 0.03) * (0.8 + 1.4 * brakeLight); }
-    else if (v_mat == 7) { base = vec3(0.020, 0.020, 0.022); ks = 0.10; gloss = 12.0;  env = 0.05; }
-    else                 { base = vec3(0.30, 0.31, 0.33);    ks = 0.45; gloss = 50.0;  env = 0.25; }
+    if (v_mat == 0)      { base = bodyCol;                   ks = 0.48; gloss = 78.0;  env = 0.30; }
+    else if (v_mat == 1) { base = vec3(0.024, 0.026, 0.030); ks = 0.42; gloss = 44.0;  env = 0.28; }
+    else if (v_mat == 2) { base = vec3(0.016, 0.016, 0.018); ks = 0.08; gloss = 12.0;  env = 0.03;
+                           emis = glowCol * wheelGlow * 1.6; }
+    else if (v_mat == 3) { base = vec3(0.66, 0.70, 0.76);    ks = 0.85; gloss = 96.0;  env = 0.54;
+                           emis = glowCol * wheelGlow * 0.9; }
+    else if (v_mat == 4) { base = vec3(0.010, 0.012, 0.018); ks = 0.24; gloss = 80.0;  env = 0.26; }  // tinted obsidian glass
+    else if (v_mat == 5) { base = vec3(0.95);                ks = 0.35; gloss = 64.0;  env = 0.22;
+                           emis = vec3(1.0, 0.94, 0.82) * 2.1; }
+    else if (v_mat == 6) { base = vec3(0.55, 0.03, 0.02);    ks = 0.35; gloss = 64.0;  env = 0.22;
+                           emis = vec3(1.0, 0.14, 0.04) * (1.0 + 1.6 * brakeLight); }
+    else if (v_mat == 7) { base = vec3(0.018, 0.020, 0.024); ks = 0.14; gloss = 16.0;  env = 0.06; }
+    else                 { base = vec3(0.36, 0.38, 0.42);    ks = 0.55; gloss = 60.0;  env = 0.32; }
 
     float ndl = max(dot(n, SUN_DIR), 0.0);
-    vec3 amb = mix(vec3(0.07, 0.07, 0.07), vec3(0.32, 0.35, 0.42), n.z * 0.5 + 0.5) * uAmb;
-    vec3 c = base * (amb * 1.5 + SUN_COL * ndl * 1.1);
+    // Overhead cool-silver stadium floodlight key + directional sun key
+    vec3 floodDir = normalize(vec3(-0.18, 0.22, 0.96));
+    float ndf = max(dot(n, floodDir), 0.0);
+    vec3 amb = mix(vec3(0.06, 0.065, 0.075), vec3(0.34, 0.38, 0.46), n.z * 0.5 + 0.5) * uAmb;
+    vec3 c = base * (amb * 1.45 + SUN_COL * ndl * 1.15 + vec3(0.34, 0.38, 0.44) * ndf * 0.45);
     vec3 H = normalize(SUN_DIR + V);
-    c += SUN_COL * ks * pow(max(dot(n, H), 0.0), gloss) * (gloss + 8.0) / 60.0;
-    float fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
-    c += sky_color(reflect(-V, n)) * env * mix(0.25, 1.0, fres);
+    c += SUN_COL * ks * pow(max(dot(n, H), 0.0), gloss) * (gloss + 8.0) / 56.0;
+    vec3 Hf = normalize(floodDir + V);
+    c += vec3(0.84, 0.90, 1.00) * (ks * 0.42) * pow(max(dot(n, Hf), 0.0), gloss * 0.75);
+    float fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, V), 0.0), 4.2);
+    vec3 refl = sky_color(reflect(-V, n));
+    c += refl * env * mix(0.28, 1.0, fres);
+    // Crisp brushed-silver silhouette rim catch so cars separate cleanly in overcast lighting
+    float rim = pow(1.0 - max(dot(n, V), 0.0), 3.4) * smoothstep(-0.2, 0.7, n.z);
+    c += mix(vec3(0.45, 0.50, 0.60), SUN_COL, 0.35) * rim * (0.16 + 0.22 * env);
     c += emis;
     f_color = vec4(to_srgb(c), 1.0);
 }
@@ -799,8 +816,8 @@ void ballSurf(vec3 o, out vec3 base, out vec3 ballEmis, out float ks, out float 
     vec3 accent = ds > 0.0 ? vec3(0.15, 0.50, 1.0) : vec3(1.0, 0.50, 0.10);
     base = mix(shell, accent, edge);
     base = mix(base, vec3(0.02, 0.021, 0.025), channel);
-    ballEmis = accent * edge * 0.12;
-    ks = 0.35 * (1.0 - channel) * (1.0 - 0.4 * lip);
+    ballEmis = accent * edge * 0.26;
+    ks = 0.48 * (1.0 - channel) * (1.0 - 0.4 * lip);
 }
 
 vec3 rotAxis(vec3 v, vec3 k, float a) {
@@ -834,9 +851,12 @@ void main() {
     c += SUN_COL * ks * pow(max(dot(n, H), 0.0), rough);
     // neutral studio reflection (no sunset horizon band -> no orange streak across the ball)
     vec3 R = reflect(-V, n);
-    vec3 env = mix(vec3(0.10, 0.10, 0.11), vec3(0.34, 0.35, 0.38), smoothstep(-0.3, 0.6, R.z));
-    float fres = pow(1.0 - max(dot(n, V), 0.0), 5.0);
-    c += env * (0.04 + 0.14 * fres) * (1.0 - channel);
+    vec3 env = mix(vec3(0.10, 0.11, 0.13), vec3(0.42, 0.45, 0.50), smoothstep(-0.3, 0.65, R.z));
+    float fres = pow(1.0 - max(dot(n, V), 0.0), 4.0);
+    c += env * (0.06 + 0.24 * fres) * (1.0 - channel);
+    // Overhead cool-silver rim specular so ball tracks clearly against dark overcast stands
+    vec3 Hf = normalize(normalize(vec3(-0.15, 0.20, 0.97)) + V);
+    c += vec3(0.86, 0.90, 0.98) * (ks * 0.42) * pow(max(dot(n, Hf), 0.0), 48.0);
     c += ballEmis;
 
     // ---- goal line: ONLY once the ball centre is inside the goal mouth and touching the line:

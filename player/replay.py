@@ -15,6 +15,9 @@ class PlayerInfo:
     team: int  # 0 = Blue, 1 = Orange
     bot_id: str
     display_name: str
+    steps: int | None = None
+    elo: float | None = None
+    category: str = ""
 
 
 @dataclass
@@ -26,6 +29,7 @@ class GoalMarker:
     score_orange: int
     clock_text: str
     is_overtime: bool = False
+    ball_speed_kph: float = 0.0
 
 
 @dataclass

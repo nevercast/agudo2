@@ -11,6 +11,7 @@ from player.bot_registry import BotSpec, default_bot_id, discover_bots, make_cus
 from player.match_engine import MatchConfig, MatchProgress
 
 MAPS: list[tuple[str, str]] = [
+    ("obsidian", "Agudo Obsidian (Overcast Storm)"),
     ("paris", "Parc de Paris (Noon Stadium)"),
     ("temple", "Forbidden Temple (Dusk)"),
     ("valley", "Evening Valley (Countryside)"),

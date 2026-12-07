@@ -16,10 +16,16 @@ import os
 
 import numpy as np
 
-ORDER = ["valley", "temple", "paris", "space"]
+ORDER = ["valley", "temple", "paris", "space", "obsidian"]
 MAP_ID = {k: i for i, k in enumerate(ORDER)}
-TITLE = {"valley": "Evening Valley", "temple": "Forbidden Temple", "paris": "Parc de Paris", "space": "Orbit"}
-SCENE_VERSION = 22
+TITLE = {
+    "valley": "Evening Valley",
+    "temple": "Forbidden Temple",
+    "paris": "Parc de Paris",
+    "space": "Orbit",
+    "obsidian": "Agudo Obsidian",
+}
+SCENE_VERSION = 23
 
 
 def _n(v):
@@ -48,7 +54,18 @@ THEMES = {
                   mid=(0.010, 0.012, 0.030), hor=(0.030, 0.040, 0.090), glow=(0.50, 0.55, 0.80),
                   ground=(0.02, 0.05, 0.12), amb=(0.70, 0.78, 1.00), grass=(0.055, 0.060, 0.072),
                   cloudA=(0.0, 0.0, 0.0, 2.0), cloudB=(0.0, 0.0, 0.0, 0.0), haze=(30000.0, 90000.0, 0.25), glass=0.45),
+    "obsidian": dict(sun_dir=_n((-0.50, -0.68, 0.26)), sun_col=(1.10, 0.82, 0.58), zen=(0.015, 0.019, 0.028),
+                     mid=(0.052, 0.060, 0.076), hor=(0.135, 0.145, 0.175), glow=(1.00, 0.46, 0.12),
+                     ground=(0.020, 0.022, 0.028), amb=(0.62, 0.68, 0.78), grass=(0.022, 0.058, 0.032),
+                     cloudA=(0.34, 0.37, 0.43, 0.34), cloudB=(0.11, 0.13, 0.17, 0.72),
+                     haze=(8500.0, 48000.0, 0.82), glass=0.95, stars=0.0, cloud_shape=(1.3, 1.8), dark_mood=1.0),
 }
+
+OBSIDIAN_EGG_COLS = np.array([
+    (0.14, 0.15, 0.18), (0.20, 0.22, 0.26), (0.30, 0.33, 0.38), (0.48, 0.51, 0.56),
+    (0.16, 0.26, 0.42), (0.22, 0.38, 0.62), (0.42, 0.22, 0.10), (0.68, 0.36, 0.12),
+    (0.10, 0.11, 0.14), (0.36, 0.38, 0.42),
+], "f4")
 
 EGG_COLS = np.array([(0.95, 0.55, 0.20), (0.55, 0.35, 0.75), (0.25, 0.65, 0.62), (0.92, 0.50, 0.62),
                      (0.45, 0.70, 0.30), (0.95, 0.82, 0.35), (0.35, 0.50, 0.85), (0.85, 0.25, 0.22),
@@ -1229,7 +1246,180 @@ def build_valley(seed=41):
     return g.array(), np.zeros((0, 8), "f4")
 
 
-BUILDERS = {"valley": build_valley, "temple": build_temple, "paris": build_paris, "space": build_space}
+def _obsidian_stand(g, eggs, side, rng, accent_col, fans=0):
+    """Matte obsidian & brushed-silver curved stadium stand with molten-amber / cobalt LED accents."""
+    s = float(side)
+    C = (-s * 12000.0, 0.0)
+    R0 = 17800.0
+    amax = math.radians(24.0)
+    NS = 16
+    A = np.linspace(-amax, amax, NS + 1)
+    obsidian = (0.055, 0.060, 0.072)
+    carbon = (0.080, 0.088, 0.104)
+    silver = (0.52, 0.56, 0.62)
+    tread = (0.095, 0.102, 0.118)
+    prof = []
+
+    def tier(r_start, z_start, rows, depth, rise, z_floor):
+        for k in range(rows):
+            r_in, r_out = r_start + k * depth, r_start + (k + 1) * depth
+            zt, zp = z_start + (k + 1) * rise, z_start + k * rise
+            prof.append((r_in, r_out, zt))
+            for i in range(NS):
+                a0, a1 = A[i], A[i + 1]
+                p = [_arc_pt(C, s, r, a) for r, a in ((r_in, a0), (r_in, a1), (r_out, a1), (r_out, a0))]
+                g.quads((*p[0], zt), (*p[1], zt), (*p[2], zt), (*p[3], zt), tread)
+                g.quads((*p[0], zp), (*p[1], zp), (*p[1], zt), (*p[0], zt), obsidian)
+            rr = r_in + depth * 0.42
+            n = int(2 * amax * rr // 76.0)
+            ang = (np.arange(n) - (n - 1) * 0.5) * (76.0 / rr)
+            keep = rng.random(n) > 0.08
+            ang = ang[keep]
+            px = C[0] + s * rr * np.cos(ang)
+            py = C[1] + rr * np.sin(ang)
+            pz = np.full(len(ang), zt)
+            cols = OBSIDIAN_EGG_COLS[rng.integers(0, len(OBSIDIAN_EGG_COLS), len(ang))] * rng.uniform(0.82, 1.08, (len(ang), 1))
+            eggs.append(np.concatenate([
+                np.stack([px, py, pz], 1),
+                np.clip(cols, 0, 1),
+                fans + 0.999 * rng.random((len(ang), 1)),
+                (72.0 * rng.uniform(0.9, 1.08, len(ang)))[:, None],
+            ], 1))
+        r_end = r_start + rows * depth
+        for i in range(NS):
+            a0, a1 = A[i], A[i + 1]
+            b0, b1 = _arc_pt(C, s, r_end, a0), _arc_pt(C, s, r_end, a1)
+            g.quads((*b0, z_floor), (*b1, z_floor), (*b1, z_start + rows * rise), (*b0, z_start + rows * rise), obsidian)
+        return r_end, z_start + rows * rise
+
+    r1, z1 = tier(R0, 0.0, 15, 120.0, 78.0, -60.0)
+    z_walk = z1 + 120.0
+    rf = r1 + 420.0
+    for i in range(NS):
+        a0, a1 = A[i], A[i + 1]
+        p = [_arc_pt(C, s, r, a) for r, a in ((r1, a0), (r1, a1), (rf, a1), (rf, a0))]
+        g.quads((*p[0], z_walk), (*p[1], z_walk), (*p[2], z_walk), (*p[3], z_walk), carbon)
+        f0, f1 = _arc_pt(C, s, rf, a0), _arc_pt(C, s, rf, a1)
+        g.quads((*f0, z_walk), (*f1, z_walk), (*f1, z_walk + 520), (*f0, z_walk + 520), obsidian)
+        # Brushed-silver trim rail + recessed glowing molten/cobalt fascia strip
+        g.quads((*_arc_pt(C, s, rf - 4, a0), z_walk + 390), (*_arc_pt(C, s, rf - 4, a1), z_walk + 390),
+                (*_arc_pt(C, s, rf - 4, a1), z_walk + 435), (*_arc_pt(C, s, rf - 4, a0), z_walk + 435), silver, 0.0, 5)
+        g.quads((*_arc_pt(C, s, rf - 6, a0), z_walk + 295), (*_arc_pt(C, s, rf - 6, a1), z_walk + 295),
+                (*_arc_pt(C, s, rf - 6, a1), z_walk + 365), (*_arc_pt(C, s, rf - 6, a0), z_walk + 365), accent_col, 2.2, 7)
+    prof.append((r1, rf, z_walk + 520.0))
+    r2, z2 = tier(rf, z_walk + 520.0, 17, 125.0, 100.0, z_walk)
+
+    rb = r2 + 160.0
+    for i in range(NS):
+        a0, a1 = A[i], A[i + 1]
+        b0, b1 = _arc_pt(C, s, rb, a0), _arc_pt(C, s, rb, a1)
+        g.quads((*b0, -60), (*b1, -60), (*b1, z2 + 900), (*b0, z2 + 900), obsidian)
+
+    # Sweeping obsidian-and-silver cantilever roof with crisp floodlights & molten/silver ribs
+    zr = z2 + 720.0
+    for i in range(NS):
+        a0, a1 = A[i], A[i + 1]
+        zf0 = zr + 920.0 * math.cos(a0 / amax * math.pi / 2)
+        zf1 = zr + 920.0 * math.cos(a1 / amax * math.pi / 2)
+        f0, f1 = _arc_pt(C, s, R0 + 700.0, a0), _arc_pt(C, s, R0 + 700.0, a1)
+        b0, b1 = _arc_pt(C, s, rb + 220.0, a0), _arc_pt(C, s, rb + 220.0, a1)
+        g.quads((*f0, zf0), (*f1, zf1), (*b1, z2 + 900), (*b0, z2 + 900), obsidian)                   # underside
+        g.quads((*f0, zf0 + 140), (*f1, zf1 + 140), (*b1, z2 + 1040), (*b0, z2 + 1040), silver, 0.0, 5)  # silver top
+        g.quads((*f0, zf0), (*f1, zf1), (*f1, zf1 + 140), (*f0, zf0 + 140), accent_col, 1.9, 7)      # glowing edge
+        if i % 2 == 0:
+            # High-output cool-silver / warm-amber stadium floodlights (catches GPU bloom cleanly)
+            m = _arc_pt(C, s, R0 + 760.0, (a0 + a1) / 2)
+            lcol = (0.94, 0.96, 1.00) if (i // 2) % 2 == 0 else (1.00, 0.72, 0.36)
+            box(g, (m[0], m[1], (zf0 + zf1) / 2 + 35), (42, 270, 58), 0.0, lcol, emis=3.0, kind=2)
+        else:
+            # Brushed-silver vertical structural ribs
+            m = _arc_pt(C, s, R0 + 730.0, (a0 + a1) / 2)
+            box(g, (m[0], m[1], (zf0 + zf1) / 2 - 310), (14, 65, 290), 0.0, silver, emis=0.10, kind=5)
+    prof.append((r2, rb, z2 + 900.0))
+
+    # Clean matte obsidian end walls with brushed silver edge coping
+    for a_end in (-amax, amax):
+        for r_a, r_b, zt in prof:
+            e0, e1 = _arc_pt(C, s, r_a, a_end), _arc_pt(C, s, r_b, a_end)
+            g.quads((*e0, -60), (*e1, -60), (*e1, zt), (*e0, zt), carbon)
+
+
+def build_obsidian(seed=51):
+    """Agudo Obsidian — overcast storm stadium in matte obsidian, brushed silver, and molten amber."""
+    rng = np.random.default_rng(seed)
+    g, eggs = G(), []
+    obsidian_floor = (0.042, 0.046, 0.055)
+    slate_plaza = (0.068, 0.074, 0.088)
+    silver = (0.54, 0.58, 0.65)
+    molten = (1.00, 0.48, 0.10)
+    cobalt = (0.20, 0.50, 1.00)
+
+    # Dark volcanic slate surround
+    terrain(
+        g,
+        [7300, 9600, 14500, 22000, 34000, 50000, 65000],
+        64,
+        lambda x, y: -66.0 + (0.0 if math.hypot(x, y) < 16000 else 180.0 * _vn(x / 6500.0, y / 6500.0, 1.0)),
+        lambda x, y, z, nz, q: ((0.036 + 0.015 * q, 0.040 + 0.015 * q, 0.048 + 0.018 * q), 0),
+        rng,
+    )
+    # Brushed-obsidian apron around the arena with thin silver outer ring
+    for i in range(48):
+        a0, a1 = 2 * math.pi * i / 48, 2 * math.pi * (i + 1) / 48
+        g.tris(
+            np.array([[(0, 0, -60), (7350 * math.cos(a0), 7350 * math.sin(a0), -60), (7350 * math.cos(a1), 7350 * math.sin(a1), -60)]]),
+            slate_plaza,
+        )
+        g.quads(
+            (7260 * math.cos(a0), 7260 * math.sin(a0), -57),
+            (7260 * math.cos(a1), 7260 * math.sin(a1), -57),
+            (7360 * math.cos(a1), 7360 * math.sin(a1), -57),
+            (7360 * math.cos(a0), 7360 * math.sin(a0), -57),
+            silver,
+            0.0,
+            5,
+        )
+
+    # Two grand obsidian & silver stadium stands (Cobalt Blue on -x, Molten Orange on +x)
+    _obsidian_stand(g, eggs, 1, rng, cobalt, fans=1)
+    _obsidian_stand(g, eggs, -1, rng, molten, fans=2)
+
+    # Architectural obsidian & silver monolith light towers framing both goal ends
+    for sy, end_col in ((-1.0, cobalt), (1.0, molten)):
+        for sx in (-1.0, 1.0):
+            tx, ty = sx * 4200.0, sy * 8800.0
+            h_tower = 5400.0
+            # Main matte obsidian pylon
+            box(g, (tx, ty, -60 + h_tower * 0.5), (420, 420, h_tower * 0.5), 0.0, obsidian_floor, top=silver)
+            # Brushed silver corner ribs
+            box(g, (tx - sx * 360, ty - sy * 360, -60 + h_tower * 0.5), (95, 95, h_tower * 0.5), 0.0, silver, kind=5)
+            # Vertical glowing amber / cobalt light slit facing the stadium
+            box(g, (tx - sx * 120, ty - sy * 435, -60 + h_tower * 0.54), (48, 22, h_tower * 0.38), 0.0, end_col, emis=2.4, kind=7)
+            # Stadium floodlight bank mounted near crown
+            box(g, (tx, ty - sy * 450, h_tower - 340), (360, 60, 170), 0.0, (0.96, 0.94, 0.90), emis=3.2, kind=2)
+        # Sleek obsidian skyline blocks in the misty far background (depth for subtle DoF!)
+        for k in range(7):
+            bx = (k - 3) * 3400.0 + rng.uniform(-500, 500)
+            by = sy * rng.uniform(14500.0, 23000.0)
+            bh = rng.uniform(2200.0, 6200.0)
+            bw_x = rng.uniform(700.0, 1300.0)
+            bw_y = rng.uniform(650.0, 1100.0)
+            box(g, (bx, by, -60 + bh * 0.5), (bw_x, bw_y, bh * 0.5), rng.uniform(-0.15, 0.15), (0.045, 0.050, 0.062), top=silver)
+            # Subtle warm molten amber roofline accent strip
+            if k % 2 == 0:
+                box(g, (bx, by - sy * (bw_y + 18), bh - 260), (bw_x * 0.72, 22, 42), 0.0, molten, emis=1.7, kind=7)
+
+    crowd = np.concatenate(eggs).astype("f4") if eggs else np.zeros((0, 8), "f4")
+    return g.array(), crowd
+
+
+BUILDERS = {
+    "valley": build_valley,
+    "temple": build_temple,
+    "paris": build_paris,
+    "space": build_space,
+    "obsidian": build_obsidian,
+}
 
 
 def load_or_build(name, data_dir):

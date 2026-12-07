@@ -55,6 +55,17 @@ class ReplayDriver:
 
         state_manager.player_names = [p.display_name for p in replay.players]
         state_manager.player_teams = [p.team for p in replay.players]
+        state_manager.player_meta = [
+            {
+                "name": p.display_name,
+                "team": p.team,
+                "bot_id": p.bot_id,
+                "steps": p.steps,
+                "elo": p.elo,
+                "category": p.category,
+            }
+            for p in replay.players
+        ]
         state_manager.forced_spectate_idx = None
 
         if renderer is not None and replay.map_name:

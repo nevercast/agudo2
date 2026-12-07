@@ -21,6 +21,9 @@ scoreboard: dict[str, Any] | None = None
 forced_spectate_idx: int | None = None
 player_names: list[str] = []
 player_teams: list[int] = []
+player_meta: list[dict[str, Any]] = []
+player_stats: list[dict[str, int]] = []
+goal_info: dict[str, Any] | None = None
 
 # Deterministic virtual simulation clock (offset by 1000.0 so age checks against 0.0 start clean)
 CLOCK_BASE: float = 1000.0
@@ -55,7 +58,7 @@ def apply_frame_dict(frame: dict[str, Any], frame_time: float, frame_interval: f
     """Apply a recorded replay frame dict directly to the live GameState and event detector."""
     import events as rl_events
 
-    global hud_text, scoreboard
+    global hud_text, scoreboard, player_stats, goal_info
 
     st = global_state_manager.state
     st.read_from_json(frame)
@@ -64,6 +67,14 @@ def apply_frame_dict(frame: dict[str, Any], frame_time: float, frame_interval: f
 
     scoreboard = frame.get("scoreboard")
     hud_text = str(frame.get("hud", "") or "")
+    ps = frame.get("player_stats")
+    if ps is not None:
+        player_stats = ps
+    gc = frame.get("goal_celebration")
+    if isinstance(gc, dict) and ("scorer" in gc or "speed_kph" in gc):
+        goal_info = gc
+    elif not frame.get("ball_hidden", False):
+        goal_info = None
     rl_events.g_detector.process(frame, st.boost_pad_locations, CLOCK_BASE + float(frame_time))
 
 
@@ -71,10 +82,12 @@ def reset_state() -> None:
     """Clear state, overlays, and event detector (used on seek or loading a new match)."""
     import events as rl_events
 
-    global hud_text, scoreboard
+    global hud_text, scoreboard, player_stats, goal_info
     with global_state_mutex:
         global_state_manager.state = GameState()
         hud_text = ""
         scoreboard = None
+        player_stats = []
+        goal_info = None
         rl_events.event_queue.clear()
         rl_events.g_detector = rl_events.EventDetector()

@@ -410,4 +410,62 @@ def test_mp4_export_presets_and_async_pipeline(tmp_path: Path):
     assert any("fps" in m and "ETA" in m for m in msgs)
 
 
+def test_broadcast_hud_and_telemetry_pipeline():
+    """Verify bot steps/Elo lookup, live player_stats tracking, and Agudo Broadcast HUD rasterization."""
+    import sys
+
+    from player.bot_registry import discover_bots, resolve_bot_telemetry
+
+    specs = {s.bot_id: s for s in discover_bots()}
+    if "ext:nexto" in specs:
+        st, elo, cat = resolve_bot_telemetry("ext:nexto", specs["ext:nexto"], mode="2v2")
+        assert st is None
+        assert elo == pytest.approx(1596.0, abs=1.0)
+        assert "External" in cat
+    st_s, elo_s, cat_s = resolve_bot_telemetry("script:atba", specs.get("script:atba"), mode="2v2")
+    assert st_s is None and elo_s is None and cat_s == "Scripted"
+
+    cfg = MatchConfig(
+        blue_bots=["script:atba", "script:goal_camper"],
+        orange_bots=["script:atba", "script:demo_chaser"],
+        regulation_seconds=4.0,
+        overtime_enabled=False,
+        kickoff_countdown_seconds=0.5,
+        post_match_seconds=0.0,
+        replay_fps=30.0,
+        seed=9,
+    )
+    rep = simulate_match(cfg)
+    assert len(rep.players) == 4
+    assert all("player_stats" in fr and len(fr["player_stats"]) == 4 for fr in rep.frames[:5])
+
+    vis_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "player", "vis"))
+    if vis_dir not in sys.path:
+        sys.path.insert(0, vis_dir)
+    from broadcast_hud import AgudoBroadcastHUD
+
+    for h in (720, 1080):
+        sb_img, sb_pad = AgudoBroadcastHUD.build_scoreboard_image(3, 2, 47.0, True, h)
+        wm_img, _ = AgudoBroadcastHUD.build_watermark_image(h)
+        bo_img, _ = AgudoBroadcastHUD.build_boost_image(88, h)
+        pc_img, pc_pad = AgudoBroadcastHUD.build_player_card_image(
+            "Agudo2: gen4_5b_exit_final (5.00B)",
+            0,
+            5_000_025_600,
+            1524.1,
+            "Agudo2",
+            {"goals": 2, "assists": 1, "saves": 3, "shots": 5},
+            True,
+            h,
+        )
+        gb_img, gb_pad = AgudoBroadcastHUD.build_goal_banner_image(0, "Agudo2: gen4_5b_exit_final (5.00B)", 104.0, h)
+        st_img, _ = AgudoBroadcastHUD.build_status_banner_image("KICKOFF — 3", h)
+        # Ensure obsidian fills remain solid (not accidentally erased by alpha compositing)
+        assert sb_img.getpixel((sb_pad + 20, sb_pad + 10))[3] >= 200
+        assert pc_img.getpixel((pc_pad + 30, pc_pad + 20))[3] >= 200
+        assert gb_img.getpixel((gb_pad + 20, gb_pad + 15))[3] >= 200
+        assert wm_img.size[0] > 40 and bo_img.size[0] > 40 and st_img.size[0] > 40
+
+
+
 

@@ -72,7 +72,7 @@ RENDER_SCALE = float(os.environ.get("RSV_RENDER_SCALE", "1.0"))
 MAX_RENDER_MP = float(os.environ.get("RSV_MAX_RENDER_MP", "2.1"))
 MSAA = int(os.environ.get("RSV_MSAA", "4"))
 _SKIP = set(os.environ.get("RSV_SKIP", "").split(","))   # dev: skip passes to profile GPU cost
-TEAM_BODY = [(0.030, 0.20, 0.95), (1.0, 0.30, 0.02)]      # linear-space team paint (blue, orange)
+TEAM_BODY = [(0.018, 0.125, 0.831), (0.807, 0.109, 0.001)]  # linear-space team paint (#2563EB cobalt blue, #E85D04 burnt orange)
 
 
 def _icosphere(subdiv):
@@ -443,10 +443,14 @@ class RSVRenderer:
         return
 
     def render_status_banner(self, width, height, text):
-        """Render centered match banner (kickoff countdown, 0:00 keep-up, final result) in OpenGL HUD."""
+        """Render centered match banner (kickoff countdown, 0:00 keep-up, final result) in Agudo Broadcast HUD."""
         if not text:
             return
-        if self._goal_banner is not None and "SCORED!" in text:
+        if self._goal_banner is not None and "SCORED" in text.upper():
+            return
+        bh = getattr(self, "_broadcast_hud", None)
+        if bh is not None:
+            bh.render_status_banner(self.render_target, width, height, text)
             return
         s = height / 1080.0
         cap = max(18.0, 32.0 * s)
@@ -1026,7 +1030,7 @@ class RSVRenderer:
         return out[0], out[1], w / float(h), (bb[3] - bb[1]) / float(h)
 
     def render_goal_banner(self, width, height, state):
-        """RL's goal text: golden 'BLUE SCORED!' / 'ORANGE SCORED!' with a warm glow, pops in, holds, fades."""
+        """Agudo Broadcast goal banner: obsidian slab with team accent bar, headline, scorer & kph."""
         if self._goal_banner is None:
             return
         team, t0 = self._goal_banner
@@ -1036,8 +1040,25 @@ class RSVRenderer:
         if age > end:
             self._goal_banner = None
             return
-        a = min(1.0, age / 0.18) * min(1.0, max(0.0, (end - age) / 0.35))
-        scale = 1.0 + 0.18 * (1.0 - min(1.0, age / 0.22)) ** 2       # quick settle from 118%
+        a = min(1.0, age / 0.16) * min(1.0, max(0.0, (end - age) / 0.32))
+        scale = 1.0 + 0.08 * (1.0 - min(1.0, age / 0.18)) ** 2
+        bh = getattr(self, "_broadcast_hud", None)
+        if bh is not None:
+            ginfo = getattr(state_manager, "goal_info", None) or {}
+            scorer = str(ginfo.get("scorer", "") or "")
+            speed_kph = float(ginfo.get("speed_kph", 0.0) or 0.0)
+            g_team = int(ginfo.get("team", team)) if "team" in ginfo else int(team)
+            bh.render_goal_banner(
+                self.render_target,
+                width,
+                height,
+                g_team,
+                scorer,
+                speed_kph,
+                alpha=a,
+                scale=scale,
+            )
+            return
         core, glow, aspect, glyph_frac = self._banner_textures(team)
         text_h = height * 0.075 * scale                               # cap height ~7.5% of the screen
         qh = text_h / glyph_frac
@@ -1279,7 +1300,11 @@ class RSVRenderer:
         self._scenes = {}
         self._cheer_t = [-1e9, -1e9]            # last goal / save each crowd cheers for: blue fans, orange fans
         saved_map = _read_settings().get("map", "valley")
-        self.set_map(saved_map if saved_map in rl_maps.ORDER else "valley", save=False)
+        init_map = getattr(self, "initial_map", None)
+        if init_map in rl_maps.ORDER:
+            self.set_map(init_map, save=False)
+        else:
+            self.set_map(saved_map if saved_map in rl_maps.ORDER else "obsidian", save=False)
 
         # Boost meter: analytic gauge + font atlas digits
         self.prog_gauge = self.ctx.program(vertex_shader=rl_shaders.GAUGE_VERT, fragment_shader=rl_shaders.GAUGE_FRAG)
@@ -1291,6 +1316,12 @@ class RSVRenderer:
         self._digit_tex, self._digit_metrics = self._build_digit_atlas()
         self.show_phys_hud = False   # toggled with H alongside the telemetry HUD overlay
         self._phys_hud = None
+        self.hq_post_fx = False      # set True for offline High (1080p) MP4 exports
+        self._dof_focus_dist = 1200.0
+        from broadcast_hud import AgudoBroadcastHUD
+        from post_fx import CinematicPostFX
+        self._broadcast_hud = AgudoBroadcastHUD(self.ctx)
+        self._post_fx = CinematicPostFX(self.ctx)
         self._gpu_query = self.ctx.query(time=True) if PERF and os.environ.get("RSV_PERF") != "2" else None   # 2 = no GPU timer (it syncs CPU+GPU)
 
         # (Octane.obj / Ball.obj are no longer drawn -- replaced by Octane_RL.npz + the procedural ball --
@@ -2515,19 +2546,33 @@ class RSVRenderer:
             scale *= math.sqrt(cap / mp)
         scale *= (0.7, 0.85, 1.0)[max(0, min(2, int(getattr(self.config, "q_res", 2))))]   # Render resolution slider
         render_w, render_h = max(1, round(width * scale)), max(1, round(height * scale))
-        if self._cap_size != (render_w, render_h, samples):
+        want_depth = bool(getattr(self, "hq_post_fx", False))
+        if self._cap_size != (render_w, render_h, samples, want_depth):
             if self.cap_fbo is not None:
                 self.cap_fbo.release(); self.cap_resolve_fbo.release()
             s = samples if samples > 1 else 0
             self.ctx.multisample = s > 1
+            # Half-float HDR color resolve always (fast Bloom + Filmic Grade);
+            # attach hardware depth resolve only in offline HQ mode (saves ~14 ms/frame on Intel Iris Xe).
             self.cap_fbo = self.ctx.framebuffer(
-                color_attachments=[self.ctx.renderbuffer((render_w, render_h), samples=s)],
+                color_attachments=[self.ctx.renderbuffer((render_w, render_h), components=4, samples=s, dtype="f2")],
                 depth_attachment=self.ctx.depth_renderbuffer((render_w, render_h), samples=s),
             )
-            tex = self.ctx.texture((render_w, render_h), 3)
+            tex = self.ctx.texture((render_w, render_h), 4, dtype="f2")
             tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
-            self.cap_resolve_fbo = self.ctx.framebuffer(color_attachments=[tex])
-            self._cap_size = (render_w, render_h, samples)
+            tex.repeat_x = False
+            tex.repeat_y = False
+            if want_depth:
+                dtex = self.ctx.depth_texture((render_w, render_h))
+                dtex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+                dtex.repeat_x = False
+                dtex.repeat_y = False
+                self.cap_resolve_fbo = self.ctx.framebuffer(color_attachments=[tex], depth_attachment=dtex)
+                self._cap_depth_tex = dtex
+            else:
+                self.cap_resolve_fbo = self.ctx.framebuffer(color_attachments=[tex])
+                self._cap_depth_tex = None
+            self._cap_size = (render_w, render_h, samples, want_depth)
         self.render_target = self.cap_fbo
         return render_w, render_h
 
@@ -2546,17 +2591,40 @@ class RSVRenderer:
             self._gpu_query.__enter__()
         state, interp_ratio, spectated = self.render(cur_time, delta_time, render_w, render_h)
 
-        # MSAA resolve (same size), then scale into the window with the fullscreen-triangle blit.
+        # MSAA resolve (HDR RGBA16F color, plus hardware depth in offline HQ mode), then apply GPU Post-FX.
         self.ctx.copy_framebuffer(self.cap_resolve_fbo, self.cap_fbo)
-        screen_fb.use()
-        self.ctx.viewport = (0, 0, width, height)
-        self.ctx.disable(moderngl.DEPTH_TEST)
-        self.ctx.disable(moderngl.CULL_FACE)
-        self.ctx.disable(moderngl.BLEND)
-        self.cap_resolve_fbo.color_attachments[0].use(location=0)
-        self._quad_prog['Tex'].value = 0
-        self._quad_vao.render(moderngl.TRIANGLES, vertices=3)
-        self.ctx.enable(moderngl.BLEND)
+        post_fx = getattr(self, "_post_fx", None)
+        dtex = getattr(self, "_cap_depth_tex", None)
+        if post_fx is not None:
+            th = rl_maps.THEMES.get(self.map_name, {})
+            dark_mood = float(th.get("dark_mood", 0.45))
+            hq = bool(getattr(self, "hq_post_fx", False))
+            post_fx.apply(
+                self.cap_resolve_fbo.color_attachments[0],
+                dtex,
+                screen_fb,
+                width,
+                height,
+                focus_dist=float(getattr(self, "_dof_focus_dist", 1200.0)),
+                z_near=10.0,
+                z_far=120000.0,
+                bloom_strength=0.32 if dark_mood > 0.5 else 0.22,
+                dof_strength=1.0 if (hq and dtex is not None) else 0.0,
+                vignette=0.18 if dark_mood > 0.5 else 0.12,
+                dark_mood=dark_mood,
+                hq_dof=hq,
+            )
+            self.ctx.enable(moderngl.BLEND)
+        else:
+            screen_fb.use()
+            self.ctx.viewport = (0, 0, width, height)
+            self.ctx.disable(moderngl.DEPTH_TEST)
+            self.ctx.disable(moderngl.CULL_FACE)
+            self.ctx.disable(moderngl.BLEND)
+            self.cap_resolve_fbo.color_attachments[0].use(location=0)
+            self._quad_prog['Tex'].value = 0
+            self._quad_vao.render(moderngl.TRIANGLES, vertices=3)
+            self.ctx.enable(moderngl.BLEND)
 
         # HUD / overlays at full native resolution, straight onto the window framebuffer.
         self.render_target = screen_fb
@@ -2751,6 +2819,8 @@ class RSVRenderer:
         proj = Matrix44.perspective_projection(camera_fov, -width/height, 10.0, 120 * 1000.0)
         lookat = Matrix44(fastvec.look_at(camera_pos, camera_target_pos, (0.0, 0.0, 1.0)))
         vp = (proj * lookat).astype('f4')
+        # Dynamic DoF focus distance: focus smoothly on the ball/action so cars & ball stay 100% sharp
+        self._dof_focus_dist = float(max(250.0, min(5500.0, (Vector3(camera_target_pos) - Vector3(camera_pos)).length)))
         vp_bytes = vp.tobytes()
         self._frame_vp, self._frame_cam = vp, camera_pos
         self.fx.cam_pos = (float(camera_pos[0]), float(camera_pos[1]), float(camera_pos[2]))
@@ -3311,6 +3381,8 @@ class RSVRenderer:
     def render_hud(self, state, interp_ratio, spectated, total_time, width, height):
         ss_target = 0.0
         foe = None
+        bh = getattr(self, "_broadcast_hud", None)
+        boost_cx = None
         if spectated >= 0:
             spectated_car = state.car_states[spectated]
             if not spectated_car.is_demoed:
@@ -3319,8 +3391,19 @@ class RSVRenderer:
                 if speed >= self.SUPERSONIC_SPEED:
                     ss_target = 1.0
                     foe = self._heading_point(vel_, width, height)
-                self.render_boost_hud(width, height, spectated_car.boost_amount, spectated_car.team_num)
-        self.render_scoreboard_hud(width, height, getattr(state_manager, "scoreboard", None))
+                if bh is not None:
+                    boost_cx = bh.render_boost(self.render_target, width, height, spectated_car.boost_amount)
+                else:
+                    self.render_boost_hud(width, height, spectated_car.boost_amount, spectated_car.team_num)
+            if bh is not None:
+                p_meta = getattr(state_manager, "player_meta", [])
+                p_stats = getattr(state_manager, "player_stats", [])
+                bh.render_player_card(self.render_target, width, height, spectated, p_meta, p_stats)
+        if bh is not None:
+            bh.render_scoreboard(self.render_target, width, height, getattr(state_manager, "scoreboard", None))
+            bh.render_watermark(self.render_target, width, height, center_x=boost_cx)
+        else:
+            self.render_scoreboard_hud(width, height, getattr(state_manager, "scoreboard", None))
         if self.show_phys_hud and self.window_mode:   # live window only: video exports never carry the physics overlay
             if self._phys_hud is None:
                 from phys_hud import PhysHud
