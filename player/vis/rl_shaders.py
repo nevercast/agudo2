@@ -471,18 +471,26 @@ void main() {
         outw *= vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
         vec2 wq = p.xy + outw * max(2068.0 - p.z, 0.0);
         float he = hexEdge(wq, 260.0);
-        float hl = aline(he, 5.0);
-        col = mix(vec3(0.10, 0.12, 0.16), teamCol, 0.35 + 0.35 * endness);
+        float hl = aline(he, mapId == 4 ? 3.8 : 5.0);
+        col = mix(vec3(0.07, 0.08, 0.11), teamCol, mapId == 4 ? (0.20 + 0.22 * endness) : (0.35 + 0.35 * endness));
         float fres = pow(1.0 - abs(dot(n, V)), 3.0);
-        alpha = (0.13 + 0.12 * fres) * glassK + hl * 0.55 * (0.5 + 0.5 * glassK);   // no floor-level glow band
-        emis += teamCol * hl * (0.6 + 0.3 * endness);
-        if (ceil) alpha *= 0.85;
+        if (mapId == 4) {
+            // Ultra-clean smoked obsidian glass (eliminates ceiling facet seams while keeping subtle hex tech grid)
+            alpha = (0.032 + 0.042 * fres) * glassK + hl * 0.24 * (0.5 + 0.5 * glassK);
+            emis += teamCol * hl * (0.22 + 0.14 * endness);
+        } else {
+            alpha = (0.13 + 0.12 * fres) * glassK + hl * 0.55 * (0.5 + 0.5 * glassK);   // no floor-level glow band
+            emis += teamCol * hl * (0.6 + 0.3 * endness);
+        }
+        if (ceil) alpha *= (mapId == 4 ? 0.55 : 0.85);
         // glowing rounded goal frame around the goal mouth on the back walls
         if (abs(abs(p.y) - 5120.0) < 40.0 && abs(n.y) > 0.6) {
             float d = sdRoundBox(vec2(p.x, p.z - 325.8), vec2(898.6, 325.8), 72.0);
             float frame = aline(d - 24.0, 24.0) * step(0.0, d);
-            emis += teamCol * 2.4 * frame;
-            col = mix(col, vec3(1.0), frame * 0.5);
+            // Deep saturated fiery molten-orange / cyber-cobalt goal frame (stays vivid orange under ACES+Bloom)
+            vec3 frameCol = mapId == 4 ? mix(vec3(0.10, 0.42, 1.0), vec3(1.0, 0.22, 0.02), team) : mix(teamCol, vec3(1.0), 0.35);
+            emis += frameCol * (mapId == 4 ? 1.55 : 2.2) * frame;
+            col = mix(col, frameCol, frame * 0.88);
             alpha = max(alpha, frame * 0.95);
         }
     }
@@ -502,6 +510,34 @@ void main() {
     vec3 lit = col * (amb * 1.25 * (1.0 - 0.65 * sh) + SUN_COL * ndl * 0.75 * (1.0 - sh)) * (1.0 - ao);
     vec3 H = normalize(SUN_DIR + V);
     lit += SUN_COL * spec * pow(max(dot(n, H), 0.0), 30.0) * (1.0 - sh);
+    if (mapId == 4 && passMode == 0 && grid && !inGoal) {
+        // Rain-slicked wet pitch puddles with mirror Fresnel reflections of storm sky, stadium molten lights & ball!
+        float pud = smoothstep(0.34, 0.72, vnoise(p.xy / 360.0) * 0.60 + vnoise(p.xy / 135.0 + 7.3) * 0.40);
+        // Darken rain-soaked patches slightly for crisp obsidian contrast
+        lit *= mix(1.0, 0.68, pud * 0.65);
+        vec3 nWet = normalize(vec3((vnoise(p.xy / 45.0) - 0.5) * 0.045, (vnoise(p.xy / 45.0 + 9.1) - 0.5) * 0.045, 1.0));
+        vec3 Rw = reflect(-V, nWet);
+        float fresW = 0.05 + 0.95 * pow(1.0 - max(dot(nWet, V), 0.0), 3.4);
+        // Reflect overcast sky + warm molten stadium fascia band along the horizon
+        vec3 skyRefl = sky_color(Rw);
+        float horBand = exp(-abs(Rw.z - 0.08) * 14.0);
+        vec3 stadiumRefl = mix(vec3(0.20, 0.48, 1.0), vec3(1.0, 0.50, 0.10), smoothstep(-0.35, 0.35, Rw.x + 0.25 * Rw.y));
+        vec3 wetRefl = (skyRefl * 0.75 + stadiumRefl * horBand * 0.52) * fresW * mix(0.28, 1.05, pud) * (1.0 - 0.65 * sh);
+        // Sharp overhead stadium floodlight specular sheen across wet turf
+        vec3 Hf1 = normalize(normalize(vec3(-0.35, 0.28, 0.89)) + V);
+        vec3 Hf2 = normalize(normalize(vec3( 0.35, -0.28, 0.89)) + V);
+        float flSpec = pow(max(dot(nWet, Hf1), 0.0), mix(36.0, 120.0, pud))
+                     + pow(max(dot(nWet, Hf2), 0.0), mix(36.0, 120.0, pud));
+        wetRefl += vec3(0.88, 0.82, 0.74) * flSpec * mix(0.10, 0.48, pud) * (1.0 - sh);
+        // Dynamic molten-amber reflection pool directly beneath the glowing cyber ball
+        if (ballMark.w >= 0.0) {
+            float bDist = length(p.xy - ballMark.xy);
+            float bRad = 220.0 + ballMark.z * 0.65;
+            float bPool = exp(-(bDist * bDist) / (bRad * bRad)) * (1.0 - smoothstep(100.0, 1400.0, ballMark.z));
+            wetRefl += vec3(1.0, 0.52, 0.12) * bPool * mix(0.12, 0.42, pud) * (0.35 + 0.65 * fresW);
+        }
+        lit += wetRefl;
+    }
     lit += emis;
     float dist = length(camPos - p);
     vec3 hazeCol = mix(uSkyHor, uSkyMid, 0.45) * 0.65;
@@ -645,11 +681,14 @@ void main() {
     n = normalize(mix(vec3(0.0, 0.0, 1.0), n, 0.4));
     float ndl = max(dot(n, SUN_DIR), 0.0);
     vec3 amb = mix(vec3(0.12, 0.11, 0.12), vec3(0.42, 0.40, 0.46), n.z * 0.5 + 0.5) * uAmb;
-    vec3 col = v_col * mix(0.62, 1.22, v_t) + vec3(0.012, 0.018, 0.0) * v_t;       // dark roots, sunlit tips
+    // Fade blade-tip contrast early so grazing mid-field blades melt seamlessly into the wet pitch (zero stipple rows)
+    float distFade = smoothstep(240.0, 880.0, length(camPos - v_pos));
+    float bladeShade = mix(mix(0.80, 1.14, v_t), 0.96, distFade * 0.94);
+    vec3 col = v_col * bladeShade + vec3(0.008, 0.012, 0.003) * v_t * (1.0 - distFade);
     // the shadow also takes some of the sky light (sun-only shadows were too faint to read)
     vec3 lit = col * (amb * 1.25 * (1.0 - 0.65 * (1.0 - v_light)) + SUN_COL * ndl * 0.75 * v_light) * (1.0 - v_ao);
     // light through the blade tips when looking toward the sun
-    lit += col * SUN_COL * 0.25 * v_t * v_light * pow(max(dot(-V, SUN_DIR), 0.0), 4.0);
+    lit += col * SUN_COL * 0.18 * v_t * v_light * pow(max(dot(-V, SUN_DIR), 0.0), 4.0) * (1.0 - distFade);
     f_color = vec4(to_srgb(lit), 1.0);
 }
 '''
@@ -663,11 +702,13 @@ in vec3 in_position;
 in vec3 in_normal;
 in float in_mat;
 out vec3 v_pos;
+out vec3 v_loc;
 out vec3 v_nrm;
 flat out int v_mat;
 void main() {
     vec4 wp = m_model * vec4(in_position, 1.0);
     v_pos = wp.xyz;
+    v_loc = in_position;
     v_nrm = mat3(m_model) * in_normal;
     v_mat = int(in_mat + 0.5);
     gl_Position = m_vp * wp;
@@ -682,7 +723,9 @@ uniform vec3 bodyCol;       // team primary (linear)
 uniform float wheelGlow;    // 0..1 flip-reset flash on the tires
 uniform vec3 glowCol;
 uniform float brakeLight;   // 0..1
+uniform int agudoBody;      // 1 = Agudo widebody Fennec/Integrale (molten C-LEDs + amber rim accents)
 in vec3 v_pos;
+in vec3 v_loc;
 in vec3 v_nrm;
 flat in int v_mat;
 out vec4 f_color;
@@ -692,19 +735,45 @@ void main() {
     vec3 V = normalize(camPos - v_pos);
     if (dot(n, V) < 0.0) n = -n;                    // thin double-sided parts (wing, fins)
     vec3 base; float ks; float gloss; float env; vec3 emis = vec3(0.0);
-    if (v_mat == 0)      { base = bodyCol;                   ks = 0.48; gloss = 78.0;  env = 0.30; }
-    else if (v_mat == 1) { base = vec3(0.024, 0.026, 0.030); ks = 0.42; gloss = 44.0;  env = 0.28; }
-    else if (v_mat == 2) { base = vec3(0.016, 0.016, 0.018); ks = 0.08; gloss = 12.0;  env = 0.03;
+    if (v_mat == 0)      {
+        // On Agudo widebody, blend body paint toward sleek dark stealth-obsidian metallic while preserving clear team hue
+        base = agudoBody == 1 ? mix(vec3(0.024, 0.028, 0.036), bodyCol, 0.38) : bodyCol;
+        ks = agudoBody == 1 ? 0.68 : 0.48;
+        gloss = agudoBody == 1 ? 96.0 : 78.0;
+        env = agudoBody == 1 ? 0.52 : 0.30;
+    }
+    else if (v_mat == 1) { base = vec3(0.020, 0.022, 0.026); ks = 0.48; gloss = 52.0;  env = 0.34; }
+    else if (v_mat == 2) { base = vec3(0.015, 0.015, 0.017); ks = 0.10; gloss = 14.0;  env = 0.04;
                            emis = glowCol * wheelGlow * 1.6; }
-    else if (v_mat == 3) { base = vec3(0.66, 0.70, 0.76);    ks = 0.85; gloss = 96.0;  env = 0.54;
-                           emis = glowCol * wheelGlow * 0.9; }
-    else if (v_mat == 4) { base = vec3(0.010, 0.012, 0.018); ks = 0.24; gloss = 80.0;  env = 0.26; }  // tinted obsidian glass
+    else if (v_mat == 3) {
+        // Procedural forged 5-spoke rally alloy wheel (clean dark barrel + crisp spokes; spinning molten lip ticks on Agudo!)
+        float rw = length(v_loc.xz);
+        float ang = atan(v_loc.z, v_loc.x);
+        float spoke = smoothstep(0.42, 0.78, 0.5 + 0.5 * cos(ang * 5.0));
+        float hub = 1.0 - smoothstep(1.8, 2.7, rw);
+        float lip = smoothstep(6.2, 7.2, rw) * (1.0 - smoothstep(8.2, 9.6, rw));
+        float metal_mask = clamp(max(max(hub, lip * 0.85), spoke * smoothstep(1.6, 2.6, rw) * (1.0 - smoothstep(7.4, 8.6, rw))), 0.0, 1.0);
+        vec3 alloy = agudoBody == 1 ? vec3(0.24, 0.27, 0.32) : vec3(0.56, 0.60, 0.66);
+        vec3 pocket = vec3(0.018, 0.020, 0.025);
+        base = mix(pocket, alloy, metal_mask);
+        ks = mix(0.14, 0.88, metal_mask);
+        gloss = mix(18.0, 96.0, metal_mask);
+        env = mix(0.08, 0.56, metal_mask);
+        emis = glowCol * wheelGlow * (0.4 + 0.6 * metal_mask);
+        if (agudoBody == 1) {
+            // Razor-thin glowing fiery molten-orange accent ticks ONLY on the outer rally wheel lip!
+            float outer_lip = smoothstep(8.0, 8.6, rw) * (1.0 - smoothstep(9.5, 10.2, rw));
+            float tick_seg = smoothstep(0.84, 0.94, abs(cos(ang * 2.0)));
+            emis += vec3(1.0, 0.26, 0.02) * 2.4 * outer_lip * tick_seg;
+        }
+    }
+    else if (v_mat == 4) { base = vec3(0.008, 0.010, 0.015); ks = 0.42; gloss = 104.0; env = 0.48; }  // glossy obsidian glass
     else if (v_mat == 5) { base = vec3(0.95);                ks = 0.35; gloss = 64.0;  env = 0.22;
-                           emis = vec3(1.0, 0.94, 0.82) * 2.1; }
+                           emis = agudoBody == 1 ? vec3(1.0, 0.28, 0.02) * 2.5 : vec3(1.0, 0.94, 0.82) * 2.1; }
     else if (v_mat == 6) { base = vec3(0.55, 0.03, 0.02);    ks = 0.35; gloss = 64.0;  env = 0.22;
-                           emis = vec3(1.0, 0.14, 0.04) * (1.0 + 1.6 * brakeLight); }
-    else if (v_mat == 7) { base = vec3(0.018, 0.020, 0.024); ks = 0.14; gloss = 16.0;  env = 0.06; }
-    else                 { base = vec3(0.36, 0.38, 0.42);    ks = 0.55; gloss = 60.0;  env = 0.32; }
+                           emis = vec3(1.0, 0.18, 0.04) * (1.2 + 1.8 * brakeLight); }
+    else if (v_mat == 7) { base = vec3(0.016, 0.018, 0.022); ks = 0.14; gloss = 16.0;  env = 0.06; }
+    else                 { base = vec3(0.52, 0.55, 0.60);    ks = 0.72; gloss = 78.0;  env = 0.46; }
 
     float ndl = max(dot(n, SUN_DIR), 0.0);
     // Overhead cool-silver stadium floodlight key + directional sun key
@@ -751,6 +820,7 @@ BALL_FRAG = '''
 uniform vec3 camPos;
 uniform float inGoal;      // 1 = ball centre inside a goal mouth, overlapping the goal line
 uniform vec4 blurRot;      // spin motion blur: object-space axis (xyz), angle turned over the last frame (w)
+uniform int mapId;         // 4 = Agudo Obsidian dark armored cyber ball with molten-orange nodes
 in vec3 v_pos;
 in vec3 v_obj;
 in vec3 v_nrm;
@@ -807,17 +877,42 @@ void ballSurf(vec3 o, out vec3 base, out vec3 ballEmis, out float ks, out float 
     float gfw = max(fwidth(so.x / 3.0), 1e-4);
     float grain = mix(0.5, mott, 1.0 - smoothstep(0.5, 1.2, gfw));
 
-    vec3 shell = vec3(0.70, 0.705, 0.72);                                   // very light grey
-    shell *= 0.86 + 0.28 * grain;                                           // visible mottling
-    shell *= 1.0 - 0.18 * cellWall * hfade;
-    shell *= 1.0 - 0.30 * contour;
-    shell *= 1.0 - 0.22 * lip;
-    // small coloured stripes: every seam blue on one side, orange on the other
-    vec3 accent = ds > 0.0 ? vec3(0.15, 0.50, 1.0) : vec3(1.0, 0.50, 0.10);
-    base = mix(shell, accent, edge);
-    base = mix(base, vec3(0.02, 0.021, 0.025), channel);
-    ballEmis = accent * edge * 0.26;
-    ks = 0.48 * (1.0 - channel) * (1.0 - 0.4 * lip);
+    if (mapId == 4) {
+        // Agudo Obsidian Cyber Ball: dark carbon honeycomb armor, brushed titanium-silver chamfered plates,
+        // deep obsidian seams, and incandescent molten-orange circular core nodes + seam slits!
+        vec3 carbon = vec3(0.085, 0.092, 0.108) * (0.82 + 0.34 * grain);
+        carbon *= 1.0 - 0.32 * cellWall * hfade;
+        vec3 titanium = vec3(0.38, 0.41, 0.46) * (0.88 + 0.24 * grain);
+        float plateMask = smoothstep(0.04, 0.14, ad) * (1.0 - smoothstep(0.26, 0.34, ad));
+        vec3 shellC = mix(carbon, titanium, plateMask * 0.82);
+        shellC *= 1.0 - 0.38 * contour;
+        shellC *= 1.0 - 0.28 * lip;
+        // 6 glowing circular molten-amber cyber core nodes at cardinal poles (+-X, +-Y, +-Z)
+        vec3 ao = abs(o);
+        float pole = max(ao.x, max(ao.y, ao.z));
+        float nodeRing = smoothstep(0.955, 0.968, pole) * (1.0 - smoothstep(0.980, 0.987, pole));
+        float nodeCore = smoothstep(0.984, 0.992, pole);
+        float nodeWell = smoothstep(0.925, 0.945, pole) * (1.0 - nodeRing - nodeCore);
+        base = mix(shellC, vec3(0.025, 0.028, 0.035), clamp(channel + nodeWell * 0.85, 0.0, 1.0));
+        // Short glowing molten-orange slits along panel edges + incandescent orange node cores
+        vec3 molten = vec3(1.0, 0.26, 0.02);
+        vec3 hotCore = vec3(1.0, 0.58, 0.12);
+        float slit = edge * smoothstep(0.45, 0.72, abs(o.x * o.y + o.y * o.z + o.z * o.x) * 3.0);
+        ballEmis = molten * (slit * 2.0 + nodeRing * 1.7) + hotCore * (nodeCore * 2.6);
+        ks = mix(0.45, 0.82, plateMask) * (1.0 - channel);
+    } else {
+        vec3 shell = vec3(0.70, 0.705, 0.72);                                   // very light grey
+        shell *= 0.86 + 0.28 * grain;                                           // visible mottling
+        shell *= 1.0 - 0.18 * cellWall * hfade;
+        shell *= 1.0 - 0.30 * contour;
+        shell *= 1.0 - 0.22 * lip;
+        // small coloured stripes: every seam blue on one side, orange on the other
+        vec3 accent = ds > 0.0 ? vec3(0.15, 0.50, 1.0) : vec3(1.0, 0.50, 0.10);
+        base = mix(shell, accent, edge);
+        base = mix(base, vec3(0.02, 0.021, 0.025), channel);
+        ballEmis = accent * edge * 0.26;
+        ks = 0.48 * (1.0 - channel) * (1.0 - 0.4 * lip);
+    }
 }
 
 vec3 rotAxis(vec3 v, vec3 k, float a) {
@@ -1141,20 +1236,23 @@ vec3 skyMain(vec3 d, out float cover) {
         // sun, darker bellies), a thin high layer of wisps on top
         vec2 uv = d.xy / (d.z + 0.22) * cloudShape + vec2(time * 0.008, time * 0.002);
         vec2 w = vec2(vnoise(uv * 0.8 + 11.0), vnoise(uv * 0.8 + 37.0)) - 0.5;
-        vec2 q = uv + w * 0.9;
-        float dens = vnoise(q) * 0.5 + vnoise(q * 2.2 + 3.1) * 0.28 + vnoise(q * 4.7 + 7.3) * 0.14 + vnoise(q * 9.3) * 0.08;
+        vec2 q = uv + w * (mapId == 4 ? 1.15 : 0.9);
+        float dens = vnoise(q) * 0.46 + vnoise(q * 2.1 + 3.1) * 0.27 + vnoise(q * 4.5 + 7.3) * 0.15
+                   + vnoise(q * 9.3 + 2.4) * 0.08 + vnoise(q * 18.7 + 5.1) * 0.04;
         vec2 sdir = normalize(SUN_DIR.xy + 1e-5) * 0.18;
         vec2 q2 = q + sdir;
-        float dens2 = vnoise(q2) * 0.5 + vnoise(q2 * 2.2 + 3.1) * 0.28 + vnoise(q2 * 4.7 + 7.3) * 0.14;
-        float cl = smoothstep(cloudA.a, cloudA.a + 0.30, dens) * smoothstep(0.01, 0.22, d.z);
-        float lit = clamp(0.5 + (dens - dens2) * 3.0, 0.0, 1.0);                          // facing the sun
+        float dens2 = vnoise(q2) * 0.48 + vnoise(q2 * 2.1 + 3.1) * 0.28 + vnoise(q2 * 4.5 + 7.3) * 0.15 + vnoise(q2 * 9.3 + 2.4) * 0.09;
+        float lo_c = mapId == 4 ? (cloudA.a - 0.14) : cloudA.a;
+        float hi_c = mapId == 4 ? (cloudA.a + 0.46) : (cloudA.a + 0.30);
+        float cl = smoothstep(lo_c, hi_c, dens) * smoothstep(0.01, 0.22, d.z);
+        float lit = mapId == 4 ? smoothstep(-0.28, 0.28, dens - dens2) : clamp(0.5 + (dens - dens2) * 3.0, 0.0, 1.0);
         float sd = max(dot(normalize(d.xy + 1e-5), normalize(SUN_DIR.xy + 1e-5)), 0.0);
         vec3 ccol = mix(cloudB.rgb, cloudA.rgb, lit * (0.55 + 0.45 * pow(sd, 2.0)));
         ccol = mix(ccol, cloudB.rgb * 0.8, smoothstep(0.2, 0.7, d.z) * 0.5);
-        ccol += uSunGlow * pow(sd, 6.0) * lit * 0.35 * (1.0 - smoothstep(0.0, 0.35, d.z));  // silver lining
+        ccol += uSunGlow * pow(sd, 5.0) * lit * (mapId == 4 ? 0.42 : 0.35) * (1.0 - smoothstep(0.0, 0.42, d.z));  // silver/amber lining
         c = mix(c, ccol, cl * cloudB.a);
-        float wisp = smoothstep(0.62, 0.9, vnoise(vec2(uv.x * 0.6, uv.y * 3.0) + 20.0)) * smoothstep(0.1, 0.5, d.z);
-        c = mix(c, mix(cloudA.rgb, cloudB.rgb, 0.5) * 1.1, wisp * 0.18 * cloudB.a);
+        float wisp = smoothstep(0.54, 0.92, vnoise(vec2(uv.x * 0.7, uv.y * 3.2) + 20.0)) * smoothstep(0.08, 0.55, d.z);
+        c = mix(c, mix(cloudA.rgb, cloudB.rgb, 0.45) * 1.12, wisp * 0.20 * cloudB.a);
         cover = cl * cloudB.a;
     }
     if (mapId == 1) {

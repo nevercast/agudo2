@@ -35,6 +35,7 @@ import fx as rl_fx
 import rl_shaders
 import padmesh
 import carrig
+import fennec_mesh
 import landscape
 import maps as rl_maps
 
@@ -121,6 +122,39 @@ def _streak_points(pos):
             score = np.abs(q[:, 1]) + q[:, 2] + (-0.3 if rear else 0.5) * q[:, 0]
             out.append(tuple(float(v) for v in q[int(np.argmax(score))]))
     return out
+
+
+def _smooth_crease_normals(tris_p, crease_deg=46.0):
+    """Area-weighted vertex normal smoothing across edges gentler than `crease_deg` (keeps sharp body creases crisp)."""
+    n_tris = len(tris_p)
+    if n_tris == 0:
+        return np.zeros((0, 3, 3), "f4")
+    p64 = tris_p.astype("f8")
+    fn = np.cross(p64[:, 1] - p64[:, 0], p64[:, 2] - p64[:, 0])   # area-weighted face normal
+    flen = np.linalg.norm(fn, axis=1, keepdims=True)
+    funit = fn / np.maximum(flen, 1e-12)
+    cos_thr = math.cos(math.radians(crease_deg))
+
+    q = np.round(p64 * 20.0).astype("i8")   # 0.05 uu weld tolerance
+    buckets = {}
+    for ti in range(n_tris):
+        for j in range(3):
+            key = (int(q[ti, j, 0]), int(q[ti, j, 1]), int(q[ti, j, 2]))
+            buckets.setdefault(key, []).append(ti)
+
+    out_n = np.empty((n_tris, 3, 3), "f4")
+    for ti in range(n_tris):
+        u0 = funit[ti]
+        for j in range(3):
+            key = (int(q[ti, j, 0]), int(q[ti, j, 1]), int(q[ti, j, 2]))
+            nb = buckets[key]
+            acc = fn[ti].copy()
+            for tj in nb:
+                if tj != ti and float(np.dot(u0, funit[tj])) >= cos_thr:
+                    acc += fn[tj]
+            ln = float(np.linalg.norm(acc))
+            out_n[ti, j] = (acc / ln) if ln > 1e-12 else u0
+    return out_n
 
 
 def _octane_from_obj(obj_path, tex_path):
@@ -214,9 +248,11 @@ def _octane_from_obj(obj_path, tex_path):
     any_wheel = wheel_masks[0] | wheel_masks[1] | wheel_masks[2] | wheel_masks[3]
     body_mask = ~any_wheel
 
+    body_p = all_p[body_mask]
+    body_n = _smooth_crease_normals(body_p, crease_deg=48.0)
     out = {
-        "pos": all_p[body_mask].reshape(-1, 3),
-        "nrm": all_n[body_mask].reshape(-1, 3),
+        "pos": body_p.reshape(-1, 3),
+        "nrm": body_n.reshape(-1, 3),
         "mat": all_m[body_mask].reshape(-1),
     }
 
@@ -230,15 +266,25 @@ def _octane_from_obj(obj_path, tex_path):
 
     for w_idx, wm in enumerate(wheel_masks):
         if wm.any():
-            wp = all_p[wm].reshape(-1, 3)
-            wn = all_n[wm].reshape(-1, 3)
-            wmat = all_m[wm].reshape(-1)
+            wp_tri = all_p[wm]
+            wn_tri = _smooth_crease_normals(wp_tri, crease_deg=52.0)
+            wp = wp_tri.reshape(-1, 3)
+            wn = wn_tri.reshape(-1, 3)
+            wmat = all_m[wm].reshape(-1).copy()
             # Bounding-box center keeps the wheel rotation pivot dead-center on the axle
             ctr = 0.5 * (wp.min(axis=0) + wp.max(axis=0))
             rad = 0.5 * max(float(wp[:, 0].max() - wp[:, 0].min()), float(wp[:, 2].max() - wp[:, 2].min()))
+            local_p = (wp - ctr).astype("f4")
+            # Classify recessed alloy rim face (r < 0.72 * R on side face) as brushed-silver metal (mat=3),
+            # keeping outer tire sidewall & tread as matte rubber (mat=2).
+            r_hub = np.hypot(local_p[:, 0], local_p[:, 2])
+            side_face = np.abs(wn[:, 1]) > 0.35
+            rim_mask = (r_hub < rad * 0.72) & (side_face | (r_hub < rad * 0.62))
+            wmat[:] = 2.0
+            wmat[rim_mask] = 3.0
             centers[w_idx] = ctr.astype("f4")
             radii[w_idx] = float(rad)
-            out[f"w{w_idx}_pos"] = (wp - ctr).astype("f4")
+            out[f"w{w_idx}_pos"] = local_p
             out[f"w{w_idx}_nrm"] = wn.astype("f4")
             out[f"w{w_idx}_mat"] = wmat.astype("f4")
         else:
@@ -518,6 +564,8 @@ class RSVRenderer:
         self._ssl = {"lines": [], "on": False, "t0": 0.0, "acc": 0.0, "last": now}
         if getattr(self, "wheel_rig", None) is not None:
             self.wheel_rig.cars.clear()
+        if getattr(self, "fennec_wheel_rig", None) is not None:
+            self.fennec_wheel_rig.cars.clear()
         self._snd_gates = {}
 
     MAP_KEYS = {Qt.Key_Up: "valley", Qt.Key_Left: "temple", Qt.Key_Right: "paris", Qt.Key_Down: "space"}
@@ -525,6 +573,14 @@ class RSVRenderer:
     def _theme_programs(self):
         return (self.prog_rl_arena, self.prog_car, self.prog_ball, self.prog_sky, self.prog_stadium, self.prog_pad,
                 self.prog_scene, self.prog_scene_low, self.prog_crowd, self.prog_grass)
+
+    def _is_agudo_car(self, slot_idx: int) -> bool:
+        """Return True ONLY if car `slot_idx` is an Agudo bot (exclusive widebody Fennec/Integrale)."""
+        meta_list = getattr(state_manager, "player_meta", None) or []
+        names_list = getattr(state_manager, "player_names", None) or []
+        meta = meta_list[slot_idx] if 0 <= slot_idx < len(meta_list) else None
+        fallback_name = names_list[slot_idx] if 0 <= slot_idx < len(names_list) else ""
+        return fennec_mesh.is_agudo_bot_meta(meta, fallback_name=fallback_name)
 
     # ---- 3D grass (GRASS_VERT) ---------------------------------------------------------------------------------- #
     GRASS_TILE = 128.0
@@ -671,6 +727,8 @@ class RSVRenderer:
                 if key in prog:
                     prog[key].value = tuple(val)
         self.prog_rl_arena["mapId"].value = mid
+        if "mapId" in self.prog_ball:
+            self.prog_ball["mapId"].value = mid
         self.prog_rl_arena["grassCol"].value = tuple(th["grass"])
         self.prog_rl_arena["glassK"].value = float(th.get("glass", 1.0))
         self.prog_scene["uNight"].value = float(th.get("night", 1.0))
@@ -1223,14 +1281,14 @@ class RSVRenderer:
             if os.path.exists(cache_npz):
                 try:
                     cached = np.load(cache_npz)
-                    if int(cached.get("cache_ver", [0])[0]) == 2 and abs(float(cached.get("obj_mtime", [0.0])[0]) - obj_mtime) < 1.0:
+                    if int(cached.get("cache_ver", [0])[0]) == 3 and abs(float(cached.get("obj_mtime", [0.0])[0]) - obj_mtime) < 1.0:
                         oct_npz = {k: cached[k] for k in cached.files}
                 except Exception:
                     oct_npz = None
             if oct_npz is None:
                 oct_npz = _octane_from_obj(obj_path, DATA_DIR_PATH + "T_Octane_B.png")
                 try:
-                    np.savez(cache_npz, cache_ver=np.array([2], "i4"), obj_mtime=np.array([obj_mtime], "f8"), **oct_npz)
+                    np.savez(cache_npz, cache_ver=np.array([3], "i4"), obj_mtime=np.array([obj_mtime], "f8"), **oct_npz)
                 except OSError:
                     pass
         oct_inter = np.concatenate([oct_npz["pos"], oct_npz["nrm"], oct_npz["mat"][:, None]], 1).astype("f4")
@@ -1249,6 +1307,20 @@ class RSVRenderer:
         self.wheel_rig = carrig.WheelRig(oct_npz["wheel_centers"], oct_npz["wheel_radius"])
         self.car_streak_points = _streak_points(oct_npz["pos"])   # flip streaks come off these model points
 
+        # Agudo-exclusive widebody Fennec / Lancia Delta Integrale Rally mesh (non-Agudo bots always drive Octane)
+        fen_npz = fennec_mesh.build_fennec_widebody()
+        fen_inter = np.concatenate([fen_npz["pos"], fen_npz["nrm"], fen_npz["mat"][:, None]], 1).astype("f4")
+        self.fennec_vbo = self.ctx.buffer(fen_inter.tobytes())
+        self.fennec_vao = self.ctx.vertex_array(self.prog_car, [(self.fennec_vbo, "3f 3f 1f", "in_position", "in_normal", "in_mat")])
+        self.fennec_wheel_vaos = []
+        self._fennec_wheel_vbos = []
+        for k in range(4):
+            fwi = np.concatenate([fen_npz["w%d_pos" % k], fen_npz["w%d_nrm" % k], fen_npz["w%d_mat" % k][:, None]], 1).astype("f4")
+            fvbo = self.ctx.buffer(fwi.tobytes())
+            self.fennec_wheel_vaos.append(self.ctx.vertex_array(self.prog_car, [(fvbo, "3f 3f 1f", "in_position", "in_normal", "in_mat")]))
+            self._fennec_wheel_vbos.append(fvbo)
+        self.fennec_wheel_rig = carrig.WheelRig(fen_npz["wheel_centers"], fen_npz["wheel_radius"])
+
         # Ball: smooth icosphere (radius = RocketSim soccar ball) + procedural panel shader.
         sv, sf_, panel_dirs = _icosphere(4)
         self.ball_vbo = self.ctx.buffer((sv * 91.25).astype("f4").tobytes())
@@ -1259,6 +1331,7 @@ class RSVRenderer:
         self.prog_shadow = self.ctx.program(vertex_shader=rl_shaders.SHADOW_CASTER_VERT,
                                             fragment_shader=rl_shaders.SHADOW_CASTER_FRAG)
         self._sh_car_vao = self.ctx.vertex_array(self.prog_shadow, [(self.car_vbo, "3f 16x", "in_position")])
+        self._sh_fennec_vao = self.ctx.vertex_array(self.prog_shadow, [(self.fennec_vbo, "3f 16x", "in_position")])
         self._sh_wheel_vaos = [self.ctx.vertex_array(self.prog_shadow, [(v, "3f 16x", "in_position")])
                                for v in self._wheel_vbos]
         self._sh_ball_vao = self.ctx.vertex_array(self.prog_shadow, [(self.ball_vbo, "3f", "in_position")], self.ball_ibo)
@@ -2966,18 +3039,25 @@ class RSVRenderer:
             self._update_flip_streaks(i, car_pos, car_forward, car_up, delta_time, car_state.phys.is_teleporting(),
                                       bool(car_state.on_ground))
             car_model = self._model_matrix(car_pos, car_forward, car_up).tobytes()
+            is_agudo = self._is_agudo_car(i)
             self.prog_car["m_model"].write(car_model)
             self.prog_car["bodyCol"].value = TEAM_BODY[team]
+            if "agudoBody" in self.prog_car:
+                self.prog_car["agudoBody"].value = 1 if is_agudo else 0
             self.prog_car["wheelGlow"].value = 0.0
             self.prog_car["glowCol"].value = (0.55, 0.9, 1.0)
             self.prog_car["brakeLight"].value = 0.0
             self.render_target.use()
-            self.car_vao.render(moderngl.TRIANGLES)
+            body_vao = self.fennec_vao if is_agudo else self.car_vao
+            sh_vao = self._sh_fennec_vao if is_agudo else self._sh_car_vao
+            w_vaos = self.fennec_wheel_vaos if is_agudo else self.wheel_vaos
+            w_rig = self.fennec_wheel_rig if is_agudo else self.wheel_rig
+            body_vao.render(moderngl.TRIANGLES)
             # wheels: suspension travel + spin + eased front-wheel steering (carrig.py)
             # Keep shadow pass to the chassis VAO only (avoids 4x extra shadow draw calls per car)
-            job = [(self._sh_car_vao, car_model)]
+            job = [(sh_vao, car_model)]
             steer_in = float(car_state.controls.steer) if getattr(car_state, "has_controls", False) else None
-            for k_, (wv, wm) in enumerate(zip(self.wheel_vaos, self.wheel_rig.matrices(
+            for k_, (wv, wm) in enumerate(zip(w_vaos, w_rig.matrices(
                     i, car_pos, car_forward, car_up, car_vel, bool(car_state.on_ground), delta_time,
                     steer_input=steer_in))):
                 self.prog_car["m_model"].write(wm)

@@ -25,7 +25,7 @@ TITLE = {
     "space": "Orbit",
     "obsidian": "Agudo Obsidian",
 }
-SCENE_VERSION = 23
+SCENE_VERSION = 25
 
 
 def _n(v):
@@ -54,11 +54,11 @@ THEMES = {
                   mid=(0.010, 0.012, 0.030), hor=(0.030, 0.040, 0.090), glow=(0.50, 0.55, 0.80),
                   ground=(0.02, 0.05, 0.12), amb=(0.70, 0.78, 1.00), grass=(0.055, 0.060, 0.072),
                   cloudA=(0.0, 0.0, 0.0, 2.0), cloudB=(0.0, 0.0, 0.0, 0.0), haze=(30000.0, 90000.0, 0.25), glass=0.45),
-    "obsidian": dict(sun_dir=_n((-0.50, -0.68, 0.26)), sun_col=(1.10, 0.82, 0.58), zen=(0.015, 0.019, 0.028),
-                     mid=(0.052, 0.060, 0.076), hor=(0.135, 0.145, 0.175), glow=(1.00, 0.46, 0.12),
-                     ground=(0.020, 0.022, 0.028), amb=(0.62, 0.68, 0.78), grass=(0.022, 0.058, 0.032),
-                     cloudA=(0.34, 0.37, 0.43, 0.34), cloudB=(0.11, 0.13, 0.17, 0.72),
-                     haze=(8500.0, 48000.0, 0.82), glass=0.95, stars=0.0, cloud_shape=(1.3, 1.8), dark_mood=1.0),
+    "obsidian": dict(sun_dir=_n((-0.42, -0.74, 0.24)), sun_col=(0.94, 0.74, 0.52), zen=(0.006, 0.008, 0.014),
+                     mid=(0.018, 0.022, 0.032), hor=(0.068, 0.078, 0.098), glow=(1.00, 0.48, 0.12),
+                     ground=(0.012, 0.014, 0.018), amb=(0.48, 0.54, 0.64), grass=(0.015, 0.040, 0.023),
+                     cloudA=(0.24, 0.27, 0.34, 0.36), cloudB=(0.045, 0.052, 0.070, 0.84),
+                     haze=(8500.0, 48000.0, 0.84), glass=0.92, stars=0.0, cloud_shape=(1.2, 1.9), dark_mood=1.0),
 }
 
 OBSIDIAN_EGG_COLS = np.array([
@@ -1246,18 +1246,146 @@ def build_valley(seed=41):
     return g.array(), np.zeros((0, 8), "f4")
 
 
+def _angled_beam(g, p0, p1, half_u, half_v, col, emis=0.0, kind=0, up_hint=(0.0, 1.0, 0.0)):
+    """Build a crisp hard-edged rectangular 3D beam from p0 to p1 with cross-section (2*half_u, 2*half_v)."""
+    p0 = np.asarray(p0, "f8")
+    p1 = np.asarray(p1, "f8")
+    d = p1 - p0
+    ln = float(np.linalg.norm(d))
+    if ln < 1e-4:
+        return
+    d /= ln
+    up = np.asarray(up_hint, "f8")
+    if abs(float(np.dot(d, up))) > 0.96:
+        up = np.array([1.0, 0.0, 0.0], "f8")
+    u = np.cross(d, up)
+    u /= max(float(np.linalg.norm(u)), 1e-6)
+    v = np.cross(u, d)
+    v /= max(float(np.linalg.norm(v)), 1e-6)
+    offs = [
+        -u * half_u - v * half_v,
+         u * half_u - v * half_v,
+         u * half_u + v * half_v,
+        -u * half_u + v * half_v,
+    ]
+    a = [p0 + o for o in offs]
+    b = [p1 + o for o in offs]
+    for k in range(4):
+        k1 = (k + 1) % 4
+        g.quads(a[k], a[k1], b[k1], b[k], col, emis, kind)
+    g.quads(a[0], a[3], a[2], a[1], col, emis, kind)
+    g.quads(b[0], b[1], b[2], b[3], col, emis, kind)
+
+
+def _agudo_apex_arch(g, cy, sy, accent_col, scale=1.0):
+    """Monumental hard-edged obsidian/silver Agudo 'A' apex arch with incandescent inner chevron."""
+    obsidian = (0.032, 0.036, 0.044)
+    steel = (0.068, 0.075, 0.090)
+    silver = (0.50, 0.55, 0.62)
+    face_y = cy - sy * 340.0 * scale
+
+    # Outer monumental A-frame monolith legs rising to a sharp apex above the stadium
+    base_x = 4150.0 * scale
+    apex_z = 6800.0 * scale
+    leg_u = 420.0 * scale
+    leg_v = 360.0 * scale
+    for sx in (-1.0, 1.0):
+        p_bot = (sx * base_x, cy, -80.0)
+        p_top = (sx * 140.0 * scale, cy, apex_z)
+        _angled_beam(g, p_bot, p_top, leg_u, leg_v, obsidian, 0.0, 0)
+        # Hard-edged stepped outer steel shoulder buttress
+        _angled_beam(
+            g,
+            (sx * (base_x + 480.0 * scale), cy + sy * 160.0 * scale, -80.0),
+            (sx * (base_x * 0.42), cy + sy * 160.0 * scale, apex_z * 0.64),
+            210.0 * scale,
+            240.0 * scale,
+            steel,
+            0.0,
+            0,
+        )
+        # Crisp brushed-silver beveled outer & inner edge spines catching night rim light
+        _angled_beam(
+            g,
+            (sx * (base_x + 360.0 * scale), face_y, -60.0),
+            (sx * 480.0 * scale, face_y, apex_z + 60.0 * scale),
+            55.0 * scale,
+            70.0 * scale,
+            silver,
+            0.0,
+            5,
+        )
+        _angled_beam(
+            g,
+            (sx * (base_x - 420.0 * scale), face_y, 200.0 * scale),
+            (sx * 70.0 * scale, face_y, apex_z - 760.0 * scale),
+            48.0 * scale,
+            65.0 * scale,
+            silver,
+            0.0,
+            5,
+        )
+        # Glowing incandescent inner chevron '^' recessed cleanly along the inner A-frame face
+        _angled_beam(
+            g,
+            (sx * (base_x - 620.0 * scale), face_y - sy * 35.0 * scale, 520.0 * scale),
+            (0.0, face_y - sy * 35.0 * scale, apex_z - 1080.0 * scale),
+            78.0 * scale,
+            55.0 * scale,
+            accent_col,
+            2.9,
+            7,
+        )
+        # Secondary thin glowing molten outer pin-line up the flank
+        _angled_beam(
+            g,
+            (sx * (base_x + 430.0 * scale), face_y + sy * 40.0 * scale, 350.0 * scale),
+            (sx * (base_x * 0.46), face_y + sy * 40.0 * scale, apex_z * 0.62),
+            22.0 * scale,
+            30.0 * scale,
+            accent_col,
+            2.0,
+            7,
+        )
+    # Sharp apex cap keystone uniting both monolith legs cleanly
+    box(g, (0.0, cy, apex_z + 120.0 * scale), (480.0 * scale, 390.0 * scale, 220.0 * scale), 0.0, obsidian, top=silver)
+    box(g, (0.0, face_y - sy * 20.0 * scale, apex_z - 1060.0 * scale), (120.0 * scale, 65.0 * scale, 130.0 * scale), 0.0, accent_col, emis=3.0, kind=7)
+
+
+def _cyber_tower(g, bx, by, sy, bw_x, bw_y, bh, yaw, accent_col, has_slit=True):
+    """Hard-edged stepped cyber monolith tower with chamfered upper setbacks and silver/molten trims."""
+    dark = (0.032, 0.036, 0.045)
+    mid = (0.052, 0.058, 0.072)
+    silver = (0.48, 0.52, 0.58)
+    # Tier 1: heavy beveled lower plinth (58% height)
+    h1 = bh * 0.58
+    box(g, (bx, by, -60.0 + h1 * 0.5), (bw_x, bw_y, h1 * 0.5), yaw, dark, top=mid)
+    # Tier 2: stepped cyber mid-shaft (30% height, narrower)
+    h2 = bh * 0.30
+    box(g, (bx, by, -60.0 + h1 + h2 * 0.5), (bw_x * 0.74, bw_y * 0.76, h2 * 0.5), yaw, mid, top=silver)
+    # Tier 3: angled cyber crown spire fin (12% height)
+    h3 = bh * 0.14
+    box(g, (bx + bw_x * 0.12, by, -60.0 + h1 + h2 + h3 * 0.5), (bw_x * 0.42, bw_y * 0.50, h3 * 0.5), yaw, dark, top=silver)
+    # Crisp brushed-silver vertical corner spine
+    box(g, (bx - bw_x * 0.72, by - sy * bw_y * 0.72, -60.0 + (h1 + h2) * 0.5), (42.0, 42.0, (h1 + h2) * 0.5), yaw, silver, kind=5)
+    if has_slit:
+        # Sharp glowing cyber vertical accent slit + roofline bar
+        box(g, (bx, by - sy * (bw_y * 0.78 + 18.0), -60.0 + h1 + h2 * 0.55), (26.0, 18.0, h2 * 0.42), 0.0, accent_col, emis=2.1, kind=7)
+        box(g, (bx, by - sy * (bw_y + 16.0), -60.0 + h1 - 55.0), (bw_x * 0.76, 18.0, 26.0), 0.0, accent_col, emis=1.7, kind=7)
+
+
 def _obsidian_stand(g, eggs, side, rng, accent_col, fans=0):
-    """Matte obsidian & brushed-silver curved stadium stand with molten-amber / cobalt LED accents."""
+    """Dark night cyber stadium stand: obsidian decks, dual molten/cobalt fascia, curved overhead steel ribs & hanging banners."""
     s = float(side)
     C = (-s * 12000.0, 0.0)
     R0 = 17800.0
-    amax = math.radians(24.0)
+    amax = math.radians(24.5)
     NS = 16
     A = np.linspace(-amax, amax, NS + 1)
-    obsidian = (0.055, 0.060, 0.072)
-    carbon = (0.080, 0.088, 0.104)
-    silver = (0.52, 0.56, 0.62)
-    tread = (0.095, 0.102, 0.118)
+    obsidian = (0.036, 0.040, 0.050)
+    carbon = (0.056, 0.062, 0.076)
+    silver = (0.50, 0.54, 0.62)
+    tread = (0.064, 0.070, 0.084)
     prof = []
 
     def tier(r_start, z_start, rows, depth, rise, z_floor):
@@ -1278,7 +1406,7 @@ def _obsidian_stand(g, eggs, side, rng, accent_col, fans=0):
             px = C[0] + s * rr * np.cos(ang)
             py = C[1] + rr * np.sin(ang)
             pz = np.full(len(ang), zt)
-            cols = OBSIDIAN_EGG_COLS[rng.integers(0, len(OBSIDIAN_EGG_COLS), len(ang))] * rng.uniform(0.82, 1.08, (len(ang), 1))
+            cols = OBSIDIAN_EGG_COLS[rng.integers(0, len(OBSIDIAN_EGG_COLS), len(ang))] * rng.uniform(0.75, 1.05, (len(ang), 1))
             eggs.append(np.concatenate([
                 np.stack([px, py, pz], 1),
                 np.clip(cols, 0, 1),
@@ -1292,6 +1420,13 @@ def _obsidian_stand(g, eggs, side, rng, accent_col, fans=0):
             g.quads((*b0, z_floor), (*b1, z_floor), (*b1, z_start + rows * rise), (*b0, z_start + rows * rise), obsidian)
         return r_end, z_start + rows * rise
 
+    # Lower pitchside luminous molten/cobalt wall ribbon (reflected in the wet pitch puddles!)
+    for i in range(NS):
+        a0, a1 = A[i], A[i + 1]
+        p0, p1 = _arc_pt(C, s, R0 - 25.0, a0), _arc_pt(C, s, R0 - 25.0, a1)
+        g.quads((*p0, -60.0), (*p1, -60.0), (*p1, 210.0), (*p0, 210.0), obsidian)
+        g.quads((*p0, 88.0), (*p1, 88.0), (*p1, 142.0), (*p0, 142.0), accent_col, 2.5, 7)
+
     r1, z1 = tier(R0, 0.0, 15, 120.0, 78.0, -60.0)
     z_walk = z1 + 120.0
     rf = r1 + 420.0
@@ -1300,44 +1435,65 @@ def _obsidian_stand(g, eggs, side, rng, accent_col, fans=0):
         p = [_arc_pt(C, s, r, a) for r, a in ((r1, a0), (r1, a1), (rf, a1), (rf, a0))]
         g.quads((*p[0], z_walk), (*p[1], z_walk), (*p[2], z_walk), (*p[3], z_walk), carbon)
         f0, f1 = _arc_pt(C, s, rf, a0), _arc_pt(C, s, rf, a1)
-        g.quads((*f0, z_walk), (*f1, z_walk), (*f1, z_walk + 520), (*f0, z_walk + 520), obsidian)
-        # Brushed-silver trim rail + recessed glowing molten/cobalt fascia strip
-        g.quads((*_arc_pt(C, s, rf - 4, a0), z_walk + 390), (*_arc_pt(C, s, rf - 4, a1), z_walk + 390),
-                (*_arc_pt(C, s, rf - 4, a1), z_walk + 435), (*_arc_pt(C, s, rf - 4, a0), z_walk + 435), silver, 0.0, 5)
-        g.quads((*_arc_pt(C, s, rf - 6, a0), z_walk + 295), (*_arc_pt(C, s, rf - 6, a1), z_walk + 295),
-                (*_arc_pt(C, s, rf - 6, a1), z_walk + 365), (*_arc_pt(C, s, rf - 6, a0), z_walk + 365), accent_col, 2.2, 7)
-    prof.append((r1, rf, z_walk + 520.0))
-    r2, z2 = tier(rf, z_walk + 520.0, 17, 125.0, 100.0, z_walk)
+        g.quads((*f0, z_walk), (*f1, z_walk), (*f1, z_walk + 540), (*f0, z_walk + 540), obsidian)
+        # Dual glowing cyber stadium fascia bands + brushed-silver trim rail
+        g.quads((*_arc_pt(C, s, rf - 4, a0), z_walk + 435), (*_arc_pt(C, s, rf - 4, a1), z_walk + 435),
+                (*_arc_pt(C, s, rf - 4, a1), z_walk + 480), (*_arc_pt(C, s, rf - 4, a0), z_walk + 480), silver, 0.0, 5)
+        g.quads((*_arc_pt(C, s, rf - 6, a0), z_walk + 315), (*_arc_pt(C, s, rf - 6, a1), z_walk + 315),
+                (*_arc_pt(C, s, rf - 6, a1), z_walk + 390), (*_arc_pt(C, s, rf - 6, a0), z_walk + 390), accent_col, 2.6, 7)
+        g.quads((*_arc_pt(C, s, rf - 6, a0), z_walk + 215), (*_arc_pt(C, s, rf - 6, a1), z_walk + 215),
+                (*_arc_pt(C, s, rf - 6, a1), z_walk + 252), (*_arc_pt(C, s, rf - 6, a0), z_walk + 252), accent_col, 1.9, 7)
+    prof.append((r1, rf, z_walk + 540.0))
+    r2, z2 = tier(rf, z_walk + 540.0, 17, 125.0, 100.0, z_walk)
 
     rb = r2 + 160.0
     for i in range(NS):
         a0, a1 = A[i], A[i + 1]
         b0, b1 = _arc_pt(C, s, rb, a0), _arc_pt(C, s, rb, a1)
-        g.quads((*b0, -60), (*b1, -60), (*b1, z2 + 900), (*b0, z2 + 900), obsidian)
+        g.quads((*b0, -60), (*b1, -60), (*b1, z2 + 940), (*b0, z2 + 940), obsidian)
 
-    # Sweeping obsidian-and-silver cantilever roof with crisp floodlights & molten/silver ribs
-    zr = z2 + 720.0
+    # Massive curved dark-steel overhead stadium canopy + heavy arched cyber ribs + recessed floodlight housings
+    zr = z2 + 760.0
     for i in range(NS):
         a0, a1 = A[i], A[i + 1]
-        zf0 = zr + 920.0 * math.cos(a0 / amax * math.pi / 2)
-        zf1 = zr + 920.0 * math.cos(a1 / amax * math.pi / 2)
-        f0, f1 = _arc_pt(C, s, R0 + 700.0, a0), _arc_pt(C, s, R0 + 700.0, a1)
-        b0, b1 = _arc_pt(C, s, rb + 220.0, a0), _arc_pt(C, s, rb + 220.0, a1)
-        g.quads((*f0, zf0), (*f1, zf1), (*b1, z2 + 900), (*b0, z2 + 900), obsidian)                   # underside
-        g.quads((*f0, zf0 + 140), (*f1, zf1 + 140), (*b1, z2 + 1040), (*b0, z2 + 1040), silver, 0.0, 5)  # silver top
-        g.quads((*f0, zf0), (*f1, zf1), (*f1, zf1 + 140), (*f0, zf0 + 140), accent_col, 1.9, 7)      # glowing edge
-        if i % 2 == 0:
-            # High-output cool-silver / warm-amber stadium floodlights (catches GPU bloom cleanly)
-            m = _arc_pt(C, s, R0 + 760.0, (a0 + a1) / 2)
-            lcol = (0.94, 0.96, 1.00) if (i // 2) % 2 == 0 else (1.00, 0.72, 0.36)
-            box(g, (m[0], m[1], (zf0 + zf1) / 2 + 35), (42, 270, 58), 0.0, lcol, emis=3.0, kind=2)
-        else:
-            # Brushed-silver vertical structural ribs
-            m = _arc_pt(C, s, R0 + 730.0, (a0 + a1) / 2)
-            box(g, (m[0], m[1], (zf0 + zf1) / 2 - 310), (14, 65, 290), 0.0, silver, emis=0.10, kind=5)
-    prof.append((r2, rb, z2 + 900.0))
+        zf0 = zr + 1080.0 * math.cos(a0 / amax * math.pi / 2)
+        zf1 = zr + 1080.0 * math.cos(a1 / amax * math.pi / 2)
+        f0, f1 = _arc_pt(C, s, R0 + 650.0, a0), _arc_pt(C, s, R0 + 650.0, a1)
+        b0, b1 = _arc_pt(C, s, rb + 240.0, a0), _arc_pt(C, s, rb + 240.0, a1)
+        g.quads((*f0, zf0), (*f1, zf1), (*b1, z2 + 940), (*b0, z2 + 940), obsidian)
+        g.quads((*f0, zf0 + 150), (*f1, zf1 + 150), (*b1, z2 + 1090), (*b0, z2 + 1090), silver, 0.0, 5)
+        g.quads((*f0, zf0), (*f1, zf1), (*f1, zf1 + 115), (*f0, zf0 + 115), accent_col, 2.2, 7)
 
-    # Clean matte obsidian end walls with brushed silver edge coping
+        # Towering arched steel stadium structural ribs (matching the sweeping ribbed cyber dome!)
+        if i % 2 == 0:
+            am = 0.5 * (a0 + a1)
+            zm = 0.5 * (zf0 + zf1)
+            r_back = _arc_pt(C, s, rb + 240.0, am)
+            r_mid = _arc_pt(C, s, R0 + 1850.0, am)
+            r_tip = _arc_pt(C, s, R0 + 200.0, am)
+            _angled_beam(g, (*r_back, z2 + 860.0), (*r_mid, zm + 620.0), 110.0, 145.0, carbon, 0.0, 0)
+            _angled_beam(g, (*r_mid, zm + 620.0), (*r_tip, zm + 920.0), 95.0, 120.0, obsidian, 0.0, 0)
+            # Crisp silver flange trim along rib underside
+            _angled_beam(g, (*r_mid, zm + 510.0), (*r_tip, zm + 820.0), 32.0, 26.0, silver, 0.0, 5)
+
+            # Recessed dark steel floodlight housing pod with 3 tight high-output lamp emitters (no floating blocks!)
+            pod = _arc_pt(C, s, R0 + 520.0, am)
+            box(g, (pod[0], pod[1], zm - 120.0), (95.0, 310.0, 115.0), am * s, obsidian, top=silver)
+            lcol = (0.95, 0.97, 1.00) if (i // 2) % 2 == 0 else (1.00, 0.72, 0.36)
+            for dy_pod in (-165.0, 0.0, 165.0):
+                lp = _arc_pt(C, s, R0 + 430.0, am + dy_pod / (R0 + 430.0))
+                box(g, (lp[0], lp[1], zm - 120.0), (24.0, 62.0, 48.0), am * s, lcol, emis=3.3, kind=2)
+        else:
+            # Hanging vertical obsidian & molten-amber championship banners (like the concept art left flank!)
+            am = 0.5 * (a0 + a1)
+            zm = 0.5 * (zf0 + zf1)
+            bp = _arc_pt(C, s, R0 + 700.0, am)
+            box(g, (bp[0], bp[1], zm - 580.0), (18.0, 175.0, 490.0), am * s, obsidian, top=silver)
+            box(g, (bp[0] - s * 22.0, bp[1], zm - 520.0), (10.0, 95.0, 160.0), am * s, accent_col, emis=1.9, kind=7)
+            box(g, (bp[0] - s * 22.0, bp[1], zm - 970.0), (10.0, 160.0, 28.0), am * s, silver, 0.0, 5)
+    prof.append((r2, rb, z2 + 940.0))
+
+    # Clean matte obsidian end walls
     for a_end in (-amax, amax):
         for r_a, r_b, zt in prof:
             e0, e1 = _arc_pt(C, s, r_a, a_end), _arc_pt(C, s, r_b, a_end)
@@ -1345,25 +1501,25 @@ def _obsidian_stand(g, eggs, side, rng, accent_col, fans=0):
 
 
 def build_obsidian(seed=51):
-    """Agudo Obsidian — overcast storm stadium in matte obsidian, brushed silver, and molten amber."""
+    """Agudo Obsidian — dark night storm cyber stadium with wet reflections, Agudo 'A' apex arch & molten accents."""
     rng = np.random.default_rng(seed)
     g, eggs = G(), []
-    obsidian_floor = (0.042, 0.046, 0.055)
-    slate_plaza = (0.068, 0.074, 0.088)
-    silver = (0.54, 0.58, 0.65)
-    molten = (1.00, 0.48, 0.10)
-    cobalt = (0.20, 0.50, 1.00)
+    obsidian_floor = (0.028, 0.032, 0.040)
+    slate_plaza = (0.044, 0.048, 0.060)
+    silver = (0.50, 0.55, 0.63)
+    molten = (1.00, 0.30, 0.03)
+    cobalt = (0.14, 0.44, 1.00)
 
-    # Dark volcanic slate surround
+    # Dark volcanic night slate surround
     terrain(
         g,
         [7300, 9600, 14500, 22000, 34000, 50000, 65000],
         64,
-        lambda x, y: -66.0 + (0.0 if math.hypot(x, y) < 16000 else 180.0 * _vn(x / 6500.0, y / 6500.0, 1.0)),
-        lambda x, y, z, nz, q: ((0.036 + 0.015 * q, 0.040 + 0.015 * q, 0.048 + 0.018 * q), 0),
+        lambda x, y: -66.0 + (0.0 if math.hypot(x, y) < 16000 else 220.0 * _vn(x / 6500.0, y / 6500.0, 1.0)),
+        lambda x, y, z, nz, q: ((0.022 + 0.012 * q, 0.025 + 0.012 * q, 0.032 + 0.015 * q), 0),
         rng,
     )
-    # Brushed-obsidian apron around the arena with thin silver outer ring
+    # Brushed-obsidian apron around the arena with crisp silver outer ring
     for i in range(48):
         a0, a1 = 2 * math.pi * i / 48, 2 * math.pi * (i + 1) / 48
         g.tris(
@@ -1380,34 +1536,45 @@ def build_obsidian(seed=51):
             5,
         )
 
-    # Two grand obsidian & silver stadium stands (Cobalt Blue on -x, Molten Orange on +x)
+    # Two grand dark cyber stadium stands (Cobalt Blue on +x, Molten Orange on -x)
     _obsidian_stand(g, eggs, 1, rng, cobalt, fans=1)
     _obsidian_stand(g, eggs, -1, rng, molten, fans=2)
 
-    # Architectural obsidian & silver monolith light towers framing both goal ends
+    # Monumental Hard-Edged Agudo 'A' Apex Arch Monuments framing BOTH goal ends!
+    # Orange end (+Y): giant signature Molten Amber Agudo 'A' Apex Arch (from concept art!)
+    _agudo_apex_arch(g, 10200.0, 1.0, molten, scale=1.08)
+    # Blue end (-Y): matching Agudo 'A' Apex Arch accented in Cyber Cobalt/Silver
+    _agudo_apex_arch(g, -10200.0, -1.0, cobalt, scale=0.96)
+
+    # Architectural cyber monolith corner pylons + sculpted hard-edged skyline towers
     for sy, end_col in ((-1.0, cobalt), (1.0, molten)):
         for sx in (-1.0, 1.0):
-            tx, ty = sx * 4200.0, sy * 8800.0
-            h_tower = 5400.0
-            # Main matte obsidian pylon
-            box(g, (tx, ty, -60 + h_tower * 0.5), (420, 420, h_tower * 0.5), 0.0, obsidian_floor, top=silver)
+            tx, ty = sx * 4950.0, sy * 8850.0
+            h_tower = 5200.0
+            # Main matte obsidian pylon with stepped upper bevel
+            box(g, (tx, ty, -60 + h_tower * 0.42), (420, 420, h_tower * 0.42), 0.0, obsidian_floor, top=silver)
+            box(g, (tx, ty, -60 + h_tower * 0.84 + 420), (310, 310, 420), 0.0, obsidian_floor, top=silver)
             # Brushed silver corner ribs
-            box(g, (tx - sx * 360, ty - sy * 360, -60 + h_tower * 0.5), (95, 95, h_tower * 0.5), 0.0, silver, kind=5)
-            # Vertical glowing amber / cobalt light slit facing the stadium
-            box(g, (tx - sx * 120, ty - sy * 435, -60 + h_tower * 0.54), (48, 22, h_tower * 0.38), 0.0, end_col, emis=2.4, kind=7)
-            # Stadium floodlight bank mounted near crown
-            box(g, (tx, ty - sy * 450, h_tower - 340), (360, 60, 170), 0.0, (0.96, 0.94, 0.90), emis=3.2, kind=2)
-        # Sleek obsidian skyline blocks in the misty far background (depth for subtle DoF!)
-        for k in range(7):
-            bx = (k - 3) * 3400.0 + rng.uniform(-500, 500)
-            by = sy * rng.uniform(14500.0, 23000.0)
-            bh = rng.uniform(2200.0, 6200.0)
-            bw_x = rng.uniform(700.0, 1300.0)
-            bw_y = rng.uniform(650.0, 1100.0)
-            box(g, (bx, by, -60 + bh * 0.5), (bw_x, bw_y, bh * 0.5), rng.uniform(-0.15, 0.15), (0.045, 0.050, 0.062), top=silver)
-            # Subtle warm molten amber roofline accent strip
-            if k % 2 == 0:
-                box(g, (bx, by - sy * (bw_y + 18), bh - 260), (bw_x * 0.72, 22, 42), 0.0, molten, emis=1.7, kind=7)
+            box(g, (tx - sx * 360, ty - sy * 360, -60 + h_tower * 0.44), (82, 82, h_tower * 0.44), 0.0, silver, kind=5)
+            # Vertical glowing amber / cobalt cyber light slit facing the arena
+            box(g, (tx - sx * 110, ty - sy * 435, -60 + h_tower * 0.48), (44, 22, h_tower * 0.36), 0.0, end_col, emis=2.6, kind=7)
+            # Recessed dark floodlight shroud + crisp lamp array
+            box(g, (tx, ty - sy * 400, h_tower - 320), (390, 95, 210), 0.0, obsidian_floor, top=silver)
+            for dx_l in (-120.0, 0.0, 120.0):
+                box(g, (tx + dx_l, ty - sy * 465, h_tower - 320), (46, 24, 90), 0.0, (0.96, 0.94, 0.90), emis=3.3, kind=2)
+
+        # Hard-edged stepped cyber skyline towers in the stormy far background (depth for HQ DoF!)
+        for k in range(8):
+            bx = (k - 3.5) * 3400.0 + rng.uniform(-420, 420)
+            by = sy * rng.uniform(15200.0, 24500.0)
+            # Keep a dramatic open sky silhouette directly behind the central Agudo 'A' apex arch!
+            if abs(bx) < 3600.0:
+                bh = rng.uniform(1800.0, 3100.0)
+            else:
+                bh = rng.uniform(3200.0, 6800.0)
+            bw_x = rng.uniform(680.0, 1250.0)
+            bw_y = rng.uniform(620.0, 1050.0)
+            _cyber_tower(g, bx, by, sy, bw_x, bw_y, bh, rng.uniform(-0.18, 0.18), end_col, has_slit=(k % 2 == 0))
 
     crowd = np.concatenate(eggs).astype("f4") if eggs else np.zeros((0, 8), "f4")
     return g.array(), crowd

@@ -467,5 +467,47 @@ def test_broadcast_hud_and_telemetry_pipeline():
         assert wm_img.size[0] > 40 and bo_img.size[0] > 40 and st_img.size[0] > 40
 
 
+def test_agudo_exclusive_fennec_mesh_and_obsidian_stadium():
+    """Verify the widebody Fennec/Integrale mesh, strict Agudo-only routing, and dark cyber Obsidian stadium build."""
+    import sys
+
+    vis_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "player", "vis"))
+    if vis_dir not in sys.path:
+        sys.path.insert(0, vis_dir)
+    import carrig
+    import fennec_mesh
+    import maps as rl_maps
+
+    # 1. Widebody Fennec/Integrale mesh integrity & Octane-compatible wheelbase
+    fen = fennec_mesh.build_fennec_widebody()
+    assert fen["pos"].ndim == 2 and fen["pos"].shape[1] == 3 and len(fen["pos"]) > 100
+    assert fen["pos"].shape == fen["nrm"].shape
+    assert len(fen["mat"]) == len(fen["pos"])
+    assert fen["wheel_centers"].shape == (4, 3)
+    assert fen["wheel_radius"].shape == (4,)
+    rig = carrig.WheelRig(fen["wheel_centers"], fen["wheel_radius"])
+    assert rig.wheelbase == pytest.approx(carrig.WHEELBASE, abs=0.05)
+    for k in range(4):
+        assert len(fen[f"w{k}_pos"]) > 60
+        assert fen[f"w{k}_pos"].shape == fen[f"w{k}_nrm"].shape
+
+    # 2. Strict Agudo-only body routing (external & scripted bots ALWAYS drive Octane)
+    assert fennec_mesh.is_agudo_bot_meta({"bot_id": "ckpt:checkpoints/gen4_5b_exit_final", "category": "Agudo2", "name": "Agudo2"}) is True
+    assert fennec_mesh.is_agudo_bot_meta({"bot_id": "custom:foo.pt", "category": "Custom", "name": "MyCkpt"}) is True
+    assert fennec_mesh.is_agudo_bot_meta({"bot_id": "ext:nexto", "category": "External Neural", "name": "Nexto v2"}) is False
+    assert fennec_mesh.is_agudo_bot_meta({"bot_id": "ext:ripple", "category": "External Neural", "name": "Ripple"}) is False
+    assert fennec_mesh.is_agudo_bot_meta({"bot_id": "ext:chronos", "category": "External Neural", "name": "Chronos"}) is False
+    assert fennec_mesh.is_agudo_bot_meta({"bot_id": "script:atba", "category": "Scripted", "name": "ATBA"}) is False
+    assert fennec_mesh.is_agudo_bot_meta({"bot_id": "ext:nexto", "category": "External Neural", "name": "Agudo-imposter"}) is False
+    assert fennec_mesh.is_agudo_bot_meta(None, fallback_name="Nexto v2") is False
+    assert fennec_mesh.is_agudo_bot_meta(None, fallback_name="Agudo2 v4") is True
+
+    # 3. Dark cyber Agudo Obsidian stadium builds cleanly with geometry & crowd
+    mesh, crowd = rl_maps.build_obsidian(seed=51)
+    assert mesh.ndim == 2 and mesh.shape[1] == 8 and len(mesh) > 10_000
+    assert crowd.ndim == 2 and crowd.shape[1] == 8 and len(crowd) > 500
+
+
+
 
 
