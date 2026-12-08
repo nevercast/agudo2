@@ -339,6 +339,13 @@ class _UnifiedCollectorSlot:
             self.gpu_actions.copy_(actions)
             self.gpu_log_probs.copy_(log_probs)
 
+    def invalidate_graphs(self) -> None:
+        """Release captured inference CUDA graphs so empty_cache() never leaves dangling pool refs."""
+        if self.is_cuda and self.infer_stream is not None:
+            self.infer_stream.synchronize()
+        self._graphs.clear()
+        self.graph = None
+
     def _get_or_capture_graph(self, n_main: int) -> torch.cuda.CUDAGraph:
         g = self._graphs.get(n_main)
         if g is not None:
@@ -1820,6 +1827,16 @@ class AsyncPPORunner:
                         if self.learn_stream is not None:
                             self.learn_stream.synchronize()
 
+                    # Release ALL captured CUDA graphs (learner + main infer + Zoo BMM/slots) BEFORE ExIt
+                    # allocates search/eval buffers and calls torch.cuda.empty_cache(), preventing
+                    # CUDA_ERROR_ILLEGAL_ADDRESS on post-ExIt infer_stream graph replays.
+                    self.learner.invalidate_step_graphs()
+                    self.unified_slot.invalidate_graphs()
+                    if self.router is not None:
+                        self.router.invalidate_graphs()
+                    if self.is_cuda:
+                        torch.cuda.synchronize(self.device)
+
                     # 2) Run periodic PPG-ExIt phase (collect -> search -> actor KL refine -> H2H gate)
                     exit_metrics = self.exit_phase.run_phase(
                         learner=self.learner,
@@ -1829,10 +1846,13 @@ class AsyncPPORunner:
                         parent_policy_hash=self._parent_policy_hash,
                     )
 
-                    # 3) Invalidate captured learner CUDA graphs (defense-in-depth after ExIt) & sync actor weights
+                    # 3) Invalidate all captured CUDA graphs (defense-in-depth after ExIt) & sync actor weights
                     # Run the single next learner step synchronously so CUDA graph recapture on learn_stream
                     # never overlaps with infer_stream graph replays (which share CUDAGenerator capture state).
                     self.learner.invalidate_step_graphs()
+                    self.unified_slot.invalidate_graphs()
+                    if self.router is not None:
+                        self.router.invalidate_graphs()
                     if self.is_cuda and self.learner._use_step_graphs:
                         _force_sync_next_learn = True
                     if self.is_cuda:

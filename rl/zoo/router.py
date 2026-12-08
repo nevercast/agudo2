@@ -217,9 +217,10 @@ class _StackedBmmOpponents:
         self.packed_valid_pos = torch.empty((0,), dtype=torch.long, device=device)
         self.flat_dst_idx = torch.empty((0,), dtype=torch.long, device=device)
         self.n_active_opps = 0
+        self.use_cuda_graph = bool(use_cuda_graph and device.type == "cuda" and infer_stream is not None)
         self.graph: torch.cuda.CUDAGraph | None = None
 
-        if use_cuda_graph and device.type == "cuda" and infer_stream is not None:
+        if self.use_cuda_graph:
             self._capture_graph()
 
     @torch.no_grad()
@@ -331,6 +332,10 @@ class _StackedBmmOpponents:
 
     def _capture_graph(self) -> None:
         assert self.infer_stream is not None
+        self.dyn_buf.zero_()
+        self.pad_buf.zero_()
+        self.emask_buf.fill_(1)
+        self.amask_buf.fill_(1)
         with torch.cuda.stream(self.infer_stream):
             for _ in range(2):
                 self._body()
@@ -394,6 +399,10 @@ class _StackedBmmOpponents:
         self.packed_valid_pos = torch.tensor(valid_pos, dtype=torch.long, device=self.device)
         self.flat_dst_idx = torch.tensor(dst_list, dtype=torch.long, device=self.device)
 
+    def invalidate_graph(self) -> None:
+        """Drop captured BMM CUDA graph so subsequent empty_cache() cannot leave dangling pool refs."""
+        self.graph = None
+
     @torch.no_grad()
     def execute(
         self,
@@ -405,6 +414,8 @@ class _StackedBmmOpponents:
     ) -> None:
         if self.n_active_opps <= 0 or self.flat_dst_idx.numel() == 0:
             return
+        if self.graph is None and self.use_cuda_graph:
+            self._capture_graph()
         kn = self.k_cap * self.n_cap
         self.dyn_buf.view(kn, NUM_DYNAMIC_TOKENS, ENTITY_DIM).copy_(gpu_dyn.index_select(0, self.flat_src_idx))
         self.pad_buf.view(kn, NUM_BOOST_PADS, PAD_FEATURE_DIM).copy_(gpu_pad.index_select(0, self.flat_src_idx))
@@ -1035,6 +1046,20 @@ class ArenaPolicyRouter:
         self.group_active_external = new_group_ext
         self.train_player_mask = self._build_train_mask_from_occupied(occupied_per_group)
         return len(unique_active_ids)
+
+    def invalidate_graphs(self) -> None:
+        """Release all captured Zoo CUDA graphs (BMM groups + fallback slots).
+
+        Must be called before/after phases that call torch.cuda.empty_cache() (e.g. ExIt)
+        so no captured graph replays against freed allocator memory (CUDA_ERROR_ILLEGAL_ADDRESS).
+        Stacked BMM groups lazily recapture on their next execute() call.
+        """
+        if self.is_cuda and self.infer_stream is not None:
+            self.infer_stream.synchronize()
+        for bmm_grp in self._stacked_bmm_groups.values():
+            bmm_grp.invalidate_graph()
+        for slot in self._persistent_slots.values():
+            slot.graph = None
 
     @torch.no_grad()
     def override_all_actions(

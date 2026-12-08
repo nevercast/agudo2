@@ -670,3 +670,84 @@ def test_exit_dv_rewind_broad_anchor_and_eval_mix(tmp_path: Path) -> None:
     # Critic strictly frozen bit-for-bit
     for k, v_before in critic_before.items():
         assert torch.equal(model.state_dict()[k], v_before), f"Critic param {k} mutated!"
+
+
+def test_exit_invalidates_infer_and_router_cuda_graphs(tmp_path: Path) -> None:
+    """Verify ExIt invalidates learner, UnifiedInferSlot, and ArenaPolicyRouter CUDA graphs
+    both before and after run_phase() so torch.cuda.empty_cache() never leaves dangling pool refs."""
+    from types import SimpleNamespace
+
+    from rl.zoo.router import ArenaPolicyRouter
+
+    out_dir = tmp_path / "graph_inval_test"
+    ecfg = _make_fast_exit_cfg(
+        first_trigger_step=16,
+        interval_steps=16,
+        eval_enabled=False,
+        save_pre_post_checkpoints=False,
+        rollback_on_regression=False,
+    )
+    ecfg.max_phases = 1
+    cfg = _make_tiny_runner_cfg(out_dir, total_timesteps=24, exit_cfg=ecfg, async_learner=False)
+    runner = AsyncPPORunner(cfg, device_override="cpu")
+
+    # Seed dummy captured graph objects on UnifiedInferSlot + a mock ArenaPolicyRouter
+    runner.unified_slot._graphs[4] = object()  # type: ignore[assignment]
+    runner.unified_slot.graph = object()  # type: ignore[assignment]
+
+    router = ArenaPolicyRouter(
+        num_groups=1,
+        arenas_per_group=2,
+        team_size=1,
+        mirror_fraction=0.5,
+        max_active_opponents=1,
+        device=torch.device("cpu"),
+        use_bf16=False,
+        use_cuda_graph=False,
+    )
+    fake_bmm = SimpleNamespace(graph=object(), invalidate_calls=0)
+
+    def _inval_bmm() -> None:
+        fake_bmm.graph = None
+        fake_bmm.invalidate_calls += 1
+
+    fake_bmm.invalidate_graph = _inval_bmm
+    fake_slot = SimpleNamespace(graph=object())
+    router._stacked_bmm_groups[("fake",)] = fake_bmm  # type: ignore[assignment]
+    router._persistent_slots[(("fake",), 0)] = fake_slot  # type: ignore[assignment]
+    runner.router = router
+
+    events: list[str] = []
+    orig_u_inval = runner.unified_slot.invalidate_graphs
+    orig_r_inval = router.invalidate_graphs
+    assert runner.exit_phase is not None
+    orig_run_phase = runner.exit_phase.run_phase
+
+    def _wrap_u_inval() -> None:
+        events.append("unified_inval")
+        orig_u_inval()
+
+    def _wrap_r_inval() -> None:
+        events.append("router_inval")
+        orig_r_inval()
+
+    def _wrap_run_phase(*args, **kwargs):
+        events.append("run_phase")
+        assert runner.unified_slot._graphs == {}
+        assert runner.unified_slot.graph is None
+        assert fake_bmm.graph is None
+        assert fake_slot.graph is None
+        return orig_run_phase(*args, **kwargs)
+
+    runner.unified_slot.invalidate_graphs = _wrap_u_inval  # type: ignore[method-assign]
+    router.invalidate_graphs = _wrap_r_inval  # type: ignore[method-assign]
+    runner.exit_phase.run_phase = _wrap_run_phase  # type: ignore[method-assign]
+
+    runner.run()
+
+    assert events == ["unified_inval", "router_inval", "run_phase", "unified_inval", "router_inval"]
+    assert fake_bmm.invalidate_calls == 2
+    assert fake_bmm.graph is None
+    assert fake_slot.graph is None
+    assert runner.unified_slot._graphs == {}
+    assert runner.unified_slot.graph is None
