@@ -414,6 +414,12 @@ class BatchedEvalContext:
         tot_og = int(og.sum())
         tot_ako = int(ako.sum())
         tot_oko = int(oko.sum())
+        op_a = ag - ako
+        op_o = og - oko
+        pair_op_gd = (op_a[:n_pairs] - op_o[:n_pairs]) + (op_a[n_pairs:] - op_o[n_pairs:])
+        pair_op_gd_f = pair_op_gd.astype(np.float64)
+        p_gd_mean = float(pair_op_gd_f.mean()) if n_pairs > 0 else 0.0
+        p_gd_se = float(pair_op_gd_f.std(ddof=1) / math.sqrt(n_pairs)) if n_pairs > 1 else 0.0
         return {
             "mode": f"{ts}v{ts}",
             "temp": float(temp_a),
@@ -446,6 +452,11 @@ class BatchedEvalContext:
             "open_play_goals_for": tot_ag - tot_ako,
             "kickoff_goals_against": tot_oko,
             "open_play_goals_against": tot_og - tot_oko,
+            "pair_op_gd_list": [int(x) for x in pair_op_gd.tolist()],
+            "pair_op_gd_mean": round(p_gd_mean, 4),
+            "pair_op_gd_se": round(p_gd_se, 4),
+            "pair_op_gd_ci95_lo": round(p_gd_mean - 1.96 * p_gd_se, 4),
+            "pair_op_gd_ci95_hi": round(p_gd_mean + 1.96 * p_gd_se, 4),
         }
 
     @torch.no_grad()
