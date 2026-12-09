@@ -300,10 +300,10 @@ def _summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bundle", required=True)
-    ap.add_argument("--h2h-bundle", required=True)
+    ap.add_argument("--h2h-bundle", default=None, help="Optional reference bundle for 30g H2H")
     ap.add_argument("--ledger-dir", required=True)
     ap.add_argument("--report-out", required=True)
-    ap.add_argument("--display-step", type=int, default=9273830400, help="Cumulative step for reporting")
+    ap.add_argument("--display-step", type=int, default=None, help="Cumulative step for reporting (defaults to meta.step)")
     ap.add_argument("--seed-pairs", type=int, default=8)
     ap.add_argument("--h2h-pairs", type=int, default=15)
     ap.add_argument("--workers", type=int, default=24)
@@ -311,7 +311,7 @@ def main() -> None:
     args = ap.parse_args()
 
     # Load telemetry env if present
-    for cand_env in (Path("/workspace/.telemetry.env"), Path("/workspace/.env.vast")):
+    for cand_env in (Path("/workspace/.telemetry.env"), Path("/workspace/.env.vast"), REPO_ROOT / "dashboard" / ".env.local"):
         if cand_env.is_file():
             for line in cand_env.read_text(encoding="utf-8").splitlines():
                 s = line.strip()
@@ -321,10 +321,11 @@ def main() -> None:
 
     t0 = time.perf_counter()
     bundle_new = Path(args.bundle).resolve()
-    bundle_ref = Path(args.h2h_bundle).resolve()
+    bundle_ref = Path(args.h2h_bundle).resolve() if args.h2h_bundle else None
 
     pol_new = EntityTxPolicy(bundle_new, device="cpu", deterministic=True)
     meta_new = pol_new.meta
+    display_step = int(args.display_step) if args.display_step is not None else int(meta_new.step)
     cand_new = Candidate(
         policy_hash=meta_new.policy_hash,
         name=pol_new.name,
@@ -335,23 +336,24 @@ def main() -> None:
     )
     del pol_new
 
-    pol_ref = EntityTxPolicy(bundle_ref, device="cpu", deterministic=True)
-    meta_ref = pol_ref.meta
-    cand_ref = Candidate(
-        policy_hash=meta_ref.policy_hash,
-        name=pol_ref.name,
-        step=meta_ref.step,
-        source_run_id=meta_ref.run_name,
-        kind="checkpoint",
-        anchor=False,
-    )
-    del pol_ref
+    cand_ref = None
+    if bundle_ref is not None:
+        pol_ref = EntityTxPolicy(bundle_ref, device="cpu", deterministic=True)
+        meta_ref = pol_ref.meta
+        cand_ref = Candidate(
+            policy_hash=meta_ref.policy_hash,
+            name=pol_ref.name,
+            step=meta_ref.step,
+            source_run_id=meta_ref.run_name,
+            kind="checkpoint",
+            anchor=False,
+        )
+        del pol_ref
 
     anchor_cands: dict[str, Candidate] = {}
-    spec_by_hash: dict[str, str] = {
-        cand_new.policy_hash: "candidate_new",
-        cand_ref.policy_hash: "candidate_ref",
-    }
+    spec_by_hash: dict[str, str] = {cand_new.policy_hash: "candidate_new"}
+    if cand_ref is not None:
+        spec_by_hash[cand_ref.policy_hash] = "candidate_ref"
     for name, kind in ALL_8_ANCHORS:
         h = anchor_policy_hash(name)
         anchor_cands[name] = Candidate(
@@ -360,15 +362,20 @@ def main() -> None:
         )
         spec_by_hash[h] = name
 
-    print(f"=== Vast RTX 5080 8-Anchor 1v1 Gauntlet + 30g H2H vs {cand_ref.name} ===", flush=True)
-    print(f"Candidate: {cand_new.name} (cumul_step={args.display_step:,}, hash={cand_new.policy_hash[:12]})", flush=True)
+    h2h_hdr = f" + {args.h2h_pairs*2}g H2H vs {cand_ref.name}" if cand_ref is not None else ""
+    print(f"=== 8-Anchor 1v1 Gauntlet{h2h_hdr} ===", flush=True)
+    print(f"Candidate: {cand_new.name} (cumul_step={display_step:,}, hash={cand_new.policy_hash[:12]})", flush=True)
 
     cpu_matchups = [(cand_new, anchor_cands[name], args.seed_pairs) for name, _ in CPU_7_ANCHORS]
-    cpu_matchups.append((cand_new, cand_ref, args.h2h_pairs))
+    if cand_ref is not None:
+        cpu_matchups.append((cand_new, cand_ref, args.h2h_pairs))
+    total_matchups = len(cpu_matchups) + 1
 
     all_records: list[dict[str, Any]] = []
     matchup_summaries: dict[str, dict[str, Any]] = {}
-    bundle_paths = {"candidate_new": str(bundle_new), "candidate_ref": str(bundle_ref)}
+    bundle_paths = {"candidate_new": str(bundle_new)}
+    if bundle_ref is not None:
+        bundle_paths["candidate_ref"] = str(bundle_ref)
 
     ctx = multiprocessing.get_context("spawn")
     with concurrent.futures.ProcessPoolExecutor(
@@ -392,7 +399,7 @@ def main() -> None:
             summ = _summarize(recs)
             matchup_summaries[f"{left.name} vs {right.name}"] = summ
             print(
-                f"  [{idx:2d}/9] {left.name} vs {right.name:36s}: "
+                f"  [{idx:2d}/{total_matchups}] {left.name} vs {right.name:36s}: "
                 f"{summ['winrate']*100:5.1f}% +- {summ['se']*100:4.1f}% "
                 f"({summ['wins']}-{summ['draws']}-{summ['losses']}) "
                 f"g {summ['goals_for']:3d}-{summ['goals_against']:3d} "
@@ -411,7 +418,7 @@ def main() -> None:
     summ_c = _summarize(recs_c)
     matchup_summaries[f"{cand_new.name} vs {c_anchor.name}"] = summ_c
     print(
-        f"  [ 9/9] {cand_new.name} vs {c_anchor.name:36s}: "
+        f"  [{total_matchups:2d}/{total_matchups}] {cand_new.name} vs {c_anchor.name:36s}: "
         f"{summ_c['winrate']*100:5.1f}% +- {summ_c['se']*100:4.1f}% "
         f"({summ_c['wins']}-{summ_c['draws']}-{summ_c['losses']}) "
         f"g {summ_c['goals_for']:3d}-{summ_c['goals_against']:3d} "
@@ -431,12 +438,14 @@ def main() -> None:
         prior_cands = ledger.all_candidates()
         cand_map = {c.policy_hash: c for c in prior_cands}
         cand_map[cand_new.policy_hash] = cand_new
-        cand_map[cand_ref.policy_hash] = cand_ref
+        if cand_ref is not None:
+            cand_map[cand_ref.policy_hash] = cand_ref
         for c in anchor_cands.values():
             cand_map.setdefault(c.policy_hash, c)
         all_cands = list(cand_map.values())
 
-        t_id = tournament_id(POOL_ID, ord_next, [cand_new, cand_ref, *anchor_cands.values()])
+        t_cands = [cand_new, *anchor_cands.values()] + ([cand_ref] if cand_ref is not None else [])
+        t_id = tournament_id(POOL_ID, ord_next, t_cands)
         ratings = fit_bradley_terry(
             all_cands, [*prior_games, *all_records],
             anchor_hash=nexto_hash, anchor_elo=nexto_elo,
@@ -445,11 +454,11 @@ def main() -> None:
             tournament_id=t_id, ordinal=ord_next, candidates=all_cands,
             spec={
                 "pool_id": POOL_ID, "tournament_id": t_id,
-                "kind": "candidate_8anchor_plus_634b_h2h",
+                "kind": "candidate_8anchor_plus_h2h" if cand_ref is not None else "candidate_8anchor",
                 "candidate": cand_new.name, "step": cand_new.step,
-                "cumulative_step": args.display_step,
+                "cumulative_step": display_step,
                 "regulation_seconds": REGULATION_SECONDS,
-                "seed_pairs": args.seed_pairs, "h2h_pairs": args.h2h_pairs,
+                "seed_pairs": args.seed_pairs, "h2h_pairs": args.h2h_pairs if cand_ref is not None else 0,
                 "tournament_seed": TOURNAMENT_SEED, "anchor_elo": nexto_elo,
             },
             games=all_records, ratings=ratings, anchor_hash=nexto_hash, wall_seconds=wall_s,
@@ -470,7 +479,7 @@ def main() -> None:
     report = {
         "candidate": {
             "name": cand_new.name, "policy_hash": cand_new.policy_hash,
-            "step": cand_new.step, "cumulative_step": args.display_step,
+            "step": cand_new.step, "cumulative_step": display_step,
             "source_run_id": cand_new.source_run_id, "bundle_path": str(bundle_new),
         },
         "wall_seconds": round(wall_s, 1),
@@ -493,16 +502,16 @@ def main() -> None:
                     "step": int(cand_new.step),
                     "name": cand_new.name,
                     "kind": "checkpoint",
-                    "parent_policy_hash": meta_new.parent_policy_hash or cand_ref.policy_hash,
+                    "parent_policy_hash": meta_new.parent_policy_hash or (cand_ref.policy_hash if cand_ref is not None else None),
                     "obs_schema": meta_new.obs_schema,
                     "action_schema": meta_new.action_schema,
-                    "bundle_uri": "runs/gen4_vast_20b/checkpoints/step_002937715200",
+                    "bundle_uri": str(bundle_new),
                 }
             ]
             matches_payload = []
             for pair_key, stats in sorted(matchup_summaries.items()):
                 _, opp_name = pair_key.split(" vs ", 1)
-                if opp_name == cand_ref.name:
+                if cand_ref is not None and opp_name == cand_ref.name:
                     opp_hash = cand_ref.policy_hash
                     cp_payloads.append({
                         "policy_hash": opp_hash, "run_id": cand_ref.source_run_id,
@@ -528,13 +537,13 @@ def main() -> None:
                     "a_goals": int(stats["goals_for"]), "b_goals": int(stats["goals_against"]),
                     "a_ko_goals": int(stats["kickoff_goals_for"]), "a_open_goals": int(stats["open_play_goals_for"]),
                     "b_ko_goals": int(stats["kickoff_goals_against"]), "b_open_goals": int(stats["open_play_goals_against"]),
-                    "wall_seconds": round(wall_s / 9.0, 1),
+                    "wall_seconds": round(wall_s / float(total_matchups), 1),
                 })
             ok = push_eval_matches(matches_payload, checkpoints=cp_payloads)
             print(f"Telemetry push_eval_matches ({len(matches_payload)} matchups): ok={ok}", flush=True)
         else:
             print("Telemetry URL/token not configured; skipping push.", flush=True)
-    print("=== GAUNTLET_9B_COMPLETE ===", flush=True)
+    print("=== GAUNTLET_8ANCHOR_COMPLETE ===", flush=True)
 
 
 if __name__ == "__main__":

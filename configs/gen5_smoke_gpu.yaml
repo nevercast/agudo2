@@ -112,9 +112,9 @@ ppo:
 curriculum:
   snapshot_bank_path: null
   group_snapshot_banks:
-    - /workspace/data/kaggle_replays_v2/subgames_tactical_1v1.bin
-    - /workspace/data/kaggle_replays/subgames_2v2.bin
-    - /workspace/data/kaggle_replays/subgames_3v3.bin
+    - data/kaggle_replays_v2/subgames_tactical_1v1.bin
+    - data/kaggle_replays/subgames_2v2.bin
+    - data/kaggle_replays/subgames_3v3.bin
   group_kickoff_weights: [0.40, 0.35, 0.35]
   kickoff_weight: 0.40
   procedural_weight: 0.0

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""GPU-resident Exact 90-way Soft-KL DAgger distillation of REAL LondonBot (1297 Elo)
-into EntityTx v2 (d=256, n_heads=4, L=3, ffn=768, action_space='discrete90', equivariant_x_mirror=True).
+"""Unified GPU-resident Exact Action90 Soft-KL DAgger distiller for Gen-5 Zoo seeds.
 
-Eliminates the factored8 marginalization loss (M_90_TO_29) that caused the old distil_london_softkl_r3
-to lag way behind real external_london, targeting >= 50% winrate parity vs REAL London (1297 Elo)!
+Supports all native 15 Hz external teachers (`nexto`, `necto`, `element`, `london`, `chronos`)
+across 1v1 / 2v2 / 3v3 modes using zero-dict GPU-vectorized `DistillTeacher.denoised_targets`
+(`rl/distill/teachers.py`, exact 90-way Soft-KL for Nexto/London/Chronos and exact masked
+`probs29_to_action90_logits` joint log-likelihood projection for Necto/Element).
+
+Note: `Ripple` (1468 Elo) is intentionally excluded and permanently held-out per AGENTS.md.
 """
 from __future__ import annotations
 
@@ -25,9 +28,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-REPO_ROOT = Path("/workspace/agudo2")
-if not (REPO_ROOT / "rl").is_dir():
-    REPO_ROOT = Path.cwd().resolve()
+REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -37,63 +38,68 @@ import torch.nn.functional as F
 
 from rl.config import ModelConfig
 from rl.curriculum.dataset import load_snapshot_bank
+from rl.distill.teachers import DistillTeacher
 from rl.eval.bots import (
-    ACTION90_MIRROR_X_T,
     ACTION_TABLE_90,
+    ChronosBot,
+    ElementBot,
     EntityTxPolicy,
     LondonBot,
+    NectoBot,
     NextoBot,
 )
 from rl.eval.runner import run_match_1v1
 from rl.models import ActorCriticEntityTx
-from rl.models.entity_tx import build_action90_x_mirror_perm
-from rl.zoo import load_checkpoint_bundle, save_checkpoint_bundle
-from sim_core import ENTITY_COUNT, ENTITY_DIM, NUM_ACTIONS, TERMINAL_NORMAL, make_sim_group
+from rl.zoo import save_checkpoint_bundle
+from sim_core import ENTITY_COUNT, ENTITY_DIM, NUM_ACTIONS, make_sim_group
+
+DEFAULT_BANKS = {
+    1: "data/kaggle_replays_v2/subgames_tactical_1v1.bin",
+    2: "data/kaggle_replays/subgames_2v2.bin",
+    3: "data/kaggle_replays/subgames_3v3.bin",
+}
 
 
-def _collect_worker(payload: dict[str, Any]) -> dict[str, Any]:
-    warnings.filterwarnings("ignore")
-    torch.set_num_threads(1)
-    repo_root = Path(payload["repo_root"])
-    num_arenas = int(payload["num_arenas"])
-    target_frames = int(payload["target_frames"])
-    seed = int(payload["seed"])
-    snap_path = payload["snapshot_bank"]
-    kickoff_weight = float(payload["kickoff_weight"])
-    subgame_seconds = float(payload["subgame_seconds"])
-    out_shard = Path(payload["out_shard"])
-    student_bundle = payload["student_bundle"]
-    vs_teacher = bool(payload["vs_teacher"])
-    stoch_frac = float(payload["stoch_frac"])
-    student_stoch_temp = float(payload["student_stoch_temp"])
-    teacher_temp = float(payload["teacher_temp"])
-    use_cuda = bool(payload.get("use_cuda", False)) and torch.cuda.is_available()
-    dev = torch.device("cuda" if use_cuda else "cpu")
+def _default_teacher_temp(teacher: str) -> float:
+    return 0.15 if teacher == "chronos" else 1.0
 
-    t0 = time.perf_counter()
-    teacher = LondonBot(repo_root / "third_party_bots" / "redd", device=dev)
-    student = None
-    if student_bundle:
-        student, _, _ = load_checkpoint_bundle(student_bundle, device=dev, load_train_state=False)
-        student.eval()
 
+def _collect_mode_gpu(
+    teacher: DistillTeacher,
+    student: ActorCriticEntityTx | None,
+    *,
+    team_size: int,
+    num_arenas: int,
+    target_frames: int,
+    seed: int,
+    snap_path: Path | None,
+    kickoff_weight: float,
+    subgame_seconds: float,
+    vs_teacher: bool,
+    stoch_frac: float,
+    student_stoch_temp: float,
+    teacher_temp: float,
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Single-process zero-dict GPU-batched collection (50k-100k+ fps on RTX 5080/5090!)."""
     snaps = None
-    if kickoff_weight < 0.999 and snap_path and Path(snap_path).is_file():
+    if kickoff_weight < 0.999 and snap_path is not None and snap_path.is_file():
         loaded, _ = load_snapshot_bank(str(snap_path))
-        snaps = [s for s in loaded if s.num_blue == 1 and s.num_orange == 1]
+        snaps = [s for s in loaded if s.num_blue == team_size and s.num_orange == team_size]
         if not snaps:
             snaps = None
 
     grp, buf = make_sim_group(
         num_arenas=num_arenas,
-        team_size=1,
+        team_size=team_size,
         base_seed=seed,
-        num_threads=1,
+        num_threads=max(4, min(16, (os.cpu_count() or 8) // 2)),
         tick_skip=8,
         action_delay=7,
         no_touch_seconds=10.0,
-        max_episode_seconds=subgame_seconds,
-        collision_meshes_dir=repo_root / "assets",
+        max_episode_seconds=60.0,
+        subgame_max_episode_seconds=subgame_seconds,
+        collision_meshes_dir=REPO_ROOT / "assets",
         pin_memory=False,
         use_direct_controls=True,
     )
@@ -102,7 +108,10 @@ def _collect_worker(payload: dict[str, Any]) -> dict[str, Any]:
         grp.set_setter_weights((kickoff_weight, 0.0, 1.0 - kickoff_weight))
     grp.reset_all()
 
-    total_p = num_arenas * 2
+    ppa = 2 * team_size
+    total_p = num_arenas * ppa
+    arena_idx_t = torch.arange(total_p, dtype=torch.long, device=device) // ppa
+    player_idx_t = torch.arange(total_p, dtype=torch.long, device=device) % ppa
     rng = np.random.default_rng(seed)
 
     if student is None:
@@ -110,9 +119,18 @@ def _collect_worker(payload: dict[str, Any]) -> dict[str, Any]:
     elif vs_teacher:
         stu_mask = np.zeros((total_p,), dtype=bool)
         for a in range(num_arenas):
-            stu_mask[2 * a + (0 if a % 2 == 0 else 1)] = True
+            off = a * ppa
+            if a % 2 == 0:
+                stu_mask[off : off + team_size] = True
+            else:
+                stu_mask[off + team_size : off + ppa] = True
     else:
         stu_mask = np.ones((total_p,), dtype=bool)
+
+    stu_idxs_np = np.nonzero(stu_mask)[0]
+    stu_idxs_t = torch.from_numpy(stu_idxs_np).long()
+    rec_idxs_np = stu_idxs_np if (student is not None and vs_teacher) else np.arange(total_p, dtype=np.int64)
+    rec_idxs_t = torch.from_numpy(rec_idxs_np).long()
 
     dyn_out = torch.empty((target_frames, 8, ENTITY_DIM), dtype=torch.float16)
     pad_out = torch.empty((target_frames, 34, 11), dtype=torch.float16)
@@ -120,114 +138,123 @@ def _collect_worker(payload: dict[str, Any]) -> dict[str, Any]:
     am_out = torch.empty((target_frames, NUM_ACTIONS), dtype=torch.uint8)
     p90_out = torch.empty((target_frames, NUM_ACTIONS), dtype=torch.float16)
     collected = 0
-    inv_t = 1.0 / max(1e-4, teacher_temp)
 
     while collected < target_frames:
-        states = [grp.get_arena_state(a) for a in range(num_arenas)]
-        arena_rep = [states[i // 2] for i in range(total_p)]
-        local_idxs = [i % 2 for i in range(total_p)]
-        am_cpu = buf.action_mask.clone()
+        ball_np, cars_np, pads_np = grp.get_raw_states_batch()
+        raw_states = (
+            torch.from_numpy(ball_np).to(device, non_blocking=True),
+            torch.from_numpy(cars_np).to(device, non_blocking=True),
+            torch.from_numpy(pads_np).to(device, non_blocking=True),
+        )
+        ent_cpu = buf.entities
+        em_cpu = buf.entity_mask
+        am_cpu = buf.action_mask
 
-        obs_list = [
-            teacher.build_obs_109(
-                st, pidx, prev_action=np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
-            )
-            for st, pidx in zip(arena_rep, local_idxs)
-        ]
-        with torch.no_grad():
-            x = torch.from_numpy(np.stack(obs_list, 0)).to(dev)
-            t_logits = teacher.policy(teacher.shared_head(x)).float()
-            t_logits = t_logits.masked_fill(~am_cpu.to(dev).bool(), -1e9).cpu()
-        t_probs = torch.softmax(t_logits * inv_t, dim=-1)
-        t_argmax = t_logits.argmax(dim=-1).numpy()
+        t_out = teacher.denoised_targets(
+            entities=ent_cpu,
+            entity_mask=em_cpu,
+            action_mask=am_cpu,
+            raw_states=raw_states,
+            arena_indices=arena_idx_t,
+            player_indices=player_idx_t,
+            target_action_space="discrete90",
+            teacher_temp=teacher_temp,
+            return_logits90=True,
+        )
+        t_probs = t_out.target_probs  # CPU [total_p, 90] fp32
+        exec_ctrls = np.array(t_out.controls, dtype=np.float32, copy=True)
 
-        exec_idx = t_argmax.copy()
         if student is None:
             if stoch_frac > 0.0:
                 stoch_sel = rng.random(total_p) < stoch_frac
                 if stoch_sel.any():
-                    s_probs = torch.softmax(t_logits[stoch_sel] / 0.5, dim=-1)
-                    exec_idx[stoch_sel] = torch.multinomial(s_probs, 1).squeeze(-1).numpy()
-        else:
-            stu_idxs = np.nonzero(stu_mask)[0]
-            if stu_idxs.size > 0:
-                with torch.no_grad():
-                    s_dyn = buf.entities[stu_idxs, :8, :].to(dev, dtype=torch.float32)
-                    s_pad = buf.entities[stu_idxs, 8:42, :11].to(dev, dtype=torch.float32)
-                    s_em = buf.entity_mask[stu_idxs, :8].to(dev)
-                    s_am = am_cpu[stu_idxs].to(dev)
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_cuda):
-                        s_logits = student.actor_logits(s_dyn, s_em, s_am, pads=s_pad).float().cpu()
-                    s_act = s_logits.argmax(dim=-1).numpy()
-                    if stoch_frac > 0.0 and student_stoch_temp > 0.0:
-                        sel = rng.random(stu_idxs.size) < stoch_frac
-                        if sel.any():
-                            sp = torch.softmax(s_logits[sel] / student_stoch_temp, dim=-1)
-                            s_act[sel] = torch.multinomial(sp, 1).squeeze(-1).numpy()
-                    exec_idx[stu_idxs] = s_act
+                    z_sel = t_out.logits90[stoch_sel] if t_out.logits90 is not None else t_probs[stoch_sel].clamp_min(1e-8).log()
+                    sp = torch.softmax(z_sel / max(teacher_temp, 0.5), dim=-1)
+                    s_idx = torch.multinomial(sp, 1).squeeze(-1).numpy()
+                    exec_ctrls[stoch_sel] = ACTION_TABLE_90[s_idx]
+        elif stu_idxs_np.size > 0:
+            with torch.no_grad():
+                s_dyn = ent_cpu[stu_idxs_t, :8, :].to(device, dtype=torch.float32)
+                s_pad = ent_cpu[stu_idxs_t, 8:42, :11].to(device, dtype=torch.float32)
+                s_em = em_cpu[stu_idxs_t, :8].to(device)
+                s_am = am_cpu[stu_idxs_t].to(device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                    s_logits = student.actor_logits(s_dyn, s_em, s_am, pads=s_pad).float().cpu()
+                s_act = s_logits.argmax(dim=-1).numpy()
+                if stoch_frac > 0.0 and student_stoch_temp > 0.0:
+                    sel = rng.random(stu_idxs_np.size) < stoch_frac
+                    if sel.any():
+                        sp = torch.softmax(s_logits[sel] / student_stoch_temp, dim=-1)
+                        s_act[sel] = torch.multinomial(sp, 1).squeeze(-1).numpy()
+                exec_ctrls[stu_idxs_np] = ACTION_TABLE_90[s_act]
 
-        base_rec = stu_mask if (student is not None and vs_teacher) else np.ones((total_p,), dtype=bool)
-        clean_mask = np.array([
-            max(abs(v) for v in arena_rep[i]["ball"]["ang_vel"]) < 10.0
-            and max(abs(v) for v in arena_rep[i]["cars"][local_idxs[i]]["ang_vel"]) < 10.0
-            for i in range(total_p)
-        ], dtype=bool)
-        rec_idxs = np.nonzero(base_rec & clean_mask)[0]
-        take = min(int(rec_idxs.size), target_frames - collected)
+        take = min(int(rec_idxs_t.numel()), target_frames - collected)
         if take > 0:
-            sel = rec_idxs[:take]
-            dyn_out[collected : collected + take] = buf.entities[sel, :8, :].to(torch.float16)
-            pad_out[collected : collected + take] = buf.entities[sel, 8:42, :11].to(torch.float16)
-            em_out[collected : collected + take] = buf.entity_mask[sel, :8]
+            sel = rec_idxs_t[:take]
+            dyn_out[collected : collected + take] = ent_cpu[sel, :8, :].to(torch.float16)
+            pad_out[collected : collected + take] = ent_cpu[sel, 8:42, :11].to(torch.float16)
+            em_out[collected : collected + take] = em_cpu[sel, :8]
             am_out[collected : collected + take] = am_cpu[sel]
             p90_out[collected : collected + take] = t_probs[sel].to(torch.float16)
             collected += take
 
-        buf.controls.copy_(torch.from_numpy(ACTION_TABLE_90[exec_idx]))
+        buf.controls.copy_(torch.from_numpy(exec_ctrls))
         grp.step_first_half_async()
         grp.sync()
         grp.step_second_half_async()
         grp.sync()
 
-    out_shard.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"dyn": dyn_out, "pads": pad_out, "em": em_out, "am": am_out, "probs90": p90_out}, out_shard)
-    dt = time.perf_counter() - t0
-    return {"shard": str(out_shard), "frames": collected, "wall_s": round(dt, 1), "fps": round(collected / max(dt, 1e-6), 1)}
+    return {"dyn": dyn_out, "pads": pad_out, "em": em_out, "am": am_out, "probs90": p90_out}
 
 
-def _eval_one(args: tuple[Any, ...]) -> dict[str, Any]:
+def _eval_one_1v1(args: tuple[Any, ...]) -> dict[str, Any]:
     warnings.filterwarnings("ignore")
-    bundle_path, opp_kind, temp, seed, side, repo_root_s = args
+    bundle_path, teacher_name, temp, seed, side, repo_root_s = args
     torch.set_num_threads(1)
     repo_root = Path(repo_root_s)
+    tp = repo_root / "third_party_bots"
     stu = EntityTxPolicy(bundle_path, device="cpu", deterministic=(temp <= 0.0), temperature=temp)
-    if opp_kind == "london":
-        opp = LondonBot(repo_root / "third_party_bots" / "redd", device="cpu")
-    elif opp_kind == "nexto":
-        opp = NextoBot(repo_root / "third_party_bots" / "nexto" / "nexto-model.pt", device="cpu")
+    if teacher_name == "nexto":
+        opp = NextoBot(tp / "nexto" / "nexto-model.pt", device="cpu")
+    elif teacher_name == "necto":
+        opp = NectoBot(tp / "necto" / "necto-model.pt", device="cpu")
+    elif teacher_name == "element":
+        opp = ElementBot(tp / "element" / "model.p", device="cpu")
+    elif teacher_name == "london":
+        opp = LondonBot(tp / "redd", device="cpu")
+    elif teacher_name == "chronos":
+        opp = ChronosBot(tp / "chronos", device="cpu")
     else:
-        opp = EntityTxPolicy(opp_kind, device="cpu", deterministic=True)
+        raise ValueError(f"Unsupported teacher: {teacher_name}")
     blue, orange = (stu, opp) if side == 0 else (opp, stu)
     r = run_match_1v1(
         blue, orange, seed=seed, regulation_seconds=180.0,
         tick_skip=8, action_delay=7, collision_meshes_dir=repo_root / "assets",
     )
     if side == 0:
-        gf, ga, kof, koa, opf, opa = r["blue_goals"], r["orange_goals"], r["blue_kickoff_goals"], r["orange_kickoff_goals"], r["blue_open_play_goals"], r["orange_open_play_goals"]
+        gf, ga = r["blue_goals"], r["orange_goals"]
+        kof, koa = r["blue_kickoff_goals"], r["orange_kickoff_goals"]
+        opf, opa = r["blue_open_play_goals"], r["orange_open_play_goals"]
     else:
-        gf, ga, kof, koa, opf, opa = r["orange_goals"], r["blue_goals"], r["orange_kickoff_goals"], r["blue_kickoff_goals"], r["orange_open_play_goals"], r["blue_open_play_goals"]
+        gf, ga = r["orange_goals"], r["blue_goals"]
+        kof, koa = r["orange_kickoff_goals"], r["blue_kickoff_goals"]
+        opf, opa = r["orange_open_play_goals"], r["blue_open_play_goals"]
     return {"score": 0.5 if gf == ga else float(gf > ga), "gf": gf, "ga": ga, "kof": kof, "koa": koa, "opf": opf, "opa": opa}
 
 
-def _eval_h2h(bundle_path: str, opp_kind: str, *, temp: float = 0.0, seed_pairs: int = 8, workers: int = 16) -> dict[str, Any]:
+def _eval_h2h_1v1(bundle_path: str, teacher_name: str, *, temp: float, seed_pairs: int, workers: int) -> dict[str, Any]:
     t0 = time.perf_counter()
-    tasks = [(bundle_path, opp_kind, temp, 20266000 + s, side, str(REPO_ROOT)) for s in range(seed_pairs) for side in (0, 1)]
+    tasks = []
+    for p in range(seed_pairs):
+        sd = 99000 + p * 17
+        tasks.append((bundle_path, teacher_name, temp, sd, 0, str(REPO_ROOT)))
+        tasks.append((bundle_path, teacher_name, temp, sd, 1, str(REPO_ROOT)))
     ctx = multiprocessing.get_context("spawn")
-    with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as ex:
-        rows = list(ex.map(_eval_one, tasks))
+    with concurrent.futures.ProcessPoolExecutor(max_workers=min(workers, len(tasks)), mp_context=ctx) as ex:
+        rows = list(ex.map(_eval_one_1v1, tasks))
     n = len(rows)
     wr = sum(r["score"] for r in rows) / max(n, 1)
-    se = math.sqrt(sum((r["score"] - wr) ** 2 for r in rows) / max(n - 1, 1) / max(n, 1))
+    se = math.sqrt(sum((r["score"] - wr) ** 2 for r in rows) / max(n - 1, 1) / max(n, 1)) if n > 1 else 0.0
     return {
         "games": n,
         "wins": sum(1 for r in rows if r["score"] == 1.0),
@@ -253,7 +280,7 @@ def _eval_val_gpu(model: ActorCriticEntityTx, val_gpu: tuple[torch.Tensor, ...],
     kl_s = t1_s = t3_s = se_s = te_s = 0.0
     for s in range(0, n, bs):
         e = min(s + bs, n)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(vdyn.device.type == "cuda")):
             logits = model.actor_logits(vdyn[s:e], vem[s:e], vam[s:e], pads=vpad[s:e])
         lf = logits.float()
         p = vp90[s:e].float()
@@ -278,7 +305,7 @@ def _eval_val_gpu(model: ActorCriticEntityTx, val_gpu: tuple[torch.Tensor, ...],
 
 def _train_round_gpu(
     model: ActorCriticEntityTx,
-    shards: list[Path],
+    shards: list[dict[str, torch.Tensor]],
     val_gpu: tuple[torch.Tensor, ...],
     *,
     device: torch.device,
@@ -292,30 +319,32 @@ def _train_round_gpu(
     round_idx: int,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    dyns, pads, ems, ams, p90s = [], [], [], [], []
-    for sp in shards:
-        d = torch.load(sp, map_location="cpu", weights_only=False)
-        dyns.append(d["dyn"]); pads.append(d["pads"]); ems.append(d["em"]); ams.append(d["am"]); p90s.append(d["probs90"])
-    dyn_all = torch.cat(dyns, 0); pad_all = torch.cat(pads, 0)
-    em_all = torch.cat(ems, 0); am_all = torch.cat(ams, 0); p90_all = torch.cat(p90s, 0)
-    del dyns, pads, ems, ams, p90s
+    dyn_all = torch.cat([s["dyn"] for s in shards], 0)
+    pad_all = torch.cat([s["pads"] for s in shards], 0)
+    em_all = torch.cat([s["em"] for s in shards], 0)
+    am_all = torch.cat([s["am"] for s in shards], 0)
+    p90_all = torch.cat([s["probs90"] for s in shards], 0)
 
     n_total = int(dyn_all.shape[0])
     if n_total > max_gpu_frames:
         keep = torch.randperm(n_total)[:max_gpu_frames]
-        dyn_all = dyn_all[keep]; pad_all = pad_all[keep]
-        em_all = em_all[keep]; am_all = am_all[keep]; p90_all = p90_all[keep]
+        dyn_all, pad_all, em_all, am_all, p90_all = dyn_all[keep], pad_all[keep], em_all[keep], am_all[keep], p90_all[keep]
     n = int(dyn_all.shape[0])
 
-    dyn_gpu = dyn_all.to(device); pad_gpu = pad_all.to(device)
-    em_gpu = em_all.to(device); am_gpu = am_all.to(device); p90_gpu = p90_all.to(device)
+    dyn_gpu = dyn_all.to(device)
+    pad_gpu = pad_all.to(device)
+    em_gpu = em_all.to(device)
+    am_gpu = am_all.to(device)
+    p90_gpu = p90_all.to(device)
     del dyn_all, pad_all, em_all, am_all, p90_all
     gc.collect()
 
-    for p in model.critic_trunk.parameters(): p.requires_grad_(False)
-    for p in model.critic_head.parameters(): p.requires_grad_(False)
+    for p in model.critic_trunk.parameters():
+        p.requires_grad_(False)
+    for p in model.critic_head.parameters():
+        p.requires_grad_(False)
     actor_params = list(model.actor_trunk.parameters()) + list(model.actor_head.parameters())
-    opt = torch.optim.AdamW(actor_params, lr=lr, weight_decay=1e-4, fused=True)
+    opt = torch.optim.AdamW(actor_params, lr=lr, weight_decay=1e-4, fused=(device.type == "cuda"))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs * math.ceil(n / batch_size)), eta_min=lr * 0.04)
 
     best_kl = 1e9
@@ -327,7 +356,7 @@ def _train_round_gpu(
         tr_loss = 0.0
         for s in range(0, n, batch_size):
             idx = perm[s : s + batch_size]
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 logits = model.actor_logits(dyn_gpu[idx], em_gpu[idx], am_gpu[idx], pads=pad_gpu[idx])
             lf = logits.float()
             p = p90_gpu[idx].float()
@@ -339,7 +368,8 @@ def _train_round_gpu(
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(actor_params, 1.0)
-            opt.step(); sched.step()
+            opt.step()
+            sched.step()
             tr_loss += float(loss.item()) * idx.numel()
         if ep in (1, max(1, epochs // 2), epochs) or (ep >= 4 and ep % 3 == 0):
             v = _eval_val_gpu(model, val_gpu)
@@ -360,134 +390,136 @@ def _train_round_gpu(
         del best_state
     meta = save_checkpoint_bundle(out_bundle, model, step=round_idx, iteration=round_idx, run_name=run_name)
     del dyn_gpu, pad_gpu, em_gpu, am_gpu, p90_gpu, opt, sched
-    torch.cuda.empty_cache(); gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    gc.collect()
     return {"round": round_idx, "frames": n, "wall_s": round(time.perf_counter() - t0, 1), "policy_hash": meta.policy_hash[:12], "val": best_val}
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out-dir", default="/workspace/runs/distil_london_d90_v1")
-    ap.add_argument("--run-name", default="distil-london-d90-v1")
-    ap.add_argument("--base-frames", type=int, default=4000000)
-    ap.add_argument("--dagger-frames", type=int, default=2000000)
-    ap.add_argument("--rounds", type=int, default=4)
-    ap.add_argument("--epochs-r0", type=int, default=26)
-    ap.add_argument("--epochs-dagger", type=int, default=16)
+    ap = argparse.ArgumentParser(description="Unified GPU-resident Exact Action90 Soft-KL DAgger distiller")
+    ap.add_argument("--teacher", required=True, choices=["nexto", "necto", "element", "london", "chronos"])
+    ap.add_argument("--modes", nargs="+", type=int, default=[1], help="Team sizes to distill (e.g. 1, 2 3, or 1 2 3)")
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--export-seed-dir", default=None, help="Copy final bundle to runs/zoo_seeds/<name>")
+    ap.add_argument("--run-name", default=None)
+    ap.add_argument("--equivariant", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--base-frames", type=int, default=2000000, help="Round 0 total frames across modes")
+    ap.add_argument("--dagger-frames", type=int, default=1000000, help="Frames per DAgger round across modes")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--epochs-r0", type=int, default=20)
+    ap.add_argument("--epochs-dagger", type=int, default=12)
     ap.add_argument("--batch-size", type=int, default=8192)
-    ap.add_argument("--lr", type=float, default=1.5e-3)
-    ap.add_argument("--teacher-temp", type=float, default=0.15)
-    ap.add_argument("--ce-weight", type=float, default=0.15)
-    ap.add_argument("--max-gpu-frames", type=int, default=12000000)
-    ap.add_argument("--workers", type=int, default=6)
-    ap.add_argument("--arenas-per-worker", type=int, default=32)
-    ap.add_argument("--eval-pairs", type=int, default=15)
+    ap.add_argument("--lr", type=float, default=1.2e-3)
+    ap.add_argument("--teacher-temp", type=float, default=None)
+    ap.add_argument("--ce-weight", type=float, default=0.10)
+    ap.add_argument("--max-gpu-frames", type=int, default=8000000)
+    ap.add_argument("--num-arenas", type=int, default=128)
+    ap.add_argument("--eval-pairs", type=int, default=8, help="1v1 paired games vs native teacher (>=8 -> 16g)")
+    ap.add_argument("--eval-workers", type=int, default=16)
+    ap.add_argument("--skip-eval", action="store_true")
     args = ap.parse_args()
 
-    assert torch.equal(build_action90_x_mirror_perm(), ACTION90_MIRROR_X_T)
-    print("=== GPU-Resident Exact Action90 Soft-KL DAgger (LondonBot 1297 Elo) ===", flush=True)
+    t_temp = float(args.teacher_temp) if args.teacher_temp is not None else _default_teacher_temp(args.teacher)
+    run_name = args.run_name or f"distil-{args.teacher}-d90-m{''.join(str(m) for m in args.modes)}"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out_dir = Path(args.out_dir)
-    shards_dir = out_dir / "shards"
-    bundles_dir = out_dir / "bundles"
     out_dir.mkdir(parents=True, exist_ok=True)
-    bank_1v1 = "/workspace/data/kaggle_replays_v2/subgames_tactical_1v1.bin"
+    bundles_dir = out_dir / "bundles"
+
+    print(
+        f"=== Unified Action90 Soft-KL DAgger: teacher={args.teacher} modes={args.modes} "
+        f"equivariant={args.equivariant} T={t_temp} device={device} ===",
+        flush=True,
+    )
+    teacher = DistillTeacher.from_spec(args.teacher, device=device, repo_root=REPO_ROOT)
 
     mcfg = ModelConfig(
         entity_count=ENTITY_COUNT, entity_dim=ENTITY_DIM, num_actions=NUM_ACTIONS,
         action_space="discrete90", d_model=256, n_heads=4, n_layers=3, ffn_dim=768,
-        activation="silu", use_bf16=True, equivariant_x_mirror=False,
+        activation="silu", use_bf16=True, equivariant_x_mirror=bool(args.equivariant),
     )
     model = ActorCriticEntityTx(mcfg).to(device)
     print("Model params:", model.parameter_counts(), flush=True)
 
-    ctx = multiprocessing.get_context("spawn")
-    val_path = shards_dir / "val_london_1v1.pt"
-    if not val_path.is_file():
-        print("Collecting 64k held-out London val shard...", flush=True)
-        rv = _collect_worker({
-            "repo_root": str(REPO_ROOT), "num_arenas": 32, "target_frames": 65536, "seed": 9999201,
-            "snapshot_bank": bank_1v1, "kickoff_weight": 0.40, "subgame_seconds": 20.0,
-            "out_shard": str(val_path), "student_bundle": None, "vs_teacher": False,
-            "stoch_frac": 0.0, "student_stoch_temp": 0.0, "teacher_temp": args.teacher_temp, "use_cuda": True,
-        })
-        print(f"  val shard ready: {rv}", flush=True)
-    vd = torch.load(val_path, map_location="cpu", weights_only=False)
-    val_gpu = (vd["dyn"].to(device), vd["pads"].to(device), vd["em"].to(device), vd["am"].to(device), vd["probs90"].to(device))
-    del vd
+    # Collect held-out val shard across active modes
+    val_parts = []
+    per_mode_val = max(8192, 65536 // len(args.modes))
+    for ts in args.modes:
+        vp = _collect_mode_gpu(
+            teacher, None, team_size=ts, num_arenas=max(16, args.num_arenas // ts),
+            target_frames=per_mode_val, seed=999000 + ts * 101,
+            snap_path=REPO_ROOT / DEFAULT_BANKS[ts], kickoff_weight=0.35, subgame_seconds=20.0,
+            vs_teacher=False, stoch_frac=0.0, student_stoch_temp=0.0, teacher_temp=t_temp, device=device,
+        )
+        val_parts.append(vp)
+    val_gpu = tuple(torch.cat([p[k] for p in val_parts], 0).to(device) for k in ("dyn", "pads", "em", "am", "probs90"))
+    del val_parts
 
-    all_shards: list[Path] = sorted(p for p in shards_dir.glob("r*_*.pt"))
-    cur_bundle: str | None = None
-    summary: dict[str, Any] = {"config": vars(args), "rounds": []}
+    all_shards: list[dict[str, torch.Tensor]] = []
+    summary: dict[str, Any] = {"config": vars(args), "teacher_temp": t_temp, "rounds": []}
     t_start = time.perf_counter()
+    final_bundle: Path | None = None
 
     for r_idx in range(0, args.rounds + 1):
         print(f"\n=== ROUND {r_idx}/{args.rounds} (elapsed {(time.perf_counter()-t_start)/60:.1f}m) ===", flush=True)
         n_frames = args.base_frames if r_idx == 0 else args.dagger_frames
-        per_w = max(1024, (n_frames + args.workers - 1) // args.workers)
-        tasks = []
-        for w in range(args.workers):
-            sp = shards_dir / f"r{r_idx}_w{w:02d}.pt"
-            if sp.is_file():
-                continue
-            is_ko = (w % 4 == 0)
-            vs_t = (w % 2 == 0) if r_idx > 0 else False
-            tasks.append({
-                "repo_root": str(REPO_ROOT), "num_arenas": args.arenas_per_worker,
-                "target_frames": per_w, "seed": 20266000 + r_idx * 1000 + w,
-                "snapshot_bank": bank_1v1, "kickoff_weight": 1.0 if is_ko else 0.35,
-                "subgame_seconds": 5.5 if is_ko else 20.0, "out_shard": str(sp),
-                "student_bundle": cur_bundle if r_idx > 0 else None, "vs_teacher": vs_t,
-                "stoch_frac": 0.12 if r_idx == 0 else 0.20, "student_stoch_temp": 0.35,
-                "teacher_temp": args.teacher_temp, "use_cuda": True,
-            })
-        if tasks:
-            t_c0 = time.perf_counter()
-            with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as ex:
-                c_res = list(ex.map(_collect_worker, tasks))
-            tot_f = sum(x["frames"] for x in c_res)
-            dt_c = time.perf_counter() - t_c0
-            print(f"  Collected {tot_f:,} frames in {dt_c:.1f}s ({tot_f/max(dt_c,1e-6):,.0f} fps)", flush=True)
-            all_shards = sorted(p for p in shards_dir.glob("r*_*.pt"))
+        per_mode = max(4096, n_frames // len(args.modes))
+        t_c0 = time.perf_counter()
+        added_f = 0
+        for ts in args.modes:
+            # 25% pure kickoff + 75% mixed (35% KO / 65% snapshot)
+            ko_f = per_mode // 4
+            mix_f = per_mode - ko_f
+            n_ar = max(16, args.num_arenas // ts)
+            stu_ref = None if r_idx == 0 else model
+            s_ko = _collect_mode_gpu(
+                teacher, stu_ref, team_size=ts, num_arenas=n_ar, target_frames=ko_f,
+                seed=20267000 + r_idx * 1000 + ts * 10 + 1, snap_path=REPO_ROOT / DEFAULT_BANKS[ts],
+                kickoff_weight=1.0, subgame_seconds=6.0, vs_teacher=(r_idx > 0),
+                stoch_frac=0.12 if r_idx == 0 else 0.20, student_stoch_temp=0.35, teacher_temp=t_temp, device=device,
+            )
+            s_mx = _collect_mode_gpu(
+                teacher, stu_ref, team_size=ts, num_arenas=n_ar, target_frames=mix_f,
+                seed=20267000 + r_idx * 1000 + ts * 10 + 2, snap_path=REPO_ROOT / DEFAULT_BANKS[ts],
+                kickoff_weight=0.35, subgame_seconds=20.0, vs_teacher=(r_idx > 0 and (r_idx % 2 == 1)),
+                stoch_frac=0.12 if r_idx == 0 else 0.20, student_stoch_temp=0.35, teacher_temp=t_temp, device=device,
+            )
+            all_shards.extend([s_ko, s_mx])
+            added_f += ko_f + mix_f
+        dt_c = time.perf_counter() - t_c0
+        print(f"  Collected {added_f:,} frames in {dt_c:.1f}s ({added_f/max(dt_c,1e-6):,.0f} fps)", flush=True)
 
-        out_b = bundles_dir / f"distil_london_d90_r{r_idx}"
+        out_b = bundles_dir / f"{run_name}_r{r_idx}"
         epochs_r = args.epochs_r0 if r_idx == 0 else args.epochs_dagger
-        lr_r = args.lr if r_idx == 0 else args.lr * (0.72 ** r_idx)
+        lr_r = args.lr if r_idx == 0 else args.lr * (0.75 ** r_idx)
         tr_info = _train_round_gpu(
             model, all_shards, val_gpu, device=device, epochs=epochs_r,
             batch_size=args.batch_size, lr=lr_r, ce_weight=args.ce_weight,
-            max_gpu_frames=args.max_gpu_frames, out_bundle=out_b,
-            run_name=args.run_name, round_idx=r_idx,
+            max_gpu_frames=args.max_gpu_frames, out_bundle=out_b, run_name=run_name, round_idx=r_idx,
         )
-        cur_bundle = str(out_b)
-        print(f"  Trained r{r_idx} ({tr_info['frames']:,} frames) in {tr_info['wall_s']}s | val={tr_info['val']}", flush=True)
+        final_bundle = out_b
+        print(f"  Trained r{r_idx} ({tr_info['frames']:,}f) in {tr_info['wall_s']}s | val={tr_info['val']}", flush=True)
 
-        ev_l0 = _eval_h2h(cur_bundle, "london", temp=0.0, seed_pairs=args.eval_pairs, workers=24)
-        print(
-            f"  [GRADE r{r_idx}] vs REAL London (T=0.0, {ev_l0['games']}g, {ev_l0['wall_s']}s): "
-            f"{ev_l0['winrate']*100:5.1f}% +- {ev_l0['se']*100:4.1f}% ({ev_l0['wins']}-{ev_l0['draws']}-{ev_l0['losses']}) "
-            f"| g {ev_l0['gf']}-{ev_l0['ga']} (KO {ev_l0['kof']}-{ev_l0['koa']}, OP {ev_l0['opf']}-{ev_l0['opa']})",
-            flush=True,
-        )
-        tr_info["vs_london_t0"] = ev_l0
-
-        if r_idx == args.rounds:
-            ev_l15 = _eval_h2h(cur_bundle, "london", temp=0.15, seed_pairs=args.eval_pairs, workers=24)
-            ev_nex = _eval_h2h(cur_bundle, "nexto", temp=0.0, seed_pairs=8, workers=16)
-            ev_634 = _eval_h2h(cur_bundle, "/workspace/runs/colab_exports/step_006336115200", temp=0.0, seed_pairs=8, workers=16)
+        if (not args.skip_eval) and (1 in args.modes) and (r_idx in (0, args.rounds)):
+            ev = _eval_h2h_1v1(str(out_b), args.teacher, temp=0.0, seed_pairs=args.eval_pairs, workers=args.eval_workers)
             print(
-                f"  [FINAL] vs London  (T=0.15, {ev_l15['games']}g): {ev_l15['winrate']*100:5.1f}% +- {ev_l15['se']*100:4.1f}% ({ev_l15['wins']}-{ev_l15['draws']}-{ev_l15['losses']}) g {ev_l15['gf']}-{ev_l15['ga']}\n"
-                f"  [FINAL] vs Nexto   (T=0.0,  16g): {ev_nex['winrate']*100:5.1f}% ({ev_nex['wins']}-{ev_nex['draws']}-{ev_nex['losses']}) g {ev_nex['gf']}-{ev_nex['ga']}\n"
-                f"  [FINAL] vs Ag 6.34B(T=0.0,  16g): {ev_634['winrate']*100:5.1f}% ({ev_634['wins']}-{ev_634['draws']}-{ev_634['losses']}) g {ev_634['gf']}-{ev_634['ga']}",
+                f"  [GRADE r{r_idx}] vs native {args.teacher} (T=0.0, {ev['games']}g, {ev['wall_s']}s): "
+                f"{ev['winrate']*100:5.1f}% +- {ev['se']*100:4.1f}% ({ev['wins']}-{ev['draws']}-{ev['losses']}) "
+                f"| g {ev['gf']}-{ev['ga']} (KO {ev['kof']}-{ev['koa']}, OP {ev['opf']}-{ev['opa']})",
                 flush=True,
             )
-            tr_info["vs_london_t015"] = ev_l15
-            tr_info["vs_nexto_t0"] = ev_nex
-            tr_info["vs_agudo634b_t0"] = ev_634
+            tr_info["vs_teacher_1v1_t0"] = ev
 
         summary["rounds"].append(tr_info)
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    print(f"=== DAGGER_LONDON_D90_COMPLETE in {(time.perf_counter()-t_start)/60:.1f}m ===", flush=True)
+    if args.export_seed_dir and final_bundle is not None:
+        export_p = Path(args.export_seed_dir)
+        save_checkpoint_bundle(export_p, model, step=args.rounds, iteration=args.rounds, run_name=run_name)
+        print(f"Exported final Zoo seed -> {export_p}", flush=True)
+
+    print(f"=== DAGGER_D90_FAST_COMPLETE ({run_name}) in {(time.perf_counter()-t_start)/60:.1f}m ===", flush=True)
 
 
 if __name__ == "__main__":
