@@ -289,8 +289,8 @@ def test_mine_inflection_subgames_filters_rewinds_and_mirrors() -> None:
 
 
 def test_p2_config_and_runner_mixed_curriculum_and_annealing(tmp_path: Path) -> None:
-    # Verify configs/p2_train_1v1.yaml loads cleanly
-    p2_cfg = load_train_config("configs/p2_train_1v1.yaml")
+    # Verify configs/archive/p2_train_1v1.yaml loads cleanly
+    p2_cfg = load_train_config("configs/archive/p2_train_1v1.yaml")
     assert p2_cfg.curriculum.kickoff_weight == pytest.approx(0.35)
     assert p2_cfg.curriculum.snapshot_weight == pytest.approx(0.50)
     assert p2_cfg.ppo.shape_lambda_end == pytest.approx(0.0)

@@ -604,7 +604,7 @@ class ArenaPolicyRouter:
         return self.seed_temperature if entry.kind == "seed" else self.historical_temperature
 
     def _get_external_bot(self, bot_key: str) -> Any:
-        from rl.eval.bots import ElementBot, LondonBot, NectoBot, NextoBot
+        from rl.eval.bots import ChronosBot, ElementBot, LondonBot, NectoBot, NextoBot
 
         key = bot_key.strip().lower()
         if key in self._external_bot_cache:
@@ -618,6 +618,8 @@ class ArenaPolicyRouter:
             bot = NextoBot(tp / "nexto" / "nexto-model.pt", device="cpu")
         elif key == "london":
             bot = LondonBot(tp / "redd", device=self.device)
+        elif key == "chronos":
+            bot = ChronosBot(tp / "chronos", device=self.device)
         else:
             raise ValueError(f"Unsupported external League opponent '{bot_key}'")
         self._external_bot_cache[key] = bot

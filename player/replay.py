@@ -168,7 +168,7 @@ class MatchReplay:
         dur = float(frames[-1].get("t", (len(frames) - 1) / max(fps, 1.0))) if frames else 0.0
         return cls(
             fps=fps,
-            map_name=str(data.get("map_name", "paris")),
+            map_name=str(data.get("map_name", "obsidian")),
             seed=int(data.get("seed", 1)),
             regulation_seconds=float(data.get("regulation_seconds", 300.0)),
             num_blue=int(data.get("num_blue", 1)),

@@ -18,14 +18,14 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onLogout,
 }) => {
   const [webhookUrl, setWebhookUrl] = useState('');
-  const [anchorName, setAnchorName] = useState('cheese_atba_shooter');
+  const [anchorName, setAnchorName] = useState('external_nexto');
   const [saving, setSaving] = useState(false);
   const [testMsg, setTestMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open || !settings) return;
     setWebhookUrl(settings.default_webhook_url || '');
-    setAnchorName(settings.elo_anchor_name || 'cheese_atba_shooter');
+    setAnchorName(settings.elo_anchor_name || 'external_nexto');
     setTestMsg(null);
   }, [open, settings]);
 
@@ -37,7 +37,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     try {
       const updated = await api.saveSettings({
         default_webhook_url: webhookUrl.trim(),
-        elo_anchor_name: anchorName.trim() || 'cheese_atba_shooter',
+        elo_anchor_name: anchorName.trim() || 'external_nexto',
       });
       onSaved(updated);
       onClose();

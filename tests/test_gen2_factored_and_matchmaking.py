@@ -113,7 +113,7 @@ def test_matchmaking_pfsp_curve_and_cheese_retirement(tmp_path: Path) -> None:
 
 
 def test_gen1_24dim_seed_and_external_bot_in_gen2_factored_league_with_crossover(tmp_path: Path) -> None:
-    gen2_yaml = load_train_config("configs/gen2_factored_1v1.yaml")
+    gen2_yaml = load_train_config("configs/archive/gen2_factored_1v1.yaml")
     assert gen2_yaml.model.entity_dim == 26
     assert gen2_yaml.model.action_space == "factored8"
     assert gen2_yaml.league.pfsp_mode == "matchmaking"

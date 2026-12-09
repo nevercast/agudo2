@@ -116,10 +116,9 @@ class _MeshBuilder:
         return tris_p.reshape(-1, 3), out_n.reshape(-1, 3), mats
 
 
-def _build_rally_wheel(radius: float, width: float, side_sign: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _build_rally_wheel(radius: float, width: float, side_sign: float, n_seg: int = 24) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Deep-dish widebody rally wheel (centered at origin, axle along Y, tire rubber mat=2, deep alloy rim mat=3)."""
     mb = _MeshBuilder()
-    n_seg = 24
     hw = width * 0.5
     r_outer = radius
     r_shoulder = radius * 0.94

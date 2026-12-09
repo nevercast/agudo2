@@ -213,7 +213,7 @@ def test_policy_zoo_pfsp_sampling_and_persistence(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("team_size", [1, 2])
 def test_phase3_league_router_and_runner_end_to_end(tmp_path: Path, team_size: int) -> None:
-    p3_cfg = load_train_config("configs/p3_league_1v1.yaml")
+    p3_cfg = load_train_config("configs/archive/p3_league_1v1.yaml")
     assert p3_cfg.league.enabled is True
     assert p3_cfg.league.mirror_fraction == pytest.approx(0.65)
 

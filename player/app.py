@@ -11,12 +11,12 @@ from typing import Any
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 
-from player.bot_registry import REPO_ROOT, discover_bots
+from player.bot_registry import REPO_ROOT, discover_bots, load_display_name_overrides
 from player.match_engine import MatchConfig, MatchProgress
 from player.playback_ui import PlayerTopBar, VideoTransportBar
 from player.replay import MatchReplay
 from player.replay_driver import ReplayDriver
-from player.setup_ui import MatchSetupWidget, SimulationProgressWidget
+from player.setup_ui import MatchSetupWidget, ModelLibraryDialog, SimulationProgressWidget
 from player.sim_process import PersistentSimProcess
 from player.video_export import export_replay_mp4, find_ffmpeg
 
@@ -442,6 +442,51 @@ class _VideoPlayerPage(QtWidgets.QWidget):
     def pause_and_stop_timer(self) -> None:
         self.driver.set_playing(False)
         self.render_timer.stop()
+        if self.gl_widget is not None:
+            audio = getattr(self.gl_widget.renderer, "audio", None)
+            if audio is not None:
+                audio.set_active(False)
+                audio.stop_all()
+
+    def close_audio(self) -> None:
+        if self.gl_widget is not None:
+            audio = getattr(self.gl_widget.renderer, "audio", None)
+            if audio is not None and hasattr(audio, "close"):
+                audio.close()
+
+    def refresh_player_display_names(self, repo_root: Path | None = None) -> None:
+        """Apply updated Model Library display names live to the currently loaded replay & HUD."""
+        rep = self.driver.replay
+        if rep is None:
+            return
+        by_id = {s.bot_id: s.display_name for s in discover_bots(repo_root)}
+        overrides = load_display_name_overrides()
+        changed = False
+        for p in rep.players:
+            new_name = overrides.get(p.bot_id) or by_id.get(p.bot_id)
+            if new_name and new_name != p.display_name:
+                p.display_name = new_name
+                changed = True
+        if not changed:
+            return
+        import player.vis  # noqa: F401
+        import state_manager
+
+        state_manager.player_names = [p.display_name for p in rep.players]
+        for idx, p in enumerate(rep.players):
+            if idx < len(state_manager.player_meta):
+                state_manager.player_meta[idx]["name"] = p.display_name
+        # Preserve current camera selection while updating dropdown labels
+        cur_cam = self.top_bar.cam_combo.currentData()
+        self.top_bar.load_replay(rep)
+        if cur_cam is not None:
+            pos = self.top_bar.cam_combo.findData(cur_cam)
+            if pos >= 0:
+                self.top_bar.cam_combo.blockSignals(True)
+                self.top_bar.cam_combo.setCurrentIndex(pos)
+                self.top_bar.cam_combo.blockSignals(False)
+        if self.gl_widget is not None:
+            self.gl_widget.update()
 
     def _on_frame_tick(self) -> None:
         if self.gl_widget is None or not self.isVisible():
@@ -475,7 +520,11 @@ class _VideoPlayerPage(QtWidgets.QWidget):
                 self.top_bar.update_buffer_status(rep)
 
         win = self.window()
-        if win is not None and not win.isMinimized():
+        win_active = win is not None and not win.isMinimized()
+        audio = getattr(self.gl_widget.renderer, "audio", None)
+        if audio is not None:
+            audio.set_active(bool(self.driver.playing and not self.driver.buffering and win_active))
+        if win_active:
             self.gl_widget.update()
             if self._hud_overlay_label is not None and self._hud_visible:
                 txt = getattr(self.gl_widget.renderer, "last_ui_text", "")
@@ -505,6 +554,8 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         self.driver.toggle_play(renderer=renderer)
         self._last_tick_wall = time.perf_counter()
         self.transport.update_state(self.driver.play_time, self.driver.playing)
+        if renderer is not None and getattr(renderer, "audio", None) is not None:
+            renderer.audio.set_active(bool(self.driver.playing and not self.driver.buffering))
         if self.gl_widget is not None:
             self.gl_widget.update()
 
@@ -611,11 +662,11 @@ class _VideoPlayerPage(QtWidgets.QWidget):
             from ui import QEditConfigWidget
 
             dlg = QtWidgets.QDialog(self)
-            dlg.setWindowTitle("BeautifulVis Camera & Graphics Settings")
+            dlg.setWindowTitle("BeautifulVis HUD, Camera & Graphics Settings")
             dlg.setWindowFlags(dlg.windowFlags() & ~Qt.WindowContextHelpButtonHint)
             v = QtWidgets.QVBoxLayout(dlg)
             v.setContentsMargins(6, 6, 6, 6)
-            panel = QEditConfigWidget(self.gl_widget.config)
+            panel = QEditConfigWidget(self.gl_widget.config, on_change=self.gl_widget.update)
             v.addWidget(panel)
             dlg.setStyleSheet(
                 (Path(__file__).resolve().parent / "vis" / "qt_style_sheet.css").read_text(encoding="utf-8")
@@ -784,7 +835,35 @@ class AgudoMatchPlayerWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.repo_root = repo_root or REPO_ROOT
         self.setWindowTitle("Agudo2 Match Player — RocketSim v3 · BeautifulVis")
-        self.setStyleSheet("QMainWindow { background: #12151B; }")
+        self.setStyleSheet(
+            """
+            QMainWindow { background: #12151B; }
+            QMenuBar {
+                background: #171B24;
+                color: #CBD5E1;
+                border-bottom: 1px solid #262E3D;
+                font-size: 12px;
+                padding: 2px 6px;
+            }
+            QMenuBar::item { padding: 4px 10px; border-radius: 4px; }
+            QMenuBar::item:selected { background: #252D3D; color: #FFFFFF; }
+            QMenu {
+                background: #1B202C;
+                color: #E5E7EB;
+                border: 1px solid #334155;
+                padding: 4px;
+            }
+            QMenu::item { padding: 6px 18px; border-radius: 4px; }
+            QMenu::item:selected { background: #2563EB; color: #FFFFFF; }
+            """
+        )
+
+        # Top-level menu bar with Model Library menu (accessible from both Setup & Live Playback)
+        lib_menu = self.menuBar().addMenu("Library")
+        lib_action = QtWidgets.QAction("Model Library (Display Names)...", self)
+        lib_action.setShortcut("Ctrl+L")
+        lib_action.triggered.connect(self._open_model_library)
+        lib_menu.addAction(lib_action)
 
         # Fit comfortably within the display's available geometry (respecting Windows DPI scaling & taskbar)
         app = QtWidgets.QApplication.instance()
@@ -811,6 +890,7 @@ class AgudoMatchPlayerWindow(QtWidgets.QMainWindow):
 
         self.setup_page.start_match_requested.connect(self._start_simulation)
         self.setup_page.load_replay_requested.connect(self._load_replay_file)
+        self.setup_page.model_library_requested.connect(self._open_model_library)
         self.progress_page.cancel_requested.connect(self._cancel_simulation)
         self.player_page.back_to_setup.connect(self._show_setup)
 
@@ -823,6 +903,16 @@ class AgudoMatchPlayerWindow(QtWidgets.QMainWindow):
             self.stack.setCurrentWidget(self.setup_page)
             # Pre-warm the isolated simulation child process while the user picks teams
             QTimer.singleShot(250, self._sim_proc.ensure_started)
+
+    def _open_model_library(self) -> None:
+        dlg = ModelLibraryDialog(
+            self.repo_root,
+            extra_specs=self.setup_page.all_custom_specs(),
+            parent=self,
+        )
+        if dlg.exec_() == QtWidgets.QDialog.Accepted:
+            self.setup_page.refresh_bot_library()
+            self.player_page.refresh_player_display_names(repo_root=self.repo_root)
 
     def _show_setup(self) -> None:
         if self._sim_worker is not None and self._sim_worker.isRunning():
@@ -916,6 +1006,7 @@ class AgudoMatchPlayerWindow(QtWidgets.QMainWindow):
             self._sim_worker.wait(1500)
         self._sim_proc.shutdown()
         self.player_page.pause_and_stop_timer()
+        self.player_page.close_audio()
         super().closeEvent(event)
 
 

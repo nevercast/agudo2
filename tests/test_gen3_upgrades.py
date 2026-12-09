@@ -236,7 +236,7 @@ def test_multimode_123_trainer_actor_branch_and_critic_reset(tmp_path: Path) -> 
 def test_gen3_multimode_config_loads_cleanly() -> None:
     from rl.config import load_train_config
 
-    cfg = load_train_config("configs/gen3_multimode_trial_30m.yaml")
+    cfg = load_train_config("configs/archive/gen3_multimode_trial_30m.yaml")
     assert cfg.sim.group_team_sizes == [1, 2, 3]
     assert cfg.sim.group_num_arenas == [192, 96, 64]
     assert cfg.league.seed_temperature == 0.3

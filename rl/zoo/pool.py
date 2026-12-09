@@ -144,12 +144,12 @@ class PolicyZoo:
         *,
         initial_winrate: float = 0.25,
     ) -> ZooEntry:
-        """Register an external RLBot anchor (element|necto|nexto|london) in the PFSP pool."""
+        """Register an external RLBot anchor (element|necto|nexto|london|chronos) in the PFSP pool."""
         key = bot_name.strip().lower()
         entry_id = f"external_{key}"
         if entry_id in self.entries:
             return self.entries[entry_id]
-        modes = [1, 2, 3] if key in {"necto", "nexto"} else [1]
+        modes = [1, 2, 3] if key in {"necto", "nexto", "chronos"} else [1]
         entry = ZooEntry(
             entry_id=entry_id,
             bundle_path=f"external://{key}",

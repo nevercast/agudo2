@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,36 @@ from rl.eval.bots import (
 from rl.eval.ripple import RippleActionMode, RippleBot
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+PLAYER_DISPLAY_NAMES_PATH = Path(__file__).resolve().parent / "vis" / "player_model_names.json"
+
+
+def load_display_name_overrides(path: str | Path | None = None) -> dict[str, str]:
+    """Load player-only bot display name overrides `{bot_id: custom_name}` (never affects training/eval)."""
+    p = Path(path) if path is not None else PLAYER_DISPLAY_NAMES_PATH
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        ks = str(k).strip()
+        vs = str(v).strip()
+        if ks and vs:
+            out[ks] = vs
+    return out
+
+
+def save_display_name_overrides(overrides: dict[str, str], path: str | Path | None = None) -> Path:
+    """Persist player-only bot display name overrides atomically (blank values revert to default)."""
+    p = Path(path) if path is not None else PLAYER_DISPLAY_NAMES_PATH
+    clean = {str(k).strip(): str(v).strip() for k, v in overrides.items() if str(k).strip() and str(v).strip()}
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(clean, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    return p
 
 
 @dataclass(frozen=True)
@@ -113,9 +144,13 @@ class _NearestOpponent1v1Adapter:
 class _SharedEntityTxView:
     """Lightweight per-slot wrapper around a shared read-only EntityTxPolicy on CPU."""
 
-    def __init__(self, shared: EntityTxPolicy, deterministic: bool) -> None:
+    def __init__(self, shared: EntityTxPolicy, deterministic: bool, temperature: float | None = None) -> None:
         self._shared = shared
-        self.deterministic = deterministic
+        if temperature is None:
+            self.temperature = 0.0 if deterministic else 1.0
+        else:
+            self.temperature = max(0.0, float(temperature))
+        self.deterministic = bool(self.temperature <= 0.0)
         self.name = shared.name
         self.is_factored = shared.is_factored
         self.native_tick_skip = getattr(shared, "native_tick_skip", 8)
@@ -132,12 +167,15 @@ class _SharedEntityTxView:
         entity_mask: torch.Tensor,
         action_mask: torch.Tensor,
     ) -> np.ndarray:
-        prev = self._shared.deterministic
+        prev_d = self._shared.deterministic
+        prev_t = getattr(self._shared, "temperature", 0.0 if prev_d else 1.0)
         self._shared.deterministic = self.deterministic
+        self._shared.temperature = self.temperature
         try:
             return self._shared.act_controls(arena_state, player_idx, entity_obs, entity_mask, action_mask)
         finally:
-            self._shared.deterministic = prev
+            self._shared.deterministic = prev_d
+            self._shared.temperature = prev_t
 
     def act(
         self,
@@ -147,12 +185,15 @@ class _SharedEntityTxView:
         entity_mask: torch.Tensor,
         action_mask: torch.Tensor,
     ) -> int:
-        prev = self._shared.deterministic
+        prev_d = self._shared.deterministic
+        prev_t = getattr(self._shared, "temperature", 0.0 if prev_d else 1.0)
         self._shared.deterministic = self.deterministic
+        self._shared.temperature = self.temperature
         try:
             return self._shared.act(arena_state, player_idx, entity_obs, entity_mask, action_mask)
         finally:
-            self._shared.deterministic = prev
+            self._shared.deterministic = prev_d
+            self._shared.temperature = prev_t
 
 
 def _format_step(step: Any) -> str:
@@ -213,8 +254,17 @@ def _discover_checkpoint_specs(repo_root: Path) -> list[BotSpec]:
     return [item[2] for item in found]
 
 
-def discover_bots(repo_root: str | Path | None = None) -> list[BotSpec]:
-    """Return all available CPU-runnable bots (Agudo2 checkpoints, external neural bots, scripted)."""
+def discover_bots(
+    repo_root: str | Path | None = None,
+    *,
+    apply_overrides: bool = True,
+    overrides_path: str | Path | None = None,
+) -> list[BotSpec]:
+    """Return all available CPU-runnable bots (Agudo2 checkpoints, external neural bots, scripted).
+
+    When `apply_overrides` is True (default), player-only custom display names from
+    `player_model_names.json` are applied to `BotSpec.display_name`.
+    """
     root = Path(repo_root) if repo_root is not None else REPO_ROOT
     specs: list[BotSpec] = []
 
@@ -328,19 +378,38 @@ def discover_bots(repo_root: str | Path | None = None) -> list[BotSpec]:
         ]
     )
 
+    if apply_overrides:
+        overrides = load_display_name_overrides(overrides_path)
+        if overrides:
+            specs = [
+                replace(s, display_name=overrides[s.bot_id]) if s.bot_id in overrides else s
+                for s in specs
+            ]
+
     return specs
 
 
-def make_custom_checkpoint_spec(bundle_dir: str | Path) -> BotSpec:
+def make_custom_checkpoint_spec(
+    bundle_dir: str | Path,
+    *,
+    apply_overrides: bool = True,
+    overrides_path: str | Path | None = None,
+) -> BotSpec:
     """Create a BotSpec for a user-browsed EntityTx checkpoint directory."""
     p = Path(bundle_dir).resolve()
     if not p.is_dir():
         raise ValueError(f"Checkpoint directory does not exist: {p}")
     if not any((p / fn).is_file() for fn in ("weights.pt", "actor.pt", "model.pt")):
         raise ValueError(f"No weights.pt, actor.pt, or model.pt found in {p}")
+    bot_id = f"custom:{p}"
+    disp = f"Custom: {p.name}"
+    if apply_overrides:
+        overrides = load_display_name_overrides(overrides_path)
+        if bot_id in overrides:
+            disp = overrides[bot_id]
     return BotSpec(
-        bot_id=f"custom:{p}",
-        display_name=f"Custom: {p.name}",
+        bot_id=bot_id,
+        display_name=disp,
         category="Custom",
         description=f"Custom EntityTx checkpoint at {p}",
         path=str(p),
@@ -352,6 +421,7 @@ def instantiate_bot(
     spec_or_id: BotSpec | str,
     *,
     deterministic: bool = True,
+    temperature: float | None = None,
     seed: int = 0,
     repo_root: str | Path | None = None,
     shared_cache: dict[str, Any] | None = None,
@@ -361,6 +431,8 @@ def instantiate_bot(
     Pass a per-match `shared_cache` dict so multiple slots using the same heavy EntityTx checkpoint
     share read-only weights in memory while keeping mutable bot states completely isolated.
     """
+    eff_temp = (0.0 if deterministic else 1.0) if temperature is None else max(0.0, float(temperature))
+    is_det = bool(eff_temp <= 0.0)
     root = Path(repo_root) if repo_root is not None else REPO_ROOT
     if isinstance(spec_or_id, str):
         if spec_or_id.startswith("custom:"):
@@ -381,39 +453,40 @@ def instantiate_bot(
         cache_key = f"entity_tx::{Path(spec.path).resolve()}"
         shared = cache.get(cache_key)
         if shared is None:
-            shared = EntityTxPolicy(spec.path, device="cpu", deterministic=deterministic)
+            shared = EntityTxPolicy(spec.path, device="cpu", deterministic=is_det, temperature=eff_temp)
             cache[cache_key] = shared
-        return _SharedEntityTxView(shared, deterministic=deterministic)
+        return _SharedEntityTxView(shared, deterministic=is_det, temperature=eff_temp)
 
     if bid == "ext:chronos":
         assert spec.path is not None
-        return ChronosBot(spec.path, device="cpu")
+        return ChronosBot(spec.path, device="cpu", temperature=eff_temp)
 
     if bid == "ext:ripple":
         assert spec.path is not None
-        mode = RippleActionMode.DETERMINISTIC if deterministic else RippleActionMode.STOCHASTIC
+        mode = RippleActionMode.DETERMINISTIC if is_det else RippleActionMode.STOCHASTIC
         return RippleBot(
             model_path=spec.path,
             mode=mode,
+            temperature=eff_temp,
             seed=int(seed),
             collision_meshes_dir=root / "assets",
         )
 
     if bid == "ext:nexto":
         assert spec.path is not None
-        return NextoBot(spec.path, device="cpu")
+        return NextoBot(spec.path, device="cpu", temperature=eff_temp)
 
     if bid == "ext:necto":
         assert spec.path is not None
-        return NectoBot(spec.path, device="cpu")
+        return NectoBot(spec.path, device="cpu", temperature=eff_temp)
 
     if bid == "ext:london":
         assert spec.path is not None
-        return _NearestOpponent1v1Adapter(LondonBot(spec.path, device="cpu"))
+        return _NearestOpponent1v1Adapter(LondonBot(spec.path, device="cpu", temperature=eff_temp))
 
     if bid == "ext:element":
         assert spec.path is not None
-        return _NearestOpponent1v1Adapter(ElementBot(spec.path, device="cpu"))
+        return _NearestOpponent1v1Adapter(ElementBot(spec.path, device="cpu", temperature=eff_temp))
 
     if bid == "ext:tensorbot":
         assert spec.path is not None

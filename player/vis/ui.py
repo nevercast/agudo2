@@ -94,6 +94,8 @@ class QConfigVal(QWidget):
     def get_beautified_name(self):
         if self.name in Config.SOUND_MIX:
             return Config.SOUND_MIX[self.name]
+        if self.name in Config.HUD_LABELS:
+            return Config.HUD_LABELS[self.name]
         n = self.name[len("camera_"):] if self.name.startswith("camera_") else self.name
         return n.replace("_", " ").capitalize().replace("Fov", "FOV")
 
@@ -187,11 +189,12 @@ class QConfigLevel(QWidget):
 class QEditConfigWidget(QWidget):
     SIZE = (300, 640)
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, on_change=None):
         QWidget.__init__(self)
 
         self.setAttribute(Qt.WA_StyledBackground)
         self.setAutoFillBackground(True)
+        self._ext_on_change = on_change
 
         # everything lives in a scroll area: the panel is capped to the window height and scrolls
         outer = QtWidgets.QVBoxLayout(self)
@@ -212,6 +215,24 @@ class QEditConfigWidget(QWidget):
 
         self.config = config
 
+        def _save_and_notify():
+            self.config.save()
+            if self._ext_on_change is not None:
+                self._ext_on_change()
+
+        self._save_and_notify = _save_and_notify
+
+        # HUD group (boost gauge & aligned Agudo watermark scaling)
+        self.hud_group = QtWidgets.QGroupBox("HUD")
+        self.hud_group_layout = QtWidgets.QVBoxLayout()
+        self.hud_group.setLayout(self.hud_group_layout)
+        self._hud_widgets = {}
+        for name in Config.HUD:
+            w = QConfigVal(name, getattr(self.config, name), on_change=_save_and_notify)
+            self._hud_widgets[name] = w
+            self.hud_group_layout.addWidget(w)
+        self.body.addWidget(self.hud_group)
+
         self.camera_group = QtWidgets.QGroupBox("Camera")
         self.camera_group_layout = QtWidgets.QVBoxLayout()
         self.camera_group.setLayout(self.camera_group_layout)
@@ -224,7 +245,7 @@ class QEditConfigWidget(QWidget):
 
                 if not name.startswith("camera_"):
                     continue
-                widget = QConfigVal(name, config_val, on_change=self.config.save)
+                widget = QConfigVal(name, config_val, on_change=_save_and_notify)
                 self._cam_widgets[name] = widget
                 self.camera_group_layout.addWidget(widget)
 
@@ -262,12 +283,12 @@ class QEditConfigWidget(QWidget):
             self.config.apply_preset(self.config.gfx_preset)
             for w in self._gfx_widgets.values():
                 w.refresh()
-            self.config.save()
+            _save_and_notify()
 
         def on_setting():
             self.config.gfx_preset = self.config.matching_preset()
             self._gfx_widgets["gfx_preset"].refresh()
-            self.config.save()
+            _save_and_notify()
 
         for name in Config.GRAPHICS:
             w = QConfigChoice(self.config, name, on_change=on_preset if name == "gfx_preset" else on_setting)

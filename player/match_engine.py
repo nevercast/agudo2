@@ -48,12 +48,21 @@ class MatchConfig:
     post_match_seconds: float = 2.5
     replay_fps: float = 60.0
     seed: int = 42
-    deterministic: bool = True
+    temperature: float = 0.3
+    deterministic: bool | None = None
     map_name: str = "obsidian"
     collision_meshes_dir: str = str(REPO_ROOT / "assets")
     default_tick_skip: int = 8
     default_action_delay: int = 7
     bot_specs_override: dict[str, BotSpec] = field(default_factory=dict)
+
+    def effective_temperature(self) -> float:
+        """Resolve effective sampling temperature (0.0 = deterministic greedy, >0.0 = temperature-scaled sampling)."""
+        if self.deterministic is True:
+            return 0.0
+        if self.deterministic is False and self.temperature <= 0.0:
+            return 1.0
+        return max(0.0, float(self.temperature))
 
     def validate(self) -> None:
         nb = len(self.blue_bots)
@@ -64,6 +73,8 @@ class MatchConfig:
             raise ValueError(f"Orange team must have 1 to 3 players, got {no}")
         if self.regulation_seconds <= 0.0:
             raise ValueError(f"regulation_seconds must be > 0, got {self.regulation_seconds}")
+        if self.temperature < 0.0:
+            raise ValueError(f"temperature must be >= 0, got {self.temperature}")
         if self.replay_fps <= 0.0 or TICKS_PER_SECOND % int(round(self.replay_fps)) != 0:
             raise ValueError(f"replay_fps must divide {TICKS_PER_SECOND} Hz cleanly (e.g. 30 or 60)")
 
@@ -219,18 +230,20 @@ def _state_to_vis_frame(
     return frame
 
 
-def _extract_entity_tx(policy: Any) -> tuple[EntityTxPolicy, bool] | None:
+def _extract_entity_tx(policy: Any) -> tuple[EntityTxPolicy, float] | None:
     if isinstance(policy, _SharedEntityTxView):
-        return policy._shared, bool(policy.deterministic)
+        t = 0.0 if policy.deterministic else max(0.0, float(policy.temperature))
+        return policy._shared, t
     if isinstance(policy, EntityTxPolicy):
-        return policy, bool(policy.deterministic)
+        t = 0.0 if policy.deterministic else max(0.0, float(getattr(policy, "temperature", 1.0)))
+        return policy, t
     return None
 
 
 @torch.no_grad()
 def _batch_entity_tx_controls(
     etx: EntityTxPolicy,
-    deterministic: bool,
+    temperature: float,
     idxs: list[int],
     obs_entities: torch.Tensor,
     obs_entity_mask: torch.Tensor,
@@ -241,18 +254,19 @@ def _batch_entity_tx_controls(
     em = obs_entity_mask[idxs].to(etx.device)
     am = obs_action_mask[idxs].to(etx.device)
     logits = etx.model.actor_logits(e, em, am)
+    temp = max(0.0, float(temperature))
     if etx.is_factored:
-        if deterministic:
+        if temp <= 0.0:
             _, ctrls = greedy_factored_controls(logits)
         else:
             act_m = factored_active_axis_mask(e, am)
-            _, ctrls, _ = sample_factored_gumbel_max(logits, act_m)
+            _, ctrls, _ = sample_factored_gumbel_max(logits / temp, act_m)
         arr = ctrls.detach().cpu().numpy().astype(np.float32, copy=False)
         return [arr[k].copy() for k in range(len(idxs))]
-    if deterministic:
+    if temp <= 0.0:
         act_ids = logits.argmax(dim=-1).cpu().tolist()
     else:
-        probs = torch.softmax(logits, dim=-1)
+        probs = torch.softmax(logits.float() / temp, dim=-1)
         act_ids = torch.multinomial(probs, 1).squeeze(-1).cpu().tolist()
     return [ACTION_TABLE_90[int(a)].copy() for a in act_ids]
 
@@ -320,6 +334,10 @@ def simulate_match(
     cadences: list[tuple[int, int]] = []
     players_info: list[PlayerInfo] = []
 
+    eff_temp = config.effective_temperature()
+    is_det = bool(eff_temp <= 0.0)
+    torch.manual_seed(int(config.seed))
+
     mode_key = f"{max(num_blue, num_orange)}v{max(num_blue, num_orange)}"
     for idx, bid in enumerate(all_bot_ids):
         if cancel_check is not None and cancel_check():
@@ -328,7 +346,8 @@ def simulate_match(
         spec = discovered.get(bid)
         pol = instantiate_bot(
             spec if spec is not None else bid,
-            deterministic=config.deterministic,
+            deterministic=is_det,
+            temperature=eff_temp,
             seed=config.seed * 31 + idx + 1,
             repo_root=root,
             shared_cache=shared_cache,
@@ -630,26 +649,26 @@ def simulate_match(
                 obs_entity_mask.data_ptr(),
                 obs_action_mask.data_ptr(),
             )
-            # Group EntityTx slots sharing the same checkpoint + determinism into one batched pass
-            etx_groups: dict[tuple[int, bool], tuple[EntityTxPolicy, bool, list[int]]] = {}
+            # Group EntityTx slots sharing the same checkpoint + temperature into one batched pass
+            etx_groups: dict[tuple[int, float], tuple[EntityTxPolicy, float, list[int]]] = {}
             other_due: list[int] = []
             for i in due_indices:
                 info = etx_info[i]
                 if info is not None:
-                    etx_pol, det = info
-                    gkey = (id(etx_pol), det)
+                    etx_pol, temp_v = info
+                    gkey = (id(etx_pol), temp_v)
                     grp = etx_groups.get(gkey)
                     if grp is None:
-                        etx_groups[gkey] = (etx_pol, det, [i])
+                        etx_groups[gkey] = (etx_pol, temp_v, [i])
                     else:
                         grp[2].append(i)
                 else:
                     other_due.append(i)
 
             computed_ctrls: dict[int, np.ndarray] = {}
-            for etx_pol, det, idxs in etx_groups.values():
+            for etx_pol, temp_v, idxs in etx_groups.values():
                 ctrls_list = _batch_entity_tx_controls(
-                    etx_pol, det, idxs, obs_entities, obs_entity_mask, obs_action_mask
+                    etx_pol, temp_v, idxs, obs_entities, obs_entity_mask, obs_action_mask
                 )
                 for idx_p, ctrl_vec in zip(idxs, ctrls_list):
                     computed_ctrls[idx_p] = ctrl_vec

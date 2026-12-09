@@ -1,0 +1,425 @@
+{
+  "ball_bounce_floor_close": {
+    "category": "vol_ball",
+    "files": [
+      "ball_bounce_floor_close_01.wav",
+      "ball_bounce_floor_close_02.wav",
+      "ball_bounce_floor_close_03.wav"
+    ],
+    "gain": 0.85,
+    "loop": false
+  },
+  "ball_bounce_floor_far": {
+    "category": "vol_ball",
+    "files": [
+      "ball_bounce_floor_far_01.wav",
+      "ball_bounce_floor_far_02.wav"
+    ],
+    "gain": 0.65,
+    "loop": false
+  },
+  "ball_bounce_floor_mid": {
+    "category": "vol_ball",
+    "files": [
+      "ball_bounce_floor_mid_01.wav",
+      "ball_bounce_floor_mid_02.wav"
+    ],
+    "gain": 0.75,
+    "loop": false
+  },
+  "ball_bounce_wall_close": {
+    "category": "vol_ball",
+    "files": [
+      "ball_bounce_wall_close_01.wav",
+      "ball_bounce_wall_close_02.wav",
+      "ball_bounce_wall_close_03.wav"
+    ],
+    "gain": 0.88,
+    "loop": false
+  },
+  "ball_bounce_wall_far": {
+    "category": "vol_ball",
+    "files": [
+      "ball_bounce_wall_far_01.wav",
+      "ball_bounce_wall_far_02.wav"
+    ],
+    "gain": 0.68,
+    "loop": false
+  },
+  "ball_bounce_wall_mid": {
+    "category": "vol_ball",
+    "files": [
+      "ball_bounce_wall_mid_01.wav",
+      "ball_bounce_wall_mid_02.wav"
+    ],
+    "gain": 0.78,
+    "loop": false
+  },
+  "ball_hit_close": {
+    "category": "vol_ball",
+    "files": [
+      "ball_hit_close_01.wav",
+      "ball_hit_close_02.wav",
+      "ball_hit_close_03.wav"
+    ],
+    "gain": 1.0,
+    "loop": false
+  },
+  "ball_hit_far": {
+    "category": "vol_ball",
+    "files": [
+      "ball_hit_far_01.wav",
+      "ball_hit_far_02.wav"
+    ],
+    "gain": 0.8,
+    "loop": false
+  },
+  "ball_hit_mid": {
+    "category": "vol_ball",
+    "files": [
+      "ball_hit_mid_01.wav",
+      "ball_hit_mid_02.wav",
+      "ball_hit_mid_03.wav"
+    ],
+    "gain": 0.9,
+    "loop": false
+  },
+  "ball_post_close": {
+    "category": "vol_post",
+    "files": [
+      "ball_post_close_01.wav",
+      "ball_post_close_02.wav"
+    ],
+    "gain": 0.95,
+    "loop": false
+  },
+  "ball_post_far": {
+    "category": "vol_post",
+    "files": [
+      "ball_post_far_01.wav",
+      "ball_post_far_02.wav"
+    ],
+    "gain": 0.75,
+    "loop": false
+  },
+  "ball_post_mid": {
+    "category": "vol_post",
+    "files": [
+      "ball_post_mid_01.wav",
+      "ball_post_mid_02.wav"
+    ],
+    "gain": 0.85,
+    "loop": false
+  },
+  "ball_post_ping": {
+    "category": "vol_post",
+    "files": [
+      "ball_post_ping_01.wav",
+      "ball_post_ping_02.wav",
+      "ball_post_ping_03.wav"
+    ],
+    "gain": 0.95,
+    "loop": false
+  },
+  "body_local": {
+    "category": "vol_impact",
+    "files": [
+      "body_local_0.wav",
+      "body_local_1.wav",
+      "body_local_2.wav"
+    ],
+    "gain": 0.85,
+    "loop": false
+  },
+  "body_other": {
+    "category": "vol_impact",
+    "files": [
+      "body_other_0.wav",
+      "body_other_1.wav"
+    ],
+    "gain": 0.7,
+    "loop": false
+  },
+  "boost_end": {
+    "category": "vol_boost",
+    "files": [
+      "boost_end_0.wav",
+      "boost_end_1.wav"
+    ],
+    "gain": 0.64,
+    "loop": false
+  },
+  "boost_loop": {
+    "category": "vol_boost",
+    "files": [
+      "boost_loop.wav"
+    ],
+    "gain": 0.54,
+    "loop": true
+  },
+  "boost_start": {
+    "category": "vol_boost",
+    "files": [
+      "boost_start_0.wav",
+      "boost_start_1.wav"
+    ],
+    "gain": 0.78,
+    "loop": false
+  },
+  "bump_0": {
+    "category": "vol_impact",
+    "files": [
+      "bump_0_0.wav",
+      "bump_0_1.wav"
+    ],
+    "gain": 0.7,
+    "loop": false
+  },
+  "bump_1": {
+    "category": "vol_impact",
+    "files": [
+      "bump_1_0.wav",
+      "bump_1_1.wav"
+    ],
+    "gain": 0.82,
+    "loop": false
+  },
+  "bump_2": {
+    "category": "vol_impact",
+    "files": [
+      "bump_2_0.wav",
+      "bump_2_1.wav"
+    ],
+    "gain": 0.92,
+    "loop": false
+  },
+  "bump_3": {
+    "category": "vol_impact",
+    "files": [
+      "bump_3_0.wav",
+      "bump_3_1.wav"
+    ],
+    "gain": 1.0,
+    "loop": false
+  },
+  "demo": {
+    "category": "vol_demo",
+    "files": [
+      "demo_01.wav",
+      "demo_02.wav",
+      "demo_03.wav"
+    ],
+    "gain": 1.0,
+    "loop": false
+  },
+  "demo_small_local": {
+    "category": "vol_demo",
+    "files": [
+      "demo_small_local_01.wav",
+      "demo_small_local_02.wav"
+    ],
+    "gain": 0.85,
+    "loop": false
+  },
+  "demo_small_other": {
+    "category": "vol_demo",
+    "files": [
+      "demo_small_other_01.wav",
+      "demo_small_other_02.wav"
+    ],
+    "gain": 0.7,
+    "loop": false
+  },
+  "demolish_stinger": {
+    "category": "vol_demo",
+    "files": [
+      "demolish_stinger_01.wav",
+      "demolish_stinger_02.wav"
+    ],
+    "gain": 0.85,
+    "loop": false
+  },
+  "dodge_local": {
+    "category": "vol_flips",
+    "files": [
+      "dodge_local_0.wav",
+      "dodge_local_1.wav",
+      "dodge_local_2.wav"
+    ],
+    "gain": 0.95,
+    "loop": false
+  },
+  "dodge_other": {
+    "category": "vol_flips",
+    "files": [
+      "dodge_other_0.wav",
+      "dodge_other_1.wav"
+    ],
+    "gain": 0.78,
+    "loop": false
+  },
+  "doublejump_local": {
+    "category": "vol_flips",
+    "files": [
+      "doublejump_local_0.wav",
+      "doublejump_local_1.wav",
+      "doublejump_local_2.wav"
+    ],
+    "gain": 0.92,
+    "loop": false
+  },
+  "doublejump_other": {
+    "category": "vol_flips",
+    "files": [
+      "doublejump_other_0.wav",
+      "doublejump_other_1.wav"
+    ],
+    "gain": 0.75,
+    "loop": false
+  },
+  "engine_idle": {
+    "category": "vol_engine",
+    "files": [
+      "engine_idle.wav"
+    ],
+    "gain": 0.52,
+    "loop": true
+  },
+  "engine_rev": {
+    "category": "vol_engine",
+    "files": [
+      "engine_rev.wav"
+    ],
+    "gain": 0.56,
+    "loop": true
+  },
+  "flipreset_local": {
+    "category": "vol_reset",
+    "files": [
+      "flipreset_local_0.wav",
+      "flipreset_local_1.wav"
+    ],
+    "gain": 0.95,
+    "loop": false
+  },
+  "flipreset_other": {
+    "category": "vol_reset",
+    "files": [
+      "flipreset_other_0.wav",
+      "flipreset_other_1.wav"
+    ],
+    "gain": 0.72,
+    "loop": false
+  },
+  "goal_explosion": {
+    "category": "vol_demo",
+    "files": [
+      "goal_explosion_01.wav",
+      "goal_explosion_02.wav"
+    ],
+    "gain": 0.88,
+    "loop": false
+  },
+  "goal_explosion_default": {
+    "category": "vol_demo",
+    "files": [
+      "goal_explosion_default_01.wav",
+      "goal_explosion_default_02.wav"
+    ],
+    "gain": 1.0,
+    "loop": false
+  },
+  "goal_horn": {
+    "category": "vol_demo",
+    "files": [
+      "goal_horn_01.wav",
+      "goal_horn_02.wav"
+    ],
+    "gain": 0.85,
+    "loop": false
+  },
+  "jump_local": {
+    "category": "vol_flips",
+    "files": [
+      "jump_local_0.wav",
+      "jump_local_1.wav",
+      "jump_local_2.wav"
+    ],
+    "gain": 0.9,
+    "loop": false
+  },
+  "jump_other": {
+    "category": "vol_flips",
+    "files": [
+      "jump_other_0.wav",
+      "jump_other_1.wav"
+    ],
+    "gain": 0.75,
+    "loop": false
+  },
+  "land_local": {
+    "category": "vol_impact",
+    "files": [
+      "land_local_0.wav",
+      "land_local_1.wav",
+      "land_local_2.wav"
+    ],
+    "gain": 0.85,
+    "loop": false
+  },
+  "land_other": {
+    "category": "vol_impact",
+    "files": [
+      "land_other_0.wav",
+      "land_other_1.wav"
+    ],
+    "gain": 0.7,
+    "loop": false
+  },
+  "pad_pickup": {
+    "category": "vol_boost",
+    "files": [
+      "pad_pickup_01.wav",
+      "pad_pickup_02.wav",
+      "pad_pickup_03.wav"
+    ],
+    "gain": 0.88,
+    "loop": false
+  },
+  "pad_pickup_small": {
+    "category": "vol_boost",
+    "files": [
+      "pad_pickup_small_01.wav",
+      "pad_pickup_small_02.wav",
+      "pad_pickup_small_03.wav"
+    ],
+    "gain": 0.8,
+    "loop": false
+  },
+  "pad_respawn_end": {
+    "category": "vol_boost",
+    "files": [
+      "pad_respawn_end_01.wav",
+      "pad_respawn_end_02.wav"
+    ],
+    "gain": 0.75,
+    "loop": false
+  },
+  "pad_respawn_loop": {
+    "category": "vol_boost",
+    "files": [
+      "pad_respawn_loop.wav"
+    ],
+    "gain": 0.4,
+    "loop": true
+  },
+  "supersonic": {
+    "category": "vol_boost",
+    "files": [
+      "supersonic_0.wav",
+      "supersonic_1.wav"
+    ],
+    "gain": 0.85,
+    "loop": false
+  }
+}

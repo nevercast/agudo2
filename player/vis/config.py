@@ -42,6 +42,15 @@ class Config:
         "camera_transition_speed": (1.50, 1, 2, 2),
         "camera_bird_fov": (60, 20, 120, 0),
     }
+    # Broadcast HUD settings: name -> (default, min, max, decimals).
+    HUD = {
+        "hud_boost_scale": (1.55, 0.5, 2.5, 2),
+        "hud_scale": (1.40, 0.5, 2.0, 2),
+    }
+    HUD_LABELS = {
+        "hud_boost_scale": "Boost gauge size (x)",
+        "hud_scale": "Other HUD size (x)",
+    }
     # per-category sound volumes (percent, on top of the master volume)
     SOUND_MIX = {
         "vol_ball": "Ball touches",
@@ -114,6 +123,14 @@ class Config:
             except (TypeError, ValueError):
                 v = d
             setattr(self, name, ConfigVal(v, lo, hi, dec))
+        saved_hud = self._load().get("hud", {})
+        for name, (d, lo, hi, dec) in self.HUD.items():
+            v = saved_hud.get(name, d)
+            try:
+                v = min(hi, max(lo, float(v)))
+            except (TypeError, ValueError):
+                v = d
+            setattr(self, name, ConfigVal(v, lo, hi, dec))
         vol = self._load().get("volume", 0.7)
         self.volume = ConfigVal(round(float(vol) * 100), 0, 100, 0)
         mix = self._load().get("sound_mix", {})
@@ -135,6 +152,7 @@ class Config:
     def save(self):
         cur = self._load()
         cur["camera"] = {name: getattr(self, name).val for name in self.CAMERA}
+        cur["hud"] = {name: round(getattr(self, name).val, 3) for name in self.HUD}
         cur["volume"] = round(self.volume.val / 100.0, 3)
         cur["sound_mix"] = {name: round(getattr(self, name).val) for name in self.SOUND_MIX}
         cur["graphics"] = {name: getattr(self, name) for name in list(self.GRAPHICS) + list(self.QUALITY)}

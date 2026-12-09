@@ -4,14 +4,21 @@ from __future__ import annotations
 import random
 from pathlib import Path
 
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import Qt, pyqtSignal
 
-from player.bot_registry import BotSpec, default_bot_id, discover_bots, make_custom_checkpoint_spec
+from player.bot_registry import (
+    BotSpec,
+    default_bot_id,
+    discover_bots,
+    load_display_name_overrides,
+    make_custom_checkpoint_spec,
+    save_display_name_overrides,
+)
 from player.match_engine import MatchConfig, MatchProgress
 
 MAPS: list[tuple[str, str]] = [
-    ("obsidian", "Agudo Obsidian (Overcast Storm)"),
+    ("obsidian", "Agudo Obsidian (Dark Cyber Night)"),
     ("paris", "Parc de Paris (Noon Stadium)"),
     ("temple", "Forbidden Temple (Dusk)"),
     ("valley", "Evening Valley (Countryside)"),
@@ -198,6 +205,34 @@ class _TeamCard(QtWidgets.QFrame):
     def selected_bot_ids(self) -> list[str]:
         return [str(self._slot_combos[i].currentData()) for i in range(self._count)]
 
+    def refresh_specs(self, specs: list[BotSpec]) -> None:
+        """Reload bot dropdown labels (e.g. after Model Library renames) while keeping current selections."""
+        selected = [combo.currentData() for combo in self._slot_combos]
+        overrides = load_display_name_overrides()
+        updated_custom: dict[str, BotSpec] = {}
+        for bid, spec in self.custom_specs.items():
+            if bid in overrides:
+                updated_custom[bid] = BotSpec(
+                    bot_id=spec.bot_id,
+                    display_name=overrides[bid],
+                    category=spec.category,
+                    description=spec.description,
+                    path=spec.path,
+                    supports_multicar_native=spec.supports_multicar_native,
+                )
+            elif spec.path:
+                try:
+                    updated_custom[bid] = make_custom_checkpoint_spec(spec.path)
+                except Exception:
+                    updated_custom[bid] = spec
+            else:
+                updated_custom[bid] = spec
+        self.custom_specs = updated_custom
+        merged = list(updated_custom.values()) + [s for s in specs if s.bot_id not in updated_custom]
+        self.specs = merged
+        for combo, cur_id in zip(self._slot_combos, selected):
+            self._populate_combo(combo, str(cur_id) if cur_id is not None else None)
+
     def set_bot_ids(self, bot_ids: list[str]) -> None:
         self.set_player_count(len(bot_ids))
         for i, bid in enumerate(bot_ids[:3]):
@@ -206,11 +241,285 @@ class _TeamCard(QtWidgets.QFrame):
                 self._slot_combos[i].setCurrentIndex(pos)
 
 
+class ModelLibraryDialog(QtWidgets.QDialog):
+    """Player-only Model Library menu for customizing how models are named inside the Match Player."""
+
+    def __init__(
+        self,
+        repo_root: Path | None = None,
+        *,
+        extra_specs: dict[str, BotSpec] | None = None,
+        overrides_path: Path | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.repo_root = repo_root
+        self.overrides_path = overrides_path
+        self.setWindowTitle("Model Library — Player Display Names")
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        self.resize(820, 520)
+
+        self.setStyleSheet(
+            """
+            QDialog {
+                background: #12151B;
+                color: #E5E7EB;
+                font-family: "Segoe UI", sans-serif;
+            }
+            QLabel {
+                color: #E5E7EB;
+                background: transparent;
+            }
+            QLineEdit {
+                background: #1B1F27;
+                color: #F3F4F6;
+                border: 1px solid #374151;
+                border-radius: 5px;
+                padding: 5px 9px;
+                font-size: 12px;
+            }
+            QLineEdit:focus {
+                border-color: #F59E2D;
+            }
+            QTableWidget {
+                background: #1B1F27;
+                alternate-background-color: #161A22;
+                color: #F3F4F6;
+                gridline-color: #2A3140;
+                border: 1px solid #2D3442;
+                border-radius: 6px;
+                selection-background-color: #26354D;
+                selection-color: #FFFFFF;
+                font-size: 12px;
+            }
+            QHeaderView::section {
+                background: #1F2532;
+                color: #CBD5E1;
+                border: none;
+                border-bottom: 1px solid #374151;
+                padding: 6px 8px;
+                font-weight: 700;
+                font-size: 11px;
+            }
+            QPushButton {
+                background: #252B36;
+                color: #E5E7EB;
+                border: 1px solid #374151;
+                border-radius: 5px;
+                padding: 6px 12px;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background: #303846;
+                border-color: #64748B;
+            }
+            """
+        )
+
+        # Build base (un-overridden) model catalog + existing player overrides
+        base_specs = discover_bots(repo_root, apply_overrides=False)
+        known_ids = {s.bot_id for s in base_specs}
+        if extra_specs:
+            for bid, spec in extra_specs.items():
+                if bid not in known_ids:
+                    if spec.path and bid.startswith("custom:"):
+                        try:
+                            base_specs.insert(0, make_custom_checkpoint_spec(spec.path, apply_overrides=False))
+                        except Exception:
+                            base_specs.insert(0, spec)
+                    else:
+                        base_specs.insert(0, spec)
+                    known_ids.add(bid)
+
+        self._base_specs: list[BotSpec] = base_specs
+        self._overrides: dict[str, str] = load_display_name_overrides(overrides_path)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        hdr = QtWidgets.QLabel("Model Library")
+        hdr.setStyleSheet("font-size: 17px; font-weight: 800; color: #F9FAFB;")
+        lay.addWidget(hdr)
+
+        hint = QtWidgets.QLabel(
+            "Double-click any cell in the Display Name column to rename how a model appears inside the Match Player "
+            "(roster dropdowns, live HUD, goal banners, and MP4 exports). Checkpoints and training files are never modified."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("font-size: 11.5px; color: #94A3B8;")
+        lay.addWidget(hint)
+
+        self.filter_edit = QtWidgets.QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter models by display name, default name, category, or ID...")
+        self.filter_edit.textChanged.connect(self._apply_filter)
+        lay.addWidget(self.filter_edit)
+
+        self.table = QtWidgets.QTableWidget(len(self._base_specs), 4)
+        self.table.setHorizontalHeaderLabels(["Category", "Default Model Name", "Display Name (Player Only)", "Model ID"])
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
+        self.table.setEditTriggers(
+            QtWidgets.QAbstractItemView.DoubleClicked
+            | QtWidgets.QAbstractItemView.EditKeyPressed
+            | QtWidgets.QAbstractItemView.AnyKeyPressed
+        )
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
+        hh.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        hh.setSectionResizeMode(3, QtWidgets.QHeaderView.Interactive)
+        self.table.setColumnWidth(3, 190)
+
+        self._populating = True
+        for row, spec in enumerate(self._base_specs):
+            cat_it = QtWidgets.QTableWidgetItem(spec.category)
+            cat_it.setFlags(cat_it.flags() & ~Qt.ItemIsEditable)
+            cat_it.setForeground(QtGui.QColor("#94A3B8"))
+
+            def_it = QtWidgets.QTableWidgetItem(spec.display_name)
+            def_it.setFlags(def_it.flags() & ~Qt.ItemIsEditable)
+            def_it.setToolTip(spec.description)
+
+            custom_val = self._overrides.get(spec.bot_id, spec.display_name)
+            disp_it = QtWidgets.QTableWidgetItem(custom_val)
+            disp_it.setData(Qt.UserRole, spec.bot_id)
+            disp_it.setData(Qt.UserRole + 1, spec.display_name)
+            disp_it.setToolTip("Edit display name (clear to reset to default)")
+            self._style_display_item(disp_it, is_custom=(spec.bot_id in self._overrides))
+
+            id_it = QtWidgets.QTableWidgetItem(spec.bot_id)
+            id_it.setFlags(id_it.flags() & ~Qt.ItemIsEditable)
+            id_it.setForeground(QtGui.QColor("#64748B"))
+            id_it.setToolTip(spec.path or spec.bot_id)
+
+            self.table.setItem(row, 0, cat_it)
+            self.table.setItem(row, 1, def_it)
+            self.table.setItem(row, 2, disp_it)
+            self.table.setItem(row, 3, id_it)
+        self._populating = False
+        self.table.itemChanged.connect(self._on_item_changed)
+        lay.addWidget(self.table, 1)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        reset_sel_btn = QtWidgets.QPushButton("Reset Selected")
+        reset_sel_btn.setCursor(Qt.PointingHandCursor)
+        reset_sel_btn.clicked.connect(self._reset_selected)
+        btn_row.addWidget(reset_sel_btn)
+
+        reset_all_btn = QtWidgets.QPushButton("Reset All")
+        reset_all_btn.setCursor(Qt.PointingHandCursor)
+        reset_all_btn.clicked.connect(self._reset_all)
+        btn_row.addWidget(reset_all_btn)
+
+        btn_row.addStretch(1)
+
+        cancel_btn = QtWidgets.QPushButton("Cancel")
+        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        save_btn = QtWidgets.QPushButton("Save Display Names")
+        save_btn.setCursor(Qt.PointingHandCursor)
+        save_btn.setDefault(True)
+        save_btn.setStyleSheet(
+            "QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 5px; "
+            "padding: 6px 14px; font-weight: 700; }"
+            "QPushButton:hover { background: #3B82F6; }"
+        )
+        save_btn.clicked.connect(self._on_save)
+        btn_row.addWidget(save_btn)
+        lay.addLayout(btn_row)
+
+    @staticmethod
+    def _style_display_item(item: QtWidgets.QTableWidgetItem, *, is_custom: bool) -> None:
+        font = item.font()
+        font.setBold(is_custom)
+        item.setFont(font)
+        item.setForeground(QtGui.QColor("#F59E2D" if is_custom else "#F3F4F6"))
+
+    def _on_item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
+        if self._populating or item.column() != 2:
+            return
+        default_name = str(item.data(Qt.UserRole + 1) or "")
+        entered = item.text().strip()
+        self._populating = True
+        if not entered or entered == default_name:
+            item.setText(default_name)
+            self._style_display_item(item, is_custom=False)
+        else:
+            item.setText(entered)
+            self._style_display_item(item, is_custom=True)
+        self._populating = False
+
+    def _apply_filter(self, query: str) -> None:
+        q = query.strip().lower()
+        for row in range(self.table.rowCount()):
+            if not q:
+                self.table.setRowHidden(row, False)
+                continue
+            hay = " ".join(
+                (self.table.item(row, col).text() if self.table.item(row, col) is not None else "")
+                for col in range(4)
+            ).lower()
+            self.table.setRowHidden(row, q not in hay)
+
+    def _reset_selected(self) -> None:
+        rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
+        self._populating = True
+        for row in rows:
+            item = self.table.item(row, 2)
+            if item is not None:
+                default_name = str(item.data(Qt.UserRole + 1) or "")
+                item.setText(default_name)
+                self._style_display_item(item, is_custom=False)
+        self._populating = False
+
+    def _reset_all(self) -> None:
+        self._populating = True
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 2)
+            if item is not None:
+                default_name = str(item.data(Qt.UserRole + 1) or "")
+                item.setText(default_name)
+                self._style_display_item(item, is_custom=False)
+        self._populating = False
+
+    def collect_overrides(self) -> dict[str, str]:
+        """Collect all customized `{bot_id: display_name}` entries (preserving overrides for unlisted bots)."""
+        out = dict(self._overrides)
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 2)
+            if item is None:
+                continue
+            bid = str(item.data(Qt.UserRole) or "")
+            default_name = str(item.data(Qt.UserRole + 1) or "")
+            val = item.text().strip()
+            if val and val != default_name:
+                out[bid] = val
+            else:
+                out.pop(bid, None)
+        return out
+
+    def apply_and_save(self) -> dict[str, str]:
+        overrides = self.collect_overrides()
+        save_display_name_overrides(overrides, self.overrides_path)
+        self._overrides = overrides
+        return overrides
+
+    def _on_save(self) -> None:
+        self.apply_and_save()
+        self.accept()
+
+
 class MatchSetupWidget(QtWidgets.QWidget):
     """Main Match Setup screen: up to 3 players per side (including uneven matchups like 2v3)."""
 
     start_match_requested = pyqtSignal(object)  # MatchConfig
     load_replay_requested = pyqtSignal(str)
+    model_library_requested = pyqtSignal()
 
     def __init__(self, repo_root: Path | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -231,7 +540,7 @@ class MatchSetupWidget(QtWidgets.QWidget):
                 border: none;
                 color: #E5E7EB;
             }
-            QComboBox, QSpinBox {
+            QComboBox, QSpinBox, QDoubleSpinBox {
                 background: #232834;
                 color: #F3F4F6;
                 border: 1px solid #374151;
@@ -239,7 +548,7 @@ class MatchSetupWidget(QtWidgets.QWidget):
                 padding: 3px 8px;
                 font-size: 12px;
             }
-            QComboBox:hover, QSpinBox:hover {
+            QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
                 border-color: #60A5FA;
             }
             QComboBox QAbstractItemView {
@@ -297,6 +606,12 @@ class MatchSetupWidget(QtWidgets.QWidget):
         title_col.addWidget(sub)
         top_bar.addLayout(title_col)
         top_bar.addStretch(1)
+
+        library_btn = QtWidgets.QPushButton("Model Library...")
+        library_btn.setToolTip("Rename how models appear inside the Match Player")
+        library_btn.setCursor(Qt.PointingHandCursor)
+        library_btn.clicked.connect(self.model_library_requested.emit)
+        top_bar.addWidget(library_btn)
 
         load_btn = QtWidgets.QPushButton("Open Saved Replay...")
         load_btn.setCursor(Qt.PointingHandCursor)
@@ -408,15 +723,28 @@ class MatchSetupWidget(QtWidgets.QWidget):
         seed_row.addWidget(rand_btn)
         sg.addLayout(seed_row, 1, 2)
 
-        # Row 2: Options (Overtime + Deterministic)
+        # Row 2: Options (Overtime + Temperature)
         opts_row = QtWidgets.QHBoxLayout()
-        opts_row.setSpacing(20)
+        opts_row.setSpacing(18)
         self.overtime_chk = QtWidgets.QCheckBox("Sudden-Death Overtime if tied at 0:00")
         self.overtime_chk.setChecked(True)
-        self.det_chk = QtWidgets.QCheckBox("Deterministic bot actions")
-        self.det_chk.setChecked(True)
+        temp_lbl = QtWidgets.QLabel("Temperature:")
+        temp_lbl.setStyleSheet("color: #CBD5E1; font-size: 12px;")
+        self.temp_spin = QtWidgets.QDoubleSpinBox()
+        self.temp_spin.setRange(0.0, 2.0)
+        self.temp_spin.setSingleStep(0.05)
+        self.temp_spin.setDecimals(2)
+        self.temp_spin.setValue(0.30)
+        self.temp_spin.setMinimumHeight(28)
+        self.temp_spin.setFixedWidth(82)
+        self.temp_spin.setToolTip(
+            "Bot action sampling temperature: 0.00 = deterministic greedy, "
+            "0.30 = natural varied play (default), 1.00 = full policy sampling"
+        )
         opts_row.addWidget(self.overtime_chk)
-        opts_row.addWidget(self.det_chk)
+        opts_row.addSpacing(8)
+        opts_row.addWidget(temp_lbl)
+        opts_row.addWidget(self.temp_spin)
         opts_row.addStretch(1)
         sg.addLayout(opts_row, 2, 0, 1, 3)
 
@@ -490,6 +818,18 @@ class MatchSetupWidget(QtWidgets.QWidget):
         if path:
             self.load_replay_requested.emit(path)
 
+    def refresh_bot_library(self) -> None:
+        """Reload bot specs (with updated player display names) and refresh both team cards."""
+        self.specs = discover_bots(self.repo_root)
+        self.blue_card.refresh_specs(self.specs)
+        self.orange_card.refresh_specs(self.specs)
+
+    def all_custom_specs(self) -> dict[str, BotSpec]:
+        merged: dict[str, BotSpec] = {}
+        merged.update(self.blue_card.custom_specs)
+        merged.update(self.orange_card.custom_specs)
+        return merged
+
     def build_config(self) -> MatchConfig:
         custom = {}
         custom.update(self.blue_card.custom_specs)
@@ -500,7 +840,7 @@ class MatchSetupWidget(QtWidgets.QWidget):
             regulation_seconds=float(self.duration_combo.currentData()),
             overtime_enabled=bool(self.overtime_chk.isChecked()),
             seed=int(self.seed_spin.value()),
-            deterministic=bool(self.det_chk.isChecked()),
+            temperature=float(self.temp_spin.value()),
             map_name=str(self.map_combo.currentData()),
             bot_specs_override=custom,
         )

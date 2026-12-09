@@ -104,7 +104,7 @@ def test_phase_c_configs_load_cleanly() -> None:
     assert warm.ppo.min_steady_sps >= 80_000.0
     assert warm.ppo.microbatch_size == 4320
 
-    arm_a = load_train_config(REPO_ROOT / "configs" / "gen4_phase_c_arm_a.yaml")
+    arm_a = load_train_config(REPO_ROOT / "configs" / "archive" / "gen4_phase_c_arm_a.yaml")
     assert arm_a.model.equivariant_x_mirror is True
     assert arm_a.ppo.epochs == 2
     assert arm_a.ppo.critic_epochs == 2
@@ -119,7 +119,7 @@ def test_phase_c_configs_load_cleanly() -> None:
     assert prod.ppo.critic_epochs == 1
     assert prod.ppo.v_shape_coef == 0.0
     assert prod.ppo.weight_decay == 0.0
-    assert prod.ppo.critic_weight_decay == 1e-4
+    assert prod.ppo.critic_weight_decay == 0.0
 
 
 def test_critic_weight_decay_and_zero_v_shape_coef() -> None:

@@ -409,6 +409,17 @@ def test_mp4_export_presets_and_async_pipeline(tmp_path: Path):
     assert saved.stat().st_size > 10_000
     assert any("fps" in m and "ETA" in m for m in msgs)
 
+    # Verify exported MP4 contains BOTH H.264 video and 44.1 kHz stereo AAC audio streams
+    import subprocess
+    ffmpeg_bin = find_ffmpeg()
+    assert ffmpeg_bin is not None
+    probe = subprocess.run([ffmpeg_bin, "-i", str(saved)], capture_output=True, text=True)
+    info = probe.stderr or ""
+    assert "Video: h264" in info, f"Expected H.264 video stream in MP4:\n{info}"
+    assert "Audio: aac" in info and "44100 Hz" in info and "stereo" in info, (
+        f"Expected 44.1 kHz stereo AAC audio stream in MP4:\n{info}"
+    )
+
 
 def test_broadcast_hud_and_telemetry_pipeline():
     """Verify bot steps/Elo lookup, live player_stats tracking, and Agudo Broadcast HUD rasterization."""
@@ -466,6 +477,37 @@ def test_broadcast_hud_and_telemetry_pipeline():
         assert gb_img.getpixel((gb_pad + 20, gb_pad + 15))[3] >= 200
         assert wm_img.size[0] > 40 and bo_img.size[0] > 40 and st_img.size[0] > 40
 
+    # Verify Boost Gauge (1.55x default) + Other HUD (1.40x default) scaling & Settings sliders
+    from config import Config
+    assert Config.HUD["hud_boost_scale"][0] == pytest.approx(1.55)
+    assert Config.HUD["hud_scale"][0] == pytest.approx(1.40)
+    bo_1x, _ = AgudoBroadcastHUD.build_boost_text_image(88, 1080, boost_scale=1.0)
+    bo_2x, _ = AgudoBroadcastHUD.build_boost_text_image(88, 1080, boost_scale=2.0)
+    wm_1x, wm_pad_1x = AgudoBroadcastHUD.build_watermark_image(1080, boost_scale=1.0)
+    wm_2x, wm_pad_2x = AgudoBroadcastHUD.build_watermark_image(1080, boost_scale=2.0)
+    sb_1x, sb_p1 = AgudoBroadcastHUD.build_scoreboard_image(2, 1, 120.0, False, 1080, hud_scale=1.0)
+    sb_14, sb_p14 = AgudoBroadcastHUD.build_scoreboard_image(2, 1, 120.0, False, 1080, hud_scale=1.40)
+    pc_1x, pc_p1 = AgudoBroadcastHUD.build_player_card_image(
+        "Agudo2", 0, 5_000_000_000, 1524.0, "Agudo2", {"goals": 1, "saves": 2, "shots": 3}, False, 1080, hud_scale=1.0
+    )
+    pc_14, pc_p14 = AgudoBroadcastHUD.build_player_card_image(
+        "Agudo2", 0, 5_000_000_000, 1524.0, "Agudo2", {"goals": 1, "saves": 2, "shots": 3}, False, 1080, hud_scale=1.40
+    )
+    assert bo_2x.size[0] == pytest.approx(bo_1x.size[0] * 2.0, abs=4)
+    assert (wm_2x.size[0] - 2 * wm_pad_2x) == pytest.approx((wm_1x.size[0] - 2 * wm_pad_1x) * 2.0, abs=8)
+    assert (sb_14.size[0] - 2 * sb_p14) == pytest.approx((sb_1x.size[0] - 2 * sb_p1) * 1.40, abs=8)
+    assert (pc_14.size[0] - 2 * pc_p14) == pytest.approx((pc_1x.size[0] - 2 * pc_p1) * 1.40, abs=8)
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5 import QtWidgets
+    from ui import QEditConfigWidget
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    cfg_obj = Config()
+    panel = QEditConfigWidget(cfg_obj)
+    assert "hud_boost_scale" in panel._hud_widgets
+    assert "hud_scale" in panel._hud_widgets
+
 
 def test_agudo_exclusive_fennec_mesh_and_obsidian_stadium():
     """Verify the widebody Fennec/Integrale mesh, strict Agudo-only routing, and dark cyber Obsidian stadium build."""
@@ -506,6 +548,195 @@ def test_agudo_exclusive_fennec_mesh_and_obsidian_stadium():
     mesh, crowd = rl_maps.build_obsidian(seed=51)
     assert mesh.ndim == 2 and mesh.shape[1] == 8 and len(mesh) > 10_000
     assert crowd.ndim == 2 and crowd.shape[1] == 8 and len(crowd) > 500
+
+    # 4. Octane.obj wheel alignment & symmetrical outer alloy hubs (all 4 corners)
+    import numpy as np
+    import renderer as rl_renderer
+
+    oct_npz = rl_renderer._octane_from_obj(
+        rl_renderer.DATA_DIR_PATH + "Octane.obj",
+        rl_renderer.DATA_DIR_PATH + "T_Octane_B.png",
+    )
+    wc = oct_npz["wheel_centers"]
+    wr = oct_npz["wheel_radius"]
+    for k in range(4):
+        # Tire bottom at rest sits flush with RocketSim ground plane (-17.0) so axles stay aligned
+        bottom_z = float(wc[k, 2] - wr[k])
+        assert abs(bottom_z - (-17.0)) < 0.35, f"w{k} bottom_z={bottom_z:.2f} misaligned from -17.0"
+        wm = oct_npz[f"w{k}_mat"].reshape(-1, 3)
+        # All 4 wheels must have identical symmetrical recessed alloy hub faces (zero missing hubs)
+        assert int((wm[:, 2] == 3.0).sum()) >= 64
+        assert np.all((wm == 3.0).all(axis=1) == (wm == 3.0).any(axis=1))
+
+
+def test_procedural_sound_stems_and_audio_mixer():
+    """Verify all 46 generated WAV sound keys exist, load cleanly, and mix stereo audio without clipping."""
+    import json
+    import sys
+    import wave
+    import numpy as np
+
+    vis_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "player", "vis"))
+    if vis_dir not in sys.path:
+        sys.path.insert(0, vis_dir)
+    import audio as rl_audio
+    from config import Config
+
+    sounds_dir = Path(vis_dir) / "data" / "sounds"
+    manifest_path = sounds_dir / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Every single sound key triggered by renderer.py + continuous engine/boost/pad loops must exist
+    required_keys = {
+        "jump_local", "jump_other", "doublejump_local", "doublejump_other",
+        "dodge_local", "dodge_other", "flipreset_local", "flipreset_other",
+        "land_local", "land_other", "body_local", "body_other", "supersonic",
+        "ball_hit_close", "ball_hit_mid", "ball_hit_far",
+        "ball_bounce_floor_close", "ball_bounce_floor_mid", "ball_bounce_floor_far",
+        "ball_bounce_wall_close", "ball_bounce_wall_mid", "ball_bounce_wall_far",
+        "ball_post_close", "ball_post_mid", "ball_post_far", "ball_post_ping",
+        "bump_0", "bump_1", "bump_2", "bump_3",
+        "demo", "demo_small_local", "demo_small_other", "demolish_stinger",
+        "pad_pickup", "pad_pickup_small", "pad_respawn_end", "pad_respawn_loop",
+        "goal_explosion_default", "goal_explosion", "goal_horn",
+        "boost_start", "boost_loop", "boost_end", "engine_idle", "engine_rev",
+    }
+    assert required_keys.issubset(manifest.keys())
+    for key in required_keys:
+        entry = manifest[key]
+        assert entry["files"]
+        assert entry["category"] in Config.SOUND_MIX
+        for fn in entry["files"]:
+            wav_p = sounds_dir / fn
+            assert wav_p.is_file(), f"Missing stem WAV: {wav_p}"
+            with wave.open(str(wav_p), "rb") as wf:
+                assert wf.getframerate() == 44100
+                assert wf.getsampwidth() == 2
+                assert wf.getnframes() > 1000
+
+    # Verify headless Audio mixer loads all stems and renders clean non-clipping stereo PCM
+    a = rl_audio.Audio(volume=0.8)
+    a.sync_config(Config())
+    a.set_listener((0.0, 0.0, 150.0), (1.0, 0.0, 0.0))
+    a.set_active(True)
+    a.play("ball_hit_close", (180.0, 200.0, 100.0), 0.9, local=True)
+    a.play("goal_horn", None, 0.8, local=True)
+    a.update_boost({0: ((0.0, 0.0, 17.0), True, 1600.0)})
+    a.update_engine({"pos": (0.0, 0.0, 17.0), "dt": 1 / 60, "v_fwd": 1200.0, "on_ground": True,
+                     "throttle": 1.0, "steer": 0.0, "boosting": True, "speed": 1200.0})
+    a.update_pad_respawn([(0, (300.0, 100.0, 40.0), 0.65)])
+    blk = a.mix_block(2048)
+    assert blk.shape == (2048, 2)
+    assert np.all(np.isfinite(blk))
+    assert float(np.max(np.abs(blk))) > 0.05
+    assert float(np.max(np.abs(blk))) <= 1.0
+
+    a.stop_all()
+    a.set_active(False)
+    blk_silent = a.mix_block(1024)
+    assert float(np.max(np.abs(blk_silent))) < 1e-4
+
+    # Verify PhysicalEngineSynth upshifts through 5 gears, triggers overrun on lift, and keeps near-zero DC
+    a.set_active(True)
+    assert a._engine_synth is not None
+    gears_seen: set[int] = set()
+    eng_chunks = []
+    for i in range(180):
+        spd = 2200.0 * (i / 180.0)
+        a.update_engine({"dt": 1 / 60, "v_fwd": spd, "speed": spd, "on_ground": True, "throttle": 1.0, "boosting": False})
+        gears_seen.add(a._engine_synth.gear)
+        eng_chunks.append(a.mix_block(735))
+    assert gears_seen == {0, 1, 2, 3, 4}, f"Expected all 5 gears, saw {gears_seen}"
+    max_overrun = 0.0
+    for i in range(60):
+        spd = max(400.0, 2200.0 - 25.0 * i)
+        a.update_engine({"dt": 1 / 60, "v_fwd": spd, "speed": spd, "on_ground": True, "throttle": 0.0, "boosting": False})
+        max_overrun = max(max_overrun, a._engine_synth.overrun)
+        eng_chunks.append(a.mix_block(735))
+    assert max_overrun > 0.5, f"Expected off-throttle overrun burble, got {max_overrun:.3f}"
+    eng_audio = np.concatenate(eng_chunks, axis=0)
+    assert np.all(np.isfinite(eng_audio))
+    assert 0.04 < float(np.sqrt(np.mean(eng_audio ** 2))) < 0.45
+    assert abs(float(np.mean(eng_audio))) < 0.005
+    a.close()
+
+
+def test_temperature_sampling_default_and_setup_ui():
+    """Verify default temperature=0.3 in MatchConfig & Setup UI, plus _sample_logits temperature behavior."""
+    import torch
+    from rl.eval.bots import _sample_logits
+
+    cfg_def = MatchConfig(blue_bots=["script:atba"], orange_bots=["script:atba"])
+    assert cfg_def.temperature == pytest.approx(0.3)
+    assert cfg_def.effective_temperature() == pytest.approx(0.3)
+    assert MatchConfig(blue_bots=["script:atba"], orange_bots=["script:atba"], deterministic=True).effective_temperature() == 0.0
+    assert MatchConfig(blue_bots=["script:atba"], orange_bots=["script:atba"], temperature=0.0).effective_temperature() == 0.0
+
+    torch.manual_seed(123)
+    logits = torch.tensor([2.0, 1.8, 0.2, -1.0], dtype=torch.float32)
+    assert all(int(_sample_logits(logits, 0.0).item()) == 0 for _ in range(20))
+    samples_03 = [int(_sample_logits(logits, 0.3).item()) for _ in range(200)]
+    assert 0 in samples_03 and 1 in samples_03
+    assert samples_03.count(3) == 0  # near-zero probability for low-logit action at T=0.3
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5 import QtWidgets
+    from player.setup_ui import MatchSetupWidget
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    w = MatchSetupWidget()
+    assert w.temp_spin.value() == pytest.approx(0.3)
+    assert w.build_config().temperature == pytest.approx(0.3)
+    w.temp_spin.setValue(0.0)
+    assert w.build_config().effective_temperature() == 0.0
+
+
+def test_model_library_display_name_overrides(tmp_path: Path):
+    """Verify player-only Model Library display name overrides, persistence, reset, and UI menu."""
+    from player.bot_registry import (
+        discover_bots,
+        load_display_name_overrides,
+        save_display_name_overrides,
+    )
+
+    ov_path = tmp_path / "player_model_names.json"
+    assert load_display_name_overrides(ov_path) == {}
+
+    save_display_name_overrides({"script:atba": "Striker Alpha", "ext:nexto": "Nexto Prime"}, ov_path)
+    loaded = load_display_name_overrides(ov_path)
+    assert loaded == {"script:atba": "Striker Alpha", "ext:nexto": "Nexto Prime"}
+
+    with_ov = {s.bot_id: s.display_name for s in discover_bots(apply_overrides=True, overrides_path=ov_path)}
+    without_ov = {s.bot_id: s.display_name for s in discover_bots(apply_overrides=False, overrides_path=ov_path)}
+    assert with_ov["script:atba"] == "Striker Alpha"
+    assert without_ov["script:atba"] != "Striker Alpha"
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5 import QtWidgets
+    from player.setup_ui import ModelLibraryDialog
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    dlg = ModelLibraryDialog(overrides_path=ov_path)
+    assert dlg.table.rowCount() >= 4
+    # Locate script:atba row and edit its Player Display Name
+    atba_row = next(
+        r for r in range(dlg.table.rowCount())
+        if dlg.table.item(r, 3) is not None and dlg.table.item(r, 3).text() == "script:atba"
+    )
+    assert dlg.table.item(atba_row, 2).text() == "Striker Alpha"
+    dlg.table.item(atba_row, 2).setText("Apex Bot")
+    saved = dlg.apply_and_save()
+    assert saved["script:atba"] == "Apex Bot"
+    assert load_display_name_overrides(ov_path)["script:atba"] == "Apex Bot"
+
+    # Reset all reverts back to defaults cleanly
+    dlg._reset_all()
+    cleared = dlg.apply_and_save()
+    assert "script:atba" not in cleared
+
+
+
 
 
 

@@ -746,13 +746,13 @@ void main() {
     else if (v_mat == 2) { base = vec3(0.015, 0.015, 0.017); ks = 0.10; gloss = 14.0;  env = 0.04;
                            emis = glowCol * wheelGlow * 1.6; }
     else if (v_mat == 3) {
-        // Procedural forged 5-spoke rally alloy wheel (clean dark barrel + crisp spokes; spinning molten lip ticks on Agudo!)
+        // Procedural forged 5-spoke rally alloy wheel (clean dark barrel + crisp spokes + solid alloy outer lip)
         float rw = length(v_loc.xz);
         float ang = atan(v_loc.z, v_loc.x);
         float spoke = smoothstep(0.42, 0.78, 0.5 + 0.5 * cos(ang * 5.0));
         float hub = 1.0 - smoothstep(1.8, 2.7, rw);
-        float lip = smoothstep(6.2, 7.2, rw) * (1.0 - smoothstep(8.2, 9.6, rw));
-        float metal_mask = clamp(max(max(hub, lip * 0.85), spoke * smoothstep(1.6, 2.6, rw) * (1.0 - smoothstep(7.4, 8.6, rw))), 0.0, 1.0);
+        float lip = smoothstep(6.2, 7.1, rw);
+        float metal_mask = clamp(max(max(hub, lip * 0.90), spoke * smoothstep(1.6, 2.5, rw)), 0.0, 1.0);
         vec3 alloy = agudoBody == 1 ? vec3(0.24, 0.27, 0.32) : vec3(0.56, 0.60, 0.66);
         vec3 pocket = vec3(0.018, 0.020, 0.025);
         base = mix(pocket, alloy, metal_mask);

@@ -173,6 +173,18 @@ def _drive_toward(
     return _legal_or_fallback(act, action_mask)
 
 
+def _sample_logits(logits: torch.Tensor, temperature: float) -> torch.Tensor:
+    """Return argmax indices when temperature <= 0, else temperature-scaled categorical samples along dim=-1."""
+    t = float(temperature)
+    if t <= 0.0:
+        return logits.argmax(dim=-1)
+    scaled = logits.float() / t
+    probs = torch.softmax(scaled, dim=-1)
+    flat = probs.reshape(-1, probs.shape[-1])
+    picks = torch.multinomial(flat, 1).squeeze(-1)
+    return picks.reshape(probs.shape[:-1])
+
+
 # ---------------------------------------------------------------------------
 # 1) agudo2 EntityTx Checkpoint Policy Adapter
 # ---------------------------------------------------------------------------
@@ -183,12 +195,17 @@ class EntityTxPolicy:
         *,
         device: str | torch.device = "cpu",
         deterministic: bool = True,
+        temperature: float | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.model, self.meta, _ = load_checkpoint_bundle(bundle_dir, device=self.device)
         self.model.eval()
         self.is_factored = bool(getattr(self.model, "is_factored", False))
-        self.deterministic = deterministic
+        if temperature is None:
+            self.temperature = 0.0 if deterministic else 1.0
+        else:
+            self.temperature = max(0.0, float(temperature))
+        self.deterministic = bool(self.temperature <= 0.0)
         self.name = f"{self.meta.run_name}@step{self.meta.step}"
 
     def reset(self) -> None:
@@ -208,18 +225,15 @@ class EntityTxPolicy:
         em = entity_mask.unsqueeze(0).to(self.device)
         am = action_mask.unsqueeze(0).to(self.device)
         logits = self.model.actor_logits(e, em, am)
+        temp = 0.0 if self.deterministic else max(0.0, float(self.temperature))
         if self.is_factored:
-            if self.deterministic:
+            if temp <= 0.0:
                 _, ctrl = greedy_factored_controls(logits)
             else:
                 act_m = factored_active_axis_mask(e, am)
-                _, ctrl, _ = sample_factored_gumbel_max(logits, act_m)
+                _, ctrl, _ = sample_factored_gumbel_max(logits / temp, act_m)
             return ctrl[0].detach().cpu().numpy().astype(np.float32, copy=False)
-        if self.deterministic:
-            idx = int(logits.argmax(dim=-1).item())
-        else:
-            probs = torch.softmax(logits, dim=-1)
-            idx = int(torch.multinomial(probs, 1).item())
+        idx = int(_sample_logits(logits, temp).item())
         return ACTION_TABLE_90[idx].copy()
 
     @torch.no_grad()
@@ -240,10 +254,8 @@ class EntityTxPolicy:
         em = entity_mask.unsqueeze(0).to(self.device)
         am = action_mask.unsqueeze(0).to(self.device)
         logits = self.model.actor_logits(e, em, am)
-        if self.deterministic:
-            return int(logits.argmax(dim=-1).item())
-        probs = torch.softmax(logits, dim=-1)
-        return int(torch.multinomial(probs, 1).item())
+        temp = 0.0 if self.deterministic else max(0.0, float(self.temperature))
+        return int(_sample_logits(logits, temp).item())
 
 
 def policy_act_controls(
@@ -438,8 +450,10 @@ class LondonBot:
         rlbot_dir: str | Path = "third_party_bots/redd",
         *,
         device: str | torch.device = "cpu",
+        temperature: float = 0.0,
     ) -> None:
         self.device = torch.device(device)
+        self.temperature = max(0.0, float(temperature))
         root = Path(rlbot_dir)
         sh_jit = torch.jit.load(str(root / "shared_head.lt"), map_location="cpu")
         pol_jit = torch.jit.load(str(root / "policy.lt"), map_location="cpu")
@@ -577,7 +591,7 @@ class LondonBot:
         x = torch.from_numpy(np.stack(obs_list, axis=0)).to(self.device)
         logits = self.policy(self.shared_head(x)).cpu()
         masked = logits.masked_fill(~action_masks.cpu().bool(), -1e9)
-        idxs = masked.argmax(dim=-1).numpy().astype(np.int32)
+        idxs = _sample_logits(masked, self.temperature).numpy().astype(np.int32)
         return idxs, ACTION_TABLE_90[idxs].copy()
 
     @torch.no_grad()
@@ -593,7 +607,7 @@ class LondonBot:
         x = torch.from_numpy(obs_np).unsqueeze(0).to(self.device)
         logits = self.policy(self.shared_head(x)).squeeze(0).cpu()
         masked = logits.masked_fill(~action_mask.bool(), -1e9)
-        idx = int(masked.argmax().item())
+        idx = int(_sample_logits(masked, self.temperature).item())
         self._prev_action = ACTION_TABLE_90[idx].copy()
         return idx
 
@@ -646,8 +660,10 @@ class ChronosBot:
         rlbot_dir: str | Path = "third_party_bots/chronos",
         *,
         device: str | torch.device = "cpu",
+        temperature: float = 0.0,
     ) -> None:
         self.device = torch.device(device)
+        self.temperature = max(0.0, float(temperature))
         root = Path(rlbot_dir)
         sh_path = root / "shared_head.lt"
         if not sh_path.is_file():
@@ -867,7 +883,7 @@ class ChronosBot:
     ) -> tuple[np.ndarray, np.ndarray]:
         del need_action90
         logits = self.act_batch_world_logits(arena_states, player_indices, action_masks)
-        idxs = logits.argmax(dim=-1).numpy().astype(np.int32)
+        idxs = _sample_logits(logits, self.temperature).numpy().astype(np.int32)
         return idxs, ACTION_TABLE_90[idxs].copy()
 
     @torch.no_grad()
@@ -885,7 +901,7 @@ class ChronosBot:
             action_mask.unsqueeze(0),
             use_last_controls=False,
         ).squeeze(0)
-        idx = int(logits.argmax().item())
+        idx = int(_sample_logits(logits, self.temperature).item())
         self._prev_action = ACTION_TABLE_90[idx].copy()
         return idx
 
@@ -905,8 +921,10 @@ class NextoBot:
         model_path: str | Path = "third_party_bots/nexto/nexto-model.pt",
         *,
         device: str | torch.device = "cpu",
+        temperature: float = 0.0,
     ) -> None:
         # Nexto's traced TorchScript graph hardcodes `torch.device("cpu")` on internal
+        self.temperature = max(0.0, float(temperature))
         # action-embedding constants, so it must always execute on CPU (also fastest at B=1).
         del device
         self.device = torch.device("cpu")
@@ -1025,7 +1043,7 @@ class NextoBot:
             kvs.append(kv)
             ms.append(m)
         out, _ = self.actor((torch.cat(qs, dim=0), torch.cat(kvs, dim=0), torch.cat(ms, dim=0)))
-        idxs = out.reshape(len(arena_states), -1).argmax(dim=-1).cpu().numpy().astype(np.int32)
+        idxs = _sample_logits(out.reshape(len(arena_states), -1), self.temperature).cpu().numpy().astype(np.int32)
         return idxs, ACTION_TABLE_90[idxs].copy()
 
     @torch.no_grad()
@@ -1040,7 +1058,7 @@ class NextoBot:
         obs = self.build_obs(arena_state, player_idx)
         out, _ = self.actor(obs)
         logits = out.reshape(-1).cpu()
-        idx = int(logits.argmax().item())
+        idx = int(_sample_logits(logits, self.temperature).item())
         self._prev_action = ACTION_TABLE_90[idx].copy()
         return idx
 
@@ -1085,8 +1103,10 @@ class NectoBot:
         model_path: str | Path = "third_party_bots/necto/necto-model.pt",
         *,
         device: str | torch.device = "cpu",
+        temperature: float = 0.0,
     ) -> None:
         del device
+        self.temperature = max(0.0, float(temperature))
         self.device = torch.device("cpu")
         self.actor = torch.jit.load(str(model_path), map_location=self.device)
         self.actor.eval()
@@ -1181,7 +1201,7 @@ class NectoBot:
         del entity_obs, entity_mask, action_mask
         obs = self.build_obs(arena_state, player_idx)
         out, _ = self.actor(obs)
-        heads = [int(h.reshape(-1).argmax().item()) for h in out]
+        heads = [int(_sample_logits(h.reshape(-1), self.temperature).item()) for h in out]
         th = float(heads[0] - 1)
         st = float(heads[1] - 1)
         ju = float(heads[2])
@@ -1209,7 +1229,7 @@ class NectoBot:
             ms.append(m)
         out, _ = self.actor((torch.cat(qs, dim=0), torch.cat(kvs, dim=0), torch.cat(ms, dim=0)))
         bsz = len(arena_states)
-        h_arr = [h.reshape(bsz, -1).argmax(dim=-1).cpu().numpy() for h in out]
+        h_arr = [_sample_logits(h.reshape(bsz, -1), self.temperature).cpu().numpy() for h in out]
         th = (h_arr[0] - 1).astype(np.float32)
         st_v = (h_arr[1] - 1).astype(np.float32)
         ju = h_arr[2].astype(np.float32)
@@ -1242,7 +1262,7 @@ class NectoBot:
     ) -> int:
         obs = self.build_obs(arena_state, player_idx)
         out, _ = self.actor(obs)
-        heads = [int(h.reshape(-1).argmax().item()) for h in out]
+        heads = [int(_sample_logits(h.reshape(-1), self.temperature).item()) for h in out]
         th = float(heads[0] - 1)
         st = float(heads[1] - 1)
         ju = float(heads[2])
@@ -1301,8 +1321,10 @@ class ElementBot:
         model_path: str | Path = "third_party_bots/element/model.p",
         *,
         device: str | torch.device = "cpu",
+        temperature: float = 0.0,
     ) -> None:
         import pickle
+        self.temperature = max(0.0, float(temperature))
 
         self.device = torch.device(device)
         self.actor = _ElementActor(input_dim=107, categoricals=5, bernoullis=3)
@@ -1400,8 +1422,8 @@ class ElementBot:
         obs_np = self.build_obs_107(arena_state, player_idx)
         x = torch.from_numpy(obs_np).unsqueeze(0).to(self.device)
         cat_logits, ber_logits = self.actor(x)
-        a_cat = cat_logits.argmax(dim=2).squeeze(0).cpu().numpy().astype(np.float32)
-        a_ber = ber_logits.argmax(dim=2).squeeze(0).cpu().numpy().astype(np.float32)
+        a_cat = _sample_logits(cat_logits, self.temperature).squeeze(0).cpu().numpy().astype(np.float32)
+        a_ber = _sample_logits(ber_logits, self.temperature).squeeze(0).cpu().numpy().astype(np.float32)
         raw8 = np.concatenate([a_cat, a_ber], axis=0) + self._ACTION_TRANS
         self._prev_action = raw8.copy()
         ctrl8 = raw8.copy()
@@ -1426,8 +1448,8 @@ class ElementBot:
         ]
         x = torch.from_numpy(np.stack(obs_list, axis=0)).to(self.device)
         cat_logits, ber_logits = self.actor(x)
-        a_cat = cat_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
-        a_ber = ber_logits.argmax(dim=2).cpu().numpy().astype(np.float32)
+        a_cat = _sample_logits(cat_logits, self.temperature).cpu().numpy().astype(np.float32)
+        a_ber = _sample_logits(ber_logits, self.temperature).cpu().numpy().astype(np.float32)
         ctrls = np.concatenate([a_cat, a_ber], axis=1) + self._ACTION_TRANS[None, :]
         jump_mask = ctrls[:, 5] > 0.0
         ctrls[jump_mask, 3] = 0.0
@@ -1459,8 +1481,8 @@ class ElementBot:
         obs_np = self.build_obs_107(arena_state, player_idx)
         x = torch.from_numpy(obs_np).unsqueeze(0).to(self.device)
         cat_logits, ber_logits = self.actor(x)
-        a_cat = cat_logits.argmax(dim=2).squeeze(0).cpu().numpy().astype(np.float32)
-        a_ber = ber_logits.argmax(dim=2).squeeze(0).cpu().numpy().astype(np.float32)
+        a_cat = _sample_logits(cat_logits, self.temperature).squeeze(0).cpu().numpy().astype(np.float32)
+        a_ber = _sample_logits(ber_logits, self.temperature).squeeze(0).cpu().numpy().astype(np.float32)
         raw8 = np.concatenate([a_cat, a_ber], axis=0) + self._ACTION_TRANS
         self._prev_action = raw8.copy()
         ctrl8 = raw8.copy()

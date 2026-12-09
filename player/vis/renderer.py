@@ -194,6 +194,12 @@ def _octane_from_obj(obj_path, tex_path):
     all_n = np.concatenate(nrm).reshape(-1, 3, 3)
     all_m = np.concatenate(mat).reshape(-1, 3)
 
+    # Octane.obj sits ~4.45 uu higher than RocketSim's ground contact (tire bottoms at z ~ -12.5 instead of -17.0).
+    # Shifting the entire chassis + axles + wheel centers down together keeps the wheels dead-aligned with the
+    # axle struts at rest while sitting flush on the pitch (z = -17.0 in car local space).
+    all_p = all_p.copy()
+    all_p[:, :, 2] -= 4.45
+
     # Split the 4 wheel tires+rims out of Octane.obj via connected components (with |y| >= 20 to
     # leave the fixed chassis and axle struts untouched — zero fender or body triangles included).
     n_tris = len(all_p)
@@ -257,7 +263,7 @@ def _octane_from_obj(obj_path, tex_path):
     }
 
     default_centers = np.array(
-        [[51.0, -25.7, -1.8], [51.0, 25.7, -1.8], [-32.9, -26.6, -0.4], [-32.9, 26.6, -0.4]],
+        [[51.0, -25.7, -6.28], [51.0, 25.7, -6.28], [-32.9, -26.6, -4.81], [-32.9, 26.6, -4.81]],
         "f4",
     )
     default_radii = np.array([10.6, 10.6, 12.2, 12.2], "f4")
@@ -266,27 +272,20 @@ def _octane_from_obj(obj_path, tex_path):
 
     for w_idx, wm in enumerate(wheel_masks):
         if wm.any():
-            wp_tri = all_p[wm]
-            wn_tri = _smooth_crease_normals(wp_tri, crease_deg=52.0)
-            wp = wp_tri.reshape(-1, 3)
-            wn = wn_tri.reshape(-1, 3)
-            wmat = all_m[wm].reshape(-1).copy()
-            # Bounding-box center keeps the wheel rotation pivot dead-center on the axle
+            wp = all_p[wm].reshape(-1, 3)
+            # Bounding-box center keeps the wheel rotation pivot dead-center on the axle strut
             ctr = 0.5 * (wp.min(axis=0) + wp.max(axis=0))
             rad = 0.5 * max(float(wp[:, 0].max() - wp[:, 0].min()), float(wp[:, 2].max() - wp[:, 2].min()))
-            local_p = (wp - ctr).astype("f4")
-            # Classify recessed alloy rim face (r < 0.72 * R on side face) as brushed-silver metal (mat=3),
-            # keeping outer tire sidewall & tread as matte rubber (mat=2).
-            r_hub = np.hypot(local_p[:, 0], local_p[:, 2])
-            side_face = np.abs(wn[:, 1]) > 0.35
-            rim_mask = (r_hub < rad * 0.72) & (side_face | (r_hub < rad * 0.62))
-            wmat[:] = 2.0
-            wmat[rim_mask] = 3.0
+            wid = max(7.4, float(wp[:, 1].max() - wp[:, 1].min()) + 0.5)
+            outer_sign = -1.0 if ctr[1] < 0.0 else 1.0
+            # Build clean symmetrical 32-segment beveled wheel (fixes Octane.obj's missing rear-left hub disc
+            # and provoking-vertex jagged rim artifacts while matching exact radius, width & axle center!)
+            w_pos, w_nrm, w_mat = fennec_mesh._build_rally_wheel(rad, wid, outer_sign, n_seg=32)
             centers[w_idx] = ctr.astype("f4")
             radii[w_idx] = float(rad)
-            out[f"w{w_idx}_pos"] = local_p
-            out[f"w{w_idx}_nrm"] = wn.astype("f4")
-            out[f"w{w_idx}_mat"] = wmat.astype("f4")
+            out[f"w{w_idx}_pos"] = w_pos.astype("f4")
+            out[f"w{w_idx}_nrm"] = w_nrm.astype("f4")
+            out[f"w{w_idx}_mat"] = w_mat.astype("f4")
         else:
             out[f"w{w_idx}_pos"] = np.zeros((0, 3), "f4")
             out[f"w{w_idx}_nrm"] = np.zeros((0, 3), "f4")
@@ -326,7 +325,7 @@ class RSVRenderer:
     tools/headless_test.py drives it with a standalone GL context to render PNGs + benchmark with no
     window at all."""
 
-    def __init__(self):
+    def __init__(self, *, offline_audio: bool = False):
 
         self.config = Config()
 
@@ -389,7 +388,9 @@ class RSVRenderer:
         self._quad_vao = None
 
         # Game audio + effects (created in init_gl once a context exists; audio needs no GL).
-        self.audio = rl_audio.Audio()
+        self.audio = rl_audio.Audio(offline=offline_audio)
+        if hasattr(self.audio, "sync_config"):
+            self.audio.sync_config(self.config)
         self.fx = None
         self._boost_last = {}          # car index -> last time it was boosting (sound hold)
         self._spectated_now = -1
@@ -496,7 +497,8 @@ class RSVRenderer:
             return
         bh = getattr(self, "_broadcast_hud", None)
         if bh is not None:
-            bh.render_status_banner(self.render_target, width, height, text)
+            hud_scale = float(getattr(self.config, "hud_scale", 1.40))
+            bh.render_status_banner(self.render_target, width, height, text, hud_scale=hud_scale)
             return
         s = height / 1080.0
         cap = max(18.0, 32.0 * s)
@@ -567,8 +569,10 @@ class RSVRenderer:
         if getattr(self, "fennec_wheel_rig", None) is not None:
             self.fennec_wheel_rig.cars.clear()
         self._snd_gates = {}
+        if getattr(self, "audio", None) is not None:
+            self.audio.stop_all()
 
-    MAP_KEYS = {Qt.Key_Up: "valley", Qt.Key_Left: "temple", Qt.Key_Right: "paris", Qt.Key_Down: "space"}
+    MAP_KEYS = {Qt.Key_Up: "valley", Qt.Key_Left: "temple", Qt.Key_Right: "paris", Qt.Key_Down: "space", Qt.Key_M: "obsidian"}
 
     def _theme_programs(self):
         return (self.prog_rl_arena, self.prog_car, self.prog_ball, self.prog_sky, self.prog_stadium, self.prog_pad,
@@ -1106,6 +1110,7 @@ class RSVRenderer:
             scorer = str(ginfo.get("scorer", "") or "")
             speed_kph = float(ginfo.get("speed_kph", 0.0) or 0.0)
             g_team = int(ginfo.get("team", team)) if "team" in ginfo else int(team)
+            hud_scale = float(getattr(self.config, "hud_scale", 1.40))
             bh.render_goal_banner(
                 self.render_target,
                 width,
@@ -1115,6 +1120,7 @@ class RSVRenderer:
                 speed_kph,
                 alpha=a,
                 scale=scale,
+                hud_scale=hud_scale,
             )
             return
         core, glow, aspect, glyph_frac = self._banner_textures(team)
@@ -1281,14 +1287,14 @@ class RSVRenderer:
             if os.path.exists(cache_npz):
                 try:
                     cached = np.load(cache_npz)
-                    if int(cached.get("cache_ver", [0])[0]) == 3 and abs(float(cached.get("obj_mtime", [0.0])[0]) - obj_mtime) < 1.0:
+                    if int(cached.get("cache_ver", [0])[0]) == 4 and abs(float(cached.get("obj_mtime", [0.0])[0]) - obj_mtime) < 1.0:
                         oct_npz = {k: cached[k] for k in cached.files}
                 except Exception:
                     oct_npz = None
             if oct_npz is None:
                 oct_npz = _octane_from_obj(obj_path, DATA_DIR_PATH + "T_Octane_B.png")
                 try:
-                    np.savez(cache_npz, cache_ver=np.array([3], "i4"), obj_mtime=np.array([obj_mtime], "f8"), **oct_npz)
+                    np.savez(cache_npz, cache_ver=np.array([4], "i4"), obj_mtime=np.array([obj_mtime], "f8"), **oct_npz)
                 except OSError:
                     pass
         oct_inter = np.concatenate([oct_npz["pos"], oct_npz["nrm"], oct_npz["mat"][:, None]], 1).astype("f4")
@@ -2911,6 +2917,8 @@ class RSVRenderer:
         # (the projection mirrors x, see the negative aspect above).
         fwd_v = safe_normalize(Vector3(camera_target_pos) - Vector3(camera_pos))
         scr_right = safe_normalize(fastvec.cross((0.0, 0.0, 1.0), fwd_v))
+        if hasattr(self.audio, "sync_config"):
+            self.audio.sync_config(self.config)
         self.audio.set_listener(camera_pos, scr_right)
 
         spectated = self.spectate_idx if 0 <= self.spectate_idx < len(state.car_states) else -1
@@ -3462,6 +3470,8 @@ class RSVRenderer:
         ss_target = 0.0
         foe = None
         bh = getattr(self, "_broadcast_hud", None)
+        boost_scale = float(getattr(self.config, "hud_boost_scale", 1.55))
+        hud_scale = float(getattr(self.config, "hud_scale", 1.40))
         boost_cx = None
         if spectated >= 0:
             spectated_car = state.car_states[spectated]
@@ -3472,16 +3482,22 @@ class RSVRenderer:
                     ss_target = 1.0
                     foe = self._heading_point(vel_, width, height)
                 if bh is not None:
-                    boost_cx = bh.render_boost(self.render_target, width, height, spectated_car.boost_amount)
+                    boost_cx = bh.render_boost(
+                        self.render_target, width, height, spectated_car.boost_amount, boost_scale=boost_scale
+                    )
                 else:
                     self.render_boost_hud(width, height, spectated_car.boost_amount, spectated_car.team_num)
             if bh is not None:
                 p_meta = getattr(state_manager, "player_meta", [])
                 p_stats = getattr(state_manager, "player_stats", [])
-                bh.render_player_card(self.render_target, width, height, spectated, p_meta, p_stats)
+                bh.render_player_card(
+                    self.render_target, width, height, spectated, p_meta, p_stats, hud_scale=hud_scale
+                )
         if bh is not None:
-            bh.render_scoreboard(self.render_target, width, height, getattr(state_manager, "scoreboard", None))
-            bh.render_watermark(self.render_target, width, height, center_x=boost_cx)
+            bh.render_scoreboard(
+                self.render_target, width, height, getattr(state_manager, "scoreboard", None), hud_scale=hud_scale
+            )
+            bh.render_watermark(self.render_target, width, height, center_x=boost_cx, boost_scale=boost_scale)
         else:
             self.render_scoreboard_hud(width, height, getattr(state_manager, "scoreboard", None))
         if self.show_phys_hud and self.window_mode:   # live window only: video exports never carry the physics overlay

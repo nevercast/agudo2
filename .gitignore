@@ -29,6 +29,7 @@ data/
 player/vis/data/*cache*.npy
 player/vis/data/*cache*.npz
 player/vis/rsv_settings.json
+player/vis/player_model_names.json
 runs/
 checkpoints/
 wandb/
@@ -40,9 +41,9 @@ wandb/
 .env.*
 !.env.example
 bin/
-tools/runpod_mcp/state.json
-tools/runpod_mcp/state.json.*
-tools/runpod_mcp/*.state.json
+tools/gpu_mcp/state.json
+tools/gpu_mcp/state.json.*
+tools/gpu_mcp/*.state.json
 
 # Dashboard local artifacts & secrets
 dashboard/.env.local

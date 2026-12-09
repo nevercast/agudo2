@@ -370,6 +370,7 @@ class RippleBot:
         *,
         base_path: str | Path | None = None,
         mode: str | RippleActionMode = RippleActionMode.DETERMINISTIC,
+        temperature: float = 1.0,
         stochastic_kickoffs: bool = False,
         seed: int = 0,
         collision_meshes_dir: str | Path = "assets",
@@ -377,6 +378,7 @@ class RippleBot:
     ) -> None:
         self.model_path = Path(model_path)
         self.mode = RippleActionMode(mode)
+        self.temperature = max(0.0, float(temperature))
         self.stochastic_kickoffs = bool(stochastic_kickoffs)
         self.base_seed = int(seed)
         self.name = name or f"external_ripple_v1_1_{self.mode.value}"
@@ -658,13 +660,14 @@ class RippleBot:
         logits = self.model(obs)
         self.last_logits = logits.copy()
         mode = RippleActionMode.STOCHASTIC if force_stochastic else self.mode
-        if mode == RippleActionMode.DETERMINISTIC:
+        if mode == RippleActionMode.DETERMINISTIC or (mode == RippleActionMode.STOCHASTIC and self.temperature <= 0.0):
             return logits.argmax(axis=-1)
-        log_policy = _log_softmax(logits)
         if mode == RippleActionMode.STOCHASTIC:
+            log_policy = _log_softmax(logits / self.temperature)
             cdf = np.cumsum(np.exp(log_policy), axis=-1)
             u = self.rng.random((len(logits), 1))
             return np.minimum((u >= cdf).sum(axis=-1), logits.shape[-1] - 1)
+        log_policy = _log_softmax(logits)
         assert self.base_model is not None
         log_base = _log_softmax(self.base_model(obs))
         weight = log_policy if mode == RippleActionMode.KL else log_base

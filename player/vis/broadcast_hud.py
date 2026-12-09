@@ -464,16 +464,22 @@ class AgudoBroadcastHUD:
     # 1. Top-Center Scoreboard                                           #
     # ------------------------------------------------------------------ #
     @staticmethod
+    def _clamp_hud_scale(hud_scale: float) -> float:
+        return max(0.5, min(2.0, float(hud_scale)))
+
+    @staticmethod
     def build_scoreboard_image(
         score_blue: int,
         score_orange: int,
         time_left: float,
         is_overtime: bool,
         height: int,
+        hud_scale: float = 1.40,
     ) -> tuple[Image.Image, int]:
+        sc = AgudoBroadcastHUD._clamp_hud_scale(hud_scale)
         s = max(0.55, height / 1080.0)
         ss = 2
-        k = s * ss
+        k = s * sc * ss
 
         mins, secs = divmod(max(0, int(round(time_left))), 60)
         clock_str = f"+{mins}:{secs:02d}" if is_overtime else f"{mins}:{secs:02d}"
@@ -583,16 +589,26 @@ class AgudoBroadcastHUD:
         final_img = final_ss.resize((final_ss.width // ss, final_ss.height // ss), Image.Resampling.LANCZOS)
         return final_img, pad_ss // ss
 
-    def render_scoreboard(self, target: Any, width: int, height: int, scoreboard: dict[str, Any] | None) -> None:
+    def render_scoreboard(
+        self,
+        target: Any,
+        width: int,
+        height: int,
+        scoreboard: dict[str, Any] | None,
+        *,
+        hud_scale: float = 1.40,
+    ) -> None:
         if not scoreboard:
             return
+        sc = self._clamp_hud_scale(hud_scale)
+        scale_q = int(round(sc * 100.0))
         sb = int(scoreboard.get("score_blue", 0) or 0)
         so = int(scoreboard.get("score_orange", 0) or 0)
         tl = max(0, int(round(float(scoreboard.get("time_left", 0.0) or 0.0))))
         ot = bool(scoreboard.get("is_overtime", False))
-        key = (sb, so, tl, ot, height)
+        key = (sb, so, tl, ot, height, scale_q)
         if self._q_scoreboard.key != key:
-            img, pad = self.build_scoreboard_image(sb, so, float(tl), ot, height)
+            img, pad = self.build_scoreboard_image(sb, so, float(tl), ot, height, hud_scale=sc)
             self._upload_image(self._q_scoreboard, key, img, pad_px=pad)
 
         s = max(0.55, height / 1080.0)
@@ -602,19 +618,24 @@ class AgudoBroadcastHUD:
         self._draw_slot(self._q_scoreboard, target, width, height, x, top_y)
 
     # ------------------------------------------------------------------ #
-    # 2. Bottom-Right Agudo Watermark (Always Visible)                   #
+    # 2. Bottom-Right Agudo Watermark (Scales & Aligns With Boost Gauge) #
     # ------------------------------------------------------------------ #
     @staticmethod
-    def build_watermark_image(height: int) -> tuple[Image.Image, int]:
+    def _clamp_boost_scale(boost_scale: float) -> float:
+        return max(0.5, min(2.5, float(boost_scale)))
+
+    @staticmethod
+    def build_watermark_image(height: int, boost_scale: float = 1.55) -> tuple[Image.Image, int]:
+        sc = AgudoBroadcastHUD._clamp_boost_scale(boost_scale)
         s = max(0.55, height / 1080.0)
         ss = 2
-        k = s * ss
+        k = s * sc * ss
 
-        f_mark = _load_font("sans_bold", int(round(20 * k)))
+        f_mark = _load_font("sans_bold", max(10, int(round(20 * k))))
         track = 0.26 * 20.0 * k
-        tick_w = max(3, int(round(3 * k)))
-        tick_h = max(18, int(round(24 * k)))
-        gap = int(round(11 * k))
+        tick_w = max(2, int(round(3 * k)))
+        tick_h = max(12, int(round(24 * k)))
+        gap = max(4, int(round(11 * k)))
 
         probe = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
         agud_w, text_h, _, text_t = _text_size(probe, "AGUD", f_mark, tracking=track)
@@ -650,20 +671,33 @@ class AgudoBroadcastHUD:
         final_img = with_sh.resize((with_sh.width // ss, with_sh.height // ss), Image.Resampling.LANCZOS)
         return final_img, pad_ss // ss
 
-    def render_watermark(self, target: Any, width: int, height: int, *, center_x: float | None = None) -> None:
-        key = height
+    def _ensure_watermark(self, height: int, boost_scale: float = 1.55) -> tuple[float, float]:
+        sc = self._clamp_boost_scale(boost_scale)
+        scale_q = int(round(sc * 100.0))
+        key = (height, scale_q)
         if self._q_watermark.key != key:
-            img, pad = self.build_watermark_image(height)
+            img, pad = self.build_watermark_image(height, boost_scale=sc)
             self._upload_image(self._q_watermark, key, img, pad_px=pad)
+        vis_w = float(self._q_watermark.w - 2 * self._q_watermark.pad)
+        vis_h = float(self._q_watermark.h - 2 * self._q_watermark.pad)
+        return vis_w, vis_h
 
+    def render_watermark(
+        self,
+        target: Any,
+        width: int,
+        height: int,
+        *,
+        center_x: float | None = None,
+        boost_scale: float = 1.55,
+    ) -> None:
+        vis_w, vis_h = self._ensure_watermark(height, boost_scale=boost_scale)
         s = max(0.55, height / 1080.0)
         margin_r = round(36.0 * s)
-        margin_b = round(20.0 * s)
-        vis_w = self._q_watermark.w - 2 * self._q_watermark.pad
-        vis_h = self._q_watermark.h - 2 * self._q_watermark.pad
+        margin_b = round(16.0 * s)
         if center_x is not None:
-            # Center directly on the boost dial's vertical axis, clamped inside right safe margin
-            x = min(width - margin_r * 0.5 - vis_w, center_x - vis_w * 0.5)
+            # Center directly on the boost dial's vertical axis, clamped inside safe horizontal margins
+            x = max(margin_r * 0.5, min(width - margin_r * 0.5 - vis_w, center_x - vis_w * 0.5))
         else:
             x = width - margin_r - vis_w
         y = height - margin_b - vis_h
@@ -673,15 +707,16 @@ class AgudoBroadcastHUD:
     # 3. Bottom-Right Circular Boost Gauge (Stacked Above Watermark)     #
     # ------------------------------------------------------------------ #
     @staticmethod
-    def build_boost_image(boost_int: int, height: int) -> tuple[Image.Image, int]:
+    def build_boost_image(boost_int: int, height: int, boost_scale: float = 1.55) -> tuple[Image.Image, int]:
+        sc = AgudoBroadcastHUD._clamp_boost_scale(boost_scale)
         s = max(0.55, height / 1080.0)
         ss = 2
-        k = s * ss
+        k = s * sc * ss
 
-        diam = int(round(148 * k))
-        stroke = max(5, int(round(8.5 * k)))
+        diam = max(48, int(round(148 * k)))
+        stroke = max(3, int(round(8.5 * k)))
         rim_w = max(1, int(round(1.5 * k)))
-        inset = max(5, int(round(8 * k)))
+        inset = max(4, int(round(8 * k)))
 
         card = Image.new("RGBA", (diam, diam), (0, 0, 0, 0))
         d = ImageDraw.Draw(card)
@@ -700,7 +735,7 @@ class AgudoBroadcastHUD:
             d.arc(arc_box, start=135.0, end=end_deg, fill=arc_col, width=stroke)
 
         # Center bold tabular boost numeral
-        f_num = _load_font("mono_bold", int(round(46 * k)))
+        f_num = _load_font("mono_bold", max(14, int(round(46 * k))))
         num_str = str(boost_int)
         nw, nh, nl, nt = _text_size(d, num_str, f_num)
         num_col = COL_TEXT_DIM if boost_int <= 0 else (COL_AMBER_HI if boost_int >= 95 else COL_TEXT)
@@ -712,7 +747,7 @@ class AgudoBroadcastHUD:
         )
 
         # Crisp "BOOST" micro-label tucked into the open bottom gap of the 270 deg arc
-        f_lbl = _load_font("sans_bold", int(round(12.5 * k)))
+        f_lbl = _load_font("sans_bold", max(8, int(round(12.5 * k))))
         lbl_track = 0.14 * 12.5 * k
         lw, lh, _, lt = _text_size(d, "BOOST", f_lbl, tracking=lbl_track)
         _draw_tracked_text(
@@ -731,18 +766,19 @@ class AgudoBroadcastHUD:
         return final_img, pad_ss // ss
 
     @staticmethod
-    def build_boost_text_image(boost_int: int, height: int) -> tuple[Image.Image, int]:
+    def build_boost_text_image(boost_int: int, height: int, boost_scale: float = 1.55) -> tuple[Image.Image, int]:
         """Rasterize ONLY the crisp tabular boost numeral + 'BOOST' label (drawn over the GPU HDR shader ring)."""
+        sc = AgudoBroadcastHUD._clamp_boost_scale(boost_scale)
         s = max(0.55, height / 1080.0)
         ss = 2
-        k = s * ss
+        k = s * sc * ss
 
-        diam = int(round(148 * k))
-        inset = max(5, int(round(8 * k)))
+        diam = max(48, int(round(148 * k)))
+        inset = max(4, int(round(8 * k)))
         card = Image.new("RGBA", (diam, diam), (0, 0, 0, 0))
         d = ImageDraw.Draw(card)
 
-        f_num = _load_font("mono_bold", int(round(46 * k)))
+        f_num = _load_font("mono_bold", max(14, int(round(46 * k))))
         num_str = str(boost_int)
         nw, nh, nl, nt = _text_size(d, num_str, f_num)
         num_x = (diam - nw) * 0.5 - nl
@@ -761,7 +797,7 @@ class AgudoBroadcastHUD:
         num_col = COL_TEXT_DIM if boost_int <= 0 else ((255, 244, 224, 255) if boost_int >= 90 else COL_TEXT)
         d.text((num_x, num_y), num_str, font=f_num, fill=num_col)
 
-        f_lbl = _load_font("sans_bold", int(round(12.5 * k)))
+        f_lbl = _load_font("sans_bold", max(8, int(round(12.5 * k))))
         lbl_track = 0.14 * 12.5 * k
         lw, lh, _, lt = _text_size(d, "BOOST", f_lbl, tracking=lbl_track)
         lbl_col = COL_AMBER_HI if boost_int >= 85 else COL_TEXT_MUTE
@@ -778,18 +814,32 @@ class AgudoBroadcastHUD:
         final_img = card.resize((card.width // ss, card.height // ss), Image.Resampling.LANCZOS)
         return final_img, 0
 
-    def render_boost(self, target: Any, width: int, height: int, boost_amount: float) -> float:
+    def render_boost(
+        self,
+        target: Any,
+        width: int,
+        height: int,
+        boost_amount: float,
+        *,
+        boost_scale: float = 1.55,
+    ) -> float:
         """Render the GPU HDR glowing boost gauge + crisp numeral overlay; return horizontal center x."""
+        sc = self._clamp_boost_scale(boost_scale)
+        scale_q = int(round(sc * 100.0))
         boost_clamped = max(0.0, min(100.0, float(boost_amount)))
         b_int = int(round(boost_clamped))
-        key = (b_int, height)
+        key = (b_int, height, scale_q)
         if self._q_boost.key != key:
-            img, pad = self.build_boost_text_image(b_int, height)
+            img, pad = self.build_boost_text_image(b_int, height, boost_scale=sc)
             self._upload_image(self._q_boost, key, img, pad_px=pad)
 
+        # Ensure watermark metrics for exact vertical clearance directly above the scaled Agudo mark
+        _wm_w, wm_h = self._ensure_watermark(height, boost_scale=sc)
         s = max(0.55, height / 1080.0)
         margin_r = round(36.0 * s)
-        margin_b = round(62.0 * s)
+        wm_margin_b = round(16.0 * s)
+        gap_y = round(10.0 * s * (0.6 + 0.4 * sc))
+        margin_b = wm_margin_b + wm_h + gap_y
         diam = float(self._q_boost.w)
         x = width - margin_r - diam
         y = height - margin_b - diam
@@ -839,10 +889,12 @@ class AgudoBroadcastHUD:
         stats: dict[str, int],
         show_assists: bool,
         height: int,
+        hud_scale: float = 1.40,
     ) -> tuple[Image.Image, int]:
+        sc = AgudoBroadcastHUD._clamp_hud_scale(hud_scale)
         s = max(0.55, height / 1080.0)
         ss = 2
-        k = s * ss
+        k = s * sc * ss
 
         card_w = int(round(404 * k))
         rad = max(2, int(round(5 * k)))
@@ -1012,10 +1064,14 @@ class AgudoBroadcastHUD:
         spectated: int,
         player_meta: list[dict[str, Any]],
         player_stats: list[dict[str, int]],
+        *,
+        hud_scale: float = 1.40,
     ) -> None:
         # Hide cleanly in Overview / Free camera mode
         if spectated < 0 or spectated >= len(player_meta):
             return
+        sc = self._clamp_hud_scale(hud_scale)
+        scale_q = int(round(sc * 100.0))
         meta = player_meta[spectated]
         stats = player_stats[spectated] if spectated < len(player_stats) else {}
         show_assists = len(player_meta) > 2
@@ -1031,10 +1087,10 @@ class AgudoBroadcastHUD:
             int(stats.get("saves", 0)),
             int(stats.get("shots", 0)),
         )
-        key = (spectated, name, team, steps, elo, category, st_key, show_assists, height)
+        key = (spectated, name, team, steps, elo, category, st_key, show_assists, height, scale_q)
         if self._q_player.key != key:
             img, pad = self.build_player_card_image(
-                name, team, steps, elo, category, stats, show_assists, height
+                name, team, steps, elo, category, stats, show_assists, height, hud_scale=sc
             )
             self._upload_image(self._q_player, key, img, pad_px=pad)
 
@@ -1055,10 +1111,12 @@ class AgudoBroadcastHUD:
         scorer_name: str,
         speed_kph: float,
         height: int,
+        hud_scale: float = 1.40,
     ) -> tuple[Image.Image, int]:
+        sc = AgudoBroadcastHUD._clamp_hud_scale(hud_scale)
         s = max(0.55, height / 1080.0)
         ss = 2
-        k = s * ss
+        k = s * sc * ss
 
         headline = "BLUE SCORED" if team == 0 else "ORANGE SCORED"
         team_col = COL_BLUE if team == 0 else COL_ORANGE
@@ -1124,10 +1182,15 @@ class AgudoBroadcastHUD:
         *,
         alpha: float = 1.0,
         scale: float = 1.0,
+        hud_scale: float = 1.40,
     ) -> None:
-        key = (int(team) & 1, str(scorer_name or ""), int(round(speed_kph)), height)
+        sc = self._clamp_hud_scale(hud_scale)
+        scale_q = int(round(sc * 100.0))
+        key = (int(team) & 1, str(scorer_name or ""), int(round(speed_kph)), height, scale_q)
         if self._q_goal.key != key:
-            img, pad = self.build_goal_banner_image(int(team) & 1, str(scorer_name or ""), float(speed_kph), height)
+            img, pad = self.build_goal_banner_image(
+                int(team) & 1, str(scorer_name or ""), float(speed_kph), height, hud_scale=sc
+            )
             self._upload_image(self._q_goal, key, img, pad_px=pad)
 
         vis_w = (self._q_goal.w - 2 * self._q_goal.pad) * scale
@@ -1137,10 +1200,11 @@ class AgudoBroadcastHUD:
         self._draw_slot(self._q_goal, target, width, height, x, y, scale=scale, alpha=alpha)
 
     @staticmethod
-    def build_status_banner_image(text: str, height: int) -> tuple[Image.Image, int]:
+    def build_status_banner_image(text: str, height: int, hud_scale: float = 1.40) -> tuple[Image.Image, int]:
+        sc = AgudoBroadcastHUD._clamp_hud_scale(hud_scale)
         s = max(0.55, height / 1080.0)
         ss = 2
-        k = s * ss
+        k = s * sc * ss
 
         raw = str(text or "").strip().replace("!", "")
         rad = max(2, int(round(4 * k)))
@@ -1198,7 +1262,7 @@ class AgudoBroadcastHUD:
             ImageDraw.Draw(bar_layer).rectangle([0, 0, card_w, bar_h - 1], fill=accent)
             mask = Image.new("L", (card_w, card_h), 0)
             ImageDraw.Draw(mask).rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=rad, fill=255)
-            card.paste(bar_layer, (0, 0), mask)
+            _composite_clipped(card, bar_layer, mask)
             d = ImageDraw.Draw(card)
             d.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=rad, outline=COL_BORDER_EMPH, width=bw)
             _draw_tracked_text(d, (card_w - lw) * 0.5, bar_h + py - lt, label, f_lbl, COL_TEXT, tracking=track)
@@ -1208,12 +1272,22 @@ class AgudoBroadcastHUD:
         final_img = with_sh.resize((with_sh.width // ss, with_sh.height // ss), Image.Resampling.LANCZOS)
         return final_img, pad_ss // ss
 
-    def render_status_banner(self, target: Any, width: int, height: int, text: str) -> None:
+    def render_status_banner(
+        self,
+        target: Any,
+        width: int,
+        height: int,
+        text: str,
+        *,
+        hud_scale: float = 1.40,
+    ) -> None:
         if not text:
             return
-        key = (str(text), height)
+        sc = self._clamp_hud_scale(hud_scale)
+        scale_q = int(round(sc * 100.0))
+        key = (str(text), height, scale_q)
         if self._q_status.key != key:
-            img, pad = self.build_status_banner_image(str(text), height)
+            img, pad = self.build_status_banner_image(str(text), height, hud_scale=sc)
             self._upload_image(self._q_status, key, img, pad_px=pad)
 
         vis_w = self._q_status.w - 2 * self._q_status.pad

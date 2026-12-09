@@ -27,9 +27,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--orange", nargs="+", default=None, help="1-3 bot IDs for Orange team (headless mode)")
     parser.add_argument("--duration", type=float, default=300.0, help="Regulation seconds (default 300 = 5:00)")
     parser.add_argument("--seed", type=int, default=42, help="Match kickoff RNG seed")
-    parser.add_argument("--map", type=str, default="paris", choices=["paris", "temple", "valley", "space"])
+    parser.add_argument(
+        "--map",
+        type=str,
+        default="obsidian",
+        choices=["obsidian", "paris", "temple", "valley", "space"],
+    )
     parser.add_argument("--no-overtime", action="store_true", help="Disable sudden-death overtime on ties")
-    parser.add_argument("--stochastic", action="store_true", help="Use stochastic action sampling")
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.3,
+        help="Bot action sampling temperature (0.0 = deterministic greedy, default 0.3)",
+    )
+    parser.add_argument("--deterministic", action="store_true", help="Force deterministic greedy actions (temperature=0.0)")
+    parser.add_argument("--stochastic", action="store_true", help="Alias for full stochastic sampling (temperature=1.0)")
     parser.add_argument("--save-replay", type=str, default=None, help="Path to write .agudo.json.gz replay")
     parser.add_argument("--export-mp4", type=str, default=None, help="Path to export MP4 video via BeautifulVis + ffmpeg")
     parser.add_argument("--mp4-size", type=str, default="1280x720", help="MP4 resolution WxH (default 1280x720)")
@@ -47,13 +59,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             blue = args.blue or ["script:atba"]
             orange = args.orange or ["script:atba"]
+            temp = 0.0 if args.deterministic else (1.0 if args.stochastic else float(args.temperature))
             cfg = MatchConfig(
                 blue_bots=blue,
                 orange_bots=orange,
                 regulation_seconds=args.duration,
                 overtime_enabled=not args.no_overtime,
                 seed=args.seed,
-                deterministic=not args.stochastic,
+                temperature=temp,
                 map_name=args.map,
             )
             replay = simulate_match(
