@@ -238,8 +238,10 @@ def main() -> None:
         g_cmd.append("--push-telemetry")
     subprocess.run(g_cmd, cwd=str(REPO_ROOT), env=env_eval, check=True)
     g_rep = json.loads(gauntlet_out.read_text(encoding="utf-8"))
-    cand_name = g_rep.get("candidate", "")
-    bt_row = next((r for r in g_rep.get("bt_ratings", []) if r.get("name") == cand_name), {})
+    cand_info = g_rep.get("candidate", {})
+    cand_name = cand_info.get("name", "") if isinstance(cand_info, dict) else str(cand_info)
+    elo_rows = g_rep.get("joint_elo", g_rep.get("bt_ratings", []))
+    bt_row = next((r for r in elo_rows if r.get("name") == cand_name), {})
     print(
         f"[3/4] 8-Anchor Gauntlet complete | Elo={bt_row.get('elo')} +- {bt_row.get('se')}",
         flush=True,

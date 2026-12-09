@@ -166,18 +166,21 @@ Bundle all 3 Rust changes into one build cycle:
 
 ---
 
-### Phase 3 — Tier-1 Strict Single-Variable GPU Ablations (Days 4–8, `9` Arms / `5.5B` Steps, `~$3.60–$4.50` GPU Cost)
-*Sequential waterfall reusing each locked `500M` predecessor checkpoint as the next gate's zero-cost Control (eliminates 3 redundant Control runs, saving `1.5B` steps / `~$1.00–$1.20` with zero confounders since seed, warmstart, and codebase are identical!).*
-- **Gate 1 (`Exp 1.4` — Action Space, `2` arms / `2.0B`):** `discrete90` (`1.0B`, saving `500M` checkpoint!) vs `factored8` (`1.0B`). Both arms face the **exact same `discrete90` Zoo pool** at full `_StackedBmmOpponents` speed (`mirror_fraction=0.50`, `sim.max_episode_seconds=60.0`, `subgame=12.0s`, `ko=[0.40,0.35,0.35]`, `per_mode_norm=False`, `scalar` MSE critic, `ep=1/ce=1`). Report `0M` Elo, `1.0B` Elo, and `0M -> 1.0B` `ΔElo`.
-- **Gate 2 (`Exp 1.1a -> 1.1c -> 1.1b` — Sequential Waterfall, `3` new `500M` arms / `1.5B`):** Reuses Gate 1's `500M` `discrete90` checkpoint (`subgame=12s, ko=[0.40,0.35,0.35], per_mode_norm=False`) as zero-cost `Control`, changing strictly 1 variable over its locked predecessor (all starting from `gen5_sl_d90_warm_scalar_0m`):
-  - `Arm 1.1a` (Horizon only, vs Gate-1 `500M` Control): `subgame_max_episode_seconds=25.0`.
-  - `Arm 1.1c` (KO Weight only, vs locked `1.1a` winner): `group_kickoff_weights=[0.15, 0.15, 0.15]`, `min_kickoff_floor=0.10`.
-  - `Arm 1.1b` (Per-Mode Adv Norm only, vs locked `1.1c` winner): `normalize_advantages_per_mode=True`.
-- **Gate 3 (`Exp 1.3a / 1.3b / 1.3c` — Critic Plasticity, `3` new `500M` arms / `1.5B`):** Reuses Gate 2's locked `500M` winner (already trained `0M -> 500M` from `gen5_sl_d90_warm_scalar_0m` on the exact locked Gate-2 config!) as zero-cost `Control` (`scalar MSE, ce=1, redo=False`), and runs 3 new `500M` arms cleanly from `gen5_sl_d90_warm_hlgauss_0m` (matched actor weights & `6M` critic warmup budget, zero carryover; using Gate-B calibrated `critic_max_grad_norm`):
-  - `Arm 1.3a` (`HL-Gauss` only, vs Gate-2 locked `500M` Control): `critic_type="hl_gauss"`, `critic_epochs=1`, `redo=False`.
-  - `Arm 1.3b` (`+FFN ReDo` only, vs `1.3a`): `Arm 1.3a` + `redo_enabled=True`.
-  - `Arm 1.3c` (`+critic_epochs=2` only, vs `1.3a`): `Arm 1.3a` + `critic_epochs=2` (tests untested `ep=1/ce=2` under collector-bound async headroom!).
-- **Gate 4 (`Exp 1.5` — Mirror Fraction, `1` new `500M` arm / `0.5B`):** Reuses Gate 3's locked `500M` winner (`mirror_fraction=0.50`) as zero-cost `Control`, running 1 new `500M` arm with ONLY `mirror_fraction: 0.25`.
+### Phase 3 — Tier-1 Strict Single-Variable GPU Ablations (**COMPLETED** — `8` Arms / `4.0B` Steps, `~$2.15` Vast RTX 5080 Cost)
+*All Phase 3 gates, 8-anchor Gauntlets (`1,024` games merged into canonical `ledger.sqlite`: `23` candidates, `2,378` games), mechanical probes, and `12` × 90-game 3-mode H2Hs (`1,080` games) are completed and triple-mirrored across Cloudflare R2 (`s3://agudo`), local disk, and Google Drive (`G:\My Drive\agudo2`).*
+- **Gate 1 (`Exp 1.4` — Action Space):** **`discrete90` LOCKED** by user decision after Phase 2 `0M` matched warmstart (`gen5_sl_d90_0m = 803.1 ± 63.4` unified Elo vs `gen5_sl_f8_0m = 499.7 ± 68.8` unified Elo = **`+303.4 Elo`**; `1.0B` `factored8` comparison skipped).
+- **Gate 2 (`Exp 1.1a -> 1.1c -> 1.1b` — Horizon, KO Weight, Per-Mode Adv Norm):**
+  - `p3_ctrl_d90_scalar` (`subgame=12.0s`, `ko=[0.40,0.35,0.35]`, `per_mode_norm=False`, `scalar`): Unified Elo **`702.4 ± 65.6`** (`c_rk=48.2, c_drm=0.52`).
+  - `p3_g2_11a_sub25` (`subgame=25.0s` ONLY): Unified Elo **`995.6 ± 57.7`** (**`+293.2 Elo`**, non-overlapping 95% CIs!), London `50.0%` (`OP 45–47`), 90g H2H vs `ctrl` `57.8% ± 5.2%` (`OP 179–95`, `pair_OP_GD = +1.87 [+0.60, +3.14]`, `p = 0.0049`). **Verdict: `GO` — LOCK `subgame_max_episode_seconds: 25.0`.**
+  - `p3_g2_11c_ko15` (`ko=[0.15,0.15,0.15]` ONLY): Unified Elo **`763.1 ± 64.4`** (`-232.5 Elo`), 90g H2H vs `11a` **`38.9% ± 5.1%`** (`p = 0.0446`, `OP 155–209`, `pair_OP_GD = -1.20`, `p = 0.0032`). **Verdict: `NO-GO` — KEEP `[0.40, 0.35, 0.35]`.**
+  - `p3_g2_11b_pmn` (`normalize_advantages_per_mode=True` ONLY): Unified Elo **`926.1 ± 59.6`** (`-69.5 Elo`), 90g H2H vs `11a` `57.2%` (`pair_OP_GD = +0.82`), **FAILED external Gauntlet OP guard** (`London 62.5%` was `KO 135–98 / OP 0–41`; `Nexto 0% OP 21–68`; `Ripple OP 0–42`). **Verdict: `NO-GO` — KEEP `normalize_advantages_per_mode: false`.**
+- **Gate 3 (`Exp 1.3a / 1.3b / 1.3c` — Critic Plasticity):**
+  - `p3_g3_13a_hlgauss` (`HL-Gauss 51-bin`, FP32, `critic_max_grad_norm=5.0`, `ce=1`, `redo=False`): Eliminated critic collapse (**`c_rk = 109.9`** vs scalar `47.4`, **`c_drm = 0.05`** vs `0.52`, `c_drm_ffn = 0.00`) at **`0%` SPS loss** (`192.8k` vs `192.6k`). Won EVERY direct 90g H2H (`52.8%` vs `11a`, `59.4%` vs `1.3b`, `67.2%` vs `1.3c`, `71.1%` vs `1.5`) AND crushed Gen-4 `10.34B` **`73.3% ± 4.7%`** (`p < 0.0001`, `OP 204–93`, `pair_OP_GD = +2.47 [+1.57, +3.36]`) in `20.7×` fewer steps! (1v1 Gauntlet unified Elo `851.8 ± 61.9`, `100%` vs Necto/Element; monitor 1v1 Nexto/London/Ripple climb in Phase 4). **Verdict: `GO` — LOCK `HL-Gauss 51-bin`.**
+  - `p3_g3_13b_hlgauss_redo` (`+redo_enabled=True`): `redo_recycled_total = 0`, lost H2H `40.6%` (`OP 42–74`, `p = 0.0135`), unified Elo `822.8 ± 62.8`. **Verdict: `NO-GO` — KEEP `redo_enabled: false`.**
+  - `p3_g3_13c_hlgauss_ce2` (`+critic_epochs=2`): `-18%` SPS tax (`157.9k`), worse plasticity (`c_rk=90.2, c_drm=0.13`), crushed in H2H `32.8%` (`OP 41–102`, `p < 0.0001`). **Verdict: `NO-GO` — KEEP `critic_epochs: 1`.**
+- **Gate 4 (`Exp 1.5` — Mirror Fraction):**
+  - `p3_g4_15_mir25` (`mirror_fraction=0.25`): Unified Elo `917.1 ± 59.8` (`0%` Nexto `0–164`), crushed in 90g H2H vs `1.3a` (`0.50`): **`28.9% ± 4.8%`** (`p = 0.0001`, `OP 89–218`, `pair_OP_GD = -2.87 [-4.08, -1.65]`, `p < 0.0001`). **Verdict: `NO-GO` — LOCK `mirror_fraction: 0.50`.**
+- **Locked Phase 4 Config:** [configs/gen5_core_4b.yaml](file:///c:/Users/jneve/Desktop/Projects/agudo2/configs/gen5_core_4b.yaml) (ready for `0M -> 4B` scaling from `runs/zoo_seeds/gen5_sl_d90_warm_hlgauss_0m`).
 
 ---
 
