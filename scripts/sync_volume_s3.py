@@ -83,9 +83,11 @@ def _resolve_backend(args: argparse.Namespace) -> tuple[str, str, str, str, str]
     """Return (endpoint, region, bucket, access_key, secret_key)."""
     use_r2 = bool(os.environ.get("R2_ACCESS_KEY_ID") or os.environ.get("R2_ENDPOINT")) and not args.legacy_runpod
     if use_r2:
-        endpoint = (args.endpoint or os.environ.get("R2_ENDPOINT") or "").strip()
+        endpoint = (args.endpoint or os.environ.get("R2_ENDPOINT") or "").strip().rstrip("/")
         region = (args.region or os.environ.get("R2_REGION") or "auto").strip()
         bucket = (args.bucket or os.environ.get("R2_BUCKET") or "agudo2").strip()
+        if bucket and endpoint.endswith(f"/{bucket}"):
+            endpoint = endpoint[: -(len(bucket) + 1)]
         ak = (os.environ.get("R2_ACCESS_KEY_ID") or "").strip()
         sk = (os.environ.get("R2_SECRET_ACCESS_KEY") or "").strip()
         if not endpoint or not ak or not sk:

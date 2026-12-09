@@ -29,9 +29,11 @@ def _load_env(env_paths: tuple[Path, ...]) -> None:
 
 def _make_client():
     if os.environ.get("R2_ACCESS_KEY_ID") and os.environ.get("R2_ENDPOINT"):
-        endpoint = os.environ["R2_ENDPOINT"].strip()
+        endpoint = os.environ["R2_ENDPOINT"].strip().rstrip("/")
         region = os.environ.get("R2_REGION", "auto").strip()
         bucket = os.environ.get("R2_BUCKET", "agudo2").strip()
+        if bucket and endpoint.endswith(f"/{bucket}"):
+            endpoint = endpoint[: -(len(bucket) + 1)]
         ak = os.environ["R2_ACCESS_KEY_ID"].strip()
         sk = os.environ["R2_SECRET_ACCESS_KEY"].strip()
     else:
