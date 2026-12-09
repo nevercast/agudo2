@@ -56,6 +56,11 @@ class ModelConfig:
     activation: str = "silu"
     use_bf16: bool = True
     equivariant_x_mirror: bool = False    # Opt-in exact x>=0 left-right equivariance inside EntityTx
+    critic_type: str = "scalar"           # scalar | hl_gauss
+    critic_hl_bins: int = 51
+    critic_hl_vmin: float = -1.0
+    critic_hl_vmax: float = 1.0
+    critic_hl_sigma_ratio: float = 0.75
 
 
 @dataclass
@@ -87,8 +92,13 @@ class PPOConfig:
     weight_decay: float = 0.0
     critic_weight_decay: float | None = None  # Optional decoupled critic AdamW weight decay (defaults to weight_decay)
     max_grad_norm: float = 0.5
+    critic_max_grad_norm: float | None = None  # Optional separate critic grad-clip threshold (defaults to max_grad_norm)
     target_kl: float = 0.03               # Early-stop PPO epochs if approx_kl > 1.5 * target_kl (0=off)
     normalize_advantages: bool = True
+    normalize_advantages_per_mode: bool = False  # Normalize advantages independently per mode slice (1v1/2v2/3v3)
+    redo_enabled: bool = False            # Periodic in-place FFN ReDo recycling on critic_trunk
+    redo_interval_iters: int = 500
+    redo_tau: float = 0.025
     use_bf16: bool = True
     compile_learner: bool = True
     compile_learner_mode: str = "max-autotune-no-cudagraphs"  # "default" or "max-autotune-no-cudagraphs"
@@ -107,6 +117,7 @@ class PPOConfig:
     init_from_bundle: str | None = None        # Branch a fresh step=0 run copying BOTH actor & critic weights (warm critic!)
     init_load_train_state: bool = False        # Also restore Adam optimizer moments from init_from_bundle (zero cold-Adam shock!)
     init_actor_from_bundle: str | None = None  # Branch a fresh run at step=0 copying ONLY actor weights (fresh critic!)
+    init_hl_critic_path: str | None = None     # Optional HL-Gauss critic weights path to load into critic_trunk/critic_head
     reset_critic_on_resume: bool = False  # Re-init critic trunk/head/optimizer on checkpoint resume
     kl_prior_bundle: str | None = None    # Optional frozen SL checkpoint bundle for KL-to-prior crossover
     kl_prior_coef_start: float = 0.0      # KL-to-prior weight start (decays to kl_prior_coef_end)

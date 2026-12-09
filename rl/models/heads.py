@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -609,3 +611,70 @@ class TwoHeadCritic(nn.Module):
         with torch.amp.autocast(device_type=features.device.type, enabled=False):
             f32 = features.float()
             return self.v_sparse(f32).squeeze(-1), self.v_shape(f32).squeeze(-1)
+
+
+class HLGaussTwoHeadCritic(nn.Module):
+    """2-Head Value Decomposition with FP32 HL-Gauss categorical V_sparse and scalar V_shape.
+
+    Implements Farebrother et al. (ICML 2024) Histogram-Loss Gaussian classification on V_sparse
+    strictly in FP32 outside autocast, while preserving scalar V_shape and the standard
+    `forward(features) -> (v_sparse, v_shape)` contract.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        num_bins: int = 51,
+        v_min: float = -1.0,
+        v_max: float = 1.0,
+        sigma_ratio: float = 0.75,
+    ) -> None:
+        super().__init__()
+        if int(num_bins) < 2:
+            raise ValueError(f"HLGaussTwoHeadCritic requires num_bins >= 2, got {num_bins}")
+        if float(v_max) <= float(v_min):
+            raise ValueError(f"HLGaussTwoHeadCritic requires v_max ({v_max}) > v_min ({v_min})")
+        self.num_bins = int(num_bins)
+        self.v_min = float(v_min)
+        self.v_max = float(v_max)
+        self.sigma_ratio = float(sigma_ratio)
+        self.bin_width = (self.v_max - self.v_min) / float(self.num_bins)
+        self.sigma = max(1e-4, self.sigma_ratio * self.bin_width)
+        self._inv_sqrt2_sigma = 1.0 / (math.sqrt(2.0) * self.sigma)
+
+        self.v_sparse = nn.Linear(d_model, self.num_bins)
+        self.v_shape = nn.Linear(d_model, 1)
+        nn.init.orthogonal_(self.v_sparse.weight, gain=0.01)
+        nn.init.zeros_(self.v_sparse.bias)
+
+        edges = torch.linspace(self.v_min, self.v_max, self.num_bins + 1, dtype=torch.float32)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        self.register_buffer("bin_edges", edges, persistent=False)
+        self.register_buffer("bin_centers", centers, persistent=False)
+
+    def forward_logits_and_values(
+        self, features: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute `(logits_sparse [B, K], v_sparse [B], v_shape [B])` strictly in FP32."""
+        with torch.amp.autocast(device_type=features.device.type, enabled=False):
+            f32 = features.float()
+            logits_s = self.v_sparse(f32).float()
+            probs_s = F.softmax(logits_s, dim=-1)
+            centers = self.bin_centers.to(device=probs_s.device, dtype=torch.float32)
+            v_s = (probs_s * centers).sum(dim=-1)
+            v_h = self.v_shape(f32).float().squeeze(-1)
+            return logits_s, v_s, v_h
+
+    def forward(self, features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        _, v_s, v_h = self.forward_logits_and_values(features)
+        return v_s, v_h
+
+    def target_probs(self, y: torch.Tensor) -> torch.Tensor:
+        """Project scalar targets `y` into FP32 HL-Gauss bin probabilities `[..., num_bins]`."""
+        with torch.amp.autocast(device_type=y.device.type, enabled=False):
+            y_f = y.float().clamp(self.v_min, self.v_max)
+            edges = self.bin_edges.to(device=y_f.device, dtype=torch.float32)
+            z = (edges - y_f.unsqueeze(-1)) * self._inv_sqrt2_sigma
+            cdf = 0.5 * (1.0 + torch.erf(z))
+            probs = (cdf[..., 1:] - cdf[..., :-1]).clamp_min(0.0)
+            return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)

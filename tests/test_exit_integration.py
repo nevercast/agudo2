@@ -751,3 +751,102 @@ def test_exit_invalidates_infer_and_router_cuda_graphs(tmp_path: Path) -> None:
     assert fake_slot.graph is None
     assert runner.unified_slot._graphs == {}
     assert runner.unified_slot.graph is None
+
+
+def test_exit_rejected_no_buffer_poison_and_rejects_50_tie(tmp_path: Path) -> None:
+    """Rejected ExIt phase (including exact 50.0% tie when min_accept_winrate=0.50) must NOT
+    add samples to exit_buffer, rolls back actor bit-for-bit, and only populates buffer on accept."""
+    device = torch.device("cpu")
+    torch.manual_seed(404)
+    ecfg = _make_fast_exit_cfg(
+        eval_enabled=True,
+        rollback_on_regression=True,
+        min_accept_winrate=0.50,
+        save_pre_post_checkpoints=False,
+        ppo_aux_kl_lambda=0.05,
+    )
+    cfg = _make_tiny_runner_cfg(tmp_path, exit_cfg=ecfg)
+    model = ActorCriticEntityTx(cfg.model)
+    learner = PPOLearner(model, cfg.ppo, device)
+    buf = ExItReplayBuffer(capacity=32, device=device, target_dim=29, min_q_gain=0.0, ttl_steps=1000)
+
+    orch = ExItPhaseOrchestrator(cfg, device, tmp_path)
+    actor_before = [p.detach().clone() for p in learner.actor_params]
+
+    tie_summary = {
+        "games": 30.0,
+        "wins": 15.0,
+        "draws": 0.0,
+        "losses": 15.0,
+        "win_rate": 0.50,
+        "se": 0.0913,
+        "ci95_lo": 0.321,
+        "ci95_hi": 0.679,
+        "p_value_one_sided": 0.5,
+        "goals_post": 20.0,
+        "goals_pre": 20.0,
+        "ko_goals_post": 5.0,
+        "ko_goals_pre": 5.0,
+        "open_goals_post": 15.0,
+        "open_goals_pre": 15.0,
+    }
+    orch._grade_post_vs_pre = lambda **kwargs: (dict(tie_summary), [])  # type: ignore[method-assign]
+
+    m_tie = orch.run_phase(learner=learner, current_step=100, current_iter=5, exit_buffer=buf)
+    assert m_tie["exit/accepted"] == 0.0
+    assert m_tie["exit/rolled_back"] == 1.0
+    assert m_tie["exit/buffer_added"] == 0.0
+    assert len(buf) == 0, "Rejected ExIt phase poisoned exit_buffer!"
+    for ab, aa in zip(actor_before, learner.actor_params, strict=True):
+        assert torch.equal(ab, aa)
+
+    # Strictly winning (> 0.50) accepts and populates exit_buffer
+    win_summary = dict(tie_summary, wins=18.0, losses=12.0, win_rate=0.60)
+    orch._grade_post_vs_pre = lambda **kwargs: (dict(win_summary), [])  # type: ignore[method-assign]
+    m_win = orch.run_phase(learner=learner, current_step=200, current_iter=10, exit_buffer=buf)
+    assert m_win["exit/accepted"] == 1.0
+    assert m_win["exit/rolled_back"] == 0.0
+    assert m_win["exit/buffer_added"] > 0.0
+    assert len(buf) > 0
+
+
+def test_exit_empty_harvest_t_dim_action90_on_factored_model(tmp_path: Path) -> None:
+    """Empty harvest on a factored8 model with action_mode='action90' uses t_dim=90 cleanly."""
+    device = torch.device("cpu")
+    ecfg = _make_fast_exit_cfg(eval_enabled=False, save_pre_post_checkpoints=False)
+    ecfg.action_mode = "action90"
+    cfg = _make_tiny_runner_cfg(tmp_path, exit_cfg=ecfg)
+    model = ActorCriticEntityTx(cfg.model)
+    assert model.is_factored is True
+    learner = PPOLearner(model, cfg.ppo, device)
+    orch = ExItPhaseOrchestrator(cfg, device, tmp_path)
+
+    empty_counts = {
+        "goal_rewind": 0,
+        "high_dv": 0,
+        "uniform": 0,
+        "fallback": 0,
+        "dv_triggers": 0,
+        "dv_neg_count": 0,
+        "dv_pos_count": 0,
+        "dv_abs_sum": 0.0,
+        "dv_ball_speed_sum": 0.0,
+        "dv_ball_z_sum": 0.0,
+        "dv_near_goal_count": 0,
+        "dv_rewind_steps_sum": 0.0,
+        "dv_rewound_count": 0,
+    }
+    orch._collect_mode_states = lambda *args, **kwargs: ([], [], dict(empty_counts), [], [])  # type: ignore[method-assign]
+    seen_target_dims: list[int] = []
+    orig_refine = orch._refine_actor_ppg
+
+    def _spy_refine(*args, **kwargs):
+        seen_target_dims.append(int(kwargs["target_probs"].shape[-1]))
+        return orig_refine(*args, **kwargs)
+
+    orch._refine_actor_ppg = _spy_refine  # type: ignore[method-assign]
+    m = orch.run_phase(learner=learner, current_step=50, current_iter=2)
+    assert seen_target_dims == [90]
+    assert m["exit/roots_collected"] == 0.0
+    assert m["exit/roots_kept"] == 0.0
+    assert m["exit/accepted"] == 0.0

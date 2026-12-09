@@ -37,6 +37,9 @@ NUM_BOOST_PADS: int = _sim_core.NUM_BOOST_PADS
 TERMINAL_NOT_TERMINAL: int = _sim_core.TERMINAL_NOT_TERMINAL
 TERMINAL_NORMAL: int = _sim_core.TERMINAL_NORMAL
 TERMINAL_TRUNCATED: int = _sim_core.TERMINAL_TRUNCATED
+SETTER_KICKOFF: int = getattr(_sim_core, "SETTER_KICKOFF", 0)
+SETTER_PROCEDURAL: int = getattr(_sim_core, "SETTER_PROCEDURAL", 1)
+SETTER_SNAPSHOT: int = getattr(_sim_core, "SETTER_SNAPSHOT", 2)
 SNAPSHOT_BYTES: int = _sim_core.SNAPSHOT_BYTES
 
 init_rocketsim = _sim_core.init_rocketsim
@@ -45,6 +48,7 @@ swap_snapshot_teams = _sim_core.swap_snapshot_teams
 fill_obs_from_snapshot = _sim_core.fill_obs_from_snapshot
 snapshot_summary = _sim_core.snapshot_summary
 build_snapshot_from_state = _sim_core.build_snapshot_from_state
+action_table_90 = getattr(_sim_core, "action_table_90", None)
 RewardConfig = _sim_core.RewardConfig
 SimConfig = _sim_core.SimConfig
 GroupBufferPointers = _sim_core.GroupBufferPointers
@@ -67,11 +71,19 @@ class GroupBuffers:
     boot_indices: torch.Tensor      # [P_g]         int32
     boot_entities: torch.Tensor     # [P_g, 42, 26] float32
     boot_entity_mask: torch.Tensor  # [P_g, 42]     uint8
+    setter_modes: torch.Tensor      # [N_arenas]    uint8   (0=kickoff, 1=procedural, 2=snapshot)
 
     @classmethod
-    def allocate(cls, num_players: int, pin_memory: bool | None = None) -> "GroupBuffers":
+    def allocate(
+        cls,
+        num_players: int,
+        pin_memory: bool | None = None,
+        num_arenas: int | None = None,
+    ) -> "GroupBuffers":
         if pin_memory is None:
             pin_memory = torch.cuda.is_available()
+        if num_arenas is None:
+            num_arenas = max(1, num_players // 2)
 
         def alloc(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             return torch.zeros(shape, dtype=dtype, device="cpu", pin_memory=pin_memory)
@@ -87,11 +99,12 @@ class GroupBuffers:
             boot_indices=alloc((num_players,), torch.int32),
             boot_entities=alloc((num_players, ENTITY_COUNT, ENTITY_DIM), torch.float32),
             boot_entity_mask=alloc((num_players, ENTITY_COUNT), torch.uint8),
+            setter_modes=alloc((num_arenas,), torch.uint8),
         )
 
     def to_pointers(self) -> GroupBufferPointers:
         ptrs = GroupBufferPointers()
-        ptrs.set_ptrs(
+        kwargs = dict(
             entities=self.entities.data_ptr(),
             entity_mask=self.entity_mask.data_ptr(),
             action_mask=self.action_mask.data_ptr(),
@@ -103,6 +116,9 @@ class GroupBuffers:
             boot_entity_mask=self.boot_entity_mask.data_ptr(),
             controls=self.controls.data_ptr(),
         )
+        if BACKEND == "v3":
+            kwargs["setter_modes"] = self.setter_modes.data_ptr()
+        ptrs.set_ptrs(**kwargs)
         return ptrs
 
 
@@ -122,6 +138,7 @@ def make_sim_group(
     pin_memory: bool | None = None,
     reward_cfg=None,
     use_direct_controls: bool = False,
+    subgame_max_episode_seconds: float = 0.0,
 ) -> tuple[SimGroup, GroupBuffers]:
     cfg = SimConfig()
     cfg.num_arenas = num_arenas
@@ -131,6 +148,8 @@ def make_sim_group(
     cfg.action_delay = action_delay
     cfg.no_touch_seconds = no_touch_seconds
     cfg.max_episode_seconds = max_episode_seconds
+    if hasattr(cfg, "subgame_max_episode_seconds"):
+        cfg.subgame_max_episode_seconds = float(subgame_max_episode_seconds)
     cfg.collision_meshes_dir = str(collision_meshes_dir)
     cfg.pin_threads = pin_threads
     cfg.thread_affinity_offset = thread_affinity_offset
@@ -152,7 +171,11 @@ def make_sim_group(
         cfg.reward.potential_gamma = float(reward_cfg.potential_gamma)
 
     group = SimGroup(cfg, base_seed)
-    buffers = GroupBuffers.allocate(group.num_players, pin_memory=pin_memory)
+    buffers = GroupBuffers.allocate(
+        group.num_players,
+        pin_memory=pin_memory,
+        num_arenas=group.num_arenas,
+    )
     group.bind_buffers(buffers.to_pointers())
     return group, buffers
 
@@ -180,12 +203,16 @@ __all__ = [
     "NUM_ACTIONS",
     "NUM_BOOST_PADS",
     "RewardConfig",
+    "SETTER_KICKOFF",
+    "SETTER_PROCEDURAL",
+    "SETTER_SNAPSHOT",
     "SNAPSHOT_BYTES",
     "SimConfig",
     "SimGroup",
     "TERMINAL_NORMAL",
     "TERMINAL_NOT_TERMINAL",
     "TERMINAL_TRUNCATED",
+    "action_table_90",
     "build_snapshot_from_state",
     "fill_obs_from_snapshot",
     "init_rocketsim",

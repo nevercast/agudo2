@@ -15,7 +15,7 @@ mod py_bindings {
     use pyo3::prelude::*;
     use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
-    use crate::action_90v2::NUM_ACTIONS_90V2;
+    use crate::action_90v2::{Action90V2, NUM_ACTIONS_90V2};
     use crate::arena_group::{
         GroupBufferPointers, SimConfig, SimGroup, init_rocketsim as rust_init_rocketsim,
     };
@@ -24,6 +24,7 @@ mod py_bindings {
     use crate::rewards::{
         RewardConfig, TERMINAL_NORMAL, TERMINAL_NOT_TERMINAL, TERMINAL_TRUNCATED,
     };
+    use crate::setters::{SETTER_KICKOFF, SETTER_PROCEDURAL, SETTER_SNAPSHOT};
     use crate::snapshot::{
         ArenaSnapshot, BoostPadSymmetry, MAX_CARS, Mat3Pod, NUM_BOOST_PADS, SNAPSHOT_BYTES,
         Vec3Pod, mirror_snapshot_left_right, rotator_to_rotmat,
@@ -143,6 +144,8 @@ mod py_bindings {
         #[pyo3(get, set)]
         max_episode_seconds: f32,
         #[pyo3(get, set)]
+        subgame_max_episode_seconds: f32,
+        #[pyo3(get, set)]
         reward: Py<PyRewardConfig>,
         #[pyo3(get, set)]
         collision_meshes_dir: String,
@@ -170,6 +173,7 @@ mod py_bindings {
                 action_delay: d.action_delay,
                 no_touch_seconds: d.no_touch_seconds,
                 max_episode_seconds: d.max_episode_seconds,
+                subgame_max_episode_seconds: d.subgame_max_episode_seconds,
                 reward,
                 collision_meshes_dir: d.collision_meshes_dir,
                 pin_threads: d.pin_threads,
@@ -204,7 +208,8 @@ mod py_bindings {
             boot_indices,
             boot_entities,
             boot_entity_mask,
-            controls = 0
+            controls = 0,
+            setter_modes = 0
         ))]
         fn set_ptrs(
             &mut self,
@@ -218,6 +223,7 @@ mod py_bindings {
             boot_entities: usize,
             boot_entity_mask: usize,
             controls: usize,
+            setter_modes: usize,
         ) {
             self.inner.set_ptrs(
                 entities,
@@ -230,6 +236,7 @@ mod py_bindings {
                 boot_entities,
                 boot_entity_mask,
                 controls,
+                setter_modes,
             );
         }
     }
@@ -301,6 +308,7 @@ mod py_bindings {
                 action_delay: config.action_delay,
                 no_touch_seconds: config.no_touch_seconds,
                 max_episode_seconds: config.max_episode_seconds,
+                subgame_max_episode_seconds: config.subgame_max_episode_seconds,
                 reward: reward_cfg,
                 collision_meshes_dir: config.collision_meshes_dir.clone(),
                 pin_threads: config.pin_threads,
@@ -962,6 +970,26 @@ mod py_bindings {
         Ok(PyArenaSnapshot { inner: snap })
     }
 
+    #[pyfunction]
+    fn action_table_90() -> Vec<[f32; 8]> {
+        let ap = Action90V2::instance();
+        (0..NUM_ACTIONS_90V2)
+            .map(|i| {
+                let c = ap.to_controls(i);
+                [
+                    c.throttle,
+                    c.steer,
+                    c.pitch,
+                    c.yaw,
+                    c.roll,
+                    if c.jump { 1.0 } else { 0.0 },
+                    if c.boost { 1.0 } else { 0.0 },
+                    if c.handbrake { 1.0 } else { 0.0 },
+                ]
+            })
+            .collect()
+    }
+
     #[pymodule]
     fn _sim_core_v3(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add(
@@ -976,6 +1004,9 @@ mod py_bindings {
         m.add("TERMINAL_NOT_TERMINAL", i32::from(TERMINAL_NOT_TERMINAL))?;
         m.add("TERMINAL_NORMAL", i32::from(TERMINAL_NORMAL))?;
         m.add("TERMINAL_TRUNCATED", i32::from(TERMINAL_TRUNCATED))?;
+        m.add("SETTER_KICKOFF", SETTER_KICKOFF)?;
+        m.add("SETTER_PROCEDURAL", SETTER_PROCEDURAL)?;
+        m.add("SETTER_SNAPSHOT", SETTER_SNAPSHOT)?;
         m.add("SNAPSHOT_BYTES", SNAPSHOT_BYTES)?;
 
         m.add_function(wrap_pyfunction!(init_rocketsim, m)?)?;
@@ -984,6 +1015,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(fill_obs_from_snapshot, m)?)?;
         m.add_function(wrap_pyfunction!(snapshot_summary, m)?)?;
         m.add_function(wrap_pyfunction!(build_snapshot_from_state, m)?)?;
+        m.add_function(wrap_pyfunction!(action_table_90, m)?)?;
 
         m.add_class::<PyRewardConfig>()?;
         m.add_class::<PySimConfig>()?;
@@ -1006,10 +1038,14 @@ mod tests {
     use crate::action_90v2::{Action90V2, NUM_ACTIONS_90V2, NUM_GROUND_ACTIONS_90V2};
     use crate::arena_group::{GroupBufferPointers, SimConfig, SimGroup, init_rocketsim};
     use crate::obs_entity::{ENTITY_COUNT, ENTITY_DIM, build_entity_obs_from_snapshot};
-    use crate::rewards::{ArenaRewardState, RewardConfig, TERMINAL_NORMAL, TERMINAL_TRUNCATED};
+    use crate::rewards::{
+        ArenaRewardState, RewardConfig, TERMINAL_NORMAL, TERMINAL_NOT_TERMINAL, TERMINAL_TRUNCATED,
+    };
+    use crate::setters::{SETTER_KICKOFF, SETTER_PROCEDURAL, SETTER_SNAPSHOT};
     use crate::snapshot::{
-        ArenaSnapshot, BoostPadSymmetry, Mat3Pod, NUM_BOOST_PADS, SNAPSHOT_BYTES, Vec3Pod,
-        mirror_snapshot_left_right, rotmat_to_euler, rotator_to_rotmat, swap_snapshot_teams,
+        ArenaSnapshot, BoostPadSymmetry, MAX_BALL_ANG_VEL, MAX_CAR_ANG_VEL, Mat3Pod,
+        NUM_BOOST_PADS, SNAPSHOT_BYTES, Vec3Pod, apply_snapshot, mirror_snapshot_left_right,
+        rotmat_to_euler, rotator_to_rotmat, swap_snapshot_teams,
     };
 
     fn repo_assets_dir() -> String {
@@ -1038,7 +1074,7 @@ mod tests {
                 .enumerate()
                 .all(|(k, &v)| {
                     let act = ap.to_controls(NUM_GROUND_ACTIONS_90V2 + k);
-                    if act.jump { v == 1 } else { v == 0 }
+                    if act.jump && !act.boost { v == 1 } else { v == 0 }
                 })
         );
 
@@ -1250,6 +1286,7 @@ mod tests {
                 boot_entities.as_mut_ptr() as usize,
                 boot_entity_mask.as_mut_ptr() as usize,
                 0,
+                0,
             );
             grp.bind_buffers(ptrs).unwrap();
             grp.reset_all().unwrap();
@@ -1302,6 +1339,7 @@ mod tests {
             boot_entities.as_mut_ptr() as usize,
             boot_entity_mask.as_mut_ptr() as usize,
             controls.as_ptr() as usize,
+            0,
         );
         grp3.bind_buffers(ptrs).unwrap();
         grp3.reset_all().unwrap();
@@ -1379,5 +1417,265 @@ mod tests {
         sim.apply_goal_explosion(0.0, 5120.0, 200.0);
         sim.step_ticks(5);
         assert_eq!(sim.tick_count(), 35);
+    }
+
+    #[test]
+    fn test_action90_mask_zero_boost_with_jump() {
+        let ap = Action90V2::instance();
+
+        // Case 1: Grounded with boost == 0 (allow_jump == true)
+        let mut dry_ground = CarState::default();
+        dry_ground.set_contact_flags(true, [true; 4]);
+        dry_ground.boost = 0.0;
+        let mut mask = [0u8; NUM_ACTIONS_90V2];
+        ap.write_action_mask(&dry_ground, &mut mask);
+        for i in 0..NUM_ACTIONS_90V2 {
+            let c = ap.to_controls(i);
+            if c.boost {
+                assert_eq!(
+                    mask[i], 0,
+                    "dry ground action {i} (jump={}, boost=true) must be masked out",
+                    c.jump
+                );
+            } else if c.jump {
+                assert_eq!(mask[i], 1, "dry ground jump-only action {i} must be allowed");
+            }
+        }
+
+        // Case 2: Airborne with flip available and boost == 0 (allow_jump == true)
+        let mut dry_air_flip = CarState::default();
+        dry_air_flip.set_contact_flags(false, [false; 4]);
+        dry_air_flip.has_jumped = true;
+        dry_air_flip.has_double_jumped = false;
+        dry_air_flip.has_flipped = false;
+        dry_air_flip.air_time_since_jump = 0.2;
+        dry_air_flip.boost = 0.0;
+        let mut air_mask = [0u8; NUM_ACTIONS_90V2];
+        ap.write_action_mask(&dry_air_flip, &mut air_mask);
+        for i in 0..NUM_ACTIONS_90V2 {
+            let c = ap.to_controls(i);
+            if c.boost {
+                assert_eq!(
+                    air_mask[i], 0,
+                    "dry air action {i} (jump={}, boost=true) must be masked out",
+                    c.jump
+                );
+            } else if c.jump {
+                assert_eq!(
+                    air_mask[i], 1,
+                    "dry air flip jump-only action {i} must be allowed"
+                );
+            }
+        }
+
+        // Case 3: Grounded with boost > 0 MUST still allow jump=1 & boost=1 actions
+        let mut wet_ground = dry_ground.clone();
+        wet_ground.boost = 33.0;
+        let mut wet_mask = [0u8; NUM_ACTIONS_90V2];
+        ap.write_action_mask(&wet_ground, &mut wet_mask);
+        let mut jump_boost_count = 0usize;
+        for i in 0..NUM_ACTIONS_90V2 {
+            let c = ap.to_controls(i);
+            if c.jump && c.boost {
+                assert_eq!(wet_mask[i], 1, "boosted jump+boost action {i} must be allowed");
+                jump_boost_count += 1;
+            }
+        }
+        assert!(jump_boost_count > 0);
+    }
+
+    #[test]
+    fn test_apply_snapshot_clamps_ang_vel() {
+        init_rocketsim(&repo_assets_dir(), true).unwrap();
+        let mut arena = Arena::try_new_with_config(ArenaConfig::new(GameMode::Soccar)).unwrap();
+        let c0 = arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
+        let c1 = arena.add_car(Team::Orange, CarBodyConfig::OCTANE);
+        let ordered = [c0, c1];
+        let mut jumped = [false; 2];
+        let mut jtimes = [0.0f32; 2];
+        let mut ftimes = [0.0f32; 2];
+        let mut was_flip = [false; 2];
+
+        let mut snap = ArenaSnapshot::default();
+        snap.version = 1;
+        snap.num_blue = 1;
+        snap.num_orange = 1;
+        snap.ball.pos = Vec3Pod::new(0.0, 0.0, 200.0);
+        snap.ball.ang_vel = Vec3Pod::new(300.0, 400.0, 0.0); // norm = 500 -> should clamp to 6.0 (3.6, 4.8, 0.0)
+        snap.cars[0].team = 0;
+        snap.cars[0].pos = Vec3Pod::new(0.0, -1000.0, 17.0);
+        snap.cars[0].rot_mat = Mat3Pod::identity();
+        snap.cars[0].ang_vel = Vec3Pod::new(0.0, 0.0, -550.0); // norm = 550 -> should clamp to (0, 0, -5.5)
+        snap.cars[1].team = 1;
+        snap.cars[1].pos = Vec3Pod::new(0.0, 1000.0, 17.0);
+        snap.cars[1].rot_mat = Mat3Pod::identity();
+        snap.cars[1].ang_vel = Vec3Pod::new(1.0, 2.0, 1.0); // norm = sqrt(6) < 5.5 -> unchanged
+
+        apply_snapshot(
+            &mut arena,
+            &ordered,
+            &mut jumped,
+            &mut jtimes,
+            &mut ftimes,
+            &mut was_flip,
+            BoostPadSymmetry::default_soccar(),
+            &snap,
+        )
+        .unwrap();
+
+        let ball_w = arena.get_ball_state().phys.ang_vel;
+        assert!((ball_w.length() - MAX_BALL_ANG_VEL).abs() < 1e-4);
+        assert!((ball_w.x - 3.6).abs() < 1e-4);
+        assert!((ball_w.y - 4.8).abs() < 1e-4);
+        assert!(ball_w.z.abs() < 1e-5);
+
+        let car0_w = arena.get_car_state(c0).phys.ang_vel;
+        assert!((car0_w.length() - MAX_CAR_ANG_VEL).abs() < 1e-4);
+        assert!((car0_w.z + MAX_CAR_ANG_VEL).abs() < 1e-4);
+
+        let car1_w = arena.get_car_state(c1).phys.ang_vel;
+        assert!((car1_w.x - 1.0).abs() < 1e-5);
+        assert!((car1_w.y - 2.0).abs() < 1e-5);
+        assert!((car1_w.z - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_per_arena_kickoff_vs_subgame_timeout_and_setter_modes() {
+        init_rocketsim(&repo_assets_dir(), true).unwrap();
+
+        let mut cfg = SimConfig::default();
+        cfg.num_arenas = 16;
+        cfg.team_size = 1;
+        cfg.num_threads = 2;
+        cfg.tick_skip = 8;
+        cfg.action_delay = 0;
+        cfg.no_touch_seconds = 0.0; // isolate episode timeout first
+        cfg.max_episode_seconds = 0.4; // 48 ticks = 6 steps (kickoff)
+        cfg.subgame_max_episode_seconds = 0.2; // 24 ticks = 3 steps (subgame/snapshot)
+        cfg.collision_meshes_dir = repo_assets_dir();
+
+        let mut grp = SimGroup::new(cfg, 777).unwrap();
+        let n_arenas = grp.num_arenas();
+        let p = grp.num_players();
+        let mut entities = vec![0.0f32; p * ENTITY_COUNT * ENTITY_DIM];
+        let mut entity_mask = vec![0u8; p * ENTITY_COUNT];
+        let mut action_mask = vec![0u8; p * NUM_ACTIONS_90V2];
+        let actions = vec![8i32; p]; // coast (no movement -> no ball touch, no goal)
+        let mut rewards = vec![0.0f32; p * 2];
+        let mut terminals = vec![0i8; p];
+        let mut boot_indices = vec![0i32; p];
+        let mut boot_entities = vec![0.0f32; p * ENTITY_COUNT * ENTITY_DIM];
+        let mut boot_entity_mask = vec![0u8; p * ENTITY_COUNT];
+        let mut setter_modes = vec![255u8; n_arenas];
+
+        let mut ptrs = GroupBufferPointers::default();
+        ptrs.set_ptrs(
+            entities.as_mut_ptr() as usize,
+            entity_mask.as_mut_ptr() as usize,
+            action_mask.as_mut_ptr() as usize,
+            actions.as_ptr() as usize,
+            rewards.as_mut_ptr() as usize,
+            terminals.as_mut_ptr() as usize,
+            boot_indices.as_mut_ptr() as usize,
+            boot_entities.as_mut_ptr() as usize,
+            boot_entity_mask.as_mut_ptr() as usize,
+            0,
+            setter_modes.as_mut_ptr() as usize,
+        );
+        grp.bind_buffers(ptrs).unwrap();
+
+        // Build a calm snapshot where cars and ball won't score or touch while coasting
+        let mut snap = ArenaSnapshot::default();
+        snap.version = 1;
+        snap.num_blue = 1;
+        snap.num_orange = 1;
+        snap.ball.pos = Vec3Pod::new(0.0, 0.0, 93.15);
+        snap.cars[0].team = 0;
+        snap.cars[0].pos = Vec3Pod::new(-1500.0, -2500.0, 17.0);
+        snap.cars[0].rot_mat = Mat3Pod::identity();
+        snap.cars[0].is_on_ground = 1;
+        snap.cars[1].team = 1;
+        snap.cars[1].pos = Vec3Pod::new(1500.0, 2500.0, 17.0);
+        snap.cars[1].rot_mat = Mat3Pod::identity();
+        snap.cars[1].is_on_ground = 1;
+        grp.push_snapshots(vec![snap]);
+
+        // 50% kickoff, 0% procedural, 50% snapshot
+        grp.set_setter_weights(&[0.5, 0.0, 0.5]).unwrap();
+        grp.reset_all().unwrap();
+
+        let initial_modes = setter_modes.clone();
+        let n_ko = initial_modes
+            .iter()
+            .filter(|&&m| m == SETTER_KICKOFF as u8)
+            .count();
+        let n_snap = initial_modes
+            .iter()
+            .filter(|&&m| m == SETTER_SNAPSHOT as u8)
+            .count();
+        assert!(n_ko > 0 && n_snap > 0 && n_ko + n_snap == n_arenas);
+
+        // Switch setter weights to 100% procedural BEFORE stepping so any auto-reset changes mode to 1!
+        // This proves `setter_modes[a]` on the terminal step preserves the ENDING episode's mode (0 or 2),
+        // and only reflects the new mode (1) on the NEXT step!
+        grp.set_setter_weights(&[0.0, 1.0, 0.0]).unwrap();
+
+        let step_once = |grp: &mut SimGroup| {
+            grp.step_first_half_async().unwrap();
+            grp.sync().unwrap();
+            grp.step_second_half_async().unwrap();
+            grp.sync().unwrap()
+        };
+
+        // Steps 1 & 2: nobody expires yet
+        for _ in 0..2 {
+            step_once(&mut grp);
+            assert!(terminals.iter().all(|&t| t == TERMINAL_NOT_TERMINAL));
+            assert_eq!(setter_modes, initial_modes);
+        }
+
+        // Step 3 (24 ticks = 0.2s): ONLY snapshot arenas truncate, and their setter_modes[a] MUST still be SETTER_SNAPSHOT (2)!
+        step_once(&mut grp);
+        for a in 0..n_arenas {
+            if initial_modes[a] == SETTER_SNAPSHOT as u8 {
+                assert_eq!(terminals[2 * a], TERMINAL_TRUNCATED);
+                assert_eq!(terminals[2 * a + 1], TERMINAL_TRUNCATED);
+                assert_eq!(setter_modes[a], SETTER_SNAPSHOT as u8);
+            } else {
+                assert_eq!(terminals[2 * a], TERMINAL_NOT_TERMINAL);
+                assert_eq!(setter_modes[a], SETTER_KICKOFF as u8);
+            }
+        }
+
+        // Step 4: previously truncated snapshot arenas are now running SETTER_PROCEDURAL (1)!
+        // Kickoff arenas are still running SETTER_KICKOFF (0).
+        step_once(&mut grp);
+        for a in 0..n_arenas {
+            if initial_modes[a] == SETTER_SNAPSHOT as u8 {
+                assert_eq!(setter_modes[a], SETTER_PROCEDURAL as u8);
+            } else {
+                assert_eq!(terminals[2 * a], TERMINAL_NOT_TERMINAL);
+                assert_eq!(setter_modes[a], SETTER_KICKOFF as u8);
+            }
+        }
+
+        // Step 5: kickoff arenas still running
+        step_once(&mut grp);
+        for a in 0..n_arenas {
+            if initial_modes[a] == SETTER_KICKOFF as u8 {
+                assert_eq!(terminals[2 * a], TERMINAL_NOT_TERMINAL);
+                assert_eq!(setter_modes[a], SETTER_KICKOFF as u8);
+            }
+        }
+
+        // Step 6 (48 ticks = 0.4s): kickoff arenas truncate (and procedural arenas from step 3 also hit 3 steps = 0.2s!).
+        // All kickoff arenas MUST report SETTER_KICKOFF (0) on their terminal step.
+        step_once(&mut grp);
+        for a in 0..n_arenas {
+            if initial_modes[a] == SETTER_KICKOFF as u8 {
+                assert_eq!(terminals[2 * a], TERMINAL_TRUNCATED);
+                assert_eq!(setter_modes[a], SETTER_KICKOFF as u8);
+            }
+        }
     }
 }

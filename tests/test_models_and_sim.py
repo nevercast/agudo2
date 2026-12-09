@@ -182,3 +182,144 @@ def test_sim_core_python_truncation_bootstrap() -> None:
     # Pre-reset car was moving (boot_entities), post-reset kickoff car is stationary (entities)
     assert b.boot_entities[:boot_count, 0, 7].abs().min().item() > 1e-3
     assert b.entities[:, 0, 7].abs().max().item() < 1e-4
+
+
+def test_hl_gauss_two_head_critic_fp32_bounds_and_persistent_buffers() -> None:
+    """HLGaussTwoHeadCritic runs strictly FP32 inside bf16 autocast, keeps E[V] in [v_min, v_max],
+    and registers bin_edges/bin_centers as persistent=False buffers."""
+    from rl.models.heads import HLGaussTwoHeadCritic
+
+    cfg = ModelConfig(
+        d_model=32,
+        n_heads=2,
+        n_layers=1,
+        ffn_dim=64,
+        critic_type="hl_gauss",
+        critic_hl_bins=51,
+        critic_hl_vmin=-1.0,
+        critic_hl_vmax=1.0,
+        critic_hl_sigma_ratio=0.75,
+        use_bf16=False,
+    )
+    model = ActorCriticEntityTx(cfg)
+    assert isinstance(model.critic_head, HLGaussTwoHeadCritic)
+
+    # persistent=False buffers must not appear in state_dict
+    sd = model.state_dict()
+    assert "critic_head.bin_edges" not in sd
+    assert "critic_head.bin_centers" not in sd
+
+    batch = 8
+    entities = torch.randn(batch, ENTITY_COUNT, ENTITY_DIM)
+    emask = torch.ones(batch, ENTITY_COUNT, dtype=torch.uint8)
+
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        logits_s, v_s, v_h = model.critic_logits_and_values(entities, emask)
+        v_s2, v_h2 = model.critic_values(entities, emask)
+        probs = model.critic_head.target_probs(torch.tensor([-2.5, -1.0, 0.0, 0.42, 1.0, 3.0]))
+
+    assert logits_s is not None
+    assert logits_s.shape == (batch, 51)
+    assert logits_s.dtype == torch.float32
+    assert v_s.dtype == torch.float32 and v_h.dtype == torch.float32
+    assert torch.isfinite(logits_s).all() and torch.isfinite(v_s).all() and torch.isfinite(v_h).all()
+    assert (v_s >= -1.0 - 1e-6).all() and (v_s <= 1.0 + 1e-6).all()
+    assert torch.equal(v_s, v_s2) and torch.equal(v_h, v_h2)
+    assert probs.dtype == torch.float32
+    assert torch.allclose(probs.sum(dim=-1), torch.ones(6), atol=1e-5)
+
+    # BF16 trunk + FP32 HL-Gauss head interoperability
+    model.critic_trunk = model.critic_trunk.to(dtype=torch.bfloat16)
+    logits_b, vs_b, vh_b = model.critic_logits_and_values(entities.to(torch.bfloat16), emask)
+    assert logits_b is not None and logits_b.dtype == torch.float32
+    assert vs_b.dtype == torch.float32 and vh_b.dtype == torch.float32
+    assert torch.isfinite(vs_b).all()
+
+    # Scalar critic returns logits_s=None
+    scalar_model = ActorCriticEntityTx(ModelConfig(d_model=32, n_heads=2, n_layers=1, ffn_dim=64))
+    s_logits, s_vs, s_vh = scalar_model.critic_logits_and_values(entities, emask)
+    assert s_logits is None and s_vs.shape == (batch,) and s_vh.shape == (batch,)
+
+
+def test_ffn_dormant_detection_and_redo_inplace_data_ptr_and_adam_zeroing() -> None:
+    """FFN fc1->SiLU diagnostics detect synthetic dead neurons; ReDo mutates weights & AdamW
+    moments strictly in-place (preserving data_ptr) and leaves surviving units untouched."""
+    from rl.models.diagnostics import ffn_dormant_neuron_fraction, recycle_dormant_ffn_neurons
+
+    torch.manual_seed(123)
+    cfg = ModelConfig(d_model=32, n_heads=2, n_layers=2, ffn_dim=32, use_bf16=False)
+    model = ActorCriticEntityTx(cfg)
+    opt = torch.optim.AdamW(
+        list(model.critic_trunk.parameters()) + list(model.critic_head.parameters()), lr=1e-3
+    )
+
+    entities = torch.randn(16, ENTITY_COUNT, ENTITY_DIM)
+    emask = torch.ones(16, ENTITY_COUNT, dtype=torch.uint8)
+    # Run 2 AdamW steps so exp_avg and exp_avg_sq are populated and nonzero
+    for _ in range(2):
+        opt.zero_grad()
+        vs, vh = model.critic_values(entities, emask)
+        (vs.pow(2).mean() + vh.pow(2).mean()).backward()
+        opt.step()
+
+    blk0 = model.critic_trunk.blocks[0]
+    dead_idx = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+    alive_idx = torch.arange(4, 32, dtype=torch.long)
+    with torch.no_grad():
+        blk0.fc1.weight.index_fill_(0, dead_idx, 0.0)
+        # Ensure nonzero AdamW moments on both dead and alive indices before ReDo
+        opt.state[blk0.fc1.weight]["exp_avg"].fill_(0.5)
+        opt.state[blk0.fc1.weight]["exp_avg_sq"].fill_(0.25)
+        opt.state[blk0.fc2.weight]["exp_avg"].fill_(0.5)
+        opt.state[blk0.fc2.weight]["exp_avg_sq"].fill_(0.25)
+
+    with torch.no_grad():
+        _, ffn_acts = model.critic_trunk(entities, emask, collect_ffn_activations=True)
+    assert len(ffn_acts) == 2
+    drm_ffn = ffn_dormant_neuron_fraction(ffn_acts, tau=0.025)
+    assert drm_ffn >= 4.0 / 64.0 - 1e-6
+
+    fc1_ptr = blk0.fc1.weight.data_ptr()
+    fc2_ptr = blk0.fc2.weight.data_ptr()
+    m1_ptr = opt.state[blk0.fc1.weight]["exp_avg"].data_ptr()
+    v1_ptr = opt.state[blk0.fc1.weight]["exp_avg_sq"].data_ptr()
+    m2_ptr = opt.state[blk0.fc2.weight]["exp_avg"].data_ptr()
+    v2_ptr = opt.state[blk0.fc2.weight]["exp_avg_sq"].data_ptr()
+
+    alive_fc1_before = blk0.fc1.weight[alive_idx].detach().clone()
+    alive_fc2_before = blk0.fc2.weight[:, alive_idx].detach().clone()
+
+    stats = recycle_dormant_ffn_neurons(model.critic_trunk, opt, ffn_acts, tau=0.025)
+    assert stats["recycled_neurons"] >= 4.0
+
+    # Strict CUDA-graph safety: all tensor data_ptrs unchanged
+    assert blk0.fc1.weight.data_ptr() == fc1_ptr
+    assert blk0.fc2.weight.data_ptr() == fc2_ptr
+    assert opt.state[blk0.fc1.weight]["exp_avg"].data_ptr() == m1_ptr
+    assert opt.state[blk0.fc1.weight]["exp_avg_sq"].data_ptr() == v1_ptr
+    assert opt.state[blk0.fc2.weight]["exp_avg"].data_ptr() == m2_ptr
+    assert opt.state[blk0.fc2.weight]["exp_avg_sq"].data_ptr() == v2_ptr
+
+    # Recycled units re-initialized in fc1, zeroed in fc2, and AdamW moments zeroed
+    assert blk0.fc1.weight[dead_idx].abs().sum().item() > 0.0
+    assert blk0.fc2.weight[:, dead_idx].abs().max().item() == 0.0
+    assert opt.state[blk0.fc1.weight]["exp_avg"][dead_idx].abs().max().item() == 0.0
+    assert opt.state[blk0.fc1.weight]["exp_avg_sq"][dead_idx].abs().max().item() == 0.0
+    assert opt.state[blk0.fc2.weight]["exp_avg"][:, dead_idx].abs().max().item() == 0.0
+    assert opt.state[blk0.fc2.weight]["exp_avg_sq"][:, dead_idx].abs().max().item() == 0.0
+
+    # Non-dormant units untouched
+    from rl.models.diagnostics import dormant_neuron_mask
+
+    mask0 = dormant_neuron_mask(ffn_acts[0], tau=0.025)
+    surv = (~mask0).nonzero(as_tuple=False).squeeze(-1)
+    assert surv.numel() > 0
+    assert opt.state[blk0.fc1.weight]["exp_avg"][surv].min().item() == pytest.approx(0.5)
+    assert opt.state[blk0.fc2.weight]["exp_avg"][:, surv].min().item() == pytest.approx(0.5)
+    # Check that originally-alive units that were not dormant kept exact weights
+    surv_in_alive = [int(i) - 4 for i in surv.tolist() if int(i) >= 4]
+    if surv_in_alive:
+        idx_rel = torch.tensor(surv_in_alive, dtype=torch.long)
+        idx_abs = idx_rel + 4
+        assert torch.equal(blk0.fc1.weight[idx_abs], alive_fc1_before[idx_rel])
+        assert torch.equal(blk0.fc2.weight[:, idx_abs], alive_fc2_before[:, idx_rel])

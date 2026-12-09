@@ -41,6 +41,7 @@ from rl.models.entity_tx import (
     NUM_DYNAMIC_TOKENS,
     PAD_FEATURE_DIM,
     X_MIRROR_CENTERLINE_NORM,
+    build_action90_x_mirror_perm,
     build_dyn_x_mirror_sign,
     build_pad_x_mirror_sign,
 )
@@ -119,7 +120,7 @@ def _stacked_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) 
 
 
 class _StackedBmmOpponents:
-    """Executes up to `k_cap` homogeneous factored8 EntityTx v2 opponents in ONE `torch.bmm` CUDA Graph.
+    """Executes up to `k_cap` homogeneous EntityTx v2 opponents (`factored8` or `discrete90`) in ONE `torch.bmm` CUDA Graph.
 
     Eliminates sequential small-batch opponent CUDA-graph launches and per-opponent gather/scatter
     calls: all K active opponents run simultaneously via batched GEMMs (`torch.bmm`) + batched SDPA,
@@ -137,6 +138,8 @@ class _StackedBmmOpponents:
         obs_dtype: torch.dtype,
         use_cuda_graph: bool,
         infer_stream: torch.cuda.Stream | None,
+        use_direct_controls: bool = True,
+        action_table_90_gpu: torch.Tensor | None = None,
     ) -> None:
         self.model_cfg = model_cfg
         self.arch_sig = arch_sig
@@ -145,6 +148,24 @@ class _StackedBmmOpponents:
         self.device = device
         self.obs_dtype = obs_dtype
         self.infer_stream = infer_stream
+
+        self.action_space = str(model_cfg.action_space)
+        self.is_factored = self.action_space == "factored8"
+        self.use_direct_controls = bool(use_direct_controls)
+        if not self.use_direct_controls and self.is_factored:
+            raise ValueError(
+                "Cannot instantiate _StackedBmmOpponents for factored8 when use_direct_controls=False "
+                "(discrete90 SimGroup)."
+            )
+        if self.is_factored:
+            self.head_out_dim = FACTORED_TOTAL_LOGITS
+        else:
+            if self.action_space != "discrete90" or int(model_cfg.num_actions) != NUM_ACTIONS:
+                raise ValueError(
+                    f"Unsupported _StackedBmmOpponents action space: "
+                    f"action_space={self.action_space!r}, num_actions={model_cfg.num_actions}"
+                )
+            self.head_out_dim = int(model_cfg.num_actions)
 
         self.entity_dim = int(model_cfg.entity_dim)
         self.pad_dim = min(PAD_FEATURE_DIM, self.entity_dim)
@@ -169,13 +190,32 @@ class _StackedBmmOpponents:
                 .view(1, 1, 1, self.pad_dim)
                 .to(device=device, dtype=dt)
             )
-            self._f8_mirror_perm: torch.Tensor | None = torch.tensor(
-                FACTORED8_X_MIRROR_PERM, dtype=torch.long, device=device
+            if self.is_factored:
+                self._action_mirror_perm: torch.Tensor | None = torch.tensor(
+                    FACTORED8_X_MIRROR_PERM, dtype=torch.long, device=device
+                )
+            else:
+                self._action_mirror_perm = build_action90_x_mirror_perm().to(device=device)
+            self._f8_mirror_perm: torch.Tensor | None = (
+                self._action_mirror_perm if self.is_factored else None
             )
         else:
             self._dyn_mirror_sign = None
             self._pad_mirror_sign = None
+            self._action_mirror_perm = None
             self._f8_mirror_perm = None
+
+        if (not self.is_factored) and self.use_direct_controls:
+            if action_table_90_gpu is not None:
+                self._action_table_90_gpu: torch.Tensor | None = action_table_90_gpu
+            else:
+                from rl.eval.bots import ACTION_TABLE_90
+
+                self._action_table_90_gpu = torch.from_numpy(ACTION_TABLE_90).to(
+                    device=device, dtype=torch.float32
+                )
+        else:
+            self._action_table_90_gpu = action_table_90_gpu
 
         # Stacked trunk weights (transposed [K, in, out] for torch.bmm)
         self.in_proj_wT = torch.zeros((k, self.entity_dim, d), dtype=dt, device=device)
@@ -199,9 +239,9 @@ class _StackedBmmOpponents:
         self.pool_proj_b = torch.zeros((k, 1, d), dtype=dt, device=device)
         self.pool_norm_w = torch.ones((k, 1, d), dtype=dt, device=device)
 
-        # FactoredActionHead weights kept in fp32 (matches FactoredActionHead.forward)
-        self.head_wT = torch.zeros((k, d, FACTORED_TOTAL_LOGITS), dtype=torch.float32, device=device)
-        self.head_b = torch.zeros((k, 1, FACTORED_TOTAL_LOGITS), dtype=torch.float32, device=device)
+        # Actor head weights kept in fp32 (matches FactoredActionHead / MaskedCategoricalHead)
+        self.head_wT = torch.zeros((k, d, self.head_out_dim), dtype=torch.float32, device=device)
+        self.head_b = torch.zeros((k, 1, self.head_out_dim), dtype=torch.float32, device=device)
         self.inv_temp_buf = torch.ones((k, 1, 1), dtype=torch.float32, device=device)
 
         self._type_ids = torch.tensor(DYNAMIC_TYPE_IDS, dtype=torch.long, device=device)
@@ -211,6 +251,7 @@ class _StackedBmmOpponents:
         self.pad_buf = torch.zeros((k, n, NUM_BOOST_PADS, PAD_FEATURE_DIM), dtype=dt, device=device)
         self.emask_buf = torch.ones((k, n, NUM_DYNAMIC_TOKENS), dtype=torch.uint8, device=device)
         self.amask_buf = torch.ones((k, n, NUM_ACTIONS), dtype=torch.uint8, device=device)
+        self.act_buf = torch.zeros((k * n,), dtype=torch.int32, device=device)
         self.ctrl_buf = torch.zeros((k * n, 8), dtype=torch.float32, device=device)
 
         self.flat_src_idx = torch.zeros((k * n,), dtype=torch.long, device=device)
@@ -292,30 +333,33 @@ class _StackedBmmOpponents:
             ff = act_fn(torch.bmm(h2.reshape(k, n * NUM_DYNAMIC_TOKENS, d), self.blk_fc1_wT[li]))
             x = x + torch.bmm(ff, self.blk_fc2_wT[li]).view(k, n, NUM_DYNAMIC_TOKENS, d)
 
-        # 3) Final norm + pooling + FactoredActionHead (fp32) + per-policy temperature
+        # 3) Final norm + pooling + ActorHead (fp32) + per-policy temperature
         x = _stacked_rms_norm(x, self.final_norm_w)
         denom = valid_f.sum(dim=2).clamp_min(1.0)
         mean_pool = (x * valid_f).sum(dim=2) / denom
         pooled = torch.cat([x[:, :, 0], x[:, :, 1], x[:, :, 7], mean_pool], dim=-1)  # [K, N, 4D]
         feat = _stacked_rms_norm(act_fn(torch.bmm(pooled, self.pool_proj_wT) + self.pool_proj_b), self.pool_norm_w)
 
-        raw = torch.bmm(feat.float(), self.head_wT) + self.head_b  # [K, N, 29] fp32
-        has_boost = dyn_kn[:, :, 0, 18] > 0.0
-        allow_jump = amask_kn[:, :, ACTION90_JUMP_PROBE_IDX] > 0
-        neg_inf = torch.full((), NEG_INF_MASK_VALUE, dtype=torch.float32, device=raw.device)
-        logits = torch.cat(
-            [
-                raw[:, :, :24],
-                torch.where(allow_jump, raw[:, :, 24], neg_inf).unsqueeze(-1),
-                raw[:, :, 25:26],
-                torch.where(has_boost, raw[:, :, 26], neg_inf).unsqueeze(-1),
-                raw[:, :, 27:],
-            ],
-            dim=-1,
-        )
+        raw = torch.bmm(feat.float(), self.head_wT) + self.head_b  # [K, N, head_out_dim] fp32
+        if self.is_factored:
+            has_boost = dyn_kn[:, :, 0, 18] > 0.0
+            allow_jump = amask_kn[:, :, ACTION90_JUMP_PROBE_IDX] > 0
+            neg_inf = torch.full((), NEG_INF_MASK_VALUE, dtype=torch.float32, device=raw.device)
+            logits = torch.cat(
+                [
+                    raw[:, :, :24],
+                    torch.where(allow_jump, raw[:, :, 24], neg_inf).unsqueeze(-1),
+                    raw[:, :, 25:26],
+                    torch.where(has_boost, raw[:, :, 26], neg_inf).unsqueeze(-1),
+                    raw[:, :, 27:],
+                ],
+                dim=-1,
+            )
+        else:
+            logits = raw.masked_fill(~(amask_kn > 0), NEG_INF_MASK_VALUE)
         if mirror_mask is not None:
-            assert self._f8_mirror_perm is not None
-            mirrored_logits = logits.index_select(-1, self._f8_mirror_perm)
+            assert self._action_mirror_perm is not None
+            mirrored_logits = logits.index_select(-1, self._action_mirror_perm)
             logits = torch.where(mirror_mask.unsqueeze(-1), mirrored_logits, logits)
         return logits * self.inv_temp_buf
 
@@ -323,12 +367,20 @@ class _StackedBmmOpponents:
     def _body(self) -> None:
         logits = self.forward_logits(self.dyn_buf, self.pad_buf, self.emask_buf, self.amask_buf)
         kn = self.k_cap * self.n_cap
-        act_m = factored_active_axis_mask(
-            self.dyn_buf.view(kn, NUM_DYNAMIC_TOKENS, ENTITY_DIM),
-            self.amask_buf.view(kn, NUM_ACTIONS),
-        )
-        _, ctrls, _ = sample_factored_gumbel_max(logits.view(kn, FACTORED_TOTAL_LOGITS), act_m)
-        self.ctrl_buf.copy_(ctrls)
+        if self.is_factored:
+            act_m = factored_active_axis_mask(
+                self.dyn_buf.view(kn, NUM_DYNAMIC_TOKENS, ENTITY_DIM),
+                self.amask_buf.view(kn, NUM_ACTIONS),
+            )
+            _, ctrls, _ = sample_factored_gumbel_max(logits.view(kn, FACTORED_TOTAL_LOGITS), act_m)
+            self.ctrl_buf.copy_(ctrls)
+        else:
+            acts, _ = sample_masked_gumbel_max(logits.view(kn, self.head_out_dim))
+            if self.use_direct_controls:
+                assert self._action_table_90_gpu is not None
+                self.ctrl_buf.copy_(self._action_table_90_gpu.index_select(0, acts.long()))
+            else:
+                self.act_buf.copy_(acts)
 
     def _capture_graph(self) -> None:
         assert self.infer_stream is not None
@@ -359,6 +411,16 @@ class _StackedBmmOpponents:
 
         for k_idx, opp in enumerate(ops):
             m = opp.slot.model
+            if not self.use_direct_controls and getattr(m, "is_factored", False):
+                raise ValueError(
+                    f"Cannot bind factored8 opponent '{opp.entry.entry_id}' into discrete90 BMM cohort "
+                    "(use_direct_controls=False)."
+                )
+            if bool(getattr(m, "is_factored", False)) != self.is_factored:
+                raise ValueError(
+                    f"Action space mismatch binding '{opp.entry.entry_id}' into BMM cohort "
+                    f"(cohort is_factored={self.is_factored}, model is_factored={getattr(m, 'is_factored', False)})."
+                )
             trunk = m.actor_trunk
             head = m.actor_head
             self.in_proj_wT[k_idx].copy_(trunk.in_proj.weight.to(device=self.device, dtype=dt).t())
@@ -410,7 +472,7 @@ class _StackedBmmOpponents:
         gpu_pad: torch.Tensor,
         gpu_emask8: torch.Tensor,
         gpu_amask: torch.Tensor,
-        gpu_controls: torch.Tensor,
+        gpu_out: torch.Tensor,
     ) -> None:
         if self.n_active_opps <= 0 or self.flat_dst_idx.numel() == 0:
             return
@@ -425,7 +487,10 @@ class _StackedBmmOpponents:
             self.graph.replay()
         else:
             self._body()
-        gpu_controls.index_copy_(0, self.flat_dst_idx, self.ctrl_buf.index_select(0, self.packed_valid_pos))
+        if self.use_direct_controls:
+            gpu_out.index_copy_(0, self.flat_dst_idx, self.ctrl_buf.index_select(0, self.packed_valid_pos))
+        else:
+            gpu_out.index_copy_(0, self.flat_dst_idx, self.act_buf.index_select(0, self.packed_valid_pos))
 
 
 @dataclass
@@ -630,14 +695,26 @@ class ArenaPolicyRouter:
         """Fetch actor-only tensors from VRAM/RAM cache, loading from disk only on cache miss."""
         eid = entry.entry_id
         if self.vram_cache_max_entries > 0 and eid in self._weight_cache:
+            cached = self._weight_cache[eid]
+            if not self.use_direct_controls and str(cached.model_cfg.action_space) == "factored8":
+                raise ValueError(
+                    f"Cannot load factored8 opponent '{eid}' when use_direct_controls=False "
+                    "(discrete90 SimGroup). Enable use_direct_controls=True or use discrete90 Zoo opponents."
+                )
             self._weight_cache.move_to_end(eid)
             self.cache_hits += 1
-            return self._weight_cache[eid]
+            return cached
 
         self.cache_misses += 1
         model, _, _ = load_checkpoint_bundle(
             entry.bundle_path, device=self.cache_device, load_train_state=False
         )
+        if not self.use_direct_controls and getattr(model, "is_factored", False):
+            del model
+            raise ValueError(
+                f"Cannot load factored8 opponent '{eid}' when use_direct_controls=False "
+                "(discrete90 SimGroup). Enable use_direct_controls=True or use discrete90 Zoo opponents."
+            )
         if self.use_bf16:
             model.actor_trunk = model.actor_trunk.to(dtype=torch.bfloat16)
         cached = _CachedActorWeights(
@@ -693,7 +770,12 @@ class ArenaPolicyRouter:
         return mask
 
     def _is_bmm_eligible(self, cfg: ModelConfig) -> bool:
-        return bool(self.use_direct_controls and str(cfg.action_space) == "factored8")
+        act_space = str(cfg.action_space)
+        if act_space == "factored8":
+            return bool(self.use_direct_controls)
+        if act_space == "discrete90":
+            return int(cfg.num_actions) == NUM_ACTIONS
+        return False
 
     @torch.no_grad()
     def _acquire_unified_slot(
@@ -708,12 +790,21 @@ class ArenaPolicyRouter:
         """Reuse persistent captured CUDA-Graph slot in-place if arch & capacity match, else capture once."""
         if not global_idxs:
             return None
+        if not self.use_direct_controls and str(cached.model_cfg.action_space) == "factored8":
+            raise ValueError(
+                "Cannot bind factored8 opponent into a unified slot when use_direct_controls=False "
+                "(discrete90 SimGroup)."
+            )
         n = len(global_idxs)
         inv_temp = 1.0 / max(1e-3, float(temperature))
         key = (cached.arch_sig, arch_slot_k)
         existing = self._persistent_slots.get(key)
 
         if existing is not None and existing.arch_sig == cached.arch_sig and existing.n_cap >= n:
+            if not self.use_direct_controls and getattr(existing.model, "is_factored", False):
+                raise ValueError(
+                    "Cannot reuse factored8 opponent slot when use_direct_controls=False (discrete90 SimGroup)."
+                )
             if self.is_cuda and self.infer_stream is not None:
                 with torch.cuda.stream(self.infer_stream):
                     self._copy_cached_into_model(cached, existing.model)
@@ -729,6 +820,10 @@ class ArenaPolicyRouter:
         # Cold path: allocate slot model (actor-only inference) and capture compact CUDA graph once
         n_cap = max(n, self._default_unified_slot_cap, existing.n_cap if existing is not None else 0)
         model = ActorCriticEntityTx(cached.model_cfg).to(self.device)
+        if not self.use_direct_controls and getattr(model, "is_factored", False):
+            raise ValueError(
+                "Cannot bind factored8 opponent model when use_direct_controls=False (discrete90 SimGroup)."
+            )
         if self.use_bf16:
             model.actor_trunk = model.actor_trunk.to(dtype=torch.bfloat16)
         model.eval()
@@ -1011,6 +1106,8 @@ class ArenaPolicyRouter:
                     obs_dtype=self.obs_dtype,
                     use_cuda_graph=self.use_cuda_graph,
                     infer_stream=self.infer_stream,
+                    use_direct_controls=self.use_direct_controls,
+                    action_table_90_gpu=self._action_table_90_gpu,
                 )
                 self._stacked_bmm_groups[arch_sig] = bmm_grp
                 if bmm_grp.graph is not None:
@@ -1072,9 +1169,23 @@ class ArenaPolicyRouter:
         gpu_amask: torch.Tensor,
         gpu_actions: torch.Tensor,
     ) -> None:
-        """Overwrite unified `gpu_actions` [P_total] in-place across all groups (1 graph/policy)."""
-        for opp in self.unified_active_opponents:
+        """Overwrite unified `gpu_actions` [P_total] in-place across all groups.
+
+        Homogeneous discrete90 cohorts (partitioned by arch_sig including equivariant_x_mirror)
+        execute via `_StackedBmmOpponents`; any non-BMM discrete fallback slots run per-slot.
+        """
+        if self.use_direct_controls:
+            raise ValueError("override_all_actions() requires use_direct_controls=False")
+        for bmm_grp in self._active_bmm_groups:
+            bmm_grp.execute(gpu_dyn, gpu_pad, gpu_emask8, gpu_amask, gpu_actions)
+
+        for opp in self._fallback_unified_opponents:
             gslot = opp.slot
+            if getattr(gslot.model, "is_factored", False):
+                raise ValueError(
+                    f"Cannot execute factored8 opponent '{opp.entry.entry_id}' in discrete90 action mode "
+                    "(use_direct_controls=False)."
+                )
             idx = gslot.opp_indices
             n = gslot.n_players
             if gslot.graph is not None:
@@ -1108,9 +1219,11 @@ class ArenaPolicyRouter:
     ) -> None:
         """Overwrite unified `gpu_controls` [P_total, 8] in-place across all groups.
 
-        Homogeneous factored8 opponents execute in a single batched `torch.bmm` CUDA Graph;
-        heterogeneous seeds (e.g. legacy discrete90) run via per-slot fallback graphs.
+        Homogeneous factored8 & discrete90 cohorts execute in batched `torch.bmm` CUDA Graphs;
+        any remaining non-BMM slots run via per-slot fallback graphs.
         """
+        if not self.use_direct_controls:
+            raise ValueError("override_all_controls() requires use_direct_controls=True")
         for bmm_grp in self._active_bmm_groups:
             bmm_grp.execute(gpu_dyn, gpu_pad, gpu_emask8, gpu_amask, gpu_controls)
 
@@ -1151,6 +1264,11 @@ class ArenaPolicyRouter:
         """Per-group fallback: overwrite `gpu_actions` [P_g] in-place (discrete90 mode)."""
         for opp in self.group_active_opponents[group_idx]:
             gslot = opp.slot
+            if getattr(gslot.model, "is_factored", False):
+                raise ValueError(
+                    f"Cannot execute factored8 opponent '{opp.entry.entry_id}' in discrete90 action mode "
+                    "(use_direct_controls=False)."
+                )
             idx = opp.local_opp_indices if opp.local_opp_indices is not None else gslot.opp_indices
             sub_e = gpu_entities.index_select(0, idx)
             sub_em = gpu_entity_mask.index_select(0, idx)
@@ -1245,11 +1363,27 @@ class ArenaPolicyRouter:
         cpu_rewards: torch.Tensor,
         cpu_terminals: torch.Tensor,
         zoo: PolicyZoo,
+        group_setter_modes: list[torch.Tensor] | None = None,
     ) -> tuple[int, int]:
-        """Track Main Agent goals for/against each active Zoo & External opponent."""
+        """Track Main Agent goals for/against each active Zoo & External opponent.
+
+        Passes `team_size=self.group_team_sizes[group_idx]` for mode-isolated PFSP tracking.
+        When `group_setter_modes` is provided (uint8 [num_arenas] per group where
+        0 = SETTER_KICKOFF, 1 = SETTER_PROCEDURAL, 2 = SETTER_SNAPSHOT), attributes each
+        goal to kickoff vs open-play (`is_kickoff=(int(sm[a]) == 0)`).
+        """
         # Fast early-out: >97% of steps have zero goals scored -> skip all per-opponent slices!
         if not bool((cpu_terminals.numpy() == TERMINAL_NORMAL).any()):
             return 0, 0
+        ts = self.group_team_sizes[group_idx]
+        ppa = self.group_players_per_arena[group_idx]
+        sm: torch.Tensor | None = None
+        if group_setter_modes is not None:
+            if isinstance(group_setter_modes, torch.Tensor):
+                sm = group_setter_modes
+            elif group_idx < len(group_setter_modes):
+                sm = group_setter_modes[group_idx]
+
         goals_for = 0
         goals_against = 0
         for opp in (*self.group_active_opponents[group_idx], *self.group_active_external[group_idx]):
@@ -1260,12 +1394,28 @@ class ArenaPolicyRouter:
             scored_mask = terms == TERMINAL_NORMAL
             if not bool(scored_mask.any().item()):
                 continue
-            r_sparse = cpu_rewards.index_select(0, probes)[scored_mask, 0]
-            for val in r_sparse.tolist():
+            scored_probes = probes[scored_mask]
+            r_sparse = cpu_rewards.index_select(0, scored_probes)[:, 0]
+            for probe_idx, val in zip(scored_probes.tolist(), r_sparse.tolist()):
+                is_ko: bool | None = None
+                if sm is not None:
+                    arena_idx = int(probe_idx) // ppa
+                    if arena_idx < int(sm.numel()):
+                        is_ko = int(sm[arena_idx].item()) == 0
                 if val > 0.0:
-                    zoo.record_goal_event(opp.entry.entry_id, main_scored=True)
+                    zoo.record_goal_event(
+                        opp.entry.entry_id,
+                        main_scored=True,
+                        team_size=ts,
+                        is_kickoff=is_ko,
+                    )
                     goals_for += 1
                 elif val < 0.0:
-                    zoo.record_goal_event(opp.entry.entry_id, main_scored=False)
+                    zoo.record_goal_event(
+                        opp.entry.entry_id,
+                        main_scored=False,
+                        team_size=ts,
+                        is_kickoff=is_ko,
+                    )
                     goals_against += 1
         return goals_for, goals_against

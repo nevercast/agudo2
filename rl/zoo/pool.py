@@ -27,6 +27,47 @@ def parse_bundle_mode_spec(spec: str | Path) -> tuple[str, list[int] | None]:
     return s, None
 
 
+def _new_mode_stat(ema_winrate: float = 0.5) -> dict[str, float | int]:
+    return {
+        "games": 0,
+        "wins": 0,
+        "losses": 0,
+        "goals_for": 0,
+        "goals_against": 0,
+        "ko_goals_for": 0,
+        "ko_goals_against": 0,
+        "op_goals_for": 0,
+        "op_goals_against": 0,
+        "ema_winrate": float(ema_winrate),
+    }
+
+
+def _normalize_mode_stat(
+    raw: dict[str, Any] | None, *, default_ema_winrate: float = 0.5
+) -> dict[str, float | int]:
+    stat = _new_mode_stat(default_ema_winrate)
+    if not isinstance(raw, dict):
+        return stat
+    for k in (
+        "games",
+        "wins",
+        "losses",
+        "goals_for",
+        "goals_against",
+        "ko_goals_for",
+        "ko_goals_against",
+        "op_goals_for",
+        "op_goals_against",
+    ):
+        if k in raw:
+            stat[k] = int(raw[k])
+    if "ema_winrate" in raw:
+        stat["ema_winrate"] = float(raw["ema_winrate"])
+    if stat["games"] == 0 and (stat["wins"] > 0 or stat["losses"] > 0):
+        stat["games"] = int(stat["wins"]) + int(stat["losses"])
+    return stat
+
+
 @dataclass
 class ZooEntry:
     entry_id: str
@@ -39,8 +80,38 @@ class ZooEntry:
     draws: int = 0
     goals_for: int = 0
     goals_against: int = 0
+    ko_goals_for: int = 0
+    ko_goals_against: int = 0
+    op_goals_for: int = 0
+    op_goals_against: int = 0
     ema_winrate: float = 0.5        # Main Agent's EMA winrate against this opponent
     supported_modes: list[int] = field(default_factory=lambda: [1, 2, 3])
+    mode_stats: dict[int, dict[str, float | int]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.supported_modes = sorted({int(m) for m in (self.supported_modes or [1, 2, 3])})
+        if self.mode_stats:
+            self.mode_stats = {
+                int(k): _normalize_mode_stat(v, default_ema_winrate=self.ema_winrate)
+                for k, v in self.mode_stats.items()
+            }
+        else:
+            # Backward-compatible initialization from legacy top-level fields.
+            self.mode_stats = {}
+            legacy_games = int(self.wins) + int(self.losses) + int(self.draws)
+            for m in self.supported_modes:
+                ms = _new_mode_stat(self.ema_winrate)
+                if len(self.supported_modes) == 1 and legacy_games > 0:
+                    ms["games"] = legacy_games
+                    ms["wins"] = int(self.wins)
+                    ms["losses"] = int(self.losses)
+                    ms["goals_for"] = int(self.goals_for)
+                    ms["goals_against"] = int(self.goals_against)
+                    ms["ko_goals_for"] = int(self.ko_goals_for)
+                    ms["ko_goals_against"] = int(self.ko_goals_against)
+                    ms["op_goals_for"] = int(self.op_goals_for)
+                    ms["op_goals_against"] = int(self.op_goals_against)
+                self.mode_stats[m] = ms
 
 
 class PolicyZoo:
@@ -52,12 +123,14 @@ class PolicyZoo:
         *,
         max_size: int = 64,
         ema_alpha: float = 0.05,
+        ko_ema_weight: float = 0.25,
     ) -> None:
         self.zoo_dir = Path(zoo_dir).resolve()
         self.zoo_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.zoo_dir / "zoo_index.json"
         self.max_size = max(1, int(max_size))
         self.ema_alpha = float(ema_alpha)
+        self.ko_ema_weight = max(0.0, min(1.0, float(ko_ema_weight)))
         self.entries: dict[str, ZooEntry] = {}
         self._load()
 
@@ -65,8 +138,10 @@ class PolicyZoo:
         if not self.index_path.is_file():
             return
         raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+        valid_fields = set(ZooEntry.__dataclass_fields__.keys())
         for item in raw.get("entries", []):
-            e = ZooEntry(**item)
+            filtered = {k: v for k, v in item.items() if k in valid_fields}
+            e = ZooEntry(**filtered)
             if e.kind == "external" or Path(e.bundle_path).is_dir():
                 self.entries[e.entry_id] = e
 
@@ -120,7 +195,10 @@ class PolicyZoo:
         entry_id = f"{kind}_{meta.run_name}_s{meta.step}_{meta.policy_hash[:10]}"
         if entry_id in self.entries:
             if supported_modes is not None or parsed_modes is not None:
-                self.entries[entry_id].supported_modes = modes
+                existing = self.entries[entry_id]
+                existing.supported_modes = modes
+                for m in modes:
+                    existing.mode_stats.setdefault(m, _new_mode_stat(existing.ema_winrate))
                 self.save()
             return self.entries[entry_id]
 
@@ -226,8 +304,17 @@ class PolicyZoo:
         raw: dict[str, float] = {}
         sig2 = max(float(sigma) ** 2, 1e-6)
         for eid, e in pool.items():
-            w = max(0.0, min(1.0, float(e.ema_winrate)))
-            total_goals = int(e.goals_for) + int(e.goals_against)
+            if team_size is not None:
+                ms = e.mode_stats.get(int(team_size))
+                if ms is not None and int(ms.get("games", 0)) > 0:
+                    w = max(0.0, min(1.0, float(ms["ema_winrate"])))
+                    total_goals = int(ms.get("goals_for", 0)) + int(ms.get("goals_against", 0))
+                else:
+                    w = max(0.0, min(1.0, float(e.ema_winrate)))
+                    total_goals = int(e.goals_for) + int(e.goals_against)
+            else:
+                w = max(0.0, min(1.0, float(e.ema_winrate)))
+                total_goals = int(e.goals_for) + int(e.goals_against)
             if e.kind == "cheese" and total_goals >= 20 and w >= 0.98:
                 raw[eid] = 0.0
                 continue
@@ -321,20 +408,66 @@ class PolicyZoo:
             chosen.extend(_draw_without_replacement(rem_ids, rem_probs, rem_k))
         return chosen
 
-    def record_goal_event(self, entry_id: str, main_scored: bool) -> None:
-        """Update live PFSP winrate from an observed goal scored/conceded against `entry_id`."""
+    def record_goal_event(
+        self,
+        entry_id: str,
+        main_scored: bool,
+        *,
+        team_size: int | None = None,
+        is_kickoff: bool | None = None,
+    ) -> None:
+        """Update live PFSP winrate from an observed goal scored/conceded against `entry_id`.
+
+        When `team_size` is provided, updates isolated `entry.mode_stats[team_size]` alongside
+        top-level aggregate counters. When `is_kickoff=True`, records kickoff-specific counters
+        and downweights the EMA update (`ko_ema_weight * ema_alpha`, default `0.25 * alpha`)
+        so short kickoff streaks cannot mask 0% open-play winrate.
+        """
         entry = self.entries.get(entry_id)
         if entry is None:
             return
+        prev_top_wr = float(entry.ema_winrate)
+        eff_alpha = self.ema_alpha * self.ko_ema_weight if is_kickoff is True else self.ema_alpha
         if main_scored:
             entry.goals_for += 1
             entry.wins += 1
+            if is_kickoff is True:
+                entry.ko_goals_for += 1
+            elif is_kickoff is False:
+                entry.op_goals_for += 1
             obs = 1.0
         else:
             entry.goals_against += 1
             entry.losses += 1
+            if is_kickoff is True:
+                entry.ko_goals_against += 1
+            elif is_kickoff is False:
+                entry.op_goals_against += 1
             obs = 0.0
-        entry.ema_winrate = (1.0 - self.ema_alpha) * entry.ema_winrate + self.ema_alpha * obs
+        entry.ema_winrate = (1.0 - eff_alpha) * prev_top_wr + eff_alpha * obs
+
+        if team_size is not None:
+            ts = int(team_size)
+            ms = entry.mode_stats.get(ts)
+            if ms is None:
+                ms = _new_mode_stat(prev_top_wr)
+                entry.mode_stats[ts] = ms
+            ms["games"] = int(ms["games"]) + 1
+            if main_scored:
+                ms["goals_for"] = int(ms["goals_for"]) + 1
+                ms["wins"] = int(ms["wins"]) + 1
+                if is_kickoff is True:
+                    ms["ko_goals_for"] = int(ms["ko_goals_for"]) + 1
+                elif is_kickoff is False:
+                    ms["op_goals_for"] = int(ms["op_goals_for"]) + 1
+            else:
+                ms["goals_against"] = int(ms["goals_against"]) + 1
+                ms["losses"] = int(ms["losses"]) + 1
+                if is_kickoff is True:
+                    ms["ko_goals_against"] = int(ms["ko_goals_against"]) + 1
+                elif is_kickoff is False:
+                    ms["op_goals_against"] = int(ms["op_goals_against"]) + 1
+            ms["ema_winrate"] = (1.0 - eff_alpha) * float(ms["ema_winrate"]) + eff_alpha * obs
 
     def summary(self) -> dict[str, Any]:
         if not self.entries:

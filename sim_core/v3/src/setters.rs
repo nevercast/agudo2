@@ -272,7 +272,7 @@ impl SetterPool {
         car_was_flipping: &mut [bool],
         pad_sym: &BoostPadSymmetry,
         rng: &mut DeterministicRng,
-    ) -> u64 {
+    ) -> (u64, u8) {
         let (w, snaps) = {
             let guard = self.inner.read().unwrap();
             (guard.weights, Arc::clone(&guard.snapshots))
@@ -310,12 +310,12 @@ impl SetterPool {
                     &snap,
                 )
                 .expect("reset_arena: apply_snapshot lineup mismatch");
-                return snap.tick_count;
+                return (snap.tick_count, SETTER_SNAPSHOT as u8);
             }
         }
 
         if mode == SETTER_PROCEDURAL {
-            Self::apply_procedural(
+            let tick = Self::apply_procedural(
                 arena,
                 ordered_car_idxs,
                 team_size,
@@ -324,9 +324,10 @@ impl SetterPool {
                 car_flip_times,
                 car_was_flipping,
                 rng,
-            )
+            );
+            (tick, SETTER_PROCEDURAL as u8)
         } else {
-            Self::apply_kickoff(
+            let tick = Self::apply_kickoff(
                 arena,
                 ordered_car_idxs,
                 team_size,
@@ -335,7 +336,8 @@ impl SetterPool {
                 car_flip_times,
                 car_was_flipping,
                 rng,
-            )
+            );
+            (tick, SETTER_KICKOFF as u8)
         }
     }
 }

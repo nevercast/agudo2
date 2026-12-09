@@ -183,6 +183,7 @@ def combine_advantages(
     shape_weight: float,
     normalize: bool = True,
     eps: float = 1e-8,
+    mode_slices: list[tuple[int, int]] | None = None,
 ) -> torch.Tensor:
     """Combine decoupled [A_sparse, A_shape] strictly in the policy objective.
 
@@ -190,6 +191,9 @@ def combine_advantages(
     independently before mixing so reward-scale differences never drown out A_shape:
         A_total = norm(norm(A_sparse) + shape_weight * norm(A_shape))
     When `shape_weight == 0`, returns pure `norm(A_sparse)`.
+    When `mode_slices` is provided (e.g. `[(0, p1), (p1, p2), (p2, p3)]` for 1v1/2v2/3v3)
+    and `normalize=True`, normalizes each player-axis mode slice independently so one mode's
+    return variance cannot compress another mode's policy gradient.
     """
     a_s = advantages_2ch[..., 0]
     a_h = advantages_2ch[..., 1]
@@ -202,8 +206,26 @@ def combine_advantages(
         sd = xm.std(unbiased=False)
         return torch.where(sd > 1e-6, xm / (sd + eps), torch.zeros_like(xm))
 
-    if w == 0.0:
-        return _safe_norm(a_s)
+    def _mix_norm(xs: torch.Tensor, xh: torch.Tensor) -> torch.Tensor:
+        if w == 0.0:
+            return _safe_norm(xs)
+        combined = _safe_norm(xs) + w * _safe_norm(xh)
+        return _safe_norm(combined)
 
-    combined = _safe_norm(a_s) + w * _safe_norm(a_h)
-    return _safe_norm(combined)
+    if mode_slices:
+        out = torch.empty_like(a_s)
+        if a_s.ndim == 2:
+            # [T, P] -> slice player axis (dim=1)
+            for p_start, p_end in mode_slices:
+                if p_end > p_start:
+                    out[:, p_start:p_end] = _mix_norm(a_s[:, p_start:p_end], a_h[:, p_start:p_end])
+        elif a_s.ndim == 1:
+            # [N] -> slice sample axis (dim=0)
+            for s_start, s_end in mode_slices:
+                if s_end > s_start:
+                    out[s_start:s_end] = _mix_norm(a_s[s_start:s_end], a_h[s_start:s_end])
+        else:
+            return _mix_norm(a_s, a_h)
+        return out
+
+    return _mix_norm(a_s, a_h)

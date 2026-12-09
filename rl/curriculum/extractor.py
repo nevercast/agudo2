@@ -9,6 +9,7 @@ Supports two seamless sources producing identical `StateTrajectory` streams of P
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,25 @@ from sim_core import (
     build_snapshot_from_state,
     make_sim_group,
 )
+
+# UE3 / boxcars `RigidBody.angular_velocity` is stored in fixed-point 1/100 rad/s units.
+UE3_ANG_VEL_SCALE = 100.0
+BALL_MAX_ANG_VEL = 6.0
+CAR_MAX_ANG_VEL = 5.5
+
+
+def _clamp_ang_vel(
+    v: tuple[float, float, float], max_norm: float
+) -> tuple[float, float, float]:
+    """Clamp angular velocity vector to physical RocketSim Euclidean norm bound."""
+    x, y, z = float(v[0]), float(v[1]), float(v[2])
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+        return (0.0, 0.0, 0.0)
+    norm = math.sqrt(x * x + y * y + z * z)
+    if norm > max_norm and norm > 0.0:
+        scale = max_norm / norm
+        return (x * scale, y * scale, z * scale)
+    return (x, y, z)
 
 
 def record_rocketsim_trajectories(
@@ -394,14 +414,22 @@ def _extract_boxcars_dict(
                 rot = rb.get("rotation") or {}
                 pos = (float(loc.get("x", 0.0)), float(loc.get("y", 0.0)), float(loc.get("z", 0.0)))
                 vel = (float(lin.get("x", 0.0)), float(lin.get("y", 0.0)), float(lin.get("z", 0.0)))
-                ang_v = (float(ang.get("x", 0.0)), float(ang.get("y", 0.0)), float(ang.get("z", 0.0)))
+                ang_v = (
+                    float(ang.get("x", 0.0)) / UE3_ANG_VEL_SCALE,
+                    float(ang.get("y", 0.0)) / UE3_ANG_VEL_SCALE,
+                    float(ang.get("z", 0.0)) / UE3_ANG_VEL_SCALE,
+                )
                 if aid in ball_actors:
-                    ball_state = {"pos": pos, "vel": vel, "ang_vel": ang_v}
+                    ball_state = {
+                        "pos": pos,
+                        "vel": vel,
+                        "ang_vel": _clamp_ang_vel(ang_v, BALL_MAX_ANG_VEL),
+                    }
                 elif aid in car_actors:
                     c = car_actors[aid]
                     c["pos"] = pos
                     c["vel"] = vel
-                    c["ang_vel"] = ang_v
+                    c["ang_vel"] = _clamp_ang_vel(ang_v, CAR_MAX_ANG_VEL)
                     c["is_on_ground"] = pos[2] <= 32.0
                     if rot:
                         fwd, rgt, up = _quat_to_basis(

@@ -16,8 +16,9 @@ from rl.models import (
     evaluate_factored_actions,
     factored_active_axis_mask,
 )
+from rl.models.diagnostics import ffn_dormant_neuron_fraction, recycle_dormant_ffn_neurons
 from rl.models.entity_tx import NUM_DYNAMIC_TOKENS, PAD_FEATURE_DIM
-from rl.models.heads import NEG_INF_MASK_VALUE, _logits29_to_padded8x5
+from rl.models.heads import HLGaussTwoHeadCritic, NEG_INF_MASK_VALUE, _logits29_to_padded8x5
 from rl.ppo.buffer import RolloutSlot
 from rl.ppo.gae import (
     TERMINAL_NORMAL,
@@ -74,6 +75,13 @@ class PPOLearner:
     ) -> None:
         self.model = model.to(device)
         self.is_factored = bool(getattr(model, "is_factored", False))
+        self._is_hl_gauss_critic = isinstance(self.model.critic_head, HLGaussTwoHeadCritic)
+        self._critic_max_grad_norm = (
+            float(cfg.max_grad_norm)
+            if getattr(cfg, "critic_max_grad_norm", None) is None
+            else float(cfg.critic_max_grad_norm)
+        )
+        self._update_count = 0
         self.cfg = cfg
         self.device = device
         self.is_cuda = device.type == "cuda"
@@ -341,6 +349,8 @@ class PPOLearner:
             "s_adv": torch.empty((mb_size,), dtype=torch.float32, device=dev),
             "out_vs": torch.zeros((), dtype=torch.float32, device=dev),
             "out_vh": torch.zeros((), dtype=torch.float32, device=dev),
+            "out_c_gn": torch.zeros((), dtype=torch.float32, device=dev),
+            "out_c_cf": torch.zeros((), dtype=torch.float32, device=dev),
             "out_pg": torch.zeros((), dtype=torch.float32, device=dev),
             "out_ent": torch.zeros((), dtype=torch.float32, device=dev),
             "out_kl": torch.zeros((), dtype=torch.float32, device=dev),
@@ -353,7 +363,28 @@ class PPOLearner:
         self._step_graph_state = st
         return st
 
-    def _run_graphed_critic_step(self, st: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
+    def _clip_critic_grads(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute pre-clip critic grad norm & clip indicator (0-d fp32 tensors, CUDA-graph safe)."""
+        if self._critic_max_grad_norm > 0.0:
+            gn = torch.nn.utils.clip_grad_norm_(self.critic_params, self._critic_max_grad_norm)
+            if not isinstance(gn, torch.Tensor):
+                gn = torch.tensor(float(gn), dtype=torch.float32, device=self.device)
+            else:
+                gn = gn.to(dtype=torch.float32)
+            clipped = (gn > self._critic_max_grad_norm).to(dtype=torch.float32)
+            return gn, clipped
+        grads = [p.grad for p in self.critic_params if p.grad is not None]
+        if grads:
+            gn = torch.linalg.vector_norm(
+                torch.stack([torch.linalg.vector_norm(g.detach().float()) for g in grads])
+            )
+        else:
+            gn = torch.zeros((), dtype=torch.float32, device=self.device)
+        return gn, torch.zeros((), dtype=torch.float32, device=self.device)
+
+    def _run_graphed_critic_step(
+        self, st: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         micro_bs = int(st["micro_bs"])
         accum = int(st["accum"])
 
@@ -382,21 +413,22 @@ class PPOLearner:
                     loss.backward()
                     l_vs = k_vs if l_vs is None else (l_vs + k_vs)
                     l_vh = k_vh if l_vh is None else (l_vh + k_vh)
-            if self.cfg.max_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(self.critic_params, self.cfg.max_grad_norm)
+            c_gn, c_cf = self._clip_critic_grads()
             self.critic_optimizer.step()
             st["out_vs"].copy_(l_vs)
             st["out_vh"].copy_(l_vh)
+            st["out_c_gn"].copy_(c_gn)
+            st["out_c_cf"].copy_(c_cf)
 
         g = st["critic_graph"]
         if g is not None:
             g.replay()
-            return st["out_vs"], st["out_vh"]
+            return st["out_vs"], st["out_vh"], st["out_c_gn"], st["out_c_cf"]
 
         if st["critic_warmup"] < 2:
             _body()
             st["critic_warmup"] += 1
-            return st["out_vs"], st["out_vh"]
+            return st["out_vs"], st["out_vh"], st["out_c_gn"], st["out_c_cf"]
 
         cur_stream = torch.cuda.current_stream(self.device)
         use_fb = cur_stream == torch.cuda.default_stream(self.device)
@@ -419,7 +451,7 @@ class PPOLearner:
             cur_stream.wait_stream(cap_stream)
         else:
             g.replay()
-        return st["out_vs"], st["out_vh"]
+        return st["out_vs"], st["out_vh"], st["out_c_gn"], st["out_c_cf"]
 
     def _run_graphed_actor_step(
         self, st: dict[str, Any]
@@ -756,10 +788,23 @@ class PPOLearner:
         mb_weights: torch.Tensor,
         pads: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        with self._autocast():
-            v_s, v_h = self.model.critic_values(entities, entity_mask, pads=pads)
-        loss_vs = ((v_s - tgt_sparse).pow(2) * mb_weights).sum()
-        loss_vh = ((v_h - tgt_shape).pow(2) * mb_weights).sum()
+        if self._is_hl_gauss_critic:
+            with self._autocast():
+                features = self.model.critic_trunk(entities, entity_mask, pads=pads)
+            # Strictly FP32 outside autocast for HL-Gauss logits, erf bin targets, and weighted CE.
+            with torch.amp.autocast(device_type=features.device.type, enabled=False):
+                logits_s, _, v_h = self.model.critic_head.forward_logits_and_values(features)
+                tgt_probs = self.model.critic_head.target_probs(tgt_sparse)
+                log_probs = F.log_softmax(logits_s.float(), dim=-1)
+                ce_per = -(tgt_probs * log_probs).sum(dim=-1)
+                w_f = mb_weights.float()
+                loss_vs = (ce_per * w_f).sum()
+                loss_vh = ((v_h.float() - tgt_shape.float()).pow(2) * w_f).sum()
+        else:
+            with self._autocast():
+                v_s, v_h = self.model.critic_values(entities, entity_mask, pads=pads)
+            loss_vs = ((v_s - tgt_sparse).pow(2) * mb_weights).sum()
+            loss_vh = ((v_h - tgt_shape).pow(2) * mb_weights).sum()
         total = self.cfg.v_sparse_coef * loss_vs + self.cfg.v_shape_coef * loss_vh
         return total, loss_vs.detach(), loss_vh.detach()
 
@@ -1107,10 +1152,13 @@ class PPOLearner:
         gamma_sparse_override: float | None = None,
         ent_coef_override: float | None = None,
         train_player_mask: torch.Tensor | None = None,
+        mode_train_slices: list[tuple[int, int]] | None = None,
         compute_plasticity: bool = False,
+        run_redo: bool | None = None,
         current_step: int | None = None,
     ) -> dict[str, float]:
         t0 = time.perf_counter()
+        self._update_count += 1
         self.model.train()
 
         t_len = slot.steps
@@ -1318,10 +1366,20 @@ class PPOLearner:
             if shape_lambda_override is not None
             else self.shape_lambda_at(timesteps)
         )
+        eff_mode_slices = (
+            mode_train_slices
+            if (
+                self.cfg.normalize_advantages
+                and bool(getattr(self.cfg, "normalize_advantages_per_mode", False))
+                and mode_train_slices
+            )
+            else None
+        )
         pol_adv = combine_advantages(
             advantages_2ch,
             shape_weight=shape_lambda,
             normalize=self.cfg.normalize_advantages,
+            mode_slices=eff_mode_slices,
         ).reshape(n_train)
 
         flat_tgt_sparse = targets_2ch[..., 0].reshape(n_train)
@@ -1409,6 +1467,8 @@ class PPOLearner:
         sum_clip_frac = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_vs_loss = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_vh_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_critic_grad_norm = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_critic_clip_frac = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_exit_aux_kl: torch.Tensor | None = (
             torch.zeros((), dtype=torch.float32, device=self.device)
             if exit_aux_step_active
@@ -1470,9 +1530,11 @@ class PPOLearner:
                         torch.index_select(flat_tgt_sparse, 0, idx, out=step_st["s_tgt_s"])
                         torch.index_select(flat_tgt_shape, 0, idx, out=step_st["s_tgt_h"])
                         # --- Critic update (single CUDA Graph replay: zero_grad + fwd + bwd + clip + AdamW) ---
-                        loss_vs, loss_vh = self._run_graphed_critic_step(step_st)
+                        loss_vs, loss_vh, c_gn, c_cf = self._run_graphed_critic_step(step_st)
                         sum_vs_loss += loss_vs
                         sum_vh_loss += loss_vh
+                        sum_critic_grad_norm += c_gn
+                        sum_critic_clip_frac += c_cf
                         critic_updates += 1
 
                     if not do_actor:
@@ -1595,13 +1657,14 @@ class PPOLearner:
                             k_loss.backward()
                             loss_vs = k_vs if loss_vs is None else (loss_vs + k_vs)
                             loss_vh = k_vh if loss_vh is None else (loss_vh + k_vh)
-                        if self.cfg.max_grad_norm > 0:
-                            torch.nn.utils.clip_grad_norm_(self.critic_params, self.cfg.max_grad_norm)
+                        c_gn, c_cf = self._clip_critic_grads()
                         self.critic_optimizer.step()
 
                         assert loss_vs is not None and loss_vh is not None
                         sum_vs_loss += loss_vs
                         sum_vh_loss += loss_vh
+                        sum_critic_grad_norm += c_gn
+                        sum_critic_clip_frac += c_cf
                         critic_updates += 1
 
                     # --- Actor update (independent trunk + optimizer; respects critic warmup & KL early-stop) ---
@@ -1760,6 +1823,8 @@ class PPOLearner:
             sum_clip_frac,
             sum_vs_loss,
             sum_vh_loss,
+            sum_critic_grad_norm,
+            sum_critic_clip_frac,
             ev_sparse_t,
             ev_shape_t,
             behavior_kl_t,
@@ -1785,6 +1850,8 @@ class PPOLearner:
             v_clip_frac,
             v_vs_loss,
             v_vh_loss,
+            v_critic_grad_norm,
+            v_critic_clip_frac,
             ev_sparse,
             ev_shape,
             behavior_kl,
@@ -1793,7 +1860,7 @@ class PPOLearner:
             r_sparse_mean,
             r_shape_mean,
             final_epoch_kl,
-        ) = vals_cpu[:15]
+        ) = vals_cpu[:17]
 
         if (
             not actor_stopped
@@ -1820,6 +1887,8 @@ class PPOLearner:
             "ppo/kl_early_stopped": 1.0 if (actor_stopped and not actor_frozen) else 0.0,
             "ppo/v_sparse_loss": float(v_vs_loss) / denom_c,
             "ppo/v_shape_loss": float(v_vh_loss) / denom_c,
+            "ppo/critic_grad_norm": float(v_critic_grad_norm) / denom_c,
+            "ppo/critic_clip_frac": float(v_critic_clip_frac) / denom_c,
             "ppo/ev_sparse": float(ev_sparse),
             "ppo/ev_shape": float(ev_shape),
             "ppo/shape_lambda": shape_lambda,
@@ -1831,8 +1900,8 @@ class PPOLearner:
             "ppo/update_ms": (time.perf_counter() - t0) * 1000.0,
         }
         if phi_replay_mean_t is not None and phi_replay_pbrs_std_t is not None:
-            metrics["ppo/phi_replay_mean"] = float(vals_cpu[15])
-            metrics["ppo/phi_replay_pbrs_std"] = float(vals_cpu[16])
+            metrics["ppo/phi_replay_mean"] = float(vals_cpu[17])
+            metrics["ppo/phi_replay_pbrs_std"] = float(vals_cpu[18])
         if self._exit_aux_active and self._exit_buffer is not None:
             v_exit_aux_kl = float(vals_cpu[exit_aux_idx]) if exit_aux_idx >= 0 else 0.0
             fresh_n, mean_age = self._exit_buffer_stats(eff_step)
@@ -1843,17 +1912,47 @@ class PPOLearner:
             metrics["exit/buffer_size"] = float(fresh_n)
             metrics["exit/buffer_mean_age_steps"] = float(mean_age)
 
-        if compute_plasticity:
+        should_redo = (
+            bool(run_redo)
+            if run_redo is not None
+            else bool(
+                getattr(self.cfg, "redo_enabled", False)
+                and int(getattr(self.cfg, "redo_interval_iters", 0)) > 0
+                and (self._update_count % int(self.cfg.redo_interval_iters) == 0)
+            )
+        )
+        if compute_plasticity or should_redo:
+            redo_tau = float(getattr(self.cfg, "redo_tau", 0.025))
             with torch.no_grad(), self._autocast():
                 sample_n = min(512, n_train)
                 s_ent = train_entities[:sample_n]
                 s_mask = train_emask[:sample_n]
                 s_pads = train_pads[:sample_n] if train_pads is not None else None
-                a_feat = self.model.actor_trunk(s_ent, s_mask, pads=s_pads)
-                c_feat = self.model.critic_trunk(s_ent, s_mask, pads=s_pads)
-                metrics["plasticity/actor_effective_rank"] = effective_feature_rank(a_feat)
-                metrics["plasticity/actor_dormant_frac"] = dormant_neuron_fraction(a_feat)
-                metrics["plasticity/critic_effective_rank"] = effective_feature_rank(c_feat)
-                metrics["plasticity/critic_dormant_frac"] = dormant_neuron_fraction(c_feat)
+                c_feat, c_ffn_acts = self.model.critic_trunk(
+                    s_ent, s_mask, pads=s_pads, collect_ffn_activations=True
+                )
+                if compute_plasticity:
+                    a_feat, a_ffn_acts = self.model.actor_trunk(
+                        s_ent, s_mask, pads=s_pads, collect_ffn_activations=True
+                    )
+                    metrics["plasticity/actor_effective_rank"] = effective_feature_rank(a_feat)
+                    metrics["plasticity/actor_dormant_frac"] = dormant_neuron_fraction(a_feat)
+                    metrics["plasticity/actor_dormant_ffn"] = ffn_dormant_neuron_fraction(
+                        a_ffn_acts, tau=redo_tau
+                    )
+                    metrics["plasticity/critic_effective_rank"] = effective_feature_rank(c_feat)
+                    metrics["plasticity/critic_dormant_frac"] = dormant_neuron_fraction(c_feat)
+                    metrics["plasticity/critic_dormant_ffn"] = ffn_dormant_neuron_fraction(
+                        c_ffn_acts, tau=redo_tau
+                    )
+                if should_redo:
+                    redo_stats = recycle_dormant_ffn_neurons(
+                        self.model.critic_trunk,
+                        self.critic_optimizer,
+                        c_ffn_acts,
+                        tau=redo_tau,
+                    )
+                    metrics["plasticity/critic_redo_recycled"] = redo_stats["recycled_neurons"]
+                    metrics["plasticity/critic_redo_frac"] = redo_stats["recycled_frac"]
 
         return metrics

@@ -79,3 +79,30 @@ def test_lambda_anneal_zero_critic_shock() -> None:
     assert pol_1.shape == (T, P) and pol_0.shape == (T, P)
     assert abs(pol_0.mean().item()) < 1e-5
     assert abs(pol_0.std(unbiased=False).item() - 1.0) < 1e-4
+
+
+def test_combine_advantages_per_mode_independent_norm() -> None:
+    """Per-mode advantage normalization yields mean=0, std=1 independently per mode slice."""
+    torch.manual_seed(17)
+    T, P = 16, 12
+    adv = torch.zeros((T, P, 2), dtype=torch.float32)
+    # 1v1: tiny scale; 2v2: medium scale; 3v3: huge scale + offset
+    adv[:, 0:4, 0] = torch.randn(T, 4) * 0.01 + 2.0
+    adv[:, 4:8, 0] = torch.randn(T, 4) * 5.0 - 10.0
+    adv[:, 8:12, 0] = torch.randn(T, 4) * 100.0 + 50.0
+    adv[:, 0:4, 1] = torch.randn(T, 4) * 0.1
+    adv[:, 4:8, 1] = torch.randn(T, 4) * 2.0
+    adv[:, 8:12, 1] = torch.randn(T, 4) * 10.0
+
+    slices = [(0, 4), (4, 8), (8, 12)]
+    for shape_w in (0.0, 0.5):
+        pol_pm = combine_advantages(adv, shape_weight=shape_w, normalize=True, mode_slices=slices)
+        assert pol_pm.shape == (T, P)
+        for s, e in slices:
+            sub = pol_pm[:, s:e]
+            assert abs(sub.mean().item()) < 1e-4
+            assert abs(sub.std(unbiased=False).item() - 1.0) < 1e-4
+
+    # Global norm compresses the small-scale 1v1 slice far below unit std
+    pol_global = combine_advantages(adv, shape_weight=0.0, normalize=True, mode_slices=None)
+    assert pol_global[:, 0:4].std(unbiased=False).item() < 0.05

@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import copy
 from dataclasses import asdict
+import inspect
 import json
 import os
 import shutil
@@ -79,12 +80,11 @@ def _resolve_curriculum_for_group(
 
     mixed_active = (w_proc > 0.0) or (w_snap > 0.0)
     if mixed_active:
-        min_floor = max(0.20, float(cc.min_kickoff_floor))
+        min_floor = max(0.0, float(cc.min_kickoff_floor))
         if w_kick < min_floor - 1e-6:
             raise ValueError(
-                f"Mixed curriculum violates permanent kickoff floor: normalized kickoff_weight={w_kick:.3f} "
-                f"< required min_kickoff_floor={min_floor:.2f}. Keep kickoff >= 20% to preserve "
-                "the full-game Nash equilibrium."
+                f"Mixed curriculum violates kickoff floor: normalized kickoff_weight={w_kick:.3f} "
+                f"< required min_kickoff_floor={min_floor:.2f}."
             )
 
     snapshots: list[ArenaSnapshot] = []
@@ -630,10 +630,10 @@ class AsyncPPORunner:
             g_weights, g_snaps, _ = group_curricula[g]
             w_kick, w_proc, w_snap = g_weights
             mixed_active = (w_proc > 0.0) or (w_snap > 0.0)
-            eff_max_ep_s = (
+            subgame_max_ep_s = (
                 float(cfg.curriculum.subgame_max_episode_seconds)
                 if (mixed_active and cfg.curriculum.subgame_max_episode_seconds is not None)
-                else float(cfg.sim.max_episode_seconds)
+                else 0.0
             )
             g_threads = self.group_num_threads[g]
             grp, buf = make_sim_group(
@@ -644,7 +644,8 @@ class AsyncPPORunner:
                 tick_skip=cfg.sim.tick_skip,
                 action_delay=cfg.sim.action_delay,
                 no_touch_seconds=cfg.sim.no_touch_seconds,
-                max_episode_seconds=eff_max_ep_s,
+                max_episode_seconds=float(cfg.sim.max_episode_seconds),
+                subgame_max_episode_seconds=subgame_max_ep_s,
                 collision_meshes_dir=cfg.sim.collision_meshes_dir,
                 pin_threads=cfg.sim.pin_threads,
                 thread_affinity_offset=t_cursor,
@@ -804,7 +805,29 @@ class AsyncPPORunner:
                 src_model, src_meta, init_train_state = load_checkpoint_bundle(
                     cfg.ppo.init_from_bundle, device="cpu", load_train_state=want_opt
                 )
-                model.load_state_dict(src_model.state_dict())
+                src_sd = src_model.state_dict()
+                dst_sd = model.state_dict()
+                critic_head_mismatch = any(
+                    k.startswith("critic_head.")
+                    and (k not in src_sd or src_sd[k].shape != dst_sd[k].shape)
+                    for k in dst_sd
+                )
+                if critic_head_mismatch:
+                    model.actor_trunk.load_state_dict(src_model.actor_trunk.state_dict())
+                    model.actor_head.load_state_dict(src_model.actor_head.state_dict())
+                    model.critic_trunk.load_state_dict(src_model.critic_trunk.state_dict())
+                    src_ch = src_model.critic_head.state_dict()
+                    dst_ch = model.critic_head.state_dict()
+                    matched_ch = {
+                        k: v for k, v in src_ch.items() if k in dst_ch and v.shape == dst_ch[k].shape
+                    }
+                    if matched_ch:
+                        model.critic_head.load_state_dict(matched_ch, strict=False)
+                    if init_train_state and "critic_optimizer" in init_train_state:
+                        init_train_state = dict(init_train_state)
+                        init_train_state["critic_optimizer"] = None
+                else:
+                    model.load_state_dict(src_sd)
                 del src_model
                 self._parent_policy_hash = src_meta.policy_hash
                 self._parent_run_id = src_meta.run_name if src_meta.run_name != cfg.run_name else None
@@ -813,11 +836,14 @@ class AsyncPPORunner:
                     cfg.ppo.init_from_bundle,
                     kind="sl_warmstart" if src_meta.step == 0 else ("warmup" if "warmup" in src_meta.run_name.lower() else "checkpoint"),
                 )
-                opt_note = (
-                    "warm critic + Adam optimizer state preserved!"
-                    if (want_opt and init_train_state)
-                    else "warm critic preserved!"
-                )
+                if critic_head_mismatch:
+                    opt_note = "critic_head freshly initialized (critic_type/shape mismatch)"
+                else:
+                    opt_note = (
+                        "warm critic + Adam optimizer state preserved!"
+                        if (want_opt and init_train_state)
+                        else "warm critic preserved!"
+                    )
                 print(
                     f"[INIT] Branched actor+critic weights from {src_meta.run_name}@step{src_meta.step:,} "
                     f"into fresh step=0 run ({opt_note})",
@@ -842,6 +868,37 @@ class AsyncPPORunner:
                     f"into fresh step=0 run (critic freshly initialized!)",
                     flush=True,
                 )
+            if getattr(cfg.ppo, "init_hl_critic_path", None):
+                hl_path = Path(str(cfg.ppo.init_hl_critic_path))
+                if hl_path.is_dir():
+                    hl_src, _, _ = load_checkpoint_bundle(
+                        hl_path, device="cpu", load_train_state=False
+                    )
+                    model.critic_trunk.load_state_dict(hl_src.critic_trunk.state_dict())
+                    model.critic_head.load_state_dict(hl_src.critic_head.state_dict())
+                    del hl_src
+                else:
+                    payload = torch.load(hl_path, map_location="cpu", weights_only=False)
+                    sd = payload["state_dict"] if isinstance(payload, dict) and "state_dict" in payload else payload
+                    if any(k.startswith("trunk.") for k in sd):
+                        trunk_sd = {k[len("trunk."):]: v for k, v in sd.items() if k.startswith("trunk.")}
+                        model.critic_trunk.load_state_dict(trunk_sd)
+                    elif any(k.startswith("critic_trunk.") for k in sd):
+                        trunk_sd = {k[len("critic_trunk."):]: v for k, v in sd.items() if k.startswith("critic_trunk.")}
+                        model.critic_trunk.load_state_dict(trunk_sd)
+                    if "head.weight" in sd and "head.bias" in sd:
+                        with torch.no_grad():
+                            model.critic_head.v_sparse.weight.copy_(sd["head.weight"])
+                            model.critic_head.v_sparse.bias.copy_(sd["head.bias"])
+                    elif any(k.startswith("critic_head.") for k in sd):
+                        head_sd = {k[len("critic_head."):]: v for k, v in sd.items() if k.startswith("critic_head.")}
+                        model.critic_head.load_state_dict(head_sd, strict=False)
+                    else:
+                        model.critic_head.load_state_dict(sd, strict=False)
+                if init_train_state and "critic_optimizer" in init_train_state:
+                    init_train_state = dict(init_train_state)
+                    init_train_state["critic_optimizer"] = None
+                print(f"[INIT] Loaded HL-Gauss critic weights from {hl_path}", flush=True)
             self.learner = PPOLearner(
                 model,
                 cfg.ppo,
@@ -923,6 +980,8 @@ class AsyncPPORunner:
         self._second_half_in_flight = [False] * self.num_groups
         self._metrics_path = self.output_dir / "metrics.jsonl"
         self._slot_train_masks: list[torch.Tensor | None] = [None, None]
+        self._slot_mode_train_slices: list[list[tuple[int, int]] | None] = [None, None]
+        self._router_goal_kwarg: str | None = None
         self._ckpt_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._pending_ckpt_future: concurrent.futures.Future[BundleMeta] | None = None
         self.telemetry = TelemetryClient(cfg.run_name)
@@ -1000,6 +1059,11 @@ class AsyncPPORunner:
                     pfsp_floor=cfg.league.pfsp_floor,
                     min_seed_fraction=cfg.league.min_seed_fraction,
                 )
+            rg_params = inspect.signature(self.router.record_step_goals).parameters
+            if "group_setter_modes" in rg_params:
+                self._router_goal_kwarg = "group_setter_modes"
+            elif "setter_modes" in rg_params:
+                self._router_goal_kwarg = "setter_modes"
 
     @torch.no_grad()
     def _sync_actor_weights_to_infer(self) -> None:
@@ -1062,6 +1126,20 @@ class AsyncPPORunner:
 
         # RolloutSlot is already pre-filtered to active trained players -> learner needs zero mask copy!
         self._slot_train_masks[slot_idx] = None
+        # Compute contiguous per-mode player slices for optional per-mode advantage normalization
+        raw_mode_ranges: list[tuple[int, int, int]] = []
+        for g in range(self.num_groups):
+            sl = group_train_dst[g] if group_train_dst[g] is not None else self.group_slices[g]
+            if sl[1] > sl[0]:
+                ts = self.group_team_sizes[g]
+                if raw_mode_ranges and raw_mode_ranges[-1][0] == ts and raw_mode_ranges[-1][2] == sl[0]:
+                    prev_ts, prev_s, _ = raw_mode_ranges[-1]
+                    raw_mode_ranges[-1] = (prev_ts, prev_s, sl[1])
+                else:
+                    raw_mode_ranges.append((ts, sl[0], sl[1]))
+        self._slot_mode_train_slices[slot_idx] = (
+            [(s, e) for _, s, e in raw_mode_ranges] if len(raw_mode_ranges) > 1 else None
+        )
         zoo_goals_for = 0
         zoo_goals_against = 0
 
@@ -1089,11 +1167,22 @@ class AsyncPPORunner:
                 if self._second_half_in_flight[g]:
                     boot_counts[g] = self.groups[g].sync()
                     self._second_half_in_flight[g] = False
+            has_setter_modes = bool(self.cpu_buffers and hasattr(self.cpu_buffers[0], "setter_modes"))
+            group_sm = [b.setter_modes for b in self.cpu_buffers] if has_setter_modes else None
             for g in range(self.num_groups):
                 p_start, p_end = self.group_slices[g]
                 buf = self.cpu_buffers[g]
                 if has_any_opp and self.router is not None and self.zoo is not None:
-                    gf, ga = self.router.record_step_goals(g, buf.rewards, buf.terminals, self.zoo)
+                    if self._router_goal_kwarg == "group_setter_modes" and group_sm is not None:
+                        gf, ga = self.router.record_step_goals(
+                            g, buf.rewards, buf.terminals, self.zoo, group_setter_modes=group_sm
+                        )
+                    elif self._router_goal_kwarg == "setter_modes" and has_setter_modes:
+                        gf, ga = self.router.record_step_goals(
+                            g, buf.rewards, buf.terminals, self.zoo, setter_modes=buf.setter_modes
+                        )
+                    else:
+                        gf, ga = self.router.record_step_goals(g, buf.rewards, buf.terminals, self.zoo)
                     zoo_goals_for += gf
                     zoo_goals_against += ga
                 dst_slice = group_train_dst[g]
@@ -1246,9 +1335,11 @@ class AsyncPPORunner:
         timesteps: int,
         compute_plasticity: bool,
         shape_lambda_override: float | None = None,
+        run_redo: bool = False,
     ) -> dict[str, float]:
         slot = self.rollout_slots[slot_idx]
         train_mask = self._slot_train_masks[slot_idx]
+        mode_slices = self._slot_mode_train_slices[slot_idx]
         if self.is_cuda:
             assert self.learn_stream is not None
             with torch.cuda.stream(self.learn_stream):
@@ -1259,7 +1350,9 @@ class AsyncPPORunner:
                     timesteps=timesteps,
                     shape_lambda_override=shape_lambda_override,
                     train_player_mask=train_mask,
+                    mode_train_slices=mode_slices,
                     compute_plasticity=compute_plasticity,
+                    run_redo=run_redo,
                 )
                 if self.learn_done_event is not None:
                     self.learn_done_event.record(self.learn_stream)
@@ -1273,7 +1366,9 @@ class AsyncPPORunner:
             timesteps=timesteps,
             shape_lambda_override=shape_lambda_override,
             train_player_mask=train_mask,
+            mode_train_slices=mode_slices,
             compute_plasticity=compute_plasticity,
+            run_redo=run_redo,
         )
 
     def _push_zoo_snapshot(self, iteration: int, wall_s: float) -> None:
@@ -1681,10 +1776,19 @@ class AsyncPPORunner:
                     plast_str = (
                         f" | plast a_rk={row['plasticity/actor_effective_rank']:.1f} "
                         f"a_drm={row['plasticity/actor_dormant_frac']:.2f} "
+                        f"a_drm_ffn={row.get('plasticity/actor_dormant_ffn', 0.0):.2f} "
                         f"c_rk={row['plasticity/critic_effective_rank']:.1f} "
-                        f"c_drm={row['plasticity/critic_dormant_frac']:.2f}"
+                        f"c_drm={row['plasticity/critic_dormant_frac']:.2f} "
+                        f"c_drm_ffn={row.get('plasticity/critic_dormant_ffn', 0.0):.2f}"
                     )
+                if "plasticity/critic_redo_recycled" in row:
+                    plast_str += f" redo={int(row['plasticity/critic_redo_recycled'])}"
                 extra_str = ""
+                if "ppo/critic_grad_norm" in row:
+                    extra_str += (
+                        f" c_gn={row['ppo/critic_grad_norm']:.2f}"
+                        f"({row.get('ppo/critic_clip_frac', 0.0):.2f})"
+                    )
                 if row.get("ppo/actor_frozen", 0.0) > 0.5:
                     extra_str += " | CRITIC_WARMUP"
                 elif row.get("ppo/kl_prior_coef", 0.0) > 0.0:
@@ -1748,6 +1852,11 @@ class AsyncPPORunner:
                     self.cfg.ppo.plasticity_log_interval > 0
                     and (self.iteration % self.cfg.ppo.plasticity_log_interval == 0)
                 )
+                do_redo = (
+                    bool(getattr(self.cfg.ppo, "redo_enabled", False))
+                    and int(getattr(self.cfg.ppo, "redo_interval_iters", 0)) > 0
+                    and (self.iteration % int(self.cfg.ppo.redo_interval_iters) == 0)
+                )
                 lam_override = (
                     float(shape_lambda_fn(self.iteration, self.timesteps))
                     if shape_lambda_fn is not None
@@ -1769,13 +1878,14 @@ class AsyncPPORunner:
                         self.timesteps,
                         do_plast,
                         lam_override,
+                        do_redo,
                     )
                     pending_iter_info = (self.iteration, self.timesteps, col_metrics)
                 else:
                     was_sync_recapture = sync_for_graph_capture
                     _force_sync_next_learn = False
                     learn_metrics = self._run_learner_on_slot(
-                        slot_idx, self.timesteps, do_plast, lam_override
+                        slot_idx, self.timesteps, do_plast, lam_override, do_redo
                     )
                     self._sync_actor_weights_to_infer()
                     iter_wall = time.perf_counter() - iter_t0
@@ -1794,12 +1904,30 @@ class AsyncPPORunner:
                     if self.cfg.log_interval_iters > 0 and (
                         self.iteration % self.cfg.log_interval_iters == 0
                     ):
+                        plast_str = ""
+                        if "plasticity/actor_effective_rank" in row:
+                            plast_str = (
+                                f" | plast a_rk={row['plasticity/actor_effective_rank']:.1f} "
+                                f"a_drm={row['plasticity/actor_dormant_frac']:.2f} "
+                                f"a_drm_ffn={row.get('plasticity/actor_dormant_ffn', 0.0):.2f} "
+                                f"c_rk={row['plasticity/critic_effective_rank']:.1f} "
+                                f"c_drm={row['plasticity/critic_dormant_frac']:.2f} "
+                                f"c_drm_ffn={row.get('plasticity/critic_dormant_ffn', 0.0):.2f}"
+                            )
+                        if "plasticity/critic_redo_recycled" in row:
+                            plast_str += f" redo={int(row['plasticity/critic_redo_recycled'])}"
+                        c_gn_str = (
+                            f" c_gn={row['ppo/critic_grad_norm']:.2f}"
+                            f"({row.get('ppo/critic_clip_frac', 0.0):.2f})"
+                            if "ppo/critic_grad_norm" in row
+                            else ""
+                        )
                         print(
                             f"[iter {self.iteration:5d} | steps {self.timesteps:10,d}] "
                             f"sps={row['perf/overall_sps']:8,.0f} "
                             f"ev_s={row['ppo/ev_sparse']:+.3f} ev_h={row['ppo/ev_shape']:+.3f} "
                             f"kl={row['ppo/approx_kl']:.4f} ent={row['ppo/entropy']:.2f} "
-                            f"lam={row['ppo/shape_lambda']:.2f}"
+                            f"lam={row['ppo/shape_lambda']:.2f}{c_gn_str}{plast_str}"
                         )
                     _maybe_save_milestones(self.timesteps, self.iteration)
                     if self.cfg.checkpoint_interval_iters > 0 and (

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 from pathlib import Path
 
 import pytest
@@ -32,9 +33,18 @@ from rl.curriculum import (
     score_snapshots_zero_sum,
     train_replay_value_model,
 )
+from rl.curriculum.extractor import _extract_boxcars_dict
 from rl.eval.bots import DelayedKickoffBot, GoalLineCamperBot
 from rl.models import ActorCriticEntityTx
 from rl.ppo import AsyncPPORunner
+from scripts.fix_snapshot_angvel import (
+    BALL_ANG_VEL_OFFSET,
+    CAR_ANG_VEL_REL_OFFSET,
+    CAR_STRIDE,
+    CARS_BASE_OFFSET,
+    inspect_file_stats,
+    migrate_file,
+)
 from sim_core import (
     ENTITY_COUNT,
     ENTITY_DIM,
@@ -377,3 +387,312 @@ def test_p2_config_and_runner_mixed_curriculum_and_annealing(tmp_path: Path) -> 
     # Verify gamma_sparse annealed monotonically upward from 0.990 -> 0.995
     assert hist[0]["ppo/gamma_sparse"] < hist[-1]["ppo/gamma_sparse"]
     assert hist[-1]["ppo/gamma_sparse"] == pytest.approx(0.995)
+
+
+def _unpack_ang_vels(snap) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    raw = snap.to_bytes()
+    ball = struct.unpack_from("<3f", raw, BALL_ANG_VEL_OFFSET)
+    car0 = struct.unpack_from("<3f", raw, CARS_BASE_OFFSET + 0 * CAR_STRIDE + CAR_ANG_VEL_REL_OFFSET)
+    car1 = struct.unpack_from("<3f", raw, CARS_BASE_OFFSET + 1 * CAR_STRIDE + CAR_ANG_VEL_REL_OFFSET)
+    return ball, car0, car1
+
+
+def test_boxcars_extractor_divides_ue3_angular_velocity_by_100() -> None:
+    """Synthetic rrrocket/boxcars JSON fixture must divide UE3 angular_velocity by 100.0 & clamp."""
+    objects = [
+        "TAGame.Team_Soccar_TA:Team0",              # 0
+        "TAGame.Team_Soccar_TA:Team1",              # 1
+        "Archetypes.Ball.Ball_Default",             # 2
+        "Archetypes.Car.Car_Default",               # 3
+        "Engine.PlayerReplicationInfo:Team",        # 4
+        "Engine.Pawn:PlayerReplicationInfo",        # 5
+        "TAGame.RBActor_TA:ReplicatedRBState",      # 6
+    ]
+    frames = []
+    for f_idx in range(20):
+        new_actors = []
+        updated_actors = []
+        if f_idx == 0:
+            new_actors = [
+                {"actor_id": 1, "object_id": 0},   # Team0 (Blue)
+                {"actor_id": 2, "object_id": 1},   # Team1 (Orange)
+                {"actor_id": 10, "object_id": 2},  # Ball
+                {"actor_id": 20, "object_id": 3},  # Car Blue
+                {"actor_id": 21, "object_id": 3},  # Car Orange
+            ]
+            updated_actors.extend(
+                [
+                    {"actor_id": 100, "object_id": 4, "attribute": {"ActiveActor": {"actor": 1}}},
+                    {"actor_id": 101, "object_id": 4, "attribute": {"ActiveActor": {"actor": 2}}},
+                    {"actor_id": 20, "object_id": 5, "attribute": {"ActiveActor": {"actor": 100}}},
+                    {"actor_id": 21, "object_id": 5, "attribute": {"ActiveActor": {"actor": 101}}},
+                ]
+            )
+
+        if f_idx < 10:
+            # In-bounds UE3 fixed-point values (100x rad/s)
+            ball_ang = {"x": 240.0, "y": -180.0, "z": 300.0}
+            c0_ang = {"x": 150.0, "y": -200.0, "z": 100.0}
+            c1_ang = {"x": -100.0, "y": 50.0, "z": -300.0}
+        else:
+            # Exceeds RocketSim caps even after /100.0 -> must clamp Euclidean norm to 6.0 / 5.5
+            ball_ang = {"x": 900.0, "y": 0.0, "z": 0.0}
+            c0_ang = {"x": 0.0, "y": 800.0, "z": 0.0}
+            c1_ang = {"x": 0.0, "y": 0.0, "z": -700.0}
+
+        updated_actors.extend(
+            [
+                {
+                    "actor_id": 10,
+                    "object_id": 6,
+                    "attribute": {
+                        "RigidBody": {
+                            "location": {"x": 100.0, "y": 200.0, "z": 120.0},
+                            "linear_velocity": {"x": 50.0, "y": 400.0, "z": 0.0},
+                            "angular_velocity": ball_ang,
+                        }
+                    },
+                },
+                {
+                    "actor_id": 20,
+                    "object_id": 6,
+                    "attribute": {
+                        "RigidBody": {
+                            "location": {"x": -400.0, "y": -1000.0, "z": 17.0},
+                            "linear_velocity": {"x": 0.0, "y": 800.0, "z": 0.0},
+                            "angular_velocity": c0_ang,
+                            "rotation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+                        }
+                    },
+                },
+                {
+                    "actor_id": 21,
+                    "object_id": 6,
+                    "attribute": {
+                        "RigidBody": {
+                            "location": {"x": 400.0, "y": 1000.0, "z": 17.0},
+                            "linear_velocity": {"x": 0.0, "y": -800.0, "z": 0.0},
+                            "angular_velocity": c1_ang,
+                            "rotation": {"x": 0.0, "y": 0.0, "z": 1.0, "w": 0.0},
+                        }
+                    },
+                },
+            ]
+        )
+        frames.append(
+            {
+                "time": f_idx * (8.0 / 120.0),
+                "new_actors": new_actors,
+                "deleted_actors": [],
+                "updated_actors": updated_actors,
+            }
+        )
+
+    parsed = {
+        "properties": {"Goals": [{"frame": 19, "PlayerTeam": 0}]},
+        "objects": objects,
+        "network_frames": {"frames": frames},
+    }
+    trajs = _extract_boxcars_dict(parsed, source_id="synth_ue3", min_segment_steps=5)
+    assert len(trajs) == 1
+    snaps = trajs[0].snapshots
+    assert len(snaps) == 20
+
+    # Normal in-bounds frame: exact /100.0
+    ball_w, c0_w, c1_w = _unpack_ang_vels(snaps[0])
+    assert ball_w == pytest.approx((2.4, -1.8, 3.0), abs=1e-4)
+    assert c0_w == pytest.approx((1.5, -2.0, 1.0), abs=1e-4)
+    assert c1_w == pytest.approx((-1.0, 0.5, -3.0), abs=1e-4)
+
+    # Clamped frame: norm capped at 6.0 (ball) and 5.5 (cars)
+    ball_w2, c0_w2, c1_w2 = _unpack_ang_vels(snaps[15])
+    assert ball_w2 == pytest.approx((6.0, 0.0, 0.0), abs=1e-4)
+    assert c0_w2 == pytest.approx((0.0, 5.5, 0.0), abs=1e-4)
+    assert c1_w2 == pytest.approx((0.0, 0.0, -5.5), abs=1e-4)
+
+    # Step-0 obs_entity ang_vel channels stay strictly within [-1, 1]
+    ent, _ = obs_from_snapshot(snaps[15], ego_idx=0)
+    assert float(ent[1, 12:15].abs().max().item()) <= 1.001
+    assert float(ent[0, 15:18].abs().max().item()) <= 1.001
+
+
+def test_fix_snapshot_angvel_bank_and_traj_idempotent(tmp_path: Path) -> None:
+    """fix_snapshot_angvel.py must migrate both AG2BANK1 & AG2TRAJ1 and be strictly idempotent."""
+    corrupt_snaps = [
+        build_snapshot_from_state(
+            num_blue=1,
+            num_orange=1,
+            tick_count=8,
+            ball_pos=(250.0, -500.0, 180.0),
+            ball_vel=(100.0, 600.0, 20.0),
+            ball_ang_vel=(300.0, -400.0, 0.0),  # -> (3.0, -4.0, 0.0)
+            cars=[
+                {
+                    "team": 0,
+                    "pos": (-500.0, -1200.0, 17.0),
+                    "vel": (0.0, 700.0, 0.0),
+                    "ang_vel": (200.0, 100.0, -200.0),  # -> (2.0, 1.0, -2.0)
+                    "yaw": 0.5,
+                    "pitch": 0.0,
+                    "roll": 0.0,
+                    "boost": 50.0,
+                    "is_on_ground": True,
+                },
+                {
+                    "team": 1,
+                    "pos": (600.0, 1400.0, 17.0),
+                    "vel": (0.0, -700.0, 0.0),
+                    "ang_vel": (-150.0, 250.0, 50.0),  # -> (-1.5, 2.5, 0.5)
+                    "yaw": -1.2,
+                    "pitch": 0.0,
+                    "roll": 0.0,
+                    "boost": 40.0,
+                    "is_on_ground": True,
+                },
+            ],
+        ),
+        build_snapshot_from_state(
+            num_blue=1,
+            num_orange=1,
+            tick_count=16,
+            ball_pos=(-100.0, 300.0, 200.0),
+            ball_vel=(-200.0, 300.0, 50.0),
+            ball_ang_vel=(800.0, 600.0, 0.0),  # norm=1000 -> /100=10 -> clamp norm 6.0 -> (4.8, 3.6, 0.0)
+            cars=[
+                {
+                    "team": 0,
+                    "pos": (-300.0, -900.0, 17.0),
+                    "vel": (100.0, 500.0, 0.0),
+                    "ang_vel": (0.0, 0.0, -700.0),  # -> clamp norm 5.5 -> (0.0, 0.0, -5.5)
+                    "yaw": 0.2,
+                    "pitch": 0.0,
+                    "roll": 0.0,
+                    "boost": 70.0,
+                    "is_on_ground": True,
+                },
+                {
+                    "team": 1,
+                    "pos": (300.0, 900.0, 17.0),
+                    "vel": (-100.0, -500.0, 0.0),
+                    "ang_vel": (0.0, 0.0, 0.0),
+                    "yaw": -2.0,
+                    "pitch": 0.0,
+                    "roll": 0.0,
+                    "boost": 20.0,
+                    "is_on_ground": True,
+                },
+            ],
+        ),
+    ]
+
+    # --- 1) AG2BANK1 ---
+    bank_path = tmp_path / "corrupt_bank.bin"
+    save_snapshot_bank(bank_path, corrupt_snaps, metadata={"tag": "unit-bank"})
+
+    res1 = migrate_file(bank_path, chunk_mb=1)
+    assert res1.status == "migrated"
+    assert res1.before is not None and res1.after is not None
+    assert res1.before["ball_pct_gt_6_01"] == pytest.approx(100.0)
+    assert res1.before["ego_pct_gt_5_51"] == pytest.approx(100.0)
+    assert res1.after["ball_pct_gt_6_01"] == 0.0
+    assert res1.after["ego_pct_gt_5_51"] == 0.0
+    assert res1.after["all_cars_pct_gt_5_51"] == 0.0
+
+    fixed_snaps, meta = load_snapshot_bank(bank_path)
+    assert meta["tag"] == "unit-bank"
+    assert meta["ang_vel_fixed"] is True
+    assert len(fixed_snaps) == 2
+
+    b0, c00, c01 = _unpack_ang_vels(fixed_snaps[0])
+    assert b0 == pytest.approx((3.0, -4.0, 0.0), abs=1e-4)
+    assert c00 == pytest.approx((2.0, 1.0, -2.0), abs=1e-4)
+    assert c01 == pytest.approx((-1.5, 2.5, 0.5), abs=1e-4)
+
+    b1, c10, c11 = _unpack_ang_vels(fixed_snaps[1])
+    assert b1 == pytest.approx((4.8, 3.6, 0.0), abs=1e-4)
+    assert c10 == pytest.approx((0.0, 0.0, -5.5), abs=1e-4)
+    assert c11 == pytest.approx((0.0, 0.0, 0.0), abs=1e-4)
+
+    # Non-ang_vel fields preserved intact
+    assert snapshot_summary(fixed_snaps[0])["ball_pos"] == pytest.approx(
+        snapshot_summary(corrupt_snaps[0])["ball_pos"], abs=1e-4
+    )
+
+    # Second run MUST be a strict byte-identical no-op
+    bytes_after_first = bank_path.read_bytes()
+    res2 = migrate_file(bank_path, chunk_mb=1)
+    assert res2.status == "skipped"
+    assert bank_path.read_bytes() == bytes_after_first
+
+    # --- 2) AG2TRAJ1 ---
+    traj_path = tmp_path / "corrupt_traj.bin"
+    save_trajectories(
+        traj_path,
+        [StateTrajectory(snapshots=corrupt_snaps, goal_outcome=1, source_id="traj-unit")],
+    )
+
+    tres1 = migrate_file(traj_path, chunk_mb=1)
+    assert tres1.status == "migrated"
+    assert tres1.before is not None and tres1.after is not None
+    assert tres1.before["ball_pct_gt_6_01"] == pytest.approx(100.0)
+    assert tres1.after["ball_pct_gt_6_01"] == 0.0
+    assert tres1.after["ego_pct_gt_5_51"] == 0.0
+
+    # Verify top-level header flag and full trajectory reload
+    with traj_path.open("rb") as f:
+        assert f.read(8) == b"AG2TRAJ1"
+        (mlen,) = struct.unpack("<I", f.read(4))
+        thdr = json.loads(f.read(mlen).decode("utf-8"))
+        assert thdr["ang_vel_fixed"] is True
+
+    reloaded_trajs = load_trajectories(traj_path)
+    assert len(reloaded_trajs) == 1
+    assert reloaded_trajs[0].goal_outcome == 1
+    assert reloaded_trajs[0].source_id == "traj-unit"
+    tb1, tc10, _ = _unpack_ang_vels(reloaded_trajs[0].snapshots[1])
+    assert tb1 == pytest.approx((4.8, 3.6, 0.0), abs=1e-4)
+    assert tc10 == pytest.approx((0.0, 0.0, -5.5), abs=1e-4)
+
+    # Second run MUST be a strict byte-identical no-op
+    traj_bytes_after_first = traj_path.read_bytes()
+    tres2 = migrate_file(traj_path, chunk_mb=1)
+    assert tres2.status == "skipped"
+    assert traj_path.read_bytes() == traj_bytes_after_first
+
+
+def test_local_migrated_snapshot_banks_angvel_and_step0_obs() -> None:
+    """All local migrated subgames_*.bin & bucket_*.bin must have 0.0% OOB ang_vel & clean Step-0 obs."""
+    bank_files = sorted(
+        [
+            *Path("data/kaggle_replays").glob("subgames_*.bin"),
+            *Path("data/kaggle_replays_v2").glob("subgames_*.bin"),
+            *Path("data/kaggle_replays_v2").glob("bucket_*.bin"),
+        ]
+    )
+    if not bank_files:
+        pytest.skip("No local replay snapshot banks present")
+
+    for bank_path in bank_files:
+        res = inspect_file_stats(bank_path)
+        assert res.status == "checked_fixed", f"{bank_path} missing ang_vel_fixed flag"
+        assert res.after is not None
+        assert res.after["ball_pct_gt_6_01"] == 0.0, f"{bank_path}: {res.after}"
+        assert res.after["ego_pct_gt_5_51"] == 0.0, f"{bank_path}: {res.after}"
+        assert res.after["all_cars_pct_gt_5_51"] == 0.0, f"{bank_path}: {res.after}"
+        assert res.after["ball_max_norm"] <= 6.01, f"{bank_path}: {res.after}"
+        assert res.after["all_cars_max_norm"] <= 5.51, f"{bank_path}: {res.after}"
+
+        snaps, meta = load_snapshot_bank(bank_path)
+        assert meta.get("ang_vel_fixed") is True
+        step = max(1, len(snaps) // 128)
+        for snap in snaps[::step]:
+            ent, mask = obs_from_snapshot(snap, ego_idx=0)
+            assert torch.isfinite(ent).all()
+            # Ball and car ang_vel obs channels are strictly bounded to [-1, 1]
+            assert float(ent[1, 12:15].abs().max().item()) <= 1.005
+            for slot in (0, 2, 3, 4, 5, 6):
+                if int(mask[slot].item()) != 0:
+                    assert float(ent[slot, 15:18].abs().max().item()) <= 1.005
+            # Car/ball tokens < 5.0; full 42-token obs < 6.0 (zero ±100.0 spikes; tilted wall pads reach ~5.35)
+            assert float(ent[:7].abs().max().item()) < 5.0
+            assert float(ent.abs().max().item()) < 6.0

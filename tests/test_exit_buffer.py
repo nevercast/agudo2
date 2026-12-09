@@ -27,9 +27,24 @@ def _make_full_batch(n: int, *, target_dim: int = 29, fill_val: float = 1.0) -> 
 
 
 def test_exit_config_defaults_and_existing_yamls_inert(tmp_path: Path) -> None:
-    """ExIt defaults are strictly inert and all existing YAMLs load cleanly without altering EntityTx v2 architecture."""
+    """ExIt & Gen-5 config defaults are strictly inert and all existing YAMLs load cleanly without altering EntityTx v2 architecture."""
+    from rl.config import PPOConfig
+
     mcfg = ModelConfig()
     assert (mcfg.d_model, mcfg.n_heads, mcfg.n_layers, mcfg.ffn_dim) == (256, 4, 3, 768)
+    assert mcfg.critic_type == "scalar"
+    assert mcfg.critic_hl_bins == 51
+    assert mcfg.critic_hl_vmin == -1.0
+    assert mcfg.critic_hl_vmax == 1.0
+    assert mcfg.critic_hl_sigma_ratio == pytest.approx(0.75)
+
+    pcfg = PPOConfig()
+    assert pcfg.normalize_advantages_per_mode is False
+    assert pcfg.critic_max_grad_norm is None
+    assert pcfg.redo_enabled is False
+    assert pcfg.redo_interval_iters == 500
+    assert pcfg.redo_tau == pytest.approx(0.025)
+    assert pcfg.init_hl_critic_path is None
 
     ecfg = ExItConfig()
     assert ecfg.enabled is False

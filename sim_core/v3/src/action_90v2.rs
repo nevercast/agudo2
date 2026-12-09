@@ -198,11 +198,11 @@ impl Action90V2 {
 
         for i in 0..NUM_ACTIONS_90V2 {
             let mut m = base[i];
-            if no_boost && self.boost_mask[i] != 0 {
-                m = 0;
-            }
             if allow_jump && self.jump_mask[i] != 0 {
                 m = 1;
+            }
+            if no_boost && self.boost_mask[i] != 0 {
+                m = 0;
             }
             out_mask90[i] = m;
         }

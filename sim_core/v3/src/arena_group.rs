@@ -15,7 +15,9 @@ use crate::obs_entity::{
 use crate::rewards::{
     ArenaRewardState, RewardConfig, TERMINAL_NORMAL, TERMINAL_NOT_TERMINAL, TERMINAL_TRUNCATED,
 };
-use crate::setters::{DeterministicRng, SetterPool, splitmix64};
+use crate::setters::{
+    DeterministicRng, SETTER_KICKOFF, SETTER_SNAPSHOT, SetterPool, splitmix64,
+};
 use crate::snapshot::{
     ArenaSnapshot, BoostPadSymmetry, MAX_CARS, NUM_BOOST_PADS, apply_snapshot, capture_snapshot,
 };
@@ -94,6 +96,7 @@ pub struct SimConfig {
     pub action_delay: usize,
     pub no_touch_seconds: f32,
     pub max_episode_seconds: f32,
+    pub subgame_max_episode_seconds: f32,
     pub reward: RewardConfig,
     pub collision_meshes_dir: String,
     pub pin_threads: bool,
@@ -112,6 +115,7 @@ impl Default for SimConfig {
             action_delay: 7,
             no_touch_seconds: 10.0,
             max_episode_seconds: 120.0,
+            subgame_max_episode_seconds: 0.0,
             reward: RewardConfig::default(),
             collision_meshes_dir: "assets".to_string(),
             pin_threads: false,
@@ -135,9 +139,11 @@ pub struct GroupBufferPointers {
     pub boot_indices: usize,
     pub boot_entities: usize,
     pub boot_entity_mask: usize,
+    pub setter_modes: usize,
 }
 
 impl GroupBufferPointers {
+    #[allow(clippy::too_many_arguments)]
     pub fn set_ptrs(
         &mut self,
         entities: usize,
@@ -150,6 +156,7 @@ impl GroupBufferPointers {
         boot_entities: usize,
         boot_entity_mask: usize,
         controls: usize,
+        setter_modes: usize,
     ) {
         self.entities = entities;
         self.entity_mask = entity_mask;
@@ -161,6 +168,7 @@ impl GroupBufferPointers {
         self.boot_entities = boot_entities;
         self.boot_entity_mask = boot_entity_mask;
         self.controls = controls;
+        self.setter_modes = setter_modes;
     }
 
     pub const fn is_complete(&self) -> bool {
@@ -190,6 +198,8 @@ struct ArenaSlot {
     logical_tick_count: u64,
     no_touch_ticks: usize,
     episode_ticks: usize,
+    max_episode_ticks: u64,
+    setter_mode: u8,
     reward_state: ArenaRewardState,
 }
 
@@ -362,10 +372,24 @@ struct SharedControl {
     config: SimConfig,
     players_per_arena: usize,
     max_no_touch_ticks: usize,
-    max_episode_ticks: usize,
+    max_episode_ticks: u64,
+    subgame_max_episode_ticks: u64,
     setter_pool: Arc<SetterPool>,
     restore_snapshots: Mutex<Arc<Vec<ArenaSnapshot>>>,
     pad_sym: Arc<BoostPadSymmetry>,
+}
+
+impl SharedControl {
+    #[inline]
+    fn episode_tick_limit_for_mode(&self, setter_mode: u8) -> u64 {
+        if setter_mode == SETTER_KICKOFF as u8 {
+            self.max_episode_ticks
+        } else if self.subgame_max_episode_ticks > 0 {
+            self.subgame_max_episode_ticks
+        } else {
+            self.max_episode_ticks
+        }
+    }
 }
 
 pub struct SimGroup {
@@ -414,7 +438,12 @@ impl SimGroup {
             0
         };
         let max_episode_ticks = if config.max_episode_seconds > 0.0 {
-            (config.max_episode_seconds * 120.0).round() as usize
+            (config.max_episode_seconds * 120.0).round() as u64
+        } else {
+            0
+        };
+        let subgame_max_episode_ticks = if config.subgame_max_episode_seconds > 0.0 {
+            (config.subgame_max_episode_seconds * 120.0).round() as u64
         } else {
             0
         };
@@ -472,6 +501,7 @@ impl SimGroup {
             players_per_arena,
             max_no_touch_ticks,
             max_episode_ticks,
+            subgame_max_episode_ticks,
             setter_pool,
             restore_snapshots: Mutex::new(Arc::new(Vec::new())),
             pad_sym,
@@ -557,6 +587,8 @@ impl SimGroup {
                     logical_tick_count: 0,
                     no_touch_ticks: 0,
                     episode_ticks: 0,
+                    max_episode_ticks: shared.max_episode_ticks,
+                    setter_mode: SETTER_KICKOFF as u8,
                     reward_state: ArenaRewardState::default(),
                 });
             }
@@ -639,9 +671,10 @@ impl SimGroup {
         global_arena_idx: usize,
         shared: &SharedControl,
         buffers: &GroupBufferPointers,
+        write_setter_mode: bool,
     ) {
         let p_per = shared.players_per_arena;
-        let tick = shared.setter_pool.reset_arena(
+        let (tick, setter_mode) = shared.setter_pool.reset_arena(
             &mut slot.arena,
             &slot.ordered_car_idxs[..p_per],
             shared.config.team_size,
@@ -655,7 +688,15 @@ impl SimGroup {
         slot.logical_tick_count = tick;
         slot.no_touch_ticks = 0;
         slot.episode_ticks = 0;
+        slot.setter_mode = setter_mode;
+        slot.max_episode_ticks = shared.episode_tick_limit_for_mode(setter_mode);
         slot.touched_step.fill(false);
+
+        if write_setter_mode && buffers.setter_modes != 0 {
+            unsafe {
+                *(buffers.setter_modes as *mut u8).add(global_arena_idx) = setter_mode;
+            }
+        }
 
         let car_states: [&CarState; MAX_CARS] = std::array::from_fn(|i| {
             let idx = if i < p_per { i } else { 0 };
@@ -679,7 +720,7 @@ impl SimGroup {
     ) -> Result<(), String> {
         let start_a = ws.start_arena;
         for (local_i, slot) in ws.arenas.iter_mut().enumerate() {
-            Self::reset_single_arena(slot, start_a + local_i, shared, buffers);
+            Self::reset_single_arena(slot, start_a + local_i, shared, buffers, true);
         }
         Ok(())
     }
@@ -708,7 +749,15 @@ impl SimGroup {
             slot.logical_tick_count = snap.tick_count;
             slot.no_touch_ticks = 0;
             slot.episode_ticks = 0;
+            slot.setter_mode = SETTER_SNAPSHOT as u8;
+            slot.max_episode_ticks = shared.episode_tick_limit_for_mode(slot.setter_mode);
             slot.touched_step.fill(false);
+
+            if buffers.setter_modes != 0 {
+                unsafe {
+                    *(buffers.setter_modes as *mut u8).add(global_a) = slot.setter_mode;
+                }
+            }
 
             let car_states: [&CarState; MAX_CARS] = std::array::from_fn(|i| {
                 let idx = if i < p_per { i } else { 0 };
@@ -815,7 +864,8 @@ impl SimGroup {
                 TERMINAL_NORMAL
             } else if (shared.max_no_touch_ticks > 0
                 && slot.no_touch_ticks >= shared.max_no_touch_ticks)
-                || (shared.max_episode_ticks > 0 && slot.episode_ticks >= shared.max_episode_ticks)
+                || (slot.max_episode_ticks > 0
+                    && (slot.episode_ticks as u64) >= slot.max_episode_ticks)
             {
                 TERMINAL_TRUNCATED
             } else {
@@ -886,8 +936,19 @@ impl SimGroup {
                 }
             }
 
+            // Record the setter_mode of the episode that produced this step's rewards/terminals.
+            // On terminal steps, we intentionally preserve this ending episode's setter_mode in
+            // `buffers.setter_modes[a]` across auto-reset so downstream goal/PFSP attribution sees
+            // the exact origin of the episode that just scored/terminated; the next step writes the
+            // newly reset episode's setter_mode.
+            if buffers.setter_modes != 0 {
+                unsafe {
+                    *(buffers.setter_modes as *mut u8).add(a) = slot.setter_mode;
+                }
+            }
+
             if term != TERMINAL_NOT_TERMINAL {
-                Self::reset_single_arena(slot, a, shared, buffers);
+                Self::reset_single_arena(slot, a, shared, buffers, false);
             } else {
                 slot.write_obs_and_masks(a, p_per, &shared.pad_sym, buffers);
             }

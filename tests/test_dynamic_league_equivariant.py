@@ -1,16 +1,19 @@
 """End-to-end verification of Dynamic League / PolicyZoo with equivariant Gen-4 models."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from rl.config import ModelConfig
+from rl.eval.bots import ACTION_TABLE_90
 from rl.models import ActorCriticEntityTx
 from rl.zoo.bundle import save_checkpoint_bundle
 from rl.zoo.pool import PolicyZoo
-from rl.zoo.router import ArenaPolicyRouter
+from rl.zoo.router import ArenaPolicyRouter, _StackedBmmOpponents
 from sim_core import ENTITY_COUNT, ENTITY_DIM, NUM_ACTIONS, TERMINAL_NORMAL
 
 
@@ -185,3 +188,252 @@ def test_pfsp_min_seed_fraction_prevents_historical_crowding(tmp_path: Path) -> 
         assert len(picked) == 6
         assert len(picked_seeds) == 2  # Both available 2v2 seeds are ALWAYS guaranteed!
         assert {e.entry_id for e in picked_seeds} == seed_ids
+
+
+def test_discrete90_router_rejects_factored8_opponent_guard(tmp_path: Path) -> None:
+    """Under use_direct_controls=False (discrete90 SimGroup), factored8 opponents MUST raise ValueError."""
+    torch.manual_seed(7)
+    f8_cfg = ModelConfig(
+        d_model=32,
+        n_heads=2,
+        n_layers=1,
+        ffn_dim=64,
+        action_space="factored8",
+        equivariant_x_mirror=True,
+        use_bf16=False,
+    )
+    b_f8 = tmp_path / "opp_f8"
+    save_checkpoint_bundle(b_f8, ActorCriticEntityTx(f8_cfg), step=10, iteration=1, run_name="f8-opp")
+
+    zoo = PolicyZoo(tmp_path / "zoo_guard", max_size=4)
+    entry = zoo.register_bundle(b_f8, kind="seed", supported_modes=[1, 2, 3])
+
+    router = ArenaPolicyRouter(
+        num_groups=1,
+        arenas_per_group=4,
+        team_size=1,
+        mirror_fraction=0.5,
+        max_active_opponents=2,
+        device=torch.device("cpu"),
+        use_bf16=False,
+        use_cuda_graph=False,
+        use_direct_controls=False,
+        seed=42,
+    )
+
+    with pytest.raises(ValueError, match="factored8"):
+        router.refresh_opponents(zoo, pfsp_mode="uniform")
+
+    # Direct BMM instantiation guard
+    with pytest.raises(ValueError, match="factored8"):
+        _StackedBmmOpponents(
+            model_cfg=f8_cfg,
+            arch_sig=("dummy",),
+            k_cap=1,
+            n_cap=2,
+            device=torch.device("cpu"),
+            obs_dtype=torch.float32,
+            use_cuda_graph=False,
+            infer_stream=None,
+            use_direct_controls=False,
+        )
+
+    # Also verify cached-slot / eager guard cannot be bypassed if someone builds a slot directly
+    router_dc = ArenaPolicyRouter(
+        num_groups=1,
+        arenas_per_group=4,
+        team_size=1,
+        mirror_fraction=0.5,
+        max_active_opponents=2,
+        device=torch.device("cpu"),
+        use_bf16=False,
+        use_cuda_graph=False,
+        use_direct_controls=True,
+        seed=42,
+    )
+    cached_f8 = router_dc._get_cached_actor_weights(entry)
+    with pytest.raises(ValueError, match="factored8"):
+        router._acquire_unified_slot(0, cached_f8, [4, 6], temperature=1.0, capture_graph=False)
+
+
+@pytest.mark.parametrize("use_direct_controls", [False, True])
+def test_stacked_bmm_discrete90_mixed_equivariant_cohorts_parity(
+    tmp_path: Path, use_direct_controls: bool
+) -> None:
+    """_StackedBmmOpponents handles discrete90 mixed equivariant=True/False cohorts for both control modes."""
+    torch.manual_seed(2026)
+    device = torch.device("cpu")
+
+    cfg_eq = ModelConfig(
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        ffn_dim=128,
+        action_space="discrete90",
+        num_actions=NUM_ACTIONS,
+        equivariant_x_mirror=True,
+        use_bf16=False,
+    )
+    cfg_noneq = ModelConfig(
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        ffn_dim=128,
+        action_space="discrete90",
+        num_actions=NUM_ACTIONS,
+        equivariant_x_mirror=False,
+        use_bf16=False,
+    )
+
+    zoo = PolicyZoo(tmp_path / f"zoo_d90_{int(use_direct_controls)}", max_size=8)
+    for i, (cfg, kind, name) in enumerate(
+        [
+            (cfg_eq, "seed", "chronos-d90"),
+            (cfg_eq, "historical", "gen5-d90"),
+            (cfg_noneq, "seed", "london-d90"),
+        ]
+    ):
+        torch.manual_seed(500 + i)
+        bdir = tmp_path / f"b_{int(use_direct_controls)}_{i}"
+        save_checkpoint_bundle(bdir, ActorCriticEntityTx(cfg), step=i + 1, iteration=i + 1, run_name=name)
+        zoo.register_bundle(f"{bdir}@1,2,3", kind=kind)
+
+    router = ArenaPolicyRouter(
+        num_groups=3,
+        arenas_per_group=4,
+        team_size=1,
+        group_team_sizes=[1, 2, 3],
+        group_arenas=[4, 4, 4],
+        mirror_fraction=0.25,
+        max_active_opponents=3,
+        seed_temperature=0.3,
+        historical_temperature=1.0,
+        device=device,
+        use_bf16=False,
+        use_cuda_graph=False,
+        use_direct_controls=use_direct_controls,
+        seed=77,
+    )
+    n_act = router.refresh_opponents(zoo, pfsp_mode="uniform")
+    assert n_act == 3
+    assert len(router._fallback_unified_opponents) == 0
+    assert len(router._active_bmm_groups) == 2
+
+    eq_groups = [g for g in router._active_bmm_groups if g.equivariant_x_mirror]
+    noneq_groups = [g for g in router._active_bmm_groups if not g.equivariant_x_mirror]
+    assert len(eq_groups) == 1 and eq_groups[0].n_active_opps == 2
+    assert len(noneq_groups) == 1 and noneq_groups[0].n_active_opps == 1
+
+    # Verify exact logit parity (<1e-4) on both equivariant=True and equivariant=False discrete90 cohorts
+    p_total = router.total_players
+    torch.manual_seed(888)
+    gpu_dyn = torch.randn((p_total, 8, ENTITY_DIM), dtype=torch.float32)
+    gpu_dyn[0::3, 0, 0] = 0.45   # positive-X
+    gpu_dyn[1::3, 0, 0] = -0.45  # negative-X (triggers X-mirror)
+    gpu_dyn[2::3, 0, 0] = 0.0    # centerline tiebreak via ball.x
+    gpu_dyn[2::3, 1, 0] = -0.35
+    gpu_pad = torch.randn((p_total, 34, 11), dtype=torch.float32)
+    gpu_em = torch.ones((p_total, 8), dtype=torch.uint8)
+    gpu_em[:, 5:7] = 0
+    # Construct non-trivial physically symmetric action mask (24 ground actions 0..23 legal on half of states)
+    gpu_am = torch.ones((p_total, NUM_ACTIONS), dtype=torch.uint8)
+    gpu_am[::2, 24:] = 0
+
+    for bmm in router._active_bmm_groups:
+        uops = [u for u in router.unified_active_opponents if u.slot.arch_sig == bmm.arch_sig]
+        assert len(uops) == bmm.n_active_opps
+        dyn_kn = gpu_dyn.index_select(0, bmm.flat_src_idx).view(bmm.k_cap, bmm.n_cap, 8, ENTITY_DIM)
+        pad_kn = gpu_pad.index_select(0, bmm.flat_src_idx).view(bmm.k_cap, bmm.n_cap, 34, 11)
+        em_kn = gpu_em.index_select(0, bmm.flat_src_idx).view(bmm.k_cap, bmm.n_cap, 8)
+        am_kn = gpu_am.index_select(0, bmm.flat_src_idx).view(bmm.k_cap, bmm.n_cap, NUM_ACTIONS)
+        bmm_logits = bmm.forward_logits(dyn_kn, pad_kn, em_kn, am_kn)
+        assert bmm_logits.shape == (bmm.k_cap, bmm.n_cap, NUM_ACTIONS)
+        for ki, uo in enumerate(uops):
+            n = uo.slot.n_players
+            idxs = uo.slot.opp_indices
+            ref_logits = (
+                uo.slot.model.actor_logits(
+                    gpu_dyn.index_select(0, idxs),
+                    gpu_em.index_select(0, idxs),
+                    gpu_am.index_select(0, idxs),
+                    pads=gpu_pad.index_select(0, idxs),
+                )
+                * uo.slot.inv_temp_buf
+            )
+            diff = (bmm_logits[ki, :n] - ref_logits).abs().max().item()
+            assert diff < 1e-4, f"discrete90 BMM parity mismatch (eq={bmm.equivariant_x_mirror}): {diff}"
+
+    opp_mask = ~router.train_player_mask
+    if not use_direct_controls:
+        acts = torch.full((p_total,), -7, dtype=torch.int32)
+        router.override_all_actions(gpu_dyn, gpu_pad, gpu_em, gpu_am, acts)
+        assert (acts[router.train_player_mask] == -7).all()
+        opp_acts = acts[opp_mask]
+        assert (opp_acts >= 0).all() and (opp_acts < NUM_ACTIONS).all()
+        # Every sampled opponent action must obey gpu_am
+        opp_am = gpu_am[opp_mask]
+        chosen_legal = opp_am.gather(1, opp_acts.long().unsqueeze(-1)).squeeze(-1)
+        assert (chosen_legal > 0).all()
+    else:
+        ctrls = torch.full((p_total, 8), -99.0, dtype=torch.float32)
+        router.override_all_controls(gpu_dyn, gpu_pad, gpu_em, gpu_am, ctrls)
+        assert (ctrls[router.train_player_mask] == -99.0).all()
+        opp_ctrls = ctrls[opp_mask]
+        assert torch.isfinite(opp_ctrls).all()
+        assert (opp_ctrls != -99.0).any()
+        # Every emitted control vector must be an exact row of ACTION_TABLE_90
+        table_t = torch.from_numpy(ACTION_TABLE_90).to(dtype=torch.float32)
+        dists = (opp_ctrls.unsqueeze(1) - table_t.unsqueeze(0)).abs().max(dim=-1).values
+        assert (dists.min(dim=-1).values < 1e-6).all()
+
+
+def test_cross_action_factored8_and_discrete90_both_run_in_bmm_under_direct_controls(
+    tmp_path: Path,
+) -> None:
+    """Under use_direct_controls=True, factored8 and discrete90 Zoo opponents both execute via BMM."""
+    torch.manual_seed(111)
+    cfg_f8 = ModelConfig(
+        d_model=32, n_heads=2, n_layers=1, ffn_dim=64,
+        action_space="factored8", equivariant_x_mirror=True, use_bf16=False,
+    )
+    cfg_d90 = ModelConfig(
+        d_model=32, n_heads=2, n_layers=1, ffn_dim=64,
+        action_space="discrete90", equivariant_x_mirror=True, use_bf16=False,
+    )
+    b_f8 = tmp_path / "gen4_f8"
+    b_d90 = tmp_path / "gen5_d90"
+    save_checkpoint_bundle(b_f8, ActorCriticEntityTx(cfg_f8), step=10, iteration=1, run_name="gen4")
+    save_checkpoint_bundle(b_d90, ActorCriticEntityTx(cfg_d90), step=20, iteration=2, run_name="gen5")
+
+    zoo = PolicyZoo(tmp_path / "zoo_cross", max_size=4)
+    zoo.register_bundle(f"{b_f8}@1,2", kind="historical")
+    zoo.register_bundle(f"{b_d90}@1,2", kind="seed")
+
+    router = ArenaPolicyRouter(
+        num_groups=2,
+        arenas_per_group=4,
+        team_size=1,
+        group_team_sizes=[1, 2],
+        group_arenas=[4, 4],
+        mirror_fraction=0.0,
+        max_active_opponents=2,
+        device=torch.device("cpu"),
+        use_bf16=False,
+        use_cuda_graph=False,
+        use_direct_controls=True,
+        seed=5,
+    )
+    assert router.refresh_opponents(zoo, pfsp_mode="uniform") == 2
+    assert len(router._fallback_unified_opponents) == 0
+    assert len(router._active_bmm_groups) == 2
+    assert {g.action_space for g in router._active_bmm_groups} == {"factored8", "discrete90"}
+
+    p_total = router.total_players
+    dyn = torch.randn((p_total, 8, ENTITY_DIM), dtype=torch.float32)
+    pad = torch.randn((p_total, 34, 11), dtype=torch.float32)
+    em = torch.ones((p_total, 8), dtype=torch.uint8)
+    am = torch.ones((p_total, NUM_ACTIONS), dtype=torch.uint8)
+    ctrls = torch.full((p_total, 8), -99.0, dtype=torch.float32)
+    router.override_all_controls(dyn, pad, em, am, ctrls)
+    assert torch.isfinite(ctrls[~router.train_player_mask]).all()
+    assert (ctrls[router.train_player_mask] == -99.0).all()

@@ -1,0 +1,116 @@
+run_name: agudo2-gen5-smoke-cpu
+output_dir: runs/_tmp_gen5_smoke_cpu
+experiment_group: gen5-smoke
+tags: [gen5, smoke, cpu, discrete90, hl_gauss]
+is_scratch: true
+seed: 20260909
+total_timesteps: 480
+log_interval_iters: 1
+checkpoint_interval_iters: 0
+keep_last_checkpoints: 1
+resume: false
+
+sim:
+  num_arenas_per_group: 2
+  num_groups: 3
+  team_size: 1
+  group_team_sizes: [1, 2, 3]
+  group_num_arenas: [2, 2, 2]
+  num_threads_per_group: 1
+  tick_skip: 8
+  action_delay: 7
+  no_touch_seconds: 10.0
+  max_episode_seconds: 60.0
+  collision_meshes_dir: assets
+  pin_threads: false
+  light_mem_weight: true
+  reward:
+    goal_weight: 1.0
+    first_touch_weight: 0.0
+    touch_weight: 0.0
+    target_distance_weight: 0.0
+    ball_progress_weight: 0.0
+    vel_to_ball_weight: 0.0
+    vel_ball_to_goal_weight: 0.0
+    face_ball_weight: 0.0
+    touch_accel_weight: 0.0
+    aerial_touch_weight: 0.0
+    boost_pickup_weight: 0.0
+    normalization_distance: 12000.0
+    potential_gamma: 0.99
+
+model:
+  entity_count: 42
+  entity_dim: 26
+  num_actions: 90
+  action_space: discrete90
+  d_model: 64
+  n_heads: 2
+  n_layers: 1
+  ffn_dim: 128
+  activation: silu
+  use_bf16: false
+  equivariant_x_mirror: true
+  critic_type: hl_gauss
+  critic_hl_bins: 51
+  critic_hl_vmin: -1.0
+  critic_hl_vmax: 1.0
+  critic_hl_sigma_ratio: 0.75
+
+ppo:
+  steps_per_rollout: 4
+  minibatch_size: 32
+  microbatch_size: 0
+  epochs: 1
+  critic_epochs: 1
+  gamma_sparse: 0.9965
+  gamma_shape: 0.99
+  gae_lambda: 0.95
+  shape_lambda_start: 0.0
+  shape_lambda_end: 0.0
+  shape_lambda_anneal_steps: 0
+  clip_range: 0.2
+  ent_coef: 0.002
+  v_sparse_coef: 1.0
+  v_shape_coef: 0.0
+  actor_lr: 0.0001
+  critic_lr: 0.0003
+  adam_eps: 1.0e-8
+  weight_decay: 0.0
+  critic_weight_decay: 0.0
+  max_grad_norm: 0.5
+  critic_max_grad_norm: 0.5
+  target_kl: 0.03
+  normalize_advantages: true
+  normalize_advantages_per_mode: true
+  redo_enabled: true
+  redo_interval_iters: 2
+  redo_tau: 0.025
+  use_bf16: false
+  compile_learner: false
+  use_learner_cuda_graph: false
+  compile_actor_infer: false
+  use_cuda_graph: false
+  async_learner: false
+  appo_rho_clip: 1.0
+  plasticity_log_interval: 1
+  min_steady_sps: 1.0
+
+curriculum:
+  snapshot_bank_path: null
+  group_snapshot_banks: null
+  group_kickoff_weights: [0.15, 0.15, 0.15]
+  kickoff_weight: 0.15
+  procedural_weight: 0.85
+  snapshot_weight: 0.0
+  min_kickoff_floor: 0.10
+  subgame_max_episode_seconds: 12.0
+  max_ball_z: null
+  phi_replay_pbrs_path: null
+  phi_replay_pbrs_weight: 0.0
+
+league:
+  enabled: false
+
+exit:
+  enabled: false

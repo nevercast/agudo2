@@ -1587,7 +1587,14 @@ class ExItPhaseOrchestrator:
             cat_rv = torch.cat(all_root_v, dim=0)
             cat_vm = torch.cat(all_v_mix, dim=0)
         else:
-            t_dim = 29 if getattr(model, "is_factored", True) else NUM_ACTIONS
+            exit_action_mode = str(
+                getattr(self.exit_cfg, "action_mode", "sampled_factored8")
+            ).strip().lower()
+            t_dim = (
+                29
+                if (getattr(model, "is_factored", True) and exit_action_mode == "sampled_factored8")
+                else NUM_ACTIONS
+            )
             cat_ent = torch.empty((0, ENTITY_COUNT, ENTITY_DIM), dtype=torch.float32)
             cat_em = torch.empty((0, ENTITY_COUNT), dtype=torch.uint8)
             cat_am = torch.empty((0, NUM_ACTIONS), dtype=torch.uint8)
@@ -1622,19 +1629,7 @@ class ExItPhaseOrchestrator:
         self.total_roots_searched += roots_collected
         self.total_roots_kept += roots_kept
         keep_rate = float(roots_kept) / float(max(roots_collected, 1))
-
         buffer_added = 0
-        if exit_buffer is not None and roots_kept > 0:
-            buffer_added = int(
-                exit_buffer.add_batch(
-                    kept_ent,
-                    kept_em,
-                    kept_am,
-                    kept_tgt,
-                    kept_qg,
-                    current_step=step_i,
-                )
-            )
 
         # 5) PPG KL Refinement (actor-only, critic strictly frozen)
         cat_anc_ent = torch.cat(all_anc_entities, dim=0) if all_anc_entities else None
@@ -1714,10 +1709,14 @@ class ExItPhaseOrchestrator:
             accepted = 0.0
             rolled_back = 0.0
         else:
+            min_wr = float(self.exit_cfg.min_accept_winrate)
+            h2h_wr = float(h2h_summary["win_rate"])
+            # Reject exact 50.0% ties when min_accept_winrate >= 0.50 (while preserving min_accept_winrate=0.0 guaranteed-accept semantics)
+            below_gate = (h2h_wr <= min_wr) if min_wr >= 0.50 else (h2h_wr < min_wr)
             rejected = (
                 eval_enabled
                 and bool(self.exit_cfg.rollback_on_regression)
-                and (h2h_summary["win_rate"] < float(self.exit_cfg.min_accept_winrate))
+                and below_gate
             )
             if rejected:
                 _restore_actor_state(model, pre_actor_state)
@@ -1728,6 +1727,17 @@ class ExItPhaseOrchestrator:
                 accepted = 1.0
                 rolled_back = 0.0
                 self.total_phases_accepted += 1
+                if exit_buffer is not None and roots_kept > 0:
+                    buffer_added = int(
+                        exit_buffer.add_batch(
+                            kept_ent,
+                            kept_em,
+                            kept_am,
+                            kept_tgt,
+                            kept_qg,
+                            current_step=step_i,
+                        )
+                    )
                 if bool(self.exit_cfg.reset_ppo_actor_momentum_on_accept):
                     if hasattr(learner, "reset_actor_momentum_inplace") and callable(
                         learner.reset_actor_momentum_inplace

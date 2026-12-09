@@ -9,6 +9,22 @@ use rocketsim::{
 pub const MAX_CARS: usize = 6;
 pub const NUM_BOOST_PADS: usize = 34;
 pub const SNAPSHOT_BYTES: usize = 2864;
+pub const MAX_BALL_ANG_VEL: f32 = 6.0;
+pub const MAX_CAR_ANG_VEL: f32 = 5.5;
+
+#[inline]
+pub fn clamp_vec3a_norm(v: Vec3A, max_norm: f32) -> Vec3A {
+    if !v.is_finite() {
+        return Vec3A::ZERO;
+    }
+    let len_sq = v.length_squared();
+    let max_sq = max_norm * max_norm;
+    if len_sq > max_sq {
+        v * (max_norm / len_sq.sqrt())
+    } else {
+        v
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -660,7 +676,7 @@ pub fn apply_snapshot(
         pos: snap.ball.pos.to_vec3a(),
         rot_mat: snap.ball.rot_mat.to_mat3a(),
         vel: snap.ball.vel.to_vec3a(),
-        ang_vel: snap.ball.ang_vel.to_vec3a(),
+        ang_vel: clamp_vec3a_norm(snap.ball.ang_vel.to_vec3a(), MAX_BALL_ANG_VEL),
     };
     bs.hs_info = HeatseekerInfo {
         y_target_dir: snap.ball.hs_y_target_dir.round().clamp(-1.0, 1.0) as i8,
@@ -682,7 +698,7 @@ pub fn apply_snapshot(
             pos: src.pos.to_vec3a(),
             rot_mat: src.rot_mat.to_mat3a(),
             vel: src.vel.to_vec3a(),
-            ang_vel: src.ang_vel.to_vec3a(),
+            ang_vel: clamp_vec3a_norm(src.ang_vel.to_vec3a(), MAX_CAR_ANG_VEL),
         };
         let controls = src.controls.to_car_controls();
         let jump_ticks = (src.jump_time * consts::TICK_RATE).round().max(0.0) as u32;

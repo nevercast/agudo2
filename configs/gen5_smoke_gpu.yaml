@@ -1,0 +1,188 @@
+run_name: agudo2-gen5-smoke-gpu
+output_dir: /workspace/runs/gen5_smoke_gpu
+experiment_group: gen5-smoke
+tags: [gen5, smoke, gpu, discrete90, hl_gauss, redo, exit]
+is_scratch: true
+seed: 20260909
+total_timesteps: 5000000
+log_interval_iters: 5
+checkpoint_interval_iters: 50
+keep_last_checkpoints: 2
+resume: false
+
+sim:
+  num_arenas_per_group: 256
+  num_groups: 3
+  team_size: 1
+  group_team_sizes: [1, 2, 3]
+  group_num_arenas: [192, 96, 64]
+  num_threads_per_group: 0
+  tick_skip: 8
+  action_delay: 7
+  no_touch_seconds: 10.0
+  max_episode_seconds: 60.0
+  collision_meshes_dir: assets
+  pin_threads: false
+  light_mem_weight: true
+  reward:
+    goal_weight: 1.0
+    first_touch_weight: 0.0
+    touch_weight: 0.0
+    target_distance_weight: 0.0
+    ball_progress_weight: 0.0
+    vel_to_ball_weight: 0.0
+    vel_ball_to_goal_weight: 0.0
+    face_ball_weight: 0.0
+    touch_accel_weight: 0.0
+    aerial_touch_weight: 0.0
+    boost_pickup_weight: 0.0
+    normalization_distance: 12000.0
+    potential_gamma: 0.99
+
+model:
+  entity_count: 42
+  entity_dim: 26
+  num_actions: 90
+  action_space: discrete90
+  d_model: 256
+  n_heads: 4
+  n_layers: 3
+  ffn_dim: 768
+  activation: silu
+  use_bf16: true
+  equivariant_x_mirror: true
+  critic_type: hl_gauss
+  critic_hl_bins: 51
+  critic_hl_vmin: -1.0
+  critic_hl_vmax: 1.0
+  critic_hl_sigma_ratio: 0.75
+
+ppo:
+  steps_per_rollout: 100
+  minibatch_size: 8640
+  microbatch_size: 4320
+  epochs: 1
+  critic_epochs: 1
+  gamma_sparse: 0.9965
+  gamma_sparse_start: 0.9965
+  gamma_sparse_end: 0.9965
+  gamma_sparse_anneal_steps: 0
+  gamma_shape: 0.99
+  gae_lambda: 0.95
+  shape_lambda_start: 0.0
+  shape_lambda_end: 0.0
+  shape_lambda_anneal_steps: 0
+  clip_range: 0.2
+  ent_coef: 0.002
+  ent_coef_start: 0.002
+  ent_coef_end: 0.002
+  ent_coef_anneal_steps: 0
+  v_sparse_coef: 1.0
+  v_shape_coef: 0.0
+  actor_lr: 0.00003
+  critic_lr: 0.0003
+  adam_eps: 1.0e-8
+  weight_decay: 0.0
+  critic_weight_decay: 0.0
+  max_grad_norm: 0.5
+  critic_max_grad_norm: 0.5
+  target_kl: 0.025
+  normalize_advantages: true
+  normalize_advantages_per_mode: true
+  redo_enabled: true
+  redo_interval_iters: 10
+  redo_tau: 0.025
+  use_bf16: true
+  compile_learner: true
+  compile_learner_mode: max-autotune-no-cudagraphs
+  use_learner_cuda_graph: true
+  compile_actor_infer: false
+  use_cuda_graph: true
+  async_learner: true
+  appo_rho_clip: 1.0
+  plasticity_log_interval: 5
+  min_steady_sps: 120000.0
+  critic_warmup_steps: 0
+  actor_lr_warmup_steps: 0
+  kl_prior_bundle: null
+  kl_prior_coef_start: 0.0
+  kl_prior_coef_end: 0.0
+  kl_prior_anneal_steps: 0
+
+curriculum:
+  snapshot_bank_path: null
+  group_snapshot_banks:
+    - /workspace/data/kaggle_replays_v2/subgames_tactical_1v1.bin
+    - /workspace/data/kaggle_replays/subgames_2v2.bin
+    - /workspace/data/kaggle_replays/subgames_3v3.bin
+  group_kickoff_weights: [0.40, 0.35, 0.35]
+  kickoff_weight: 0.40
+  procedural_weight: 0.0
+  snapshot_weight: 0.60
+  min_kickoff_floor: 0.10
+  subgame_max_episode_seconds: 12.0
+  max_ball_z: null
+  phi_replay_pbrs_path: null
+  phi_replay_pbrs_weight: 0.0
+
+league:
+  enabled: true
+  zoo_dir: null
+  mirror_fraction: 0.50
+  pfsp_mode: matchmaking
+  pfsp_power: 2.0
+  pfsp_target_winrate: 0.40
+  pfsp_sigma: 0.22
+  pfsp_floor: 0.03
+  max_active_opponents: 6
+  min_seed_fraction: 0.50
+  snapshot_add_interval_iters: 100
+  opponent_refresh_iters: 25
+  seed_temperature: 0.3
+  historical_temperature: 0.3
+  vram_cache_max_entries: 48
+  cache_device: auto
+  seed_bundles: []
+  external_opponents: []
+  external_arena_fraction: 0.0
+  max_active_external: 0
+  max_zoo_size: 12
+
+exit:
+  enabled: true
+  interval_steps: 2000000
+  first_trigger_step: 2000000
+  max_phases: 0
+  num_states: 512
+  collect_arenas: 32
+  collect_max_steps_per_arena: 300
+  action_mode: action90
+  num_candidates: 8
+  num_simulations: 16
+  edge_steps: 10
+  action_hold_steps: 1
+  search_batch_roots: 128
+  search_max_sim_arenas: 256
+  search_use_bf16: true
+  min_q_gain: 1.0e-4
+  refine_epochs: 2
+  refine_batch_size: 256
+  refine_lr: 3.0e-5
+  beta_clone: 1.0
+  max_kl_from_pre: 0.06
+  anchor_num_states: 512
+  eval_enabled: true
+  eval_seed_pairs: 2
+  eval_regulation_seconds: 30.0
+  eval_temp: 0.0
+  eval_kickoff_weight: 0.25
+  rollback_on_regression: true
+  min_accept_winrate: 0.50
+  save_pre_post_checkpoints: true
+  ppo_aux_kl_lambda: 0.05
+  ppo_aux_batch_size: 256
+  ppo_aux_buffer_capacity: 4096
+  ppo_aux_ttl_steps: 100000000
+  ppo_aux_decay_with_age: true
+  ppo_aux_min_q_gain: 1.0e-4
+  persist_buffer_in_checkpoint: true

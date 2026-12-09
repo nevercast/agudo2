@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -18,9 +19,9 @@ from rl.models import (
     sample_factored_gumbel_max,
 )
 from rl.ppo import AsyncPPORunner
-from rl.zoo import PolicyZoo, load_checkpoint_bundle, save_checkpoint_bundle
+from rl.zoo import ArenaPolicyRouter, PolicyZoo, load_checkpoint_bundle, save_checkpoint_bundle
 from scripts.sl_warmstart import _collect_matchup_worker, train_sl_warmstart
-from sim_core import ENTITY_COUNT, ENTITY_DIM, NUM_ACTIONS
+from sim_core import ENTITY_COUNT, ENTITY_DIM, NUM_ACTIONS, TERMINAL_NORMAL
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ASSETS_DIR = REPO_ROOT / "assets"
@@ -245,3 +246,153 @@ def test_sl_warmstart_pipeline_and_factored_gauntlet_match(tmp_path: Path) -> No
     opp = ElementBot(REPO_ROOT / "third_party_bots" / "element" / "model.p", device="cpu")
     match = run_match_1v1(pol, opp, seed=42, regulation_seconds=3.0, collision_meshes_dir=ASSETS_DIR)
     assert match["blue_goals"] >= 0 and match["orange_goals"] >= 0
+
+
+def test_policy_zoo_mode_isolated_ko_separated_pfsp_and_legacy_json(tmp_path: Path) -> None:
+    """Verify per-(entry, team_size) EMA isolation, KO downweighting vs OP, router setter_modes, and legacy JSON."""
+    m_cfg = ModelConfig(
+        d_model=32, n_heads=2, n_layers=1, ffn_dim=64, action_space="discrete90", use_bf16=False
+    )
+    b_a = tmp_path / "opp_a"
+    b_b = tmp_path / "opp_b"
+    save_checkpoint_bundle(b_a, ActorCriticEntityTx(m_cfg), step=10, iteration=1, run_name="opp-a")
+    save_checkpoint_bundle(b_b, ActorCriticEntityTx(m_cfg), step=20, iteration=2, run_name="opp-b")
+
+    zoo_dir = tmp_path / "zoo_pfsp"
+    zoo = PolicyZoo(zoo_dir, max_size=8, ema_alpha=0.10, ko_ema_weight=0.25)
+    ea = zoo.register_bundle(f"{b_a}@1,2,3", kind="seed")
+    eb = zoo.register_bundle(f"{b_b}@1,2,3", kind="seed")
+
+    # 1) Mode isolation: crush opp_a in 1v1, get crushed by opp_a in 2v2; opposite for opp_b.
+    for _ in range(30):
+        zoo.record_goal_event(ea.entry_id, main_scored=True, team_size=1, is_kickoff=False)
+        zoo.record_goal_event(ea.entry_id, main_scored=False, team_size=2, is_kickoff=False)
+        zoo.record_goal_event(eb.entry_id, main_scored=False, team_size=1, is_kickoff=False)
+        zoo.record_goal_event(eb.entry_id, main_scored=True, team_size=2, is_kickoff=False)
+
+    assert ea.mode_stats[1]["ema_winrate"] > 0.90
+    assert ea.mode_stats[2]["ema_winrate"] < 0.10
+    assert ea.mode_stats[3]["games"] == 0  # 3v3 completely untouched!
+
+    # Under hard PFSP: 1v1 must focus on opp_b (where Main loses), while 2v2 must focus on opp_a!
+    w_1v1 = zoo.pfsp_weights(mode="hard", team_size=1)
+    w_2v2 = zoo.pfsp_weights(mode="hard", team_size=2)
+    assert w_1v1[eb.entry_id] > 5.0 * w_1v1[ea.entry_id]
+    assert w_2v2[ea.entry_id] > 5.0 * w_2v2[eb.entry_id]
+
+    # 2) KO vs OP separation: 50 KO wins + 50 OP losses (0% OP WR!) must stay well below 0.30,
+    #    never masked at 0.50 by kickoff streaks.
+    b_ko = tmp_path / "opp_ko"
+    save_checkpoint_bundle(b_ko, ActorCriticEntityTx(m_cfg), step=30, iteration=3, run_name="opp-ko")
+    eko = zoo.register_bundle(f"{b_ko}@1,2", kind="seed")
+    for _ in range(50):
+        zoo.record_goal_event(eko.entry_id, main_scored=True, team_size=1, is_kickoff=True)
+        zoo.record_goal_event(eko.entry_id, main_scored=False, team_size=1, is_kickoff=False)
+    ms1 = eko.mode_stats[1]
+    assert ms1["ko_goals_for"] == 50 and ms1["ko_goals_against"] == 0
+    assert ms1["op_goals_for"] == 0 and ms1["op_goals_against"] == 50
+    assert float(ms1["ema_winrate"]) < 0.25  # equilibrium ~0.20 instead of 0.50!
+
+    # 3) Save & reload roundtrip preserves int mode keys and KO/OP stats
+    zoo.save()
+    zoo_reloaded = PolicyZoo(zoo_dir, max_size=8, ema_alpha=0.10)
+    re_eko = zoo_reloaded.entries[eko.entry_id]
+    assert set(re_eko.mode_stats.keys()) == {1, 2}
+    assert re_eko.mode_stats[1]["ko_goals_for"] == 50
+    assert re_eko.mode_stats[1]["op_goals_against"] == 50
+    assert re_eko.mode_stats[1]["ema_winrate"] == pytest.approx(ms1["ema_winrate"])
+
+    # 4) Router record_step_goals with group_setter_modes routes team_size & KO/OP cleanly
+    router = ArenaPolicyRouter(
+        num_groups=2,
+        arenas_per_group=4,
+        team_size=1,
+        group_team_sizes=[1, 2],
+        group_arenas=[4, 4],
+        mirror_fraction=0.5,
+        max_active_opponents=1,
+        device=torch.device("cpu"),
+        use_bf16=False,
+        use_cuda_graph=False,
+        use_direct_controls=False,
+        seed=11,
+    )
+    zoo_r = PolicyZoo(tmp_path / "zoo_router_ko", max_size=4, ema_alpha=0.10)
+    er = zoo_r.register_bundle(f"{b_a}@1,2", kind="seed")
+    assert router.refresh_opponents(zoo_r, pfsp_mode="uniform") == 1
+
+    # Group 0 (1v1, 4 arenas, arenas 2 & 3 are Zoo): arena 2 = KO (0) goal FOR, arena 3 = Snapshot (2) goal AGAINST
+    sm_g0 = torch.tensor([0, 0, 0, 2], dtype=torch.uint8)
+    sm_g1 = torch.tensor([0, 0, 1, 1], dtype=torch.uint8)
+    rew_g0 = torch.zeros((4 * 2, 2), dtype=torch.float32)
+    term_g0 = torch.zeros((4 * 2,), dtype=torch.uint8)
+    probes_g0 = router.group_active_opponents[0][0].main_probe_indices.tolist()
+    assert len(probes_g0) == 2
+    for p in probes_g0:
+        a = p // 2
+        term_g0[p] = TERMINAL_NORMAL
+        rew_g0[p, 0] = 1.0 if a == 2 else -1.0
+    gf, ga = router.record_step_goals(0, rew_g0, term_g0, zoo_r, group_setter_modes=[sm_g0, sm_g1])
+    assert (gf, ga) == (1, 1)
+    assert er.mode_stats[1]["ko_goals_for"] == 1
+    assert er.mode_stats[1]["op_goals_against"] == 1
+    assert er.mode_stats[2]["games"] == 0
+
+    # Group 1 (2v2, 4 arenas, arenas 2 & 3 are Zoo, both procedural=1): goal FOR in arena 2
+    rew_g1 = torch.zeros((4 * 4, 2), dtype=torch.float32)
+    term_g1 = torch.zeros((4 * 4,), dtype=torch.uint8)
+    p2_first = int(router.group_active_opponents[1][0].main_probe_indices[0].item())
+    term_g1[p2_first] = TERMINAL_NORMAL
+    rew_g1[p2_first, 0] = 1.0
+    gf2, ga2 = router.record_step_goals(1, rew_g1, term_g1, zoo_r, group_setter_modes=[sm_g0, sm_g1])
+    assert (gf2, ga2) == (1, 0)
+    assert er.mode_stats[2]["op_goals_for"] == 1
+    assert er.mode_stats[2]["ko_goals_for"] == 0
+
+    # 5) Legacy zoo_index.json (without mode_stats / ko_goals_* / op_goals_*) loads cleanly
+    legacy_dir = tmp_path / "zoo_legacy"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_payload = {
+        "entries": [
+            {
+                "entry_id": "seed_legacy_1v1",
+                "bundle_path": str(b_a.resolve()),
+                "kind": "seed",
+                "step": 10,
+                "added_iter": 0,
+                "wins": 4,
+                "losses": 16,
+                "draws": 0,
+                "goals_for": 4,
+                "goals_against": 16,
+                "ema_winrate": 0.22,
+                "supported_modes": [1],
+            },
+            {
+                "entry_id": "seed_legacy_mm",
+                "bundle_path": str(b_b.resolve()),
+                "kind": "seed",
+                "step": 20,
+                "added_iter": 0,
+                "wins": 10,
+                "losses": 10,
+                "draws": 0,
+                "goals_for": 10,
+                "goals_against": 10,
+                "ema_winrate": 0.65,
+                "supported_modes": [1, 2, 3],
+            },
+        ]
+    }
+    (legacy_dir / "zoo_index.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+    legacy_zoo = PolicyZoo(legacy_dir, max_size=8)
+    assert len(legacy_zoo) == 2
+    e_leg1 = legacy_zoo.entries["seed_legacy_1v1"]
+    assert e_leg1.mode_stats[1]["ema_winrate"] == pytest.approx(0.22)
+    assert e_leg1.mode_stats[1]["games"] == 20
+    e_leg_mm = legacy_zoo.entries["seed_legacy_mm"]
+    assert set(e_leg_mm.mode_stats.keys()) == {1, 2, 3}
+    assert e_leg_mm.mode_stats[2]["ema_winrate"] == pytest.approx(0.65)
+    assert e_leg_mm.mode_stats[2]["games"] == 0
+    w_leg = legacy_zoo.pfsp_weights(mode="hard", team_size=1)
+    assert w_leg["seed_legacy_1v1"] > w_leg["seed_legacy_mm"]

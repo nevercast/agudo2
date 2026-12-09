@@ -11,7 +11,12 @@ except ImportError:  # pragma: no cover
     sdpa_kernel = None  # type: ignore[assignment]
 
 from rl.config import ModelConfig
-from rl.models.heads import FactoredActionHead, MaskedCategoricalHead, TwoHeadCritic
+from rl.models.heads import (
+    FactoredActionHead,
+    HLGaussTwoHeadCritic,
+    MaskedCategoricalHead,
+    TwoHeadCritic,
+)
 from rl.models.micro_attn import micro_scaled_dot_product_attention
 
 # Dynamic token slots [0..7] matching sim_core/src/obs_entity.hpp:
@@ -215,6 +220,31 @@ class EntityTxBlock(nn.Module):
         ffn_out = self.fc2(self.act(self.fc1(self.norm2(x))))
         return x + ffn_out
 
+    def forward_with_ffn_act(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        key_valid: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Diagnostic forward returning `(out, act(fc1(norm2(x))))` for periodic FFN telemetry/ReDo."""
+        bsz, seq_len, dim = x.shape
+        h = self.norm1(x)
+        qkv = self.qkv(h).view(bsz, seq_len, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        if attn_mask is None:
+            attn_out = micro_scaled_dot_product_attention(q, k, v, key_valid)
+        else:
+            attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, dim)
+        x = x + self.proj(attn_out)
+
+        ffn_act = self.act(self.fc1(self.norm2(x)))
+        return x + self.fc2(ffn_act), ffn_act
+
 
 class EntityTxTrunk(nn.Module):
     """Optimized Variable-Lineup Entity Transformer (1v1/2v2/3v3).
@@ -277,7 +307,9 @@ class EntityTxTrunk(nn.Module):
         entities: torch.Tensor,
         entity_mask: torch.Tensor,
         pads: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        *,
+        collect_ffn_activations: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         # entities: [B, 42, D] full obs OR compact dyn [B, 8, D] when `pads` ([B, 34, 11]) is supplied.
         if entities.shape[-1] > self.cfg.entity_dim:
             entities = entities[..., : self.cfg.entity_dim]
@@ -321,8 +353,14 @@ class EntityTxTrunk(nn.Module):
             x = self.pad_cross_attn(x, pad_x, pad_bias=None)
             x = x * dyn_valid.unsqueeze(-1).to(x.dtype)
 
-        for blk in self.blocks:
-            x = blk(x, key_valid=dyn_valid)
+        if collect_ffn_activations:
+            ffn_acts: list[torch.Tensor] = []
+            for blk in self.blocks:
+                x, act_l = blk.forward_with_ffn_act(x, key_valid=dyn_valid)
+                ffn_acts.append(act_l[dyn_valid].detach())
+        else:
+            for blk in self.blocks:
+                x = blk(x, key_valid=dyn_valid)
 
         x = self.final_norm(x)
 
@@ -332,7 +370,10 @@ class EntityTxTrunk(nn.Module):
 
         # Slots 0 (ego), 1 (ball), 7 (context) are always valid across 1v1/2v2/3v3.
         pooled = torch.cat([x[:, 0], x[:, 1], x[:, 7], mean_pool], dim=-1)
-        return self.pool_norm(self.pool_act(self.pool_proj(pooled)))
+        out = self.pool_norm(self.pool_act(self.pool_proj(pooled)))
+        if collect_ffn_activations:
+            return out, ffn_acts
+        return out
 
 
 class ActorCriticEntityTx(nn.Module):
@@ -360,7 +401,19 @@ class ActorCriticEntityTx(nn.Module):
         self.register_buffer("_action_mirror_perm", action_perm, persistent=False)
 
         self.critic_trunk = EntityTxTrunk(cfg)
-        self.critic_head = TwoHeadCritic(cfg.d_model)
+        self.critic_type = str(getattr(cfg, "critic_type", "scalar") or "scalar").strip().lower()
+        if self.critic_type == "hl_gauss":
+            self.critic_head: nn.Module = HLGaussTwoHeadCritic(
+                cfg.d_model,
+                num_bins=int(getattr(cfg, "critic_hl_bins", 51)),
+                v_min=float(getattr(cfg, "critic_hl_vmin", -1.0)),
+                v_max=float(getattr(cfg, "critic_hl_vmax", 1.0)),
+                sigma_ratio=float(getattr(cfg, "critic_hl_sigma_ratio", 0.75)),
+            )
+        elif self.critic_type == "scalar":
+            self.critic_head = TwoHeadCritic(cfg.d_model)
+        else:
+            raise ValueError(f"Unsupported ModelConfig.critic_type: {self.critic_type!r}")
 
     def actor_logits(
         self,
@@ -391,6 +444,18 @@ class ActorCriticEntityTx(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         features = self.critic_trunk(entities, entity_mask, pads=pads)
         return self.critic_head(features)
+
+    def critic_logits_and_values(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        features = self.critic_trunk(entities, entity_mask, pads=pads)
+        if isinstance(self.critic_head, HLGaussTwoHeadCritic):
+            return self.critic_head.forward_logits_and_values(features)
+        v_s, v_h = self.critic_head(features)
+        return None, v_s, v_h
 
     def parameter_counts(self) -> dict[str, int]:
         actor_params = sum(p.numel() for p in self.actor_trunk.parameters()) + sum(

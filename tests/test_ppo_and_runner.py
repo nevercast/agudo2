@@ -296,3 +296,199 @@ def test_runner_init_zoo_from_preserves_pfsp_and_rebases_iters(tmp_path: Path):
     # Parent zoo index remains completely untouched
     parent_reloaded = PolicyZoo(parent_dir / "zoo", max_size=4)
     assert parent_reloaded.entries[hist.entry_id].added_iter == 500
+
+
+def test_hl_gauss_learner_tail_weight_grad_norm_and_scalar_bundle_load(tmp_path: Path) -> None:
+    """HL-Gauss critic loss ignores mb_weights==0 tail padding, logs critic_grad_norm &
+    critic_clip_frac honoring critic_max_grad_norm, and loads legacy scalar bundles safely."""
+    from rl.distill.losses import HLGaussCritic
+
+    torch.manual_seed(42)
+    device = torch.device("cpu")
+    hl_cfg = ModelConfig(
+        d_model=32,
+        n_heads=2,
+        n_layers=1,
+        ffn_dim=64,
+        critic_type="hl_gauss",
+        critic_hl_bins=51,
+        use_bf16=False,
+    )
+    model = ActorCriticEntityTx(hl_cfg)
+    ppo_cfg = PPOConfig(
+        steps_per_rollout=4,
+        minibatch_size=8,
+        microbatch_size=0,
+        epochs=1,
+        use_bf16=False,
+        compile_learner=False,
+        use_learner_cuda_graph=False,
+        critic_max_grad_norm=1e-6,
+        target_kl=0.0,
+    )
+    learner = PPOLearner(model, ppo_cfg, device)
+
+    # 1) Weighted HL-Gauss loss strictly ignores mb_weights == 0 tail padding
+    ent = torch.randn(8, 42, 26)
+    emask = torch.ones(8, 42, dtype=torch.uint8)
+    tgt_s = torch.linspace(-0.8, 0.8, 8)
+    tgt_h = torch.zeros(8)
+    w = torch.tensor([0.2, 0.2, 0.2, 0.2, 0.2, 0.0, 0.0, 0.0], dtype=torch.float32)
+
+    learner.critic_optimizer.zero_grad()
+    loss_a, vs_a, _ = learner._raw_critic_loss(ent, emask, tgt_s, tgt_h, w)
+    loss_a.backward()
+    grads_a = [p.grad.detach().clone() for p in learner.critic_params if p.grad is not None]
+
+    ent_pert = ent.clone()
+    ent_pert[5:] = torch.randn(3, 42, 26) * 100.0
+    tgt_pert = tgt_s.clone()
+    tgt_pert[5:] = torch.tensor([999.0, -999.0, 0.5])
+    learner.critic_optimizer.zero_grad()
+    loss_b, vs_b, _ = learner._raw_critic_loss(ent_pert, emask, tgt_pert, tgt_h, w)
+    loss_b.backward()
+    grads_b = [p.grad.detach().clone() for p in learner.critic_params if p.grad is not None]
+
+    assert torch.allclose(loss_a, loss_b, atol=1e-6)
+    assert torch.allclose(vs_a, vs_b, atol=1e-6)
+    for ga, gb in zip(grads_a, grads_b, strict=True):
+        assert torch.allclose(ga, gb, atol=1e-6)
+
+    # 2) critic_grad_norm & critic_clip_frac honor critic_max_grad_norm
+    slot = RolloutSlot(steps=4, num_players=4, device=device, use_bf16_obs=False)
+    slot.entities.normal_()
+    slot.entity_mask.fill_(1)
+    slot.action_mask.fill_(1)
+    slot.actions.random_(0, 90)
+    slot.log_probs.fill_(-4.5)
+    slot.rewards[..., 0].uniform_(-1.0, 1.0)
+    slot.rewards[..., 1].zero_()
+    slot.terminals.zero_()
+    slot.horizon_entities.normal_()
+    slot.horizon_entity_mask.fill_(1)
+
+    m_tight = learner.update(slot, compute_plasticity=True)
+    assert m_tight["ppo/critic_grad_norm"] > 0.0
+    assert m_tight["ppo/critic_clip_frac"] == pytest.approx(1.0)
+    assert 0.0 <= m_tight["plasticity/critic_dormant_ffn"] <= 1.0
+    assert 0.0 <= m_tight["plasticity/actor_dormant_ffn"] <= 1.0
+
+    ppo_loose = copy.deepcopy(ppo_cfg)
+    ppo_loose.critic_max_grad_norm = 1e6
+    learner_loose = PPOLearner(ActorCriticEntityTx(hl_cfg), ppo_loose, device)
+    m_loose = learner_loose.update(slot)
+    assert m_loose["ppo/critic_grad_norm"] > 0.0
+    assert m_loose["ppo/critic_clip_frac"] == pytest.approx(0.0)
+
+    # 3) Legacy scalar bundle loads cleanly into hl_gauss runner via init_from_bundle (+ init_hl_critic_path)
+    scalar_model = ActorCriticEntityTx(_tiny_model_cfg())
+    scalar_bundle = tmp_path / "scalar_bundle"
+    save_checkpoint_bundle(scalar_bundle, scalar_model, step=100, iteration=5, run_name="legacy-scalar")
+
+    hl_standalone = HLGaussCritic(hl_cfg, num_bins=51, v_min=-1.0, v_max=1.0, sigma_ratio=0.75)
+    hl_ckpt_path = tmp_path / "hl_critic.pt"
+    hl_standalone.save(hl_ckpt_path)
+
+    run_cfg = TrainConfig(
+        run_name="scalar-to-hl-test",
+        output_dir=str(tmp_path / "hl_run"),
+        total_timesteps=16,
+        log_interval_iters=0,
+        checkpoint_interval_iters=0,
+        resume=False,
+        sim=SimConfig(
+            num_arenas_per_group=2,
+            num_groups=1,
+            team_size=1,
+            num_threads_per_group=1,
+            collision_meshes_dir=str(ASSETS_DIR),
+        ),
+        model=hl_cfg,
+        ppo=PPOConfig(
+            steps_per_rollout=4,
+            minibatch_size=8,
+            microbatch_size=0,
+            epochs=1,
+            use_bf16=False,
+            compile_learner=False,
+            use_learner_cuda_graph=False,
+            use_cuda_graph=False,
+            async_learner=False,
+            init_from_bundle=str(scalar_bundle),
+            init_hl_critic_path=str(hl_ckpt_path),
+        ),
+    )
+    runner = AsyncPPORunner(run_cfg, device_override="cpu")
+    # Actor weights came from scalar_bundle; critic head v_sparse came from hl_ckpt_path
+    for a_src, a_dst in zip(
+        scalar_model.actor_trunk.parameters(), runner.learner.model.actor_trunk.parameters(), strict=True
+    ):
+        assert torch.allclose(a_src, a_dst)
+    assert torch.allclose(
+        runner.learner.model.critic_head.v_sparse.weight, hl_standalone.head.weight
+    )
+    assert torch.allclose(
+        runner.learner.model.critic_head.v_sparse.bias, hl_standalone.head.bias
+    )
+
+
+def test_runner_kickoff_floor_010_and_gen5_cpu_smoke_and_config_lint(tmp_path: Path) -> None:
+    """Verify ko=0.10 floor works when min_kickoff_floor=0.10, gen5_smoke_cpu.yaml completes 5
+    multi-mode iters with HL-Gauss + ReDo + per-mode adv norm, and all gen5_*.yaml lint cleanly."""
+    from rl.config import CurriculumConfig, load_train_config
+    from rl.ppo.runner import _resolve_curriculum_for_group
+
+    # 1) Kickoff floor: 0.10 rejected under default 0.20 floor, accepted under min_kickoff_floor=0.10
+    cfg_default = TrainConfig(
+        curriculum=CurriculumConfig(kickoff_weight=0.10, procedural_weight=0.90)
+    )
+    with pytest.raises(ValueError, match="kickoff floor"):
+        _resolve_curriculum_for_group(cfg_default, team_size=1, bank_path=None)
+
+    cfg_low = TrainConfig(
+        curriculum=CurriculumConfig(
+            kickoff_weight=0.10, procedural_weight=0.90, min_kickoff_floor=0.10
+        )
+    )
+    weights, _, _ = _resolve_curriculum_for_group(
+        cfg_low, team_size=1, bank_path=None, kickoff_weight_override=0.10
+    )
+    assert weights[0] == pytest.approx(0.10)
+
+    # 2) Lint all configs/gen5_*.yaml
+    configs_dir = Path(__file__).resolve().parents[1] / "configs"
+    gen5_yamls = sorted(configs_dir.glob("gen5_*.yaml"))
+    assert len(gen5_yamls) >= 2
+    for yp in gen5_yamls:
+        c = load_train_config(yp)
+        assert c.ppo.min_steady_sps > 0.0, f"{yp.name} must enforce ppo.min_steady_sps > 0"
+
+    gpu_cfg = load_train_config(configs_dir / "gen5_smoke_gpu.yaml")
+    assert (gpu_cfg.model.d_model, gpu_cfg.model.n_heads, gpu_cfg.model.n_layers, gpu_cfg.model.ffn_dim) == (
+        256,
+        4,
+        3,
+        768,
+    )
+    assert gpu_cfg.model.action_space == "discrete90"
+    assert gpu_cfg.model.critic_type == "hl_gauss"
+    assert gpu_cfg.ppo.redo_enabled is True
+    assert gpu_cfg.exit.enabled is True
+    assert gpu_cfg.sim.max_episode_seconds == pytest.approx(60.0)
+    assert gpu_cfg.curriculum.subgame_max_episode_seconds == pytest.approx(12.0)
+
+    # 3) Run full 5-iter CPU smoke using configs/gen5_smoke_cpu.yaml
+    cpu_cfg = load_train_config(configs_dir / "gen5_smoke_cpu.yaml")
+    cpu_cfg.output_dir = str(tmp_path / "gen5_smoke_cpu")
+    cpu_cfg.log_interval_iters = 0
+    runner = AsyncPPORunner(cpu_cfg, device_override="cpu")
+    hist = runner.run(max_iterations=5)
+    assert len(hist) == 5
+    for row in hist:
+        assert torch.isfinite(torch.tensor(row["ppo/v_sparse_loss"]))
+        assert torch.isfinite(torch.tensor(row["ppo/critic_grad_norm"]))
+        assert "plasticity/critic_dormant_ffn" in row
+        assert "plasticity/actor_dormant_ffn" in row
+    # ReDo fires at iters 2 and 4 (redo_interval_iters=2)
+    assert "plasticity/critic_redo_recycled" in hist[1]
+    assert "plasticity/critic_redo_recycled" in hist[3]
