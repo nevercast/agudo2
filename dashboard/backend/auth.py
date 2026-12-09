@@ -92,3 +92,19 @@ def check_ui_passphrase(passphrase: str, cfg: ServerConfig) -> bool:
     if not cfg.ui_auth_enabled:
         return True
     return bool(passphrase) and hmac.compare_digest(passphrase.strip(), cfg.ui_token)
+
+
+def verify_mcp_request(request: Request, cfg: ServerConfig) -> None:
+    """Authenticate /mcp requests exclusively with dedicated AGUDO_MCP_TOKEN (fail-closed)."""
+    if not cfg.mcp_auth_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="MCP endpoint disabled: AGUDO_MCP_TOKEN is not configured",
+        )
+    token = _extract_bearer(request) or request.headers.get("x-api-key", "").strip()
+    if not token or not hmac.compare_digest(token, cfg.mcp_token):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing MCP bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )

@@ -1669,6 +1669,7 @@ class AsyncPPORunner:
         finalized_in_session = 0
         low_sps_streak = 0
         run_status = "completed"
+        finish_reason = ""
         pending_milestones = sorted(
             int(m) for m in (self.cfg.milestone_steps or []) if int(m) > self.timesteps
         )
@@ -2065,9 +2066,11 @@ class AsyncPPORunner:
                 self._push_zoo_snapshot(self.iteration, prior_wall_s + (time.perf_counter() - start_wall))
         except KeyboardInterrupt:
             run_status = "stopped"
+            finish_reason = "KeyboardInterrupt"
             raise
-        except Exception:
+        except Exception as exc:
             run_status = "failed"
+            finish_reason = f"{type(exc).__name__}: {exc}"[:500]
             raise
         finally:
             if executor is not None:
@@ -2077,6 +2080,6 @@ class AsyncPPORunner:
                 self._ckpt_executor.shutdown(wait=True)
                 self._ckpt_executor = None
             self._wait_diag_probes(timeout_s=120.0)
-            self.telemetry.finish_run(status=run_status)
+            self.telemetry.finish_run(status=run_status, reason=finish_reason)
 
         return history

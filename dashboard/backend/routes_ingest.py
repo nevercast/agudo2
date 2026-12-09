@@ -15,6 +15,7 @@ from dashboard.backend.alerts import evaluate_alerts_for_run, evaluate_run_state
 from dashboard.backend.auth import verify_ingest_request
 from dashboard.backend.config import ServerConfig
 from dashboard.backend.db import TelemetryDB, utc_now_iso
+from dashboard.backend.event_bus import AlertEventBus
 
 
 def infer_experiment_group(run_id: str) -> str:
@@ -168,8 +169,13 @@ def _ensure_checkpoint(conn: Any, payload: dict[str, Any], now: str) -> str:
     return ph
 
 
-def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
+def build_ingest_router(
+    db: TelemetryDB,
+    cfg: ServerConfig,
+    alert_bus: AlertEventBus | None = None,
+) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["ingest"])
+    on_event = alert_bus.publish if alert_bus is not None else None
 
     def _auth(request: Request) -> None:
         verify_ingest_request(request, cfg)
@@ -227,6 +233,7 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                     status = 'running',
                     last_heartbeat_at = excluded.last_heartbeat_at,
                     finished_at = NULL,
+                    finish_reason = '',
                     total_timesteps = COALESCE(excluded.total_timesteps, runs.total_timesteps),
                     max_wall_seconds = COALESCE(excluded.max_wall_seconds, runs.max_wall_seconds),
                     git_sha = CASE WHEN excluded.git_sha != '' THEN excluded.git_sha ELSE runs.git_sha END,
@@ -265,6 +272,7 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
             cfg.default_webhook_url,
             run_id=run_id,
             dispatch_webhooks=bool(payload.get("dispatch_webhooks", True)),
+            on_event=on_event,
         )
         return {
             "ok": True,
@@ -446,6 +454,7 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
             cfg.default_webhook_url,
             run_id=run_id,
             dispatch_webhooks=dispatch_wh,
+            on_event=on_event,
         )
         alerts = evaluate_alerts_for_run(
             db,
@@ -453,6 +462,7 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
             default_webhook_url=cfg.default_webhook_url,
             stale_seconds=cfg.stale_seconds,
             dispatch_webhooks=dispatch_wh,
+            on_event=on_event,
         )
         return {"ok": True, "ingested": inserted, "alerts_triggered": len(alerts) + len(state_alerts)}
 
@@ -555,6 +565,7 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
             cfg.default_webhook_url,
             run_id=run_id,
             dispatch_webhooks=bool(payload.get("dispatch_webhooks", True)),
+            on_event=on_event,
         )
         return {"ok": True, "entries": len(computed), "iteration": iteration}
 
@@ -563,15 +574,17 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
         status = str(payload.get("status") or "completed").strip().lower()
         if status not in {"completed", "failed", "stopped"}:
             status = "completed"
+        reason = str(payload.get("reason") or payload.get("error") or "").strip()[:1000]
         now = str(payload.get("finished_at") or utc_now_iso())
         with db.write_conn() as conn:
             conn.execute(
                 """
                 UPDATE runs
-                SET status = ?, finished_at = ?, last_heartbeat_at = ?
+                SET status = ?, finished_at = ?, last_heartbeat_at = ?,
+                    finish_reason = CASE WHEN ? != '' THEN ? ELSE finish_reason END
                 WHERE run_id = ?
                 """,
-                (status, now, now, run_id),
+                (status, now, now, reason, reason, run_id),
             )
         state_alerts = evaluate_run_state_alerts(
             db,
@@ -579,6 +592,7 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
             cfg.default_webhook_url,
             run_id=run_id,
             dispatch_webhooks=bool(payload.get("dispatch_webhooks", True)),
+            on_event=on_event,
         )
         return {
             "ok": True,

@@ -37,6 +37,7 @@ class ServerConfig:
     cookie_secret: str
     stale_seconds: int
     default_webhook_url: str
+    mcp_token: str = ""
 
     @property
     def ingest_auth_enabled(self) -> bool:
@@ -46,6 +47,10 @@ class ServerConfig:
     def ui_auth_enabled(self) -> bool:
         return bool(self.ui_token)
 
+    @property
+    def mcp_auth_enabled(self) -> bool:
+        return bool(self.mcp_token)
+
 
 def load_server_config(
     *,
@@ -53,6 +58,7 @@ def load_server_config(
     env_path: Path | None = None,
     ingest_token: str | None = None,
     ui_token: str | None = None,
+    mcp_token: str | None = None,
 ) -> ServerConfig:
     file_env = _load_env_file(env_path or DEFAULT_ENV_PATH)
 
@@ -70,6 +76,7 @@ def load_server_config(
         ingest_token if ingest_token is not None else _get("AGUDO_INGEST_TOKEN", "")
     )
     resolved_ui = ui_token if ui_token is not None else _get("AGUDO_UI_TOKEN", "")
+    resolved_mcp = mcp_token if mcp_token is not None else _get("AGUDO_MCP_TOKEN", "")
     cookie_secret = _get("AGUDO_COOKIE_SECRET", "") or (
         f"agudo-{resolved_ui}" if resolved_ui else secrets.token_hex(24)
     )
@@ -85,4 +92,5 @@ def load_server_config(
         cookie_secret=cookie_secret,
         stale_seconds=stale_sec,
         default_webhook_url=_get("AGUDO_DEFAULT_WEBHOOK_URL", ""),
+        mcp_token=resolved_mcp,
     )

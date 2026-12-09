@@ -13,7 +13,9 @@ from fastapi.staticfiles import StaticFiles
 from dashboard.backend.alerts import ensure_default_lifecycle_rules, evaluate_run_state_alerts
 from dashboard.backend.config import REPO_ROOT, ServerConfig, load_server_config
 from dashboard.backend.db import TelemetryDB
+from dashboard.backend.event_bus import AlertEventBus
 from dashboard.backend.routes_ingest import build_ingest_router
+from dashboard.backend.routes_mcp import build_mcp_router
 from dashboard.backend.routes_ui import build_ui_router
 
 DEFAULT_DIST_DIR = REPO_ROOT / "dashboard" / "frontend" / "dist"
@@ -31,12 +33,14 @@ def create_app(
     cfg = config or load_server_config()
     database = db or TelemetryDB(cfg.db_path)
     static_root = dist_dir or DEFAULT_DIST_DIR
+    alert_bus = AlertEventBus()
 
     if seed_default_rules:
         ensure_default_lifecycle_rules(database)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> Any:
+        alert_bus.bind_loop(asyncio.get_running_loop())
         task: asyncio.Task[None] | None = None
         if start_monitor:
             interval = max(1.0, float(monitor_interval_s))
@@ -50,6 +54,7 @@ def create_app(
                             database,
                             cfg.stale_seconds,
                             cfg.default_webhook_url,
+                            on_event=alert_bus.publish,
                         )
                     except Exception:
                         pass
@@ -73,6 +78,7 @@ def create_app(
     )
     app.state.config = cfg
     app.state.db = database
+    app.state.alert_bus = alert_bus
 
     @app.middleware("http")
     async def _no_store_api(request: Request, call_next: Any) -> Any:
@@ -81,12 +87,13 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
         return response
 
-    app.include_router(build_ingest_router(database, cfg))
+    app.include_router(build_ingest_router(database, cfg, alert_bus=alert_bus))
     app.include_router(build_ui_router(database, cfg))
+    app.include_router(build_mcp_router(database, cfg, alert_bus))
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/") or request.url.path.startswith("/mcp"):
             return JSONResponse(status_code=500, content={"detail": str(exc)})
         raise exc
 
@@ -97,7 +104,7 @@ def create_app(
 
         @app.get("/{full_path:path}")
         def serve_spa(full_path: str) -> Any:
-            if full_path.startswith("api/"):
+            if full_path.startswith("api/") or full_path == "mcp" or full_path.startswith("mcp/"):
                 raise HTTPException(status_code=404, detail="Not found")
             candidate = (static_root / full_path).resolve()
             root_res = static_root.resolve()

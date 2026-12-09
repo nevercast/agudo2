@@ -697,11 +697,20 @@ class TelemetryClient:
             return
         self._enqueue("/api/v1/ingest/checkpoints", checkpoint)
 
-    def finish_run(self, status: str = "completed", *, flush_timeout_s: float = 10.0) -> None:
+    def finish_run(
+        self,
+        status: str = "completed",
+        *,
+        reason: str = "",
+        flush_timeout_s: float = 10.0,
+    ) -> None:
         if not self.enabled:
             return
         path = f"/api/v1/ingest/runs/{urllib.parse.quote(self.run_id, safe='')}/finish"
-        self._enqueue(path, {"status": status})
+        payload: dict[str, Any] = {"status": status}
+        if reason:
+            payload["reason"] = str(reason)[:1000]
+        self._enqueue(path, payload)
         self._stop_event.set()
         try:
             self._queue.put(None, timeout=1.0)

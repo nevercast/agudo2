@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS runs (
     parent_run_id TEXT,
     parent_relation TEXT NOT NULL DEFAULT '',
     config_json TEXT NOT NULL DEFAULT '{}',
-    last_notified_status TEXT
+    last_notified_status TEXT,
+    finish_reason TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS checkpoints (
@@ -284,6 +285,8 @@ class TelemetryDB:
                         "UPDATE runs SET last_notified_status = ? WHERE run_id = ?",
                         (eff, rr["run_id"]),
                     )
+            if "finish_reason" not in run_cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN finish_reason TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:

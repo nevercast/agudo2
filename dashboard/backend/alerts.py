@@ -6,6 +6,7 @@ import statistics
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -191,6 +192,7 @@ def evaluate_run_state_alerts(
     *,
     run_id: str | None = None,
     dispatch_webhooks: bool = True,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Detect effective status transitions (running/stale/completed/stopped/failed) and fire state_change rules."""
     now_ts = datetime.now(timezone.utc).timestamp()
@@ -235,7 +237,7 @@ def evaluate_run_state_alerts(
         # Atomically claim the transition under the write lock so concurrent requests never double-fire
         with db.write_conn() as conn:
             fresh = conn.execute(
-                "SELECT status, last_heartbeat_at, last_notified_status, display_name FROM runs WHERE run_id = ?",
+                "SELECT status, last_heartbeat_at, last_notified_status, display_name, finish_reason FROM runs WHERE run_id = ?",
                 (rid_str,),
             ).fetchone()
             if not fresh:
@@ -268,9 +270,16 @@ def evaluate_run_state_alerts(
             latest_wall = float(mp["wall_s"]) if mp else 0.0
 
             disp = fresh["display_name"] or rid_str
+            reason_txt = str(fresh["finish_reason"] or "").strip()
             now_iso = utc_now_iso()
             obs_code = _STATUS_CODES.get(fresh_eff, 0.0)
             step_suffix = f" at {latest_ts / 1e6:.2f}M steps" if latest_ts > 0 else ""
+            reason_suffix = f" ({reason_txt})" if (reason_txt and fresh_eff in {"failed", "stopped"}) else ""
+            severity = (
+                "error"
+                if fresh_eff in {"failed", "stale"}
+                else ("warning" if fresh_eff == "stopped" else "info")
+            )
 
             for rule in matching_rules:
                 rule_id = int(rule["id"])
@@ -282,7 +291,7 @@ def evaluate_run_state_alerts(
                 elif prev_status == "stale" and fresh_eff == "running":
                     msg = f"{rule['name']}: {disp} recovered stale -> running{step_suffix}"
                 else:
-                    msg = f"{rule['name']}: {disp} transitioned {prev_status} -> {fresh_eff}{step_suffix}"
+                    msg = f"{rule['name']}: {disp} transitioned {prev_status} -> {fresh_eff}{step_suffix}{reason_suffix}"
 
                 wh_url = (rule.get("webhook_url") or "").strip() or global_wh
                 cur = conn.execute(
@@ -312,7 +321,10 @@ def evaluate_run_state_alerts(
                     "id": ev_id,
                     "rule_id": rule_id,
                     "rule_name": rule["name"],
+                    "condition_type": "state_change",
+                    "threshold": 0.0,
                     "run_id": rid_str,
+                    "run_display_name": disp,
                     "metric_key": rule["metric_key"] or "run/status",
                     "triggered_at": now_iso,
                     "iteration": latest_iter,
@@ -320,10 +332,19 @@ def evaluate_run_state_alerts(
                     "wall_s": latest_wall,
                     "observed_value": obs_code,
                     "baseline_value": _STATUS_CODES.get(prev_status, 0.0) if prev_status else None,
+                    "prev_status": prev_status,
+                    "new_status": fresh_eff,
+                    "finish_reason": reason_txt,
+                    "severity": severity,
                     "message": msg,
                     "acknowledged": False,
                 }
                 triggered_events.append(ev_dict)
+                if on_event is not None:
+                    try:
+                        on_event(ev_dict)
+                    except Exception:
+                        pass
                 if wh_url and dispatch_webhooks:
                     _dispatch_webhook_async(
                         db,
@@ -381,6 +402,7 @@ def evaluate_alerts_for_run(
     *,
     stale_seconds: int = 300,
     dispatch_webhooks: bool = True,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate all enabled metric rules (including dynamic `run/eta_seconds`) against `run_id`."""
     with db.read_conn() as conn:
@@ -603,7 +625,10 @@ def evaluate_alerts_for_run(
             "id": ev_id,
             "rule_id": rid,
             "rule_name": rule["name"],
+            "condition_type": cond,
+            "threshold": threshold,
             "run_id": run_id,
+            "run_display_name": run["display_name"],
             "metric_key": rule["metric_key"],
             "triggered_at": now_iso,
             "iteration": metric_latest["iteration"],
@@ -611,10 +636,16 @@ def evaluate_alerts_for_run(
             "wall_s": metric_latest["wall_s"],
             "observed_value": latest_obs,
             "baseline_value": latest_base,
+            "severity": "info" if rule["metric_key"] == "run/eta_seconds" else "warning",
             "message": msg,
             "acknowledged": False,
         }
         triggered_events.append(ev_dict)
+        if on_event is not None:
+            try:
+                on_event(ev_dict)
+            except Exception:
+                pass
 
         if wh_url and dispatch_webhooks:
             _dispatch_webhook_async(
