@@ -32,7 +32,14 @@ function renderVal(val: unknown): string {
 
 function chartMatchesMetric(chartKey: string, metricKey: string | undefined): boolean {
   if (!metricKey) return false;
-  if (chartKey === 'value') return metricKey.includes('ev_sparse') || metricKey.includes('goals_per_min');
+  if (chartKey === 'value') {
+    return (
+      metricKey.includes('ev_sparse') ||
+      metricKey.includes('goals_per_min') ||
+      metricKey === 'run/status' ||
+      metricKey === 'run/eta_seconds'
+    );
+  }
   if (chartKey === 'league') return metricKey.includes('winrate') || metricKey.includes('zoo');
   if (chartKey === 'stability') return metricKey.includes('kl') || metricKey.includes('entropy');
   if (chartKey === 'throughput') return metricKey.includes('sps');

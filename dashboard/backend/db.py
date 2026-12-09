@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS runs (
     parent_policy_hash TEXT,
     parent_run_id TEXT,
     parent_relation TEXT NOT NULL DEFAULT '',
-    config_json TEXT NOT NULL DEFAULT '{}'
+    config_json TEXT NOT NULL DEFAULT '{}',
+    last_notified_status TEXT
 );
 
 CREATE TABLE IF NOT EXISTS checkpoints (
@@ -257,6 +258,32 @@ class TelemetryDB:
                     ON metric_points(run_id, is_exit_phase, iteration)
                 """
             )
+            run_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(runs)").fetchall()
+            }
+            if "last_notified_status" not in run_cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN last_notified_status TEXT")
+                # Baseline existing runs cleanly so upgrading never floods historical transition alerts
+                now_ts = datetime.now(timezone.utc).timestamp()
+                stale_s = float(os.environ.get("AGUDO_STALE_SECONDS", "300") or "300")
+                for rr in conn.execute(
+                    "SELECT run_id, status, last_heartbeat_at FROM runs"
+                ).fetchall():
+                    raw_st = str(rr["status"] or "running")
+                    eff = raw_st
+                    if raw_st == "running":
+                        try:
+                            hb_ts = datetime.fromisoformat(
+                                str(rr["last_heartbeat_at"] or "").replace("Z", "+00:00")
+                            ).timestamp()
+                            if hb_ts > 0 and (now_ts - hb_ts) > stale_s:
+                                eff = "stale"
+                        except ValueError:
+                            pass
+                    conn.execute(
+                        "UPDATE runs SET last_notified_status = ? WHERE run_id = ?",
+                        (eff, rr["run_id"]),
+                    )
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:

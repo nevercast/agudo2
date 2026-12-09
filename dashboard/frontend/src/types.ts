@@ -385,7 +385,7 @@ export interface AlertRule {
   scope_type: 'all' | 'group' | 'run';
   scope_value: string;
   metric_key: string;
-  condition_type: 'gt' | 'lt' | 'rate_gt' | 'rate_lt' | 'abs_rate_gt';
+  condition_type: 'gt' | 'lt' | 'rate_gt' | 'rate_lt' | 'abs_rate_gt' | 'state_change';
   threshold: number;
   window_seconds: number;
   min_elapsed_seconds: number;

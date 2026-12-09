@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 
-from dashboard.backend.alerts import evaluate_alerts_for_run
+from dashboard.backend.alerts import evaluate_alerts_for_run, evaluate_run_state_alerts
 from dashboard.backend.auth import verify_ingest_request
 from dashboard.backend.config import ServerConfig
 from dashboard.backend.db import TelemetryDB, utc_now_iso
@@ -259,7 +259,19 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                 cp.setdefault("run_id", run_id)
                 _ensure_checkpoint(conn, cp, now)
 
-        return {"ok": True, "run_id": run_id, "experiment_group": exp_group}
+        state_alerts = evaluate_run_state_alerts(
+            db,
+            cfg.stale_seconds,
+            cfg.default_webhook_url,
+            run_id=run_id,
+            dispatch_webhooks=bool(payload.get("dispatch_webhooks", True)),
+        )
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "experiment_group": exp_group,
+            "alerts_triggered": len(state_alerts),
+        }
 
     @router.post("/ingest/runs/{run_id}/metrics", dependencies=[Depends(_auth)])
     def ingest_metrics(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -427,13 +439,22 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                 (now, run_id),
             )
 
+        dispatch_wh = bool(payload.get("dispatch_webhooks", True))
+        state_alerts = evaluate_run_state_alerts(
+            db,
+            cfg.stale_seconds,
+            cfg.default_webhook_url,
+            run_id=run_id,
+            dispatch_webhooks=dispatch_wh,
+        )
         alerts = evaluate_alerts_for_run(
             db,
             run_id,
             default_webhook_url=cfg.default_webhook_url,
-            dispatch_webhooks=bool(payload.get("dispatch_webhooks", True)),
+            stale_seconds=cfg.stale_seconds,
+            dispatch_webhooks=dispatch_wh,
         )
-        return {"ok": True, "ingested": inserted, "alerts_triggered": len(alerts)}
+        return {"ok": True, "ingested": inserted, "alerts_triggered": len(alerts) + len(state_alerts)}
 
     @router.post("/ingest/runs/{run_id}/zoo", dependencies=[Depends(_auth)])
     def ingest_zoo(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -528,6 +549,13 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                 "UPDATE runs SET last_heartbeat_at = ? WHERE run_id = ?", (now, run_id)
             )
 
+        evaluate_run_state_alerts(
+            db,
+            cfg.stale_seconds,
+            cfg.default_webhook_url,
+            run_id=run_id,
+            dispatch_webhooks=bool(payload.get("dispatch_webhooks", True)),
+        )
         return {"ok": True, "entries": len(computed), "iteration": iteration}
 
     @router.post("/ingest/runs/{run_id}/finish", dependencies=[Depends(_auth)])
@@ -545,7 +573,19 @@ def build_ingest_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
                 """,
                 (status, now, now, run_id),
             )
-        return {"ok": True, "run_id": run_id, "status": status}
+        state_alerts = evaluate_run_state_alerts(
+            db,
+            cfg.stale_seconds,
+            cfg.default_webhook_url,
+            run_id=run_id,
+            dispatch_webhooks=bool(payload.get("dispatch_webhooks", True)),
+        )
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "status": status,
+            "alerts_triggered": len(state_alerts),
+        }
 
     @router.post("/ingest/checkpoints", dependencies=[Depends(_auth)])
     def ingest_checkpoints(payload: dict[str, Any]) -> dict[str, Any]:

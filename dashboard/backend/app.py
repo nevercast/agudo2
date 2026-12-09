@@ -1,6 +1,8 @@
 """FastAPI application entrypoint for Agudo Telemetry Dashboard v2."""
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from dashboard.backend.alerts import ensure_default_lifecycle_rules, evaluate_run_state_alerts
 from dashboard.backend.config import REPO_ROOT, ServerConfig, load_server_config
 from dashboard.backend.db import TelemetryDB
 from dashboard.backend.routes_ingest import build_ingest_router
@@ -21,12 +24,53 @@ def create_app(
     config: ServerConfig | None = None,
     db: TelemetryDB | None = None,
     dist_dir: Path | None = None,
+    seed_default_rules: bool = True,
+    start_monitor: bool = True,
+    monitor_interval_s: float = 15.0,
 ) -> FastAPI:
     cfg = config or load_server_config()
     database = db or TelemetryDB(cfg.db_path)
     static_root = dist_dir or DEFAULT_DIST_DIR
 
-    app = FastAPI(title="Agudo Telemetry Dashboard v2", docs_url=None, redoc_url=None)
+    if seed_default_rules:
+        ensure_default_lifecycle_rules(database)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> Any:
+        task: asyncio.Task[None] | None = None
+        if start_monitor:
+            interval = max(1.0, float(monitor_interval_s))
+
+            async def _watchdog() -> None:
+                while True:
+                    await asyncio.sleep(interval)
+                    try:
+                        await asyncio.to_thread(
+                            evaluate_run_state_alerts,
+                            database,
+                            cfg.stale_seconds,
+                            cfg.default_webhook_url,
+                        )
+                    except Exception:
+                        pass
+
+            task = asyncio.create_task(_watchdog(), name="agudo-run-state-watchdog")
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+    app = FastAPI(
+        title="Agudo Telemetry Dashboard v2",
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
     app.state.config = cfg
     app.state.db = database
 

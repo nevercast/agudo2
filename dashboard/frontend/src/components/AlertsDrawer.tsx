@@ -14,6 +14,8 @@ interface AlertsDrawerProps {
 }
 
 const COMMON_METRICS = [
+  'run/status',
+  'run/eta_seconds',
   'ppo/ev_sparse',
   'ppo/entropy',
   'ppo/approx_kl',
@@ -108,13 +110,15 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
 
   if (!open) return null;
 
+  const isStateChange = condType === 'state_change';
   const isRate = condType === 'rate_gt' || condType === 'rate_lt' || condType === 'abs_rate_gt';
 
   const handleSaveRule = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormErr(null);
-    const numThresh = Number(threshold);
-    if (!name.trim() || !metricKey.trim() || !Number.isFinite(numThresh)) {
+    const numThresh = isStateChange ? 0 : Number(threshold);
+    const effMetricKey = isStateChange ? metricKey.trim() || 'run/status' : metricKey.trim();
+    if (!name.trim() || !effMetricKey || !Number.isFinite(numThresh)) {
       setFormErr('Name, metric key, and numeric threshold are required.');
       return;
     }
@@ -124,14 +128,14 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
     };
     const payload: Partial<AlertRule> = {
       name: name.trim(),
-      metric_key: metricKey.trim(),
+      metric_key: effMetricKey,
       condition_type: condType,
       threshold: numThresh,
-      window_seconds: numOr(windowSec, 300),
-      min_elapsed_seconds: numOr(minElapsed, 0),
-      min_steps: numOr(minSteps, 0),
-      consecutive_hits: Math.max(1, Math.round(numOr(consecHits, 1))),
-      cooldown_seconds: numOr(cooldownSec, 300),
+      window_seconds: isStateChange ? 300 : numOr(windowSec, 300),
+      min_elapsed_seconds: isStateChange ? 0 : numOr(minElapsed, 0),
+      min_steps: isStateChange ? 0 : numOr(minSteps, 0),
+      consecutive_hits: isStateChange ? 1 : Math.max(1, Math.round(numOr(consecHits, 1))),
+      cooldown_seconds: isStateChange ? 0 : numOr(cooldownSec, 300),
       scope_type: scopeType,
       scope_value: scopeType === 'all' ? '' : scopeValue.trim(),
       webhook_url: webhookUrl.trim(),
@@ -328,97 +332,116 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                   </div>
                 </div>
 
-                <div className="form-row-3">
+                <div className={isStateChange ? 'form-row-2' : 'form-row-3'}>
                   <div className="form-field">
                     <label className="form-label" htmlFor="rule-cond">Condition</label>
                     <select
                       id="rule-cond"
                       className="input-control"
                       value={condType}
-                      onChange={(e) => setCondType(e.target.value as AlertRule['condition_type'])}
+                      onChange={(e) => {
+                        const next = e.target.value as AlertRule['condition_type'];
+                        setCondType(next);
+                        if (next === 'state_change') {
+                          setMetricKey('run/status');
+                        }
+                      }}
                     >
                       <option value="gt">Value &gt;</option>
                       <option value="lt">Value &lt;</option>
                       <option value="rate_gt">Δ/min &gt;</option>
                       <option value="rate_lt">Δ/min &lt;</option>
                       <option value="abs_rate_gt">|Δ/min| &gt;</option>
+                      <option value="state_change">State Change</option>
                     </select>
                   </div>
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="rule-thresh">
-                      Threshold {isRate ? '(per min)' : ''}
-                    </label>
-                    <input
-                      id="rule-thresh"
-                      type="number"
-                      step="any"
-                      className="input-control mono"
-                      value={threshold}
-                      onChange={(e) => setThreshold(e.target.value)}
-                    />
-                  </div>
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="rule-min-wall">Grace (s)</label>
-                    <input
-                      id="rule-min-wall"
-                      type="number"
-                      min={0}
-                      className="input-control mono"
-                      value={minElapsed}
-                      onChange={(e) => setMinElapsed(e.target.value)}
-                    />
-                  </div>
-                </div>
-
-                <div className="form-row-3">
-                  {isRate ? (
-                    <div className="form-field">
-                      <label className="form-label" htmlFor="rule-win">Rate Window (s)</label>
-                      <input
-                        id="rule-win"
-                        type="number"
-                        min={15}
-                        className="input-control mono"
-                        value={windowSec}
-                        onChange={(e) => setWindowSec(e.target.value)}
-                      />
+                  {isStateChange ? (
+                    <div className="form-field" style={{ justifyContent: 'flex-end' }}>
+                      <div className="dim-text" style={{ fontSize: '11px', paddingBottom: '6px' }}>
+                        Fires on any transition (running / stale / completed / stopped / failed)
+                      </div>
                     </div>
                   ) : (
+                    <>
+                      <div className="form-field">
+                        <label className="form-label" htmlFor="rule-thresh">
+                          Threshold {isRate ? '(per min)' : metricKey === 'run/eta_seconds' ? '(sec)' : ''}
+                        </label>
+                        <input
+                          id="rule-thresh"
+                          type="number"
+                          step="any"
+                          className="input-control mono"
+                          value={threshold}
+                          onChange={(e) => setThreshold(e.target.value)}
+                        />
+                      </div>
+                      <div className="form-field">
+                        <label className="form-label" htmlFor="rule-min-wall">Grace (s)</label>
+                        <input
+                          id="rule-min-wall"
+                          type="number"
+                          min={0}
+                          className="input-control mono"
+                          value={minElapsed}
+                          onChange={(e) => setMinElapsed(e.target.value)}
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {!isStateChange && (
+                  <div className="form-row-3">
+                    {isRate ? (
+                      <div className="form-field">
+                        <label className="form-label" htmlFor="rule-win">Rate Window (s)</label>
+                        <input
+                          id="rule-win"
+                          type="number"
+                          min={15}
+                          className="input-control mono"
+                          value={windowSec}
+                          onChange={(e) => setWindowSec(e.target.value)}
+                        />
+                      </div>
+                    ) : (
+                      <div className="form-field">
+                        <label className="form-label" htmlFor="rule-min-steps">Min Steps</label>
+                        <input
+                          id="rule-min-steps"
+                          type="number"
+                          min={0}
+                          className="input-control mono"
+                          value={minSteps}
+                          onChange={(e) => setMinSteps(e.target.value)}
+                        />
+                      </div>
+                    )}
                     <div className="form-field">
-                      <label className="form-label" htmlFor="rule-min-steps">Min Steps</label>
+                      <label className="form-label" htmlFor="rule-hits">Consecutive Hits</label>
                       <input
-                        id="rule-min-steps"
+                        id="rule-hits"
+                        type="number"
+                        min={1}
+                        className="input-control mono"
+                        value={consecHits}
+                        onChange={(e) => setConsecHits(e.target.value)}
+                      />
+                    </div>
+                    <div className="form-field">
+                      <label className="form-label" htmlFor="rule-cd">Cooldown (s)</label>
+                      <input
+                        id="rule-cd"
                         type="number"
                         min={0}
                         className="input-control mono"
-                        value={minSteps}
-                        onChange={(e) => setMinSteps(e.target.value)}
+                        value={cooldownSec}
+                        onChange={(e) => setCooldownSec(e.target.value)}
                       />
                     </div>
-                  )}
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="rule-hits">Consecutive Hits</label>
-                    <input
-                      id="rule-hits"
-                      type="number"
-                      min={1}
-                      className="input-control mono"
-                      value={consecHits}
-                      onChange={(e) => setConsecHits(e.target.value)}
-                    />
                   </div>
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="rule-cd">Cooldown (s)</label>
-                    <input
-                      id="rule-cd"
-                      type="number"
-                      min={0}
-                      className="input-control mono"
-                      value={cooldownSec}
-                      onChange={(e) => setCooldownSec(e.target.value)}
-                    />
-                  </div>
-                </div>
+                )}
 
                 <div className="form-row-2">
                   <div className="form-field">
@@ -535,11 +558,26 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                     </div>
                   </div>
                   <div className="dim-text mono" style={{ fontSize: '11px' }}>
-                    {rule.metric_key} {rule.condition_type} {rule.threshold}
-                    {rule.condition_type.includes('rate') ? `/min (${rule.window_seconds}s win)` : ''} ·{' '}
-                    hits {rule.consecutive_hits} · grace {rule.min_elapsed_seconds}s · cd{' '}
-                    {rule.cooldown_seconds}s · scope {rule.scope_type}
-                    {rule.scope_value ? `:${rule.scope_value}` : ''}
+                    {rule.condition_type === 'state_change' ? (
+                      <>
+                        {rule.metric_key} · on state change (running / stale / completed / failed) ·
+                        scope {rule.scope_type}
+                        {rule.scope_value ? `:${rule.scope_value}` : ''}
+                      </>
+                    ) : (
+                      <>
+                        {rule.metric_key} {rule.condition_type}{' '}
+                        {rule.metric_key === 'run/eta_seconds' && !rule.condition_type.includes('rate')
+                          ? `${rule.threshold}s (${formatDuration(rule.threshold)})`
+                          : rule.threshold}
+                        {rule.condition_type.includes('rate')
+                          ? `/min (${rule.window_seconds}s win)`
+                          : ''}{' '}
+                        · hits {rule.consecutive_hits} · grace {rule.min_elapsed_seconds}s · cd{' '}
+                        {rule.cooldown_seconds}s · scope {rule.scope_type}
+                        {rule.scope_value ? `:${rule.scope_value}` : ''}
+                      </>
+                    )}
                   </div>
                 </div>
               ))}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import statistics
 import threading
 import urllib.error
 import urllib.request
@@ -10,8 +11,78 @@ from typing import Any
 
 from dashboard.backend.db import TelemetryDB, utc_now_iso
 
-VALID_CONDITIONS = {"gt", "lt", "rate_gt", "rate_lt", "abs_rate_gt"}
+VALID_CONDITIONS = {"gt", "lt", "rate_gt", "rate_lt", "abs_rate_gt", "state_change"}
 VALID_SCOPES = {"all", "group", "run"}
+
+_STATUS_CODES: dict[str, float] = {
+    "running": 1.0,
+    "stale": 2.0,
+    "completed": 3.0,
+    "stopped": 4.0,
+    "failed": 5.0,
+}
+
+
+def _fmt_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem_s = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m {rem_s:02d}s" if rem_s else f"{mins}m"
+    hrs, rem_m = divmod(mins, 60)
+    return f"{hrs}h {rem_m:02d}m"
+
+
+def _compute_effective_status(
+    run: dict[str, Any], stale_seconds: int, now_ts: float
+) -> tuple[str, float | None]:
+    raw_status = str(run.get("status") or "running")
+    hb_ts = _parse_iso(run.get("last_heartbeat_at"))
+    age_s = max(0.0, now_ts - hb_ts) if hb_ts > 0 else None
+    if raw_status == "running" and age_s is not None and age_s > stale_seconds:
+        return "stale", age_s
+    return raw_status, age_s
+
+
+def ensure_default_lifecycle_rules(db: TelemetryDB) -> None:
+    """Seed built-in default run-state and ETA<5m rules once (respecting user edits/deletions)."""
+    if db.get_setting("default_lifecycle_rules_seeded", "") == "1":
+        return
+    now = utc_now_iso()
+    with db.write_conn() as conn:
+        existing = [
+            dict(r)
+            for r in conn.execute("SELECT metric_key, condition_type FROM alert_rules").fetchall()
+        ]
+        has_state = any(r["condition_type"] == "state_change" for r in existing)
+        has_eta = any(r["metric_key"] == "run/eta_seconds" for r in existing)
+
+        if not has_state:
+            conn.execute(
+                """
+                INSERT INTO alert_rules (
+                    name, enabled, scope_type, scope_value, metric_key,
+                    condition_type, threshold, window_seconds, min_elapsed_seconds,
+                    min_steps, consecutive_hits, cooldown_seconds, webhook_url,
+                    created_at, updated_at
+                ) VALUES (?, 1, 'all', '', 'run/status', 'state_change', 0.0, 300.0, 0.0, 0.0, 1, 0.0, '', ?, ?)
+                """,
+                ("Run State Changed", now, now),
+            )
+        if not has_eta:
+            conn.execute(
+                """
+                INSERT INTO alert_rules (
+                    name, enabled, scope_type, scope_value, metric_key,
+                    condition_type, threshold, window_seconds, min_elapsed_seconds,
+                    min_steps, consecutive_hits, cooldown_seconds, webhook_url,
+                    created_at, updated_at
+                ) VALUES (?, 1, 'all', '', 'run/eta_seconds', 'lt', 300.0, 300.0, 120.0, 0.0, 2, 1800.0, '', ?, ?)
+                """,
+                ("Run Completing Soon (< 5m)", now, now),
+            )
+    db.set_setting("default_lifecycle_rules_seeded", "1")
 
 
 def _parse_iso(ts: str | None) -> float:
@@ -113,14 +184,205 @@ def _dispatch_webhook_async(
     t.start()
 
 
+def evaluate_run_state_alerts(
+    db: TelemetryDB,
+    stale_seconds: int = 300,
+    default_webhook_url: str = "",
+    *,
+    run_id: str | None = None,
+    dispatch_webhooks: bool = True,
+) -> list[dict[str, Any]]:
+    """Detect effective status transitions (running/stale/completed/stopped/failed) and fire state_change rules."""
+    now_ts = datetime.now(timezone.utc).timestamp()
+    with db.read_conn() as conn:
+        if run_id is not None:
+            run_rows = conn.execute(
+                "SELECT * FROM runs WHERE run_id = ? AND is_scratch = 0 AND archived = 0",
+                (run_id,),
+            ).fetchall()
+        else:
+            run_rows = conn.execute(
+                "SELECT * FROM runs WHERE is_scratch = 0 AND archived = 0"
+            ).fetchall()
+        if not run_rows:
+            return []
+        rules = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM alert_rules WHERE enabled = 1 AND condition_type = 'state_change'"
+            ).fetchall()
+        ]
+
+    # Pre-filter candidate runs whose effective status differs from last_notified_status
+    candidates: list[tuple[dict[str, Any], str | None, str, float | None]] = []
+    for rr in run_rows:
+        run = dict(rr)
+        eff_status, hb_age = _compute_effective_status(run, stale_seconds, now_ts)
+        prev_status = run.get("last_notified_status")
+        if prev_status != eff_status:
+            candidates.append((run, prev_status, eff_status, hb_age))
+
+    if not candidates:
+        return []
+
+    global_wh = db.get_setting("default_webhook_url", default_webhook_url) or default_webhook_url
+    triggered_events: list[dict[str, Any]] = []
+
+    for run, _prev_hint, eff_status, hb_age in candidates:
+        rid_str = run["run_id"]
+        matching_rules = [r for r in rules if _rule_matches_run(r, run)]
+
+        # Atomically claim the transition under the write lock so concurrent requests never double-fire
+        with db.write_conn() as conn:
+            fresh = conn.execute(
+                "SELECT status, last_heartbeat_at, last_notified_status, display_name FROM runs WHERE run_id = ?",
+                (rid_str,),
+            ).fetchone()
+            if not fresh:
+                continue
+            prev_status = fresh["last_notified_status"]
+            fresh_eff, fresh_hb_age = _compute_effective_status(
+                dict(fresh), stale_seconds, datetime.now(timezone.utc).timestamp()
+            )
+            if prev_status == fresh_eff:
+                continue
+            conn.execute(
+                "UPDATE runs SET last_notified_status = ? WHERE run_id = ?",
+                (fresh_eff, rid_str),
+            )
+            if not matching_rules:
+                continue
+
+            mp = conn.execute(
+                """
+                SELECT iteration, timesteps, wall_s
+                FROM metric_points
+                WHERE run_id = ?
+                ORDER BY iteration DESC
+                LIMIT 1
+                """,
+                (rid_str,),
+            ).fetchone()
+            latest_iter = int(mp["iteration"]) if mp else 0
+            latest_ts = float(mp["timesteps"]) if mp else 0.0
+            latest_wall = float(mp["wall_s"]) if mp else 0.0
+
+            disp = fresh["display_name"] or rid_str
+            now_iso = utc_now_iso()
+            obs_code = _STATUS_CODES.get(fresh_eff, 0.0)
+            step_suffix = f" at {latest_ts / 1e6:.2f}M steps" if latest_ts > 0 else ""
+
+            for rule in matching_rules:
+                rule_id = int(rule["id"])
+                if prev_status is None:
+                    msg = f"{rule['name']}: {disp} entered {fresh_eff}{step_suffix}"
+                elif fresh_eff == "stale":
+                    age_txt = _fmt_duration(fresh_hb_age) if fresh_hb_age is not None else "unknown"
+                    msg = f"{rule['name']}: {disp} transitioned {prev_status} -> stale (no heartbeat for {age_txt}){step_suffix}"
+                elif prev_status == "stale" and fresh_eff == "running":
+                    msg = f"{rule['name']}: {disp} recovered stale -> running{step_suffix}"
+                else:
+                    msg = f"{rule['name']}: {disp} transitioned {prev_status} -> {fresh_eff}{step_suffix}"
+
+                wh_url = (rule.get("webhook_url") or "").strip() or global_wh
+                cur = conn.execute(
+                    """
+                    INSERT INTO alert_events (
+                        rule_id, run_id, metric_key, triggered_at, iteration,
+                        timesteps, wall_s, observed_value, baseline_value,
+                        message, acknowledged, webhook_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (
+                        rule_id,
+                        rid_str,
+                        rule["metric_key"] or "run/status",
+                        now_iso,
+                        latest_iter,
+                        latest_ts,
+                        latest_wall,
+                        obs_code,
+                        _STATUS_CODES.get(prev_status, 0.0) if prev_status else None,
+                        msg,
+                        "pending" if (wh_url and dispatch_webhooks) else "",
+                    ),
+                )
+                ev_id = int(cur.lastrowid)
+                ev_dict = {
+                    "id": ev_id,
+                    "rule_id": rule_id,
+                    "rule_name": rule["name"],
+                    "run_id": rid_str,
+                    "metric_key": rule["metric_key"] or "run/status",
+                    "triggered_at": now_iso,
+                    "iteration": latest_iter,
+                    "timesteps": latest_ts,
+                    "wall_s": latest_wall,
+                    "observed_value": obs_code,
+                    "baseline_value": _STATUS_CODES.get(prev_status, 0.0) if prev_status else None,
+                    "message": msg,
+                    "acknowledged": False,
+                }
+                triggered_events.append(ev_dict)
+                if wh_url and dispatch_webhooks:
+                    _dispatch_webhook_async(
+                        db,
+                        ev_id,
+                        wh_url,
+                        title=f"Agudo Run State · {disp}",
+                        message=msg,
+                        payload=ev_dict,
+                    )
+
+    return triggered_events
+
+
+def _populate_synthetic_eta(
+    recent: list[dict[str, Any]],
+    run: dict[str, Any],
+) -> None:
+    """Attach computed `run/eta_seconds` to each point in `recent` for active runs with a budget."""
+    target_ts = run.get("total_timesteps")
+    max_wall = run.get("max_wall_seconds")
+    if (not target_ts or float(target_ts) <= 0) and (not max_wall or float(max_wall) <= 0):
+        return
+
+    sps_vals: list[float | None] = [
+        _extract_metric(pt, "perf/overall_sps") for pt in recent
+    ]
+    for i, pt in enumerate(recent):
+        # Match routes_ui.py steady_sps: median of trailing 12 positive SPS values skipping iter 0 if > 1 row
+        start_i = max(1 if i > 0 else 0, i - 11)
+        win = [s for s in sps_vals[start_i : i + 1] if s is not None and s > 0]
+        steady_sps = statistics.median(win) if win else None
+
+        step_eta: float | None = None
+        if target_ts and float(target_ts) > 0 and steady_sps and steady_sps > 0:
+            rem_steps = float(target_ts) - float(pt["timesteps"])
+            step_eta = max(0.0, rem_steps / steady_sps)
+
+        wall_eta: float | None = None
+        if max_wall and float(max_wall) > 0:
+            wall_eta = max(0.0, float(max_wall) - float(pt["wall_s"]))
+
+        candidates = [e for e in (step_eta, wall_eta) if e is not None]
+        if not candidates:
+            continue
+        eta = min(candidates)
+        # Only report positive remaining ETA (completion itself is handled by state_change)
+        if eta > 0.0:
+            pt["metrics"]["run/eta_seconds"] = eta
+
+
 def evaluate_alerts_for_run(
     db: TelemetryDB,
     run_id: str,
     default_webhook_url: str = "",
     *,
+    stale_seconds: int = 300,
     dispatch_webhooks: bool = True,
 ) -> list[dict[str, Any]]:
-    """Evaluate all enabled rules against the latest points of `run_id`."""
+    """Evaluate all enabled metric rules (including dynamic `run/eta_seconds`) against `run_id`."""
     with db.read_conn() as conn:
         run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if not run_row:
@@ -128,7 +390,9 @@ def evaluate_alerts_for_run(
         run = dict(run_row)
         rules = [
             dict(r)
-            for r in conn.execute("SELECT * FROM alert_rules WHERE enabled = 1").fetchall()
+            for r in conn.execute(
+                "SELECT * FROM alert_rules WHERE enabled = 1 AND condition_type != 'state_change'"
+            ).fetchall()
         ]
         if not rules:
             return []
@@ -186,6 +450,11 @@ def evaluate_alerts_for_run(
                 last_events[rid] = (_parse_iso(ev["triggered_at"]), int(ev["iteration"]))
 
     now_ts = datetime.now(timezone.utc).timestamp()
+    eff_status, _ = _compute_effective_status(run, stale_seconds, now_ts)
+    needs_eta = any(r["metric_key"] == "run/eta_seconds" for r in matching_rules)
+    if needs_eta and eff_status == "running" and not run.get("is_scratch") and not run.get("archived"):
+        _populate_synthetic_eta(recent, run)
+
     global_wh = db.get_setting("default_webhook_url", default_webhook_url) or default_webhook_url
 
     triggered_events: list[dict[str, Any]] = []
@@ -290,11 +559,18 @@ def evaluate_alerts_for_run(
             "rate_lt": "rate <",
             "abs_rate_gt": "|rate| >",
         }.get(cond, cond)
-        msg = (
-            f"{rule['name']}: {rule['metric_key']} {op_label} {threshold:g}{unit} "
-            f"(observed {latest_obs:.4g}{unit} at iter {metric_latest['iteration']}, "
-            f"{metric_latest['timesteps'] / 1e6:.2f}M steps)"
-        )
+        if rule["metric_key"] == "run/eta_seconds" and not is_rate:
+            msg = (
+                f"{rule['name']}: {run['display_name']} ETA {_fmt_duration(latest_obs)} "
+                f"({op_label} {_fmt_duration(threshold)}) at "
+                f"{metric_latest['timesteps'] / 1e6:.2f}M steps"
+            )
+        else:
+            msg = (
+                f"{rule['name']}: {rule['metric_key']} {op_label} {threshold:g}{unit} "
+                f"(observed {latest_obs:.4g}{unit} at iter {metric_latest['iteration']}, "
+                f"{metric_latest['timesteps'] / 1e6:.2f}M steps)"
+            )
         now_iso = utc_now_iso()
         wh_url = (rule.get("webhook_url") or "").strip() or global_wh
 

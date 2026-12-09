@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from dashboard.backend.alerts import format_webhook_request
+from dashboard.backend.alerts import evaluate_run_state_alerts, format_webhook_request
 from dashboard.backend.app import create_app
 from dashboard.backend.config import ServerConfig
 from dashboard.backend.elo import fit_regularized_bt_elo
@@ -18,6 +18,8 @@ def _make_client(
     *,
     ingest_token: str = "secret-ingest",
     ui_token: str = "",
+    seed_default_rules: bool = False,
+    stale_seconds: int = 180,
 ) -> TestClient:
     cfg = ServerConfig(
         db_path=tmp_path / "telemetry.sqlite",
@@ -25,9 +27,13 @@ def _make_client(
         ui_token=ui_token,
         cookie_secret="test-cookie-secret",
         default_webhook_url="",
-        stale_seconds=180,
+        stale_seconds=stale_seconds,
     )
-    app = create_app(config=cfg)
+    app = create_app(
+        config=cfg,
+        seed_default_rules=seed_default_rules,
+        start_monitor=False,
+    )
     return TestClient(app)
 
 
@@ -958,3 +964,126 @@ def test_exit_phase_merges_without_clobbering_ppo_and_pins_on_downsample(tmp_pat
     assert by_iter[60]["ppo/ev_sparse"] == 0.80
     assert by_iter[60]["perf/overall_sps"] == 190_000.0
     assert by_iter[60]["exit/h2h_win_rate"] == 0.42
+
+
+def test_default_lifecycle_alerts_state_changes_and_eta_under_5m(tmp_path: Path) -> None:
+    client = _make_client(tmp_path, seed_default_rules=True, stale_seconds=60)
+    hdr = _ingest_headers()
+
+    # 1) Default lifecycle rules seeded automatically
+    rules = client.get("/api/v1/alerts/rules").json()["rules"]
+    assert len(rules) == 2
+    by_cond = {r["condition_type"]: r for r in rules}
+    assert "state_change" in by_cond and by_cond["state_change"]["metric_key"] == "run/status"
+    assert "lt" in by_cond and by_cond["lt"]["metric_key"] == "run/eta_seconds"
+    assert by_cond["lt"]["threshold"] == 300.0
+
+    # 2) Scratch run does NOT trigger lifecycle alerts
+    r_scratch = client.post(
+        "/api/v1/ingest/runs/start",
+        headers=hdr,
+        json={"run_id": "_tmp_smoke_check", "total_timesteps": 100_000, "dispatch_webhooks": False},
+    )
+    assert r_scratch.status_code == 200
+    assert r_scratch.json()["alerts_triggered"] == 0
+
+    # 3) Real run entering `running` fires state_change alert once
+    r_start = client.post(
+        "/api/v1/ingest/runs/start",
+        headers=hdr,
+        json={"run_id": "gen5_live_run", "total_timesteps": 100_000_000, "dispatch_webhooks": False},
+    )
+    assert r_start.status_code == 200
+    assert r_start.json()["alerts_triggered"] == 1
+    evs = client.get("/api/v1/alerts/events").json()["events"]
+    assert "entered running" in evs[0]["message"]
+
+    # 4) Early metrics (ETA >> 5m: 90M remaining at 100k SPS = 900s) -> 0 alerts
+    r_m1 = client.post(
+        "/api/v1/ingest/runs/gen5_live_run/metrics",
+        headers=hdr,
+        json={
+            "dispatch_webhooks": False,
+            "rows": [
+                {"iteration": 1, "timesteps": 5_000_000, "wall_s": 50.0, "perf/overall_sps": 100_000.0},
+                {"iteration": 2, "timesteps": 10_000_000, "wall_s": 130.0, "perf/overall_sps": 100_000.0},
+            ],
+        },
+    ).json()
+    assert r_m1["alerts_triggered"] == 0
+
+    # 5) Simulate heartbeat going stale (> 60s old) -> watchdog detects running -> stale once
+    db = client.app.state.db
+    with db.write_conn() as conn:
+        conn.execute(
+            "UPDATE runs SET last_heartbeat_at = '2020-01-01T00:00:00+00:00' WHERE run_id = ?",
+            ("gen5_live_run",),
+        )
+    stale_evs = evaluate_run_state_alerts(db, stale_seconds=60, dispatch_webhooks=False)
+    assert len(stale_evs) == 1
+    assert "running -> stale" in stale_evs[0]["message"]
+    # Second watchdog tick must NOT double-fire
+    assert evaluate_run_state_alerts(db, stale_seconds=60, dispatch_webhooks=False) == []
+
+    # 6) New metric heartbeat recovers stale -> running (1 state alert) AND first ETA<5m hit (needs 2 hits, so 0 ETA yet)
+    # 75M / 100M at 100k SPS => 250s ETA (< 300s), past 120s grace
+    r_rec = client.post(
+        "/api/v1/ingest/runs/gen5_live_run/metrics",
+        headers=hdr,
+        json={
+            "dispatch_webhooks": False,
+            "rows": [
+                {"iteration": 3, "timesteps": 75_000_000, "wall_s": 200.0, "perf/overall_sps": 100_000.0},
+            ],
+        },
+    ).json()
+    assert r_rec["alerts_triggered"] == 1
+    evs = client.get("/api/v1/alerts/events").json()["events"]
+    assert "stale -> running" in evs[0]["message"]
+
+    # 7) Second consecutive ETA<5m hit (76M / 100M => 240s ETA) -> fires Run Completing Soon (< 5m)
+    r_eta = client.post(
+        "/api/v1/ingest/runs/gen5_live_run/metrics",
+        headers=hdr,
+        json={
+            "dispatch_webhooks": False,
+            "rows": [
+                {"iteration": 4, "timesteps": 76_000_000, "wall_s": 210.0, "perf/overall_sps": 100_000.0},
+            ],
+        },
+    ).json()
+    assert r_eta["alerts_triggered"] == 1
+    evs = client.get("/api/v1/alerts/events").json()["events"]
+    assert evs[0]["metric_key"] == "run/eta_seconds"
+    assert "ETA 4m" in evs[0]["message"]
+
+    # 8) Next iteration still <5m -> suppressed by 1800s cooldown
+    r_eta2 = client.post(
+        "/api/v1/ingest/runs/gen5_live_run/metrics",
+        headers=hdr,
+        json={
+            "dispatch_webhooks": False,
+            "rows": [
+                {"iteration": 5, "timesteps": 80_000_000, "wall_s": 250.0, "perf/overall_sps": 100_000.0},
+            ],
+        },
+    ).json()
+    assert r_eta2["alerts_triggered"] == 0
+
+    # 9) Finishing the run fires running -> completed
+    r_fin = client.post(
+        "/api/v1/ingest/runs/gen5_live_run/finish",
+        headers=hdr,
+        json={"status": "completed", "dispatch_webhooks": False},
+    ).json()
+    assert r_fin["alerts_triggered"] == 1
+    evs = client.get("/api/v1/alerts/events").json()["events"]
+    assert "running -> completed" in evs[0]["message"]
+
+    # 10) Deleting a seeded rule persists across app restarts (never respawns)
+    state_rule_id = by_cond["state_change"]["id"]
+    assert client.delete(f"/api/v1/alerts/rules/{state_rule_id}").status_code == 200
+    client2 = _make_client(tmp_path, seed_default_rules=True, stale_seconds=60)
+    rules_after = client2.get("/api/v1/alerts/rules").json()["rules"]
+    assert len(rules_after) == 1
+    assert rules_after[0]["metric_key"] == "run/eta_seconds"
