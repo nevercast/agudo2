@@ -88,6 +88,101 @@ BINS_90_TO_8: torch.Tensor = controls_to_factored_bins(
 ).long()  # [90, 8]
 
 
+def _build_action90_phys_proj_table() -> tuple[torch.Tensor, int, int, int]:
+    """Build exact [8, 90] physical-equivalence projection table for Action90V2 legal masks.
+
+    Unmasked DefaultAction(90) teachers (Nexto, London, Chronos) frequently place top probability
+    mass on physically equivalent duplicate actions outside our Action90V2 mask (~36% of steps for
+    Nexto: e.g., air-block `jump=0` actions while grounded, ground-block actions while airborne,
+    or `boost=1` actions at 0 boost). Naively masking logits with `-1e9` discards the teacher's
+    intended controls and collapses Nexto's own winrate vs unmasked Nexto to ~25%. Instead, we
+    marginalize (`scatter_add_`) each masked action's probability mass onto its exact physically
+    equivalent legal Action90V2 index across all 8 `(is_on_ground, no_boost, allow_jump)` regimes.
+    """
+    tbl = ACTION_TABLE_90
+    jump_probe_idx = next(
+        i for i in range(90)
+        if tbl[i, 2] == 0.0 and tbl[i, 3] == 0.0 and tbl[i, 4] == 0.0 and tbl[i, 5] == 1.0 and tbl[i, 6] == 0.0
+    )
+    ground_probe_idx = 0   # throttle=-1, steer=-1, boost=0, hb=0 -> legal iff is_on_ground
+    boost_probe_idx = 18   # throttle=1,  steer=0,  boost=1, hb=0 -> legal iff not no_boost
+
+    proj = torch.zeros((8, 90), dtype=torch.long)
+    for g in (0, 1):
+        for nb in (0, 1):
+            for aj in (0, 1):
+                regime = g * 4 + nb * 2 + aj
+                mask = []
+                for i in range(90):
+                    a = tbl[i]
+                    base = (i < 24) if g else ((a[5] == 0.0) if i >= 24 else (a[0] == a[6] and a[7] == 0.0))
+                    m = base or (bool(aj) and a[5] != 0.0)
+                    if nb and a[6] != 0.0:
+                        m = False
+                    mask.append(m)
+                assert mask[ground_probe_idx] == bool(g)
+                assert mask[boost_probe_idx] == (not bool(nb))
+                assert mask[jump_probe_idx] == bool(aj)
+                legal = [j for j, m in enumerate(mask) if m]
+                for i in range(90):
+                    if mask[i]:
+                        proj[regime, i] = i
+                        continue
+                    c = tbl[i]
+                    want_b = 0.0 if nb else float(c[6])
+                    want_j = 0.0 if not aj else float(c[5])
+                    if g == 1 and want_j < 0.5:
+                        best_j = min(
+                            legal,
+                            key=lambda j: (
+                                abs(float(tbl[j, 0]) - float(c[0])) * 4.0
+                                + abs(float(tbl[j, 1]) - float(c[1])) * 4.0
+                                + abs(float(tbl[j, 5])) * 20.0
+                                + abs(float(tbl[j, 6]) - want_b) * 4.0
+                                + abs(float(tbl[j, 7]) - float(c[7])) * 2.0
+                            ),
+                        )
+                    else:
+                        best_j = min(
+                            legal,
+                            key=lambda j: (
+                                abs(float(tbl[j, 2]) - float(c[2])) * 4.0
+                                + abs(float(tbl[j, 3]) - float(c[3])) * 4.0
+                                + abs(float(tbl[j, 4]) - float(c[4])) * 4.0
+                                + abs(float(tbl[j, 5]) - want_j) * 20.0
+                                + abs(float(tbl[j, 6]) - want_b) * 4.0
+                            ),
+                        )
+                    proj[regime, i] = best_j
+    return proj, ground_probe_idx, boost_probe_idx, jump_probe_idx
+
+
+ACTION90_PHYS_PROJ_8x90, _A90_GROUND_PROBE, _A90_BOOST_PROBE, _A90_JUMP_PROBE = _build_action90_phys_proj_table()
+
+
+def project_probs90_to_legal_mask(probs90: torch.Tensor, action_mask: torch.Tensor) -> torch.Tensor:
+    """Marginalize unmasked [B, 90] teacher probabilities onto physically equivalent legal Action90V2 indices."""
+    am_bool = action_mask.to(device=probs90.device).bool()
+    g = am_bool[:, _A90_GROUND_PROBE].long()
+    nb = (~am_bool[:, _A90_BOOST_PROBE]).long()
+    aj = am_bool[:, _A90_JUMP_PROBE].long()
+    regime = g * 4 + nb * 2 + aj  # [B] in 0..7
+    tbl = ACTION90_PHYS_PROJ_8x90.to(device=probs90.device)
+    proj_idx = tbl.index_select(0, regime)  # [B, 90]
+    p_legal = torch.zeros_like(probs90, dtype=torch.float32)
+    p_legal.scatter_add_(1, proj_idx, probs90.float())
+    p_legal = p_legal * am_bool.float()
+    z = p_legal.sum(dim=-1, keepdim=True)
+    # Defensive fallback if an unexpected mask pattern occurs
+    bad = z <= 1e-8
+    if bad.any():
+        uni = am_bool.float() / am_bool.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+        p_legal = torch.where(bad, uni, p_legal / z.clamp_min(1e-8))
+    else:
+        p_legal = p_legal / z
+    return p_legal
+
+
 def _embed_3_to_5(p3: torch.Tensor) -> torch.Tensor:
     z = torch.zeros_like(p3[:, 0:1])
     return torch.cat([p3[:, 0:1], z, p3[:, 1:2], z, p3[:, 2:3]], dim=-1)
@@ -249,8 +344,10 @@ class DistillTeacher:
         arena_indices: torch.Tensor,
         player_indices: torch.Tensor,
         action_masks: torch.Tensor,
+        *,
+        apply_mask: bool = True,
     ) -> torch.Tensor:
-        """Zero-dict GPU-vectorized fp32 [B, 90] masked logits for Chronos, London, or Nexto."""
+        """Zero-dict GPU-vectorized fp32 [B, 90] logits for Chronos, London, or Nexto."""
         ball, cars, pads_cmn = raw_states
         a_idx = arena_indices.to(self.device, dtype=torch.long, non_blocking=True)
         p_idx = player_indices.to(self.device, dtype=torch.long, non_blocking=True)
@@ -265,19 +362,19 @@ class DistillTeacher:
                 logits.index_select(1, self._action90_mirror_x),
                 logits,
             )
-            return logits.masked_fill(~am, NEG_INF_MASK_VALUE)
+            return logits.masked_fill(~am, NEG_INF_MASK_VALUE) if apply_mask else logits
 
         if self.name == "london":
             x = build_london_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
             logits = self.bot.policy(self.bot.shared_head(x)).float()
-            return logits.masked_fill(~am, NEG_INF_MASK_VALUE)
+            return logits.masked_fill(~am, NEG_INF_MASK_VALUE) if apply_mask else logits
 
         if self.name == "nexto":
             q, kv, m = build_nexto_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
             bot_dev = self.bot.device
             out, _ = self.bot.actor((q.to(bot_dev), kv.to(bot_dev), m.to(bot_dev)))
             logits = out.reshape(a_idx.shape[0], 90).float().to(self.device)
-            return logits.masked_fill(~am, NEG_INF_MASK_VALUE)
+            return logits.masked_fill(~am, NEG_INF_MASK_VALUE) if apply_mask else logits
 
         raise RuntimeError(f"_raw_logits90_external_fast called on non-90 teacher {self.name!r}")
 
@@ -387,8 +484,10 @@ class DistillTeacher:
         arena_states: list[dict[str, Any]],
         player_indices: list[int],
         action_masks: torch.Tensor,
+        *,
+        apply_mask: bool = True,
     ) -> torch.Tensor:
-        """Compute world-frame [B, 90] masked logits for Nexto, London, or Chronos."""
+        """Compute world-frame [B, 90] logits for Nexto, London, or Chronos."""
         bsz = len(arena_states)
         am = action_masks.to(self.device).bool()
         if self.name == "nexto":
@@ -401,7 +500,7 @@ class DistillTeacher:
                 ms.append(m)
             out, _ = self.bot.actor((torch.cat(qs, dim=0), torch.cat(kvs, dim=0), torch.cat(ms, dim=0)))
             logits90 = out.reshape(bsz, 90).float().to(self.device)
-            return logits90.masked_fill(~am, NEG_INF_MASK_VALUE)
+            return logits90.masked_fill(~am, NEG_INF_MASK_VALUE) if apply_mask else logits90
 
         if self.name == "london":
             obs_list = [
@@ -412,11 +511,12 @@ class DistillTeacher:
             ]
             x = torch.from_numpy(np.stack(obs_list, axis=0)).to(self.device)
             logits90 = self.bot.policy(self.bot.shared_head(x)).float()
-            return logits90.masked_fill(~am, NEG_INF_MASK_VALUE)
+            return logits90.masked_fill(~am, NEG_INF_MASK_VALUE) if apply_mask else logits90
 
         if self.name == "chronos":
-            logits90 = self.bot.act_batch_world_logits(arena_states, player_indices, action_masks)
-            return logits90.to(self.device).float().masked_fill(~am, NEG_INF_MASK_VALUE)
+            mask_arg = action_masks if apply_mask else torch.ones_like(action_masks)
+            logits90 = self.bot.act_batch_world_logits(arena_states, player_indices, mask_arg).to(self.device).float()
+            return logits90.masked_fill(~am, NEG_INF_MASK_VALUE) if apply_mask else logits90
 
         raise RuntimeError(f"_raw_logits90_external called on non-90 external teacher {self.name!r}")
 
@@ -565,20 +665,31 @@ class DistillTeacher:
                         if isinstance(player_indices, torch.Tensor)
                         else torch.tensor(player_indices, dtype=torch.long, device=self.device)
                     )
-                    logits90 = self._raw_logits90_external_fast(raw_states, arena_indices, p_idx_t, am_dev)
+                    raw_logits90 = self._raw_logits90_external_fast(
+                        raw_states, arena_indices, p_idx_t, am_dev, apply_mask=False
+                    )
                 else:
                     assert arena_states is not None and player_indices is not None
                     p_list = player_indices.tolist() if isinstance(player_indices, torch.Tensor) else list(player_indices)
-                    logits90 = self._raw_logits90_external(arena_states, p_list, am_dev)
+                    raw_logits90 = self._raw_logits90_external(arena_states, p_list, am_dev, apply_mask=False)
+
+                # Marginalize unmasked DefaultAction(90) probabilities (T=1.0) onto physically
+                # equivalent legal Action90V2 indices BEFORE temperature scaling so `logits90`
+                # remains a consistent T=1.0 legal log-prob representation (softmax(logits90/T) == p90).
+                p_raw_t1 = F.softmax(raw_logits90, dim=-1)
+                p90_t1 = project_probs90_to_legal_mask(p_raw_t1, am_dev)
+                logits90_legal = torch.where(
+                    am_dev.bool(), p90_t1.clamp_min(1e-12).log(), torch.full_like(p90_t1, NEG_INF_MASK_VALUE)
+                )
                 if use_fixed_temp:
                     p90, temps, ent_b, ent_a = fixed_temperature_target(
-                        logits90, am_dev.bool(), temperature=float(teacher_temp)
+                        logits90_legal, am_dev.bool(), temperature=float(teacher_temp)
                     )
                 else:
                     p90, temps, ent_b, ent_a = solve_entropy_capped_temperature(
-                        logits90, am_dev.bool(), h_max=h_max, t_min=t_min
+                        logits90_legal, am_dev.bool(), h_max=h_max, t_min=t_min
                     )
-                idxs = logits90.argmax(dim=-1).cpu().numpy().astype(np.int32)
+                idxs = p90.argmax(dim=-1).cpu().numpy().astype(np.int32)
                 ctrls = ACTION_TABLE_90[idxs].copy()
                 tgt = (p90 @ self._m90_to_29) if want_factored else p90
                 return TeacherOutput(
@@ -587,7 +698,7 @@ class DistillTeacher:
                     temps=temps.cpu(),
                     ent_before=ent_b.cpu(),
                     ent_after=ent_a.cpu(),
-                    logits90=logits90.cpu() if return_logits90 else None,
+                    logits90=logits90_legal.cpu() if return_logits90 else None,
                 )
 
             # Factored external teacher (Necto / Element)

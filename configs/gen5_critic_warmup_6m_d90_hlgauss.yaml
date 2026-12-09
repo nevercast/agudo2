@@ -98,7 +98,7 @@ ppo:
   plasticity_log_interval: 25
   min_steady_sps: 100000.0
   init_actor_from_bundle: runs/zoo_seeds/gen5_sl_d90_0m
-  critic_warmup_steps: 6000000
+  critic_warmup_steps: 7000000
   actor_lr_warmup_steps: 0
 
 curriculum:

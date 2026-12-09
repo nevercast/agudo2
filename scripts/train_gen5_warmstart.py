@@ -41,7 +41,8 @@ import torch.nn.functional as F
 
 from rl.config import ModelConfig
 from rl.curriculum.dataset import load_snapshot_bank
-from rl.distill.teachers import DistillTeacher, build_m90_to_29, probs29_to_action90_logits
+from rl.distill.fast_obs import RawStateBuffers
+from rl.distill.teachers import DistillTeacher, build_m90_to_29
 from rl.eval.bots import ACTION_TABLE_90
 from rl.models import (
     FACTORED_OFFSETS,
@@ -99,6 +100,7 @@ def _collect_dual_targets(
         grp.push_snapshots(snaps)
         grp.set_setter_weights((kickoff_weight, 0.0, 1.0 - kickoff_weight))
     grp.reset_all()
+    raw_buf = RawStateBuffers(grp, pin_memory=(device.type == "cuda"))
 
     ppa = 2 * team_size
     total_p = num_arenas * ppa
@@ -116,12 +118,8 @@ def _collect_dual_targets(
     collected = 0
 
     while collected < target_frames:
-        ball_np, cars_np, pads_np = grp.get_raw_states_batch()
-        raw_states = (
-            torch.from_numpy(ball_np).to(device, non_blocking=True),
-            torch.from_numpy(cars_np).to(device, non_blocking=True),
-            torch.from_numpy(pads_np).to(device, non_blocking=True),
-        )
+        raw_buf.capture(grp)
+        raw_states = raw_buf.to_device(device)
         ent_cpu, em_cpu, am_cpu = buf.entities, buf.entity_mask, buf.action_mask
 
         if teacher.is_action90_native:
@@ -294,9 +292,11 @@ def main() -> None:
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # Nexto/Necto TorchScript runs on CPU: 16 threads gives ~4.1x faster collection (22k vs 5.5k fps)
+    torch.set_num_threads(min(16, max(4, (os.cpu_count() or 8) // 2)))
     print(f"=== Matched Gen-5 Multi-Mode 0M Warmstart Builder (device={device}, {args.frames_per_mode:,}/mode) ===", flush=True)
     teachers = {
-        name: DistillTeacher.from_spec(name, device=device, repo_root=REPO_ROOT)
+        name: DistillTeacher(name, device=device, repo_root=REPO_ROOT)
         for name in ("nexto", "necto", "element")
     }
 

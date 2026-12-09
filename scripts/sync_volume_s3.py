@@ -20,9 +20,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 CANONICAL_FILES = [
-    # Canonical Gauntlet Bradley-Terry ledgers
+    # Canonical Gauntlet Bradley-Terry ledgers & Phase-2 reports
     "runs/gauntlet_8anchor_5b_ledger/ledger.sqlite",
+    "runs/gauntlet_8anchor_5b_ledger/gen4_1034b_gauntlet_report.json",
+    "runs/gauntlet_8anchor_5b_ledger/gen5_sl_d90_0m_gauntlet_report.json",
+    "runs/gauntlet_8anchor_5b_ledger/gen5_sl_f8_0m_gauntlet_report.json",
     "runs/gauntlet_6anchor_ledger/ledger.sqlite",
+    "runs/gen5_sl_warmstart/summary.json",
     # Canonical discrete90 Zoo seeds
     "runs/zoo_seeds/challenger_chronos_d90_stage2_109m/meta.json",
     "runs/zoo_seeds/challenger_chronos_d90_stage2_109m/weights.pt",
@@ -30,6 +34,25 @@ CANONICAL_FILES = [
     "runs/zoo_seeds/distil_chronos_d90_r5/weights.pt",
     "runs/zoo_seeds/distil_london_d90_v2_r1/meta.json",
     "runs/zoo_seeds/distil_london_d90_v2_r1/weights.pt",
+    "runs/zoo_seeds/distil_nexto_d90/meta.json",
+    "runs/zoo_seeds/distil_nexto_d90/weights.pt",
+    "runs/zoo_seeds/distil_nexto_team_d90/meta.json",
+    "runs/zoo_seeds/distil_nexto_team_d90/weights.pt",
+    "runs/zoo_seeds/distil_necto_d90/meta.json",
+    "runs/zoo_seeds/distil_necto_d90/weights.pt",
+    "runs/zoo_seeds/distil_element_d90/meta.json",
+    "runs/zoo_seeds/distil_element_d90/weights.pt",
+    # Gen-5 matched 0M SL warmstarts + 6M on-policy critic warmups
+    "runs/zoo_seeds/gen5_sl_d90_0m/meta.json",
+    "runs/zoo_seeds/gen5_sl_d90_0m/weights.pt",
+    "runs/zoo_seeds/gen5_sl_f8_0m/meta.json",
+    "runs/zoo_seeds/gen5_sl_f8_0m/weights.pt",
+    "runs/zoo_seeds/gen5_sl_d90_warm_scalar_0m/meta.json",
+    "runs/zoo_seeds/gen5_sl_d90_warm_scalar_0m/weights.pt",
+    "runs/zoo_seeds/gen5_sl_d90_warm_hlgauss_0m/meta.json",
+    "runs/zoo_seeds/gen5_sl_d90_warm_hlgauss_0m/weights.pt",
+    "runs/zoo_seeds/gen5_sl_f8_warm_scalar_0m/meta.json",
+    "runs/zoo_seeds/gen5_sl_f8_warm_scalar_0m/weights.pt",
     # Key historical milestone weights (permanent Gauntlet/H2H benchmarks)
     "runs/gen4_vast_20b/checkpoints/probe_004000000000/meta.json",
     "runs/gen4_vast_20b/checkpoints/probe_004000000000/weights.pt",

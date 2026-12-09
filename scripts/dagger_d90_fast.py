@@ -38,6 +38,7 @@ import torch.nn.functional as F
 
 from rl.config import ModelConfig
 from rl.curriculum.dataset import load_snapshot_bank
+from rl.distill.fast_obs import RawStateBuffers
 from rl.distill.teachers import DistillTeacher
 from rl.eval.bots import (
     ACTION_TABLE_90,
@@ -107,6 +108,7 @@ def _collect_mode_gpu(
         grp.push_snapshots(snaps)
         grp.set_setter_weights((kickoff_weight, 0.0, 1.0 - kickoff_weight))
     grp.reset_all()
+    raw_buf = RawStateBuffers(grp, pin_memory=(device.type == "cuda"))
 
     ppa = 2 * team_size
     total_p = num_arenas * ppa
@@ -140,12 +142,8 @@ def _collect_mode_gpu(
     collected = 0
 
     while collected < target_frames:
-        ball_np, cars_np, pads_np = grp.get_raw_states_batch()
-        raw_states = (
-            torch.from_numpy(ball_np).to(device, non_blocking=True),
-            torch.from_numpy(cars_np).to(device, non_blocking=True),
-            torch.from_numpy(pads_np).to(device, non_blocking=True),
-        )
+        raw_buf.capture(grp)
+        raw_states = raw_buf.to_device(device)
         ent_cpu = buf.entities
         em_cpu = buf.entity_mask
         am_cpu = buf.action_mask
@@ -373,7 +371,7 @@ def _train_round_gpu(
             tr_loss += float(loss.item()) * idx.numel()
         if ep in (1, max(1, epochs // 2), epochs) or (ep >= 4 and ep % 3 == 0):
             v = _eval_val_gpu(model, val_gpu)
-            if v["kl90"] < best_kl:
+            if ep >= max(1, epochs // 2) and v["kl90"] < best_kl:
                 best_kl = v["kl90"]
                 best_val = dict(v)
                 best_state = {k: val.detach().cpu().clone() for k, val in model.state_dict().items()}
@@ -412,7 +410,7 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=8192)
     ap.add_argument("--lr", type=float, default=1.2e-3)
     ap.add_argument("--teacher-temp", type=float, default=None)
-    ap.add_argument("--ce-weight", type=float, default=0.10)
+    ap.add_argument("--ce-weight", type=float, default=0.0)
     ap.add_argument("--max-gpu-frames", type=int, default=8000000)
     ap.add_argument("--num-arenas", type=int, default=128)
     ap.add_argument("--eval-pairs", type=int, default=8, help="1v1 paired games vs native teacher (>=8 -> 16g)")
@@ -423,6 +421,9 @@ def main() -> None:
     t_temp = float(args.teacher_temp) if args.teacher_temp is not None else _default_teacher_temp(args.teacher)
     run_name = args.run_name or f"distil-{args.teacher}-d90-m{''.join(str(m) for m in args.modes)}"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.teacher in ("nexto", "necto"):
+        # Nexto/Necto TorchScript runs on CPU: 16 threads gives ~4.1x faster collection (22k vs 5.5k fps)
+        torch.set_num_threads(min(16, max(4, (os.cpu_count() or 8) // 2)))
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     bundles_dir = out_dir / "bundles"
@@ -432,7 +433,7 @@ def main() -> None:
         f"equivariant={args.equivariant} T={t_temp} device={device} ===",
         flush=True,
     )
-    teacher = DistillTeacher.from_spec(args.teacher, device=device, repo_root=REPO_ROOT)
+    teacher = DistillTeacher(args.teacher, device=device, repo_root=REPO_ROOT)
 
     mcfg = ModelConfig(
         entity_count=ENTITY_COUNT, entity_dim=ENTITY_DIM, num_actions=NUM_ACTIONS,
@@ -492,7 +493,7 @@ def main() -> None:
 
         out_b = bundles_dir / f"{run_name}_r{r_idx}"
         epochs_r = args.epochs_r0 if r_idx == 0 else args.epochs_dagger
-        lr_r = args.lr if r_idx == 0 else args.lr * (0.75 ** r_idx)
+        lr_r = args.lr if r_idx == 0 else args.lr * (0.65 ** r_idx)
         tr_info = _train_round_gpu(
             model, all_shards, val_gpu, device=device, epochs=epochs_r,
             batch_size=args.batch_size, lr=lr_r, ce_weight=args.ce_weight,

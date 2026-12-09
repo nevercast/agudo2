@@ -85,7 +85,7 @@ ppo:
   weight_decay: 0.0
   critic_weight_decay: 0.0
   max_grad_norm: 0.5
-  critic_max_grad_norm: 0.5
+  critic_max_grad_norm: 5.0
   target_kl: 0.025
   normalize_advantages: true
   normalize_advantages_per_mode: true

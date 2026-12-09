@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import time
 from typing import Any
 
@@ -441,9 +442,16 @@ class PPOLearner:
             cap_stream = cur_stream
 
         cap_stream.synchronize()
+        gc.collect()
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=cap_stream):
-            _body()
+        was_gc = gc.isenabled()
+        gc.disable()
+        try:
+            with torch.cuda.graph(g, stream=cap_stream):
+                _body()
+        finally:
+            if was_gc:
+                gc.enable()
         st["critic_graph"] = g
         if use_fb:
             with torch.cuda.stream(cap_stream):
@@ -525,9 +533,16 @@ class PPOLearner:
             cap_stream = cur_stream
 
         cap_stream.synchronize()
+        gc.collect()
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=cap_stream):
-            _body()
+        was_gc = gc.isenabled()
+        gc.disable()
+        try:
+            with torch.cuda.graph(g, stream=cap_stream):
+                _body()
+        finally:
+            if was_gc:
+                gc.enable()
         st["actor_graph"] = g
         if use_fb:
             with torch.cuda.stream(cap_stream):
@@ -653,9 +668,16 @@ class PPOLearner:
             cap_stream = cur_stream
 
         cap_stream.synchronize()
+        gc.collect()
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=cap_stream):
-            _body()
+        was_gc = gc.isenabled()
+        gc.disable()
+        try:
+            with torch.cuda.graph(g, stream=cap_stream):
+                _body()
+        finally:
+            if was_gc:
+                gc.enable()
         st["actor_exit_graph"] = g
         if use_fb:
             with torch.cuda.stream(cap_stream):
