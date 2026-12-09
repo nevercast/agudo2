@@ -17,11 +17,38 @@ interface PositionedNode {
   y: number;
 }
 
-const NODE_W = 224;
-const NODE_H = 74;
+const NODE_W = 256;
+const NODE_H = 84;
 const COL_GAP = 104;
-const ROW_GAP = 24;
+const ROW_GAP = 22;
 const ISLAND_GAP = 42;
+
+function wrapNodeLabel(label: string, maxChars = 30): [string, string | null] {
+  if (label.length <= maxChars) return [label, null];
+  // Prefer breaking cleanly on a delimiter (-, _, @, /, space) near maxChars
+  let splitIdx = -1;
+  for (let i = maxChars; i >= Math.floor(maxChars * 0.45); i--) {
+    const ch = label[i - 1];
+    if (ch === '-' || ch === '_' || ch === '/' || ch === ' ') {
+      splitIdx = i;
+      break;
+    }
+    if (label[i] === '@') {
+      splitIdx = i;
+      break;
+    }
+  }
+  if (splitIdx === -1) splitIdx = maxChars;
+  const line1 = label.slice(0, splitIdx).trimEnd();
+  let line2 = label.slice(splitIdx).trimStart();
+  if (line2.length > maxChars) {
+    // Preserve the distinguishing suffix at the end via middle ellipsis
+    const keepHead = Math.floor((maxChars - 1) * 0.35);
+    const keepTail = maxChars - 1 - keepHead;
+    line2 = `${line2.slice(0, keepHead)}…${line2.slice(-keepTail)}`;
+  }
+  return [line1, line2 || null];
+}
 
 function formatEdgeLabel(relation: string, branchStep?: number | null): string {
   const shortRel =
@@ -222,6 +249,8 @@ export const LineageView: React.FC<LineageViewProps> = ({
                   : '#232730';
               const bg = isSelected ? '#191611' : '#101216';
 
+              const [labelLine1, labelLine2] = wrapNodeLabel(node.label, 30);
+
               return (
                 <g
                   key={node.id}
@@ -231,6 +260,10 @@ export const LineageView: React.FC<LineageViewProps> = ({
                     if (node.run_id) onToggleRunSelect(node.run_id);
                   }}
                 >
+                  <title>
+                    {node.label}
+                    {node.policy_hash ? ` · ${node.policy_hash.slice(0, 12)}` : ''}
+                  </title>
                   <rect
                     width={NODE_W}
                     height={NODE_H}
@@ -240,12 +273,12 @@ export const LineageView: React.FC<LineageViewProps> = ({
                     strokeWidth={isSelected ? 1.5 : 1}
                   />
                   {/* Kind / Status header */}
-                  <text x={12} y={19} fill="#8B929E" fontSize={9.5} style={{ textTransform: 'uppercase' }}>
+                  <text x={12} y={18} fill="#8B929E" fontSize={9.5} style={{ textTransform: 'uppercase' }}>
                     {node.kind}
                   </text>
                   <text
                     x={NODE_W - 12}
-                    y={19}
+                    y={18}
                     textAnchor="end"
                     fill={
                       node.status === 'running'
@@ -260,20 +293,45 @@ export const LineageView: React.FC<LineageViewProps> = ({
                     {node.status}
                   </text>
 
-                  {/* Node label */}
-                  <text
-                    x={12}
-                    y={39}
-                    fill="#EAECEF"
-                    fontSize={12}
-                    fontWeight={600}
-                    className="mono"
-                  >
-                    {node.label.length > 26 ? `${node.label.slice(0, 25)}…` : node.label}
-                  </text>
+                  {/* Node label (1 or 2 lines, preserving distinguishing suffixes) */}
+                  {labelLine2 ? (
+                    <>
+                      <text
+                        x={12}
+                        y={35}
+                        fill="#EAECEF"
+                        fontSize={11.5}
+                        fontWeight={600}
+                        className="mono"
+                      >
+                        {labelLine1}
+                      </text>
+                      <text
+                        x={12}
+                        y={50}
+                        fill="#EAECEF"
+                        fontSize={11.5}
+                        fontWeight={600}
+                        className="mono"
+                      >
+                        {labelLine2}
+                      </text>
+                    </>
+                  ) : (
+                    <text
+                      x={12}
+                      y={42}
+                      fill="#EAECEF"
+                      fontSize={12}
+                      fontWeight={600}
+                      className="mono"
+                    >
+                      {labelLine1}
+                    </text>
+                  )}
 
                   {/* Metrics line */}
-                  <text x={12} y={59} fill="#8B929E" fontSize={10.5} className="tabular">
+                  <text x={12} y={70} fill="#8B929E" fontSize={10.5} className="tabular">
                     {node.step > 0 ? formatSteps(node.step) : '0'}
                     {node.elo != null ? ` · Elo ${Math.round(node.elo)}` : ''}
                     {node.ev_sparse != null ? ` · EV ${formatFixed(node.ev_sparse, 2)}` : ''}
