@@ -107,6 +107,19 @@ class PPOLearner:
             self.kl_prior_model = kl_prior_model.to(device).eval()
             for p in self.kl_prior_model.parameters():
                 p.requires_grad_(False)
+        kl_dir = str(getattr(cfg, "kl_prior_direction", "forward") or "forward").strip().lower()
+        if kl_dir not in ("forward", "reverse"):
+            raise ValueError(f"ppo.kl_prior_direction must be 'forward' or 'reverse', got {kl_dir!r}")
+        self._kl_prior_direction = kl_dir
+        ema_tau = float(getattr(cfg, "kl_prior_ema_tau", 0.0) or 0.0)
+        if not (0.0 <= ema_tau <= 1.0):
+            raise ValueError(f"ppo.kl_prior_ema_tau must be in [0.0, 1.0], got {ema_tau}")
+        self._kl_prior_ema_tau = ema_tau
+        raw_ema_iv = getattr(cfg, "kl_prior_ema_interval_iters", 1)
+        ema_iv = 1 if raw_ema_iv is None else int(raw_ema_iv)
+        if ema_iv < 1:
+            raise ValueError(f"ppo.kl_prior_ema_interval_iters must be >= 1, got {ema_iv}")
+        self._kl_prior_ema_interval_iters = ema_iv
 
         self.actor_params = list(self.model.actor_trunk.parameters()) + list(
             self.model.actor_head.parameters()
@@ -144,6 +157,7 @@ class PPOLearner:
 
         self._actor_loss_fn = self._raw_actor_loss
         self._actor_loss_prior_fn = self._raw_actor_loss_with_prior
+        self._actor_loss_magnet_fn = self._raw_actor_loss_with_magnet
         self._critic_loss_fn = self._raw_critic_loss
         self._critic_eval_fn = self._raw_critic_fwd
         self._actor_lp_eval_fn = self._raw_actor_lp_fwd
@@ -156,6 +170,8 @@ class PPOLearner:
                 c_kw["mode"] = self._compile_mode
             self._actor_loss_fn = torch.compile(self._raw_actor_loss, **c_kw)
             self._actor_loss_prior_fn = torch.compile(self._raw_actor_loss_with_prior, **c_kw)
+            if self.kl_prior_model is not None:
+                self._actor_loss_magnet_fn = torch.compile(self._raw_actor_loss_with_magnet, **c_kw)
             self._critic_loss_fn = torch.compile(self._raw_critic_loss, **c_kw)
             self._critic_eval_fn = torch.compile(self._raw_critic_fwd, **c_kw)
             self._actor_lp_eval_fn = torch.compile(self._raw_actor_lp_fwd, **c_kw)
@@ -213,6 +229,59 @@ class PPOLearner:
             if st is not None and "exp_avg" in st:
                 st["exp_avg"].zero_()
 
+    @torch.no_grad()
+    def update_kl_prior_ema_inplace(self, tau: float) -> None:
+        """In-place Polyak EMA update of moving magnet actor weights: theta_rho <- (1-tau)*theta_rho + tau*theta_pi.
+
+        Strictly mutates parameter tensors in-place so captured CUDA graphs preserve valid `.data_ptr()`.
+        """
+        if self.kl_prior_model is None or tau <= 0.0:
+            return
+        t = min(1.0, max(0.0, float(tau)))
+        for src_mod, dst_mod in (
+            (self.model.actor_trunk, self.kl_prior_model.actor_trunk),
+            (self.model.actor_head, self.kl_prior_model.actor_head),
+        ):
+            for p_src, p_dst in zip(src_mod.parameters(), dst_mod.parameters(), strict=True):
+                if t >= 1.0:
+                    p_dst.data.copy_(p_src.data.to(dtype=p_dst.dtype))
+                else:
+                    p_dst.data.lerp_(p_src.data.to(dtype=p_dst.dtype), t)
+            for b_src, b_dst in zip(src_mod.buffers(), dst_mod.buffers(), strict=True):
+                b_dst.copy_(b_src.to(dtype=b_dst.dtype))
+
+    def kl_prior_actor_state_dict(self) -> dict[str, dict[str, torch.Tensor]] | None:
+        """CPU snapshot of moving-magnet actor weights for crash-safe checkpoint persistence."""
+        if self.kl_prior_model is None:
+            return None
+        return {
+            "actor_trunk": {
+                k: v.detach().to("cpu", copy=True)
+                for k, v in self.kl_prior_model.actor_trunk.state_dict().items()
+            },
+            "actor_head": {
+                k: v.detach().to("cpu", copy=True)
+                for k, v in self.kl_prior_model.actor_head.state_dict().items()
+            },
+        }
+
+    @torch.no_grad()
+    def load_kl_prior_actor_state_dict(self, state: dict[str, dict[str, torch.Tensor]]) -> None:
+        """Restore moving-magnet actor weights in-place (preserves CUDA-graph `.data_ptr()`)."""
+        if self.kl_prior_model is None:
+            return
+        for key, mod in (
+            ("actor_trunk", self.kl_prior_model.actor_trunk),
+            ("actor_head", self.kl_prior_model.actor_head),
+        ):
+            sub = state.get(key)
+            if not isinstance(sub, dict):
+                continue
+            cur = mod.state_dict()
+            for name, dst_t in cur.items():
+                if name in sub:
+                    dst_t.copy_(sub[name].to(device=dst_t.device, dtype=dst_t.dtype))
+
     def invalidate_step_graphs(self) -> None:
         """Drop captured learner minibatch CUDA graphs (call after optimizer.load_state_dict)."""
         self._step_graph_state = None
@@ -243,6 +312,12 @@ class PPOLearner:
             use_exit = eff_lam > 0.0
         if use_exit:
             return st.get("actor_exit_graph") is None
+        if (
+            self.kl_prior_model is not None
+            and current_step is not None
+            and self.kl_prior_coef_at(int(current_step)) > 0.0
+        ):
+            return st.get("actor_prior_graph") is None
         return st.get("actor_graph") is None
 
     def _ensure_capturable_optimizers(self) -> None:
@@ -356,10 +431,13 @@ class PPOLearner:
             "out_ent": torch.zeros((), dtype=torch.float32, device=dev),
             "out_kl": torch.zeros((), dtype=torch.float32, device=dev),
             "out_clip": torch.zeros((), dtype=torch.float32, device=dev),
+            "out_kl_prior": torch.zeros((), dtype=torch.float32, device=dev),
             "critic_graph": None,
             "actor_graph": None,
+            "actor_prior_graph": None,
             "critic_warmup": 0,
             "actor_warmup": 0,
+            "actor_prior_warmup": 0,
         }
         self._step_graph_state = st
         return st
@@ -551,6 +629,102 @@ class PPOLearner:
         else:
             g.replay()
         return st["out_pg"], st["out_ent"], st["out_kl"], st["out_clip"]
+
+    def _run_graphed_actor_prior_step(
+        self, st: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dedicated CUDA-graphed actor step combining PPO loss + compiled KL-to-magnet regularization."""
+        micro_bs = int(st["micro_bs"])
+        accum = int(st["accum"])
+
+        def _body() -> None:
+            self.actor_optimizer.zero_grad(set_to_none=False)
+            if accum == 1:
+                loss, pg, ent, kl, cf, klp = self._actor_loss_magnet_fn(
+                    st["s_ent"],
+                    st["s_emask"],
+                    st["s_amask"],
+                    st["s_act"],
+                    st["s_olp"],
+                    st["s_adv"],
+                    self._ent_coef_buf,
+                    self._kl_prior_coef_buf,
+                    st["s_w"],
+                    st["s_pads"],
+                )
+                loss.backward()
+            else:
+                pg = ent = kl = cf = klp = None
+                s_pads = st["s_pads"]
+                for k in range(accum):
+                    a = k * micro_bs
+                    b = a + micro_bs
+                    loss, k_pg, k_ent, k_kl, k_cf, k_klp = self._actor_loss_magnet_fn(
+                        st["s_ent"][a:b],
+                        st["s_emask"][a:b],
+                        st["s_amask"][a:b],
+                        st["s_act"][a:b],
+                        st["s_olp"][a:b],
+                        st["s_adv"][a:b],
+                        self._ent_coef_buf,
+                        self._kl_prior_coef_buf,
+                        st["s_w"][a:b],
+                        s_pads[a:b] if s_pads is not None else None,
+                    )
+                    loss.backward()
+                    pg = k_pg if pg is None else (pg + k_pg)
+                    ent = k_ent if ent is None else (ent + k_ent)
+                    kl = k_kl if kl is None else (kl + k_kl)
+                    cf = k_cf if cf is None else (cf + k_cf)
+                    klp = k_klp if klp is None else (klp + k_klp)
+            if self.cfg.max_grad_norm > 0:
+                torch.nn.utils.clip_grad_norm_(self.actor_params, self.cfg.max_grad_norm)
+            self.actor_optimizer.step()
+            st["out_pg"].copy_(pg)
+            st["out_ent"].copy_(ent)
+            st["out_kl"].copy_(kl)
+            st["out_clip"].copy_(cf)
+            st["out_kl_prior"].copy_(klp)
+
+        g = st["actor_prior_graph"]
+        if g is not None:
+            g.replay()
+            return st["out_pg"], st["out_ent"], st["out_kl"], st["out_clip"], st["out_kl_prior"]
+
+        if st["actor_prior_warmup"] < 2:
+            _body()
+            st["actor_prior_warmup"] += 1
+            return st["out_pg"], st["out_ent"], st["out_kl"], st["out_clip"], st["out_kl_prior"]
+
+        cur_stream = torch.cuda.current_stream(self.device)
+        use_fb = cur_stream == torch.cuda.default_stream(self.device)
+        if use_fb:
+            if self._fallback_graph_stream is None:
+                self._fallback_graph_stream = torch.cuda.Stream(device=self.device)
+            cap_stream = self._fallback_graph_stream
+            cap_stream.wait_stream(cur_stream)
+        else:
+            cap_stream = cur_stream
+
+        cap_stream.synchronize()
+        gc.collect()
+        g = torch.cuda.CUDAGraph()
+        was_gc = gc.isenabled()
+        gc.disable()
+        try:
+            with torch.cuda.graph(g, stream=cap_stream):
+                _body()
+        finally:
+            if was_gc:
+                gc.enable()
+        st["actor_prior_graph"] = g
+        if use_fb:
+            with torch.cuda.stream(cap_stream):
+                g.replay()
+            cur_stream.wait_stream(cap_stream)
+        else:
+            g.replay()
+        return st["out_pg"], st["out_ent"], st["out_kl"], st["out_clip"], st["out_kl_prior"]
 
     def _ensure_exit_aux_graph_buffers(self, st: dict[str, Any]) -> None:
         """Lazily allocate static CUDA-graph buffers for ExIt aux KL ONLY when active & eff_lambda > 0."""
@@ -887,43 +1061,89 @@ class PPOLearner:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         with self._autocast():
             logits = self.model.actor_logits(entities, entity_mask, action_mask, pads=pads)
+        w_f = mb_weights.float()
         if self.is_factored:
             active_mask = factored_active_axis_mask(entities, action_mask)
             new_lp, ent_per, kl_prior_per = evaluate_factored_actions(
-                logits, actions, active_mask, prior_logits29=prior_logits
+                logits,
+                actions,
+                active_mask,
+                prior_logits29=prior_logits,
+                kl_direction=self._kl_prior_direction,
             )
-            entropy = (ent_per * mb_weights).sum()
-            kl_prior = (kl_prior_per * mb_weights).sum()
+            entropy = (ent_per * w_f).sum()
+            kl_prior = (kl_prior_per * w_f).sum()
         else:
-            log_probs_all = F.log_softmax(logits, dim=-1)
-            prior_lp_all = F.log_softmax(prior_logits, dim=-1)
+            log_probs_all = F.log_softmax(logits.float(), dim=-1)
+            prior_lp_all = F.log_softmax(prior_logits.detach().float(), dim=-1)
             new_lp = log_probs_all.gather(1, actions.long().unsqueeze(-1)).squeeze(-1)
             legal = action_mask.bool()
             probs = log_probs_all.exp()
             ent_per = -torch.where(legal, probs * log_probs_all, torch.zeros_like(probs)).sum(
                 dim=-1
             )
-            entropy = (ent_per * mb_weights).sum()
-            prior_p_all = prior_lp_all.exp()
-            kl_prior_per = torch.where(
-                legal,
-                prior_p_all * (prior_lp_all - log_probs_all).clamp(-100.0, 100.0),
-                torch.zeros_like(prior_p_all),
-            ).sum(dim=-1)
-            kl_prior = (kl_prior_per * mb_weights).sum()
+            entropy = (ent_per * w_f).sum()
+            if self._kl_prior_direction == "reverse":
+                # Reverse KL(pi_theta || rho) = sum_{a legal} pi_theta(a) * (log pi_theta(a) - log rho(a))
+                # Strictly convex in pi_theta (Magnetic Mirror Descent, Sokota et al. ICLR 2023; R-NaD, Perolat et al. 2022).
+                kl_prior_per = torch.where(
+                    legal,
+                    probs * (log_probs_all - prior_lp_all).clamp(-100.0, 100.0),
+                    torch.zeros_like(probs),
+                ).sum(dim=-1)
+            else:
+                prior_p_all = prior_lp_all.exp()
+                kl_prior_per = torch.where(
+                    legal,
+                    prior_p_all * (prior_lp_all - log_probs_all).clamp(-100.0, 100.0),
+                    torch.zeros_like(prior_p_all),
+                ).sum(dim=-1)
+            kl_prior = (kl_prior_per * w_f).sum()
 
-        log_ratio = (new_lp - old_log_probs).clamp(-20.0, 20.0)
+        log_ratio = (new_lp - old_log_probs.float()).clamp(-20.0, 20.0)
         ratio = log_ratio.exp()
         clip_eps = self.cfg.clip_range
-        pg1 = ratio * advantages
-        pg2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * advantages
-        pg_loss = -(torch.min(pg1, pg2) * mb_weights).sum()
-        actor_loss = pg_loss - ent_coef * entropy + kl_prior_coef * kl_prior
+        pg1 = ratio * advantages.float()
+        pg2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * advantages.float()
+        pg_loss = -(torch.min(pg1, pg2) * w_f).sum()
+        actor_loss = pg_loss - ent_coef.float() * entropy + kl_prior_coef.float() * kl_prior
 
         with torch.no_grad():
-            approx_kl = (((ratio - 1.0) - log_ratio) * mb_weights).sum()
-            clip_frac = (((ratio - 1.0).abs() > clip_eps).float() * mb_weights).sum()
+            approx_kl = (((ratio - 1.0) - log_ratio) * w_f).sum()
+            clip_frac = (((ratio - 1.0).abs() > clip_eps).float() * w_f).sum()
         return actor_loss, pg_loss.detach(), entropy.detach(), approx_kl, clip_frac, kl_prior.detach()
+
+    def _raw_actor_loss_with_magnet(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        actions: torch.Tensor,
+        old_log_probs: torch.Tensor,
+        advantages: torch.Tensor,
+        ent_coef: torch.Tensor,
+        kl_prior_coef: torch.Tensor,
+        mb_weights: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.kl_prior_model is not None
+        with torch.no_grad(), self._autocast():
+            prior_logits = self.kl_prior_model.actor_logits(
+                entities, entity_mask, action_mask, pads=pads
+            )
+        return self._raw_actor_loss_with_prior(
+            entities,
+            entity_mask,
+            action_mask,
+            actions,
+            old_log_probs,
+            advantages,
+            ent_coef,
+            prior_logits,
+            kl_prior_coef,
+            mb_weights,
+            pads,
+        )
 
     def actor_lr_at(self, timesteps: int) -> float:
         base_lr = float(self.cfg.actor_lr)
@@ -1563,47 +1783,44 @@ class PPOLearner:
                         continue
 
                     if cur_kl_prior_coef > 0.0 and self.kl_prior_model is not None:
-                        mb_ent = step_st["s_ent"]
-                        mb_emask = step_st["s_emask"]
-                        mb_pads = step_st["s_pads"]
                         torch.index_select(train_amask, 0, idx, out=step_st["s_amask"])
                         torch.index_select(train_actions, 0, idx, out=step_st["s_act"])
                         torch.index_select(train_old_lp, 0, idx, out=step_st["s_olp"])
                         torch.index_select(pol_adv, 0, idx, out=step_st["s_adv"])
-                        self.actor_optimizer.zero_grad(set_to_none=False)
-                        accum = int(step_st["accum"])
-                        pg_loss = entropy = approx_kl = clip_frac = kl_prior = None
-                        for k in range(accum):
-                            a = k * micro_bs
-                            b = a + micro_bs
-                            k_ent = mb_ent[a:b]
-                            k_emask = mb_emask[a:b]
-                            k_amask = step_st["s_amask"][a:b]
-                            k_pads = mb_pads[a:b] if mb_pads is not None else None
-                            with torch.no_grad(), self._autocast():
-                                k_prior_logits = self.kl_prior_model.actor_logits(
-                                    k_ent, k_emask, k_amask, pads=k_pads
-                                )
-                            k_loss, k_pg, k_ent_v, k_kl, k_cf, k_klp = self._actor_loss_prior_fn(
-                                k_ent,
-                                k_emask,
-                                k_amask,
-                                step_st["s_act"][a:b],
-                                step_st["s_olp"][a:b],
-                                step_st["s_adv"][a:b],
-                                ent_coef_t,
-                                k_prior_logits,
-                                kl_prior_coef_t,
-                                step_st["s_w"][a:b],
-                                k_pads,
+                        if not exit_aux_step_active:
+                            pg_loss, entropy, approx_kl, clip_frac, kl_prior = (
+                                self._run_graphed_actor_prior_step(step_st)
                             )
-                            k_loss.backward()
-                            pg_loss = k_pg if pg_loss is None else (pg_loss + k_pg)
-                            entropy = k_ent_v if entropy is None else (entropy + k_ent_v)
-                            approx_kl = k_kl if approx_kl is None else (approx_kl + k_kl)
-                            clip_frac = k_cf if clip_frac is None else (clip_frac + k_cf)
-                            kl_prior = k_klp if kl_prior is None else (kl_prior + k_klp)
-                        if exit_aux_step_active:
+                            sum_kl_prior += kl_prior
+                        else:
+                            mb_ent = step_st["s_ent"]
+                            mb_emask = step_st["s_emask"]
+                            mb_pads = step_st["s_pads"]
+                            self.actor_optimizer.zero_grad(set_to_none=False)
+                            accum = int(step_st["accum"])
+                            pg_loss = entropy = approx_kl = clip_frac = kl_prior = None
+                            for k in range(accum):
+                                a = k * micro_bs
+                                b = a + micro_bs
+                                k_pads = mb_pads[a:b] if mb_pads is not None else None
+                                k_loss, k_pg, k_ent_v, k_kl, k_cf, k_klp = self._actor_loss_magnet_fn(
+                                    mb_ent[a:b],
+                                    mb_emask[a:b],
+                                    step_st["s_amask"][a:b],
+                                    step_st["s_act"][a:b],
+                                    step_st["s_olp"][a:b],
+                                    step_st["s_adv"][a:b],
+                                    ent_coef_t,
+                                    kl_prior_coef_t,
+                                    step_st["s_w"][a:b],
+                                    k_pads,
+                                )
+                                k_loss.backward()
+                                pg_loss = k_pg if pg_loss is None else (pg_loss + k_pg)
+                                entropy = k_ent_v if entropy is None else (entropy + k_ent_v)
+                                approx_kl = k_kl if approx_kl is None else (approx_kl + k_kl)
+                                clip_frac = k_cf if clip_frac is None else (clip_frac + k_cf)
+                                kl_prior = k_klp if kl_prior is None else (kl_prior + k_klp)
                             assert (
                                 self._exit_buffer is not None
                                 and self._exit_aux_kl_fn is not None
@@ -1625,12 +1842,12 @@ class PPOLearner:
                             )
                             aux_loss.backward()
                             sum_exit_aux_kl += aux_kl
-                        if self.cfg.max_grad_norm > 0:
-                            torch.nn.utils.clip_grad_norm_(self.actor_params, self.cfg.max_grad_norm)
-                        self.actor_optimizer.step()
-                        assert pg_loss is not None and entropy is not None and approx_kl is not None
-                        assert clip_frac is not None and kl_prior is not None
-                        sum_kl_prior += kl_prior
+                            if self.cfg.max_grad_norm > 0:
+                                torch.nn.utils.clip_grad_norm_(self.actor_params, self.cfg.max_grad_norm)
+                            self.actor_optimizer.step()
+                            assert pg_loss is not None and entropy is not None and approx_kl is not None
+                            assert clip_frac is not None and kl_prior is not None
+                            sum_kl_prior += kl_prior
                     else:
                         torch.index_select(train_amask, 0, idx, out=step_st["s_amask"])
                         torch.index_select(train_actions, 0, idx, out=step_st["s_act"])
@@ -1976,5 +2193,14 @@ class PPOLearner:
                     )
                     metrics["plasticity/critic_redo_recycled"] = redo_stats["recycled_neurons"]
                     metrics["plasticity/critic_redo_frac"] = redo_stats["recycled_frac"]
+
+        # Moving magnet in-place EMA update (R-NaD / MMD): strictly outside CUDA graphs!
+        if (
+            self.kl_prior_model is not None
+            and self._kl_prior_ema_tau > 0.0
+            and actor_updates > 0
+            and (self._update_count % self._kl_prior_ema_interval_iters == 0)
+        ):
+            self.update_kl_prior_ema_inplace(self._kl_prior_ema_tau)
 
         return metrics

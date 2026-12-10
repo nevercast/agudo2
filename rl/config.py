@@ -123,6 +123,10 @@ class PPOConfig:
     kl_prior_coef_start: float = 0.0      # KL-to-prior weight start (decays to kl_prior_coef_end)
     kl_prior_coef_end: float = 0.0
     kl_prior_anneal_steps: int = 0        # Steps after critic_warmup_steps over which kl_prior_coef decays
+    kl_prior_direction: str = "forward"   # "forward" = KL(rho || pi) SL crossover | "reverse" = KL(pi || rho) MMD/R-NaD
+    kl_prior_init_from_self: bool = False # Initialize magnet rho from starting actor weights (no separate bundle needed)
+    kl_prior_ema_tau: float = 0.0         # In-place Polyak EMA rate theta_rho <- (1-tau)*theta_rho + tau*theta_pi (0=frozen)
+    kl_prior_ema_interval_iters: int = 1  # Update moving magnet every N learner iterations (tau=1.0 -> R-NaD periodic snap)
 
 
 @dataclass

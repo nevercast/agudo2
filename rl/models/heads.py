@@ -554,9 +554,15 @@ def evaluate_factored_actions(
     actions_bins8: torch.Tensor,
     active_mask8: torch.Tensor,
     prior_logits29: torch.Tensor | None = None,
+    kl_direction: str = "forward",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Vectorized evaluation of factored log_probs [B], entropy [B], and optional forward KL [B]."""
-    padded = _logits29_to_padded8x5(masked_logits29)
+    """Vectorized FP32 evaluation of factored log_probs [B], entropy [B], and optional KL [B].
+
+    Args:
+        kl_direction: "forward" computes KL(pi_prior || pi) (mass-covering SL crossover);
+            "reverse" computes KL(pi || pi_prior) (Magnetic Mirror Descent / R-NaD).
+    """
+    padded = _logits29_to_padded8x5(masked_logits29.float())
     lp = F.log_softmax(padded, dim=-1)
     p = lp.exp()
     sel_lp = lp.gather(2, actions_bins8.long().unsqueeze(-1)).squeeze(-1)
@@ -565,13 +571,17 @@ def evaluate_factored_actions(
     lp_total = (active_mask8 * sel_lp).sum(dim=-1)
     ent_total = (active_mask8 * ent).sum(dim=-1)
     if prior_logits29 is not None:
-        prior_padded = _logits29_to_padded8x5(prior_logits29)
+        prior_padded = _logits29_to_padded8x5(prior_logits29.float())
         prior_lp = F.log_softmax(prior_padded, dim=-1)
-        prior_p = prior_lp.exp()
-        # Forward KL(pi_prior || pi) = sum_a p_prior(a) * (log p_prior(a) - log pi(a)).
-        # Mass-covering (AlphaStar style): keeps a non-vanishing restoring force on rare
-        # mechanics (jump/flip/handbrake) instead of letting mode-seeking reverse KL drop them.
-        kl = (prior_p * (prior_lp - lp).clamp(-100.0, 100.0)).sum(dim=-1)
+        if kl_direction == "reverse":
+            # Reverse KL(pi || rho) = sum_a pi(a) * (log pi(a) - log rho(a)) (MMD / R-NaD).
+            kl = (p * (lp - prior_lp).clamp(-100.0, 100.0)).sum(dim=-1)
+        else:
+            prior_p = prior_lp.exp()
+            # Forward KL(pi_prior || pi) = sum_a p_prior(a) * (log p_prior(a) - log pi(a)).
+            # Mass-covering (AlphaStar style): keeps a non-vanishing restoring force on rare
+            # mechanics (jump/flip/handbrake) instead of letting mode-seeking reverse KL drop them.
+            kl = (prior_p * (prior_lp - lp).clamp(-100.0, 100.0)).sum(dim=-1)
         kl_total = (active_mask8 * kl).sum(dim=-1)
     else:
         kl_total = torch.zeros_like(lp_total)

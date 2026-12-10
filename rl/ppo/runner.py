@@ -755,6 +755,8 @@ class AsyncPPORunner:
                     f"(actor preserved, warmup_origin_step={self.timesteps:,})",
                     flush=True,
                 )
+            if kl_prior_model is None and cfg.ppo.kl_prior_init_from_self and cfg.ppo.kl_prior_coef_start > 0.0:
+                kl_prior_model = copy.deepcopy(model)
             self.learner = PPOLearner(
                 model,
                 cfg.ppo,
@@ -778,6 +780,8 @@ class AsyncPPORunner:
                         self.exit_phase.load_state_dict(extra_state["exit_phase"])
                     if self.exit_buffer is not None and "exit_buffer" in extra_state:
                         self.exit_buffer.load_state_dict(extra_state["exit_buffer"])
+                    if self.learner.kl_prior_model is not None and "kl_prior_actor" in extra_state:
+                        self.learner.load_kl_prior_actor_state_dict(extra_state["kl_prior_actor"])
             soften_temp = float(cfg.ppo.soften_action_logits)
             jump_boost = float(cfg.ppo.jump_logit_bias_boost)
             if soften_temp > 1.0 or jump_boost != 0.0:
@@ -899,6 +903,8 @@ class AsyncPPORunner:
                     init_train_state = dict(init_train_state)
                     init_train_state["critic_optimizer"] = None
                 print(f"[INIT] Loaded HL-Gauss critic weights from {hl_path}", flush=True)
+            if kl_prior_model is None and cfg.ppo.kl_prior_init_from_self and cfg.ppo.kl_prior_coef_start > 0.0:
+                kl_prior_model = copy.deepcopy(model)
             self.learner = PPOLearner(
                 model,
                 cfg.ppo,
@@ -1479,15 +1485,21 @@ class AsyncPPORunner:
         save_step = self.timesteps if step_override is None else int(step_override)
         save_iter = self.iteration if iter_override is None else int(iter_override)
         bundle_dir = target_dir if target_dir is not None else (self.checkpoints_dir / f"step_{save_step:012d}")
-        extra_state: dict[str, Any] | None = None
+        extra_state: dict[str, Any] = {}
         if self.exit_phase is not None:
-            extra_state = {
-                "exit_phase": self.exit_phase.state_dict(),
-            }
+            extra_state["exit_phase"] = self.exit_phase.state_dict()
             if self.exit_buffer is not None and bool(
                 getattr(self.cfg.exit, "persist_buffer_in_checkpoint", True)
             ):
                 extra_state["exit_buffer"] = self.exit_buffer.state_dict()
+        if (
+            self.learner.kl_prior_model is not None
+            and float(getattr(self.cfg.ppo, "kl_prior_ema_tau", 0.0) or 0.0) > 0.0
+        ):
+            mag_sd = self.learner.kl_prior_actor_state_dict()
+            if mag_sd is not None:
+                extra_state["kl_prior_actor"] = mag_sd
+        extra_state_out: dict[str, Any] | None = extra_state if extra_state else None
         payload = snapshot_checkpoint_payload(
             self.learner.model,
             step=save_step,
@@ -1495,7 +1507,7 @@ class AsyncPPORunner:
             run_name=self.cfg.run_name,
             actor_optimizer=self.learner.actor_optimizer,
             critic_optimizer=self.learner.critic_optimizer,
-            extra_state=extra_state,
+            extra_state=extra_state_out,
             parent_policy_hash=self._parent_policy_hash,
         )
 
@@ -1790,6 +1802,8 @@ class AsyncPPORunner:
                         f" c_gn={row['ppo/critic_grad_norm']:.2f}"
                         f"({row.get('ppo/critic_clip_frac', 0.0):.2f})"
                     )
+                if row.get("ppo/kl_prior_coef", 0.0) > 0.0:
+                    extra_str += f" klp={row.get('ppo/kl_prior', 0.0):.4f}"
                 if row.get("ppo/actor_frozen", 0.0) > 0.5:
                     extra_str += " | CRITIC_WARMUP"
                 elif row.get("ppo/kl_prior_coef", 0.0) > 0.0:
