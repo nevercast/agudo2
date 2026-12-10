@@ -625,6 +625,7 @@ class ArenaPolicyRouter:
             device=self.device,
             repo_root=self.repo_root,
             infer_stream=self.infer_stream,
+            use_bf16=self.use_bf16,
         )
         self._external_bot_cache: dict[str, Any] = self._external_runner._bot_cache
         self._weight_cache: OrderedDict[str, _CachedActorWeights] = OrderedDict()
@@ -1330,6 +1331,26 @@ class ArenaPolicyRouter:
         return self._external_runner.capture_group(
             group_idx, sim_group, self.group_active_external[group_idx], cpu_action_mask
         )
+
+    @torch.no_grad()
+    def launch_all_external_overrides(
+        self,
+        captures: list[Any],
+        *,
+        use_direct_controls: bool,
+    ) -> Any:
+        """Launch ONE fused non-blocking BF16 GPU pass across all groups on a dedicated stream."""
+        return self._external_runner.launch_all_groups(
+            captures, use_direct_controls=use_direct_controls
+        )
+
+    def sync_and_apply_all_external_overrides(
+        self,
+        pending: Any,
+        cpu_buffers: list[Any],
+    ) -> None:
+        """Sync ONE event (after `unified_slot.sync_actions`) and scatter into all group CPU buffers."""
+        self._external_runner.sync_and_apply_all(pending, cpu_buffers)
 
     @torch.no_grad()
     def infer_external_overrides(

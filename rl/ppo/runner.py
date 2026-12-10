@@ -1335,28 +1335,21 @@ class AsyncPPORunner:
                 slot, t, router=self.router, train_indices_gpu=train_indices_gpu
             )
 
-            # 3) Overlap external-bot CPU inference (if any) with first-half & GPU infer
-            ext_ovs = (
-                [
-                    self.router.infer_external_overrides(
-                        ext_caps[g], use_direct_controls=self.is_factored
-                    )
-                    if ext_caps[g]
-                    else []
-                    for g in range(self.num_groups)
-                ]
+            # 3) Overlap ONE fused non-blocking external-bot GPU pass (dedicated stream) with physics & main infer
+            ext_pending = (
+                self.router.launch_all_external_overrides(
+                    ext_caps, use_direct_controls=self.is_factored
+                )
                 if (ext_caps is not None and self.router is not None)
                 else None
             )
 
-            # 4) Single GPU event sync + apply external overrides + sync all SimGroups
+            # 4) Sync main GPU actions + external event + scatter overrides + sync all SimGroups
             self.unified_slot.sync_actions()
-            if ext_ovs is not None and self.router is not None:
-                for g in range(self.num_groups):
-                    if ext_ovs[g]:
-                        self.router.apply_external_overrides(
-                            ext_ovs[g], self.cpu_buffers[g], use_direct_controls=self.is_factored
-                        )
+            if ext_pending is not None and self.router is not None:
+                self.router.sync_and_apply_all_external_overrides(
+                    ext_pending, self.cpu_buffers
+                )
             for g in range(self.num_groups):
                 self.groups[g].sync()
 
