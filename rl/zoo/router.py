@@ -48,7 +48,8 @@ from rl.models.entity_tx import (
 from rl.models.heads import ACTION90_JUMP_PROBE_IDX, FACTORED_TOTAL_LOGITS, NEG_INF_MASK_VALUE
 from rl.models.micro_attn import micro_scaled_dot_product_attention
 from rl.zoo.bundle import load_checkpoint_bundle
-from rl.zoo.pool import PolicyZoo, ZooEntry
+from rl.zoo.external_runner import FastExternalRunner
+from rl.zoo.pool import PolicyZoo, ZooEntry, parse_external_spec
 from sim_core import ENTITY_COUNT, ENTITY_DIM, NUM_ACTIONS, NUM_BOOST_PADS, TERMINAL_NORMAL
 
 
@@ -498,9 +499,14 @@ class _GroupActiveExternal:
     entry: ZooEntry
     bot_key: str
     bot: Any
+    bot_name: str = ""
+    temperature: float = 0.0
     # list of (arena_idx, local_player_idx_in_arena, flat_player_idx_in_group)
     assignments: list[tuple[int, int, int]] = field(default_factory=list)
     main_probe_indices: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))
+    arena_idxs_dev: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))
+    local_p_idxs_dev: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))
+    flat_p_idxs_cpu: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))
 
 
 class ArenaPolicyRouter:
@@ -615,7 +621,12 @@ class ArenaPolicyRouter:
         self._action_table_90_gpu = torch.from_numpy(ACTION_TABLE_90).to(
             device=self.device, dtype=torch.float32
         )
-        self._external_bot_cache: dict[str, Any] = {}
+        self._external_runner = FastExternalRunner(
+            device=self.device,
+            repo_root=self.repo_root,
+            infer_stream=self.infer_stream,
+        )
+        self._external_bot_cache: dict[str, Any] = self._external_runner._bot_cache
         self._weight_cache: OrderedDict[str, _CachedActorWeights] = OrderedDict()
         self._persistent_slots: dict[tuple[tuple[Any, ...], int], _GroupGraphSlot] = {}
         self._stacked_bmm_groups: dict[tuple[Any, ...], _StackedBmmOpponents] = {}
@@ -679,26 +690,7 @@ class ArenaPolicyRouter:
         return self.historical_temperature
 
     def _get_external_bot(self, bot_key: str) -> Any:
-        from rl.eval.bots import ChronosBot, ElementBot, LondonBot, NectoBot, NextoBot
-
-        key = bot_key.strip().lower()
-        if key in self._external_bot_cache:
-            return self._external_bot_cache[key]
-        tp = self.repo_root / "third_party_bots"
-        if key == "element":
-            bot = ElementBot(tp / "element" / "model.p", device=self.device)
-        elif key == "necto":
-            bot = NectoBot(tp / "necto" / "necto-model.pt", device="cpu")
-        elif key == "nexto":
-            bot = NextoBot(tp / "nexto" / "nexto-model.pt", device="cpu")
-        elif key == "london":
-            bot = LondonBot(tp / "redd", device=self.device)
-        elif key == "chronos":
-            bot = ChronosBot(tp / "chronos", device=self.device)
-        else:
-            raise ValueError(f"Unsupported external League opponent '{bot_key}'")
-        self._external_bot_cache[key] = bot
-        return bot
+        return self._external_runner.get_bot(bot_key)
 
     @torch.no_grad()
     def _get_cached_actor_weights(self, entry: ZooEntry) -> _CachedActorWeights:
@@ -1051,15 +1043,28 @@ class ArenaPolicyRouter:
                     if not per_ext_assign[slot_k]:
                         continue
                     bot_key = entry.bundle_path.replace("external://", "").strip().lower()
-                    bot = self._get_external_bot(bot_key)
+                    bot_name, bot_temp, _, _ = parse_external_spec(entry.bundle_path)
+                    bot = self._get_external_bot(bot_name)
+                    assigns = per_ext_assign[slot_k]
                     new_group_ext[g].append(
                         _GroupActiveExternal(
                             entry=entry,
                             bot_key=bot_key,
                             bot=bot,
-                            assignments=per_ext_assign[slot_k],
+                            bot_name=bot_name,
+                            temperature=bot_temp,
+                            assignments=assigns,
                             main_probe_indices=torch.tensor(
                                 per_ext_probes[slot_k], dtype=torch.long, device="cpu"
+                            ),
+                            arena_idxs_dev=torch.tensor(
+                                [a for (a, _, _) in assigns], dtype=torch.long, device=self.device
+                            ),
+                            local_p_idxs_dev=torch.tensor(
+                                [lp for (_, lp, _) in assigns], dtype=torch.long, device=self.device
+                            ),
+                            flat_p_idxs_cpu=torch.tensor(
+                                [fp for (_, _, fp) in assigns], dtype=torch.long, device="cpu"
                             ),
                         )
                     )
@@ -1171,6 +1176,7 @@ class ArenaPolicyRouter:
             bmm_grp.invalidate_graph()
         for slot in self._persistent_slots.values():
             slot.graph = None
+        self._external_runner.reset_buffers()
 
     @torch.no_grad()
     def override_all_actions(
@@ -1319,43 +1325,27 @@ class ArenaPolicyRouter:
         group_idx: int,
         sim_group: Any,
         cpu_action_mask: torch.Tensor,
-    ) -> list[tuple[Any, list[int], list[dict[str, Any]], list[int], torch.Tensor]]:
-        """Fast (~0.1ms) state snapshot for external-bot arenas while sim_group is synced."""
-        exts = self.group_active_external[group_idx]
-        if not exts:
-            return []
-        captured = []
-        for ext in exts:
-            if not ext.assignments:
-                continue
-            states = [sim_group.get_arena_state(a) for (a, _, _) in ext.assignments]
-            local_ps = [lp for (_, lp, _) in ext.assignments]
-            flat_ps = [fp for (_, _, fp) in ext.assignments]
-            amasks = cpu_action_mask[flat_ps].clone()
-            captured.append((ext.bot, flat_ps, states, local_ps, amasks))
-        return captured
+    ) -> Any:
+        """Zero-dict (~0.03ms) raw state snapshot for external-bot arenas while sim_group is synced."""
+        return self._external_runner.capture_group(
+            group_idx, sim_group, self.group_active_external[group_idx], cpu_action_mask
+        )
 
     @torch.no_grad()
     def infer_external_overrides(
         self,
-        captured: list[tuple[Any, list[int], list[dict[str, Any]], list[int], torch.Tensor]],
+        captured: Any,
         *,
         use_direct_controls: bool,
-    ) -> list[tuple[list[int], np.ndarray, np.ndarray]]:
-        """Run batched external bot forward passes."""
-        if not captured:
-            return []
-        overrides: list[tuple[list[int], np.ndarray, np.ndarray]] = []
-        for bot, flat_ps, states, local_ps, amasks in captured:
-            idxs, ctrls = bot.act_batch_controls(
-                states, local_ps, amasks, need_action90=not use_direct_controls
-            )
-            overrides.append((flat_ps, idxs, ctrls))
-        return overrides
+    ) -> list[tuple[list[int] | torch.Tensor, np.ndarray, np.ndarray]]:
+        """Run GPU-batched external bot forward passes (all tiers of each bot in 1 batch)."""
+        return self._external_runner.infer_group(
+            captured, use_direct_controls=use_direct_controls
+        )
 
     @staticmethod
     def apply_external_overrides(
-        overrides: list[tuple[list[int], np.ndarray, np.ndarray]],
+        overrides: list[tuple[list[int] | torch.Tensor, np.ndarray, np.ndarray]],
         cpu_buf: Any,
         *,
         use_direct_controls: bool,

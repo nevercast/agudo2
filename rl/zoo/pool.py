@@ -14,6 +14,73 @@ from typing import Any
 from rl.zoo.bundle import BundleMeta, load_checkpoint_bundle
 
 
+EXTERNAL_BOT_DEFAULT_TEMPS: dict[str, float] = {
+    "chronos": 0.15,
+    "london": 0.0,
+    "element": 0.0,
+    "nexto": 0.0,
+    "necto": 0.0,
+}
+SUPPORTED_EXTERNAL_BOTS: frozenset[str] = frozenset(EXTERNAL_BOT_DEFAULT_TEMPS.keys())
+MULTIMODE_EXTERNAL_BOTS: frozenset[str] = frozenset({"necto", "nexto", "chronos"})
+
+
+def parse_external_spec(spec: str) -> tuple[str, float, str, str]:
+    """Parse an external League opponent spec into `(bot_name, temperature, entry_id, bundle_path)`.
+
+    Accepts bare names (`"chronos"`, `"external://chronos"`) or temperature-tiered specs
+    (`"chronos@t0.8"`, `"external://chronos@t0.5"`, `"chronos@0.25"`, `"chronos@t0.0"`).
+    Explicitly rejects `ripple`, which is permanently held-out per AGENTS.md.
+    """
+    raw = str(spec).strip().lower()
+    if raw.startswith("external://"):
+        raw = raw[len("external://") :]
+    if not raw:
+        raise ValueError("Empty external opponent spec")
+
+    temp_explicit: float | None = None
+    if "@" in raw:
+        base_name, tag = raw.split("@", 1)
+        base_name = base_name.strip()
+        tag = tag.strip()
+        if tag.startswith("t"):
+            tag = tag[1:]
+        try:
+            temp_explicit = float(tag)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid temperature suffix in external opponent spec {spec!r}; "
+                "expected e.g. 'chronos@t0.5'"
+            ) from exc
+        if temp_explicit < 0.0 or not math.isfinite(temp_explicit):
+            raise ValueError(f"External opponent temperature must be finite and >= 0, got {temp_explicit}")
+    else:
+        base_name = raw
+
+    if base_name == "ripple":
+        raise ValueError(
+            "Ripple (1468 Elo) is permanently held-out per AGENTS.md and cannot be registered in PolicyZoo."
+        )
+    if base_name not in SUPPORTED_EXTERNAL_BOTS:
+        raise ValueError(
+            f"Unsupported external League opponent {spec!r}; supported: {sorted(SUPPORTED_EXTERNAL_BOTS)}"
+        )
+
+    if temp_explicit is None:
+        temp = float(EXTERNAL_BOT_DEFAULT_TEMPS[base_name])
+        return base_name, temp, f"external_{base_name}", f"external://{base_name}"
+
+    t_tag = f"{temp_explicit:.4f}".rstrip("0").rstrip(".")
+    if t_tag == "" or t_tag == "-0":
+        t_tag = "0"
+    return (
+        base_name,
+        float(temp_explicit),
+        f"external_{base_name}_t{t_tag}",
+        f"external://{base_name}@t{t_tag}",
+    )
+
+
 def parse_bundle_mode_spec(spec: str | Path) -> tuple[str, list[int] | None]:
     """Parse optional '@1' or '@1,2,3' mode tag suffix from a seed bundle path."""
     s = str(spec)
@@ -222,15 +289,14 @@ class PolicyZoo:
         *,
         initial_winrate: float = 0.25,
     ) -> ZooEntry:
-        """Register an external RLBot anchor (element|necto|nexto|london|chronos) in the PFSP pool."""
-        key = bot_name.strip().lower()
-        entry_id = f"external_{key}"
+        """Register an external RLBot anchor (`element|necto|nexto|london|chronos`, optional `@t<temp>`)."""
+        base_name, _temp, entry_id, bundle_path = parse_external_spec(bot_name)
         if entry_id in self.entries:
             return self.entries[entry_id]
-        modes = [1, 2, 3] if key in {"necto", "nexto", "chronos"} else [1]
+        modes = [1, 2, 3] if base_name in MULTIMODE_EXTERNAL_BOTS else [1]
         entry = ZooEntry(
             entry_id=entry_id,
-            bundle_path=f"external://{key}",
+            bundle_path=bundle_path,
             kind="external",
             step=0,
             added_iter=0,
