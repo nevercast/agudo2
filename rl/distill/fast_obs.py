@@ -77,6 +77,7 @@ def _consts(device: torch.device) -> dict[str, torch.Tensor]:
             "necto_norm": _NECTO_NORM.to(device),
             "necto_invert": _NECTO_INVERT.to(device),
             "galactus_big_idx": torch.tensor(_GALACTUS_BIG_BOOST_PAD_INDICES, dtype=torch.long, device=device),
+            "pa_mx_sign": torch.tensor([[1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0]], dtype=torch.float32, device=device),
         }
         _CONST_CACHE[device] = c
     return c
@@ -239,9 +240,8 @@ def build_chronos_obs_batch(
     b_vel = b_sel[:, 3:6] * s_vec
     b_ang = b_sel[:, 6:9] * s_ra
 
-    pa = ego[:, 24:32].clone()
-    mx_s = torch.where(mirror_x, -1.0, 1.0).unsqueeze(-1)
-    pa[:, [1, 3, 4]] = pa[:, [1, 3, 4]] * mx_s
+    pa_raw = ego[:, 24:32]
+    pa = torch.where(mirror_x.unsqueeze(-1), pa_raw * cs["pa_mx_sign"], pa_raw)
 
     # Pads: 1.0 if active else 1 / (1 + cooldown)
     p_sel = pads_cmn[arena_idxs]  # [B, 34, 2]
@@ -268,6 +268,105 @@ def build_chronos_obs_batch(
         dim=-1,
     )
     return obs, mirror_x
+
+
+def _chronos_obs_fused_impl(
+    ball: torch.Tensor,          # [A, 9]
+    cars_sel: torch.Tensor,      # [B, 6, 32] pre-gathered [ego, tm0, tm1, opp0, opp1, opp2]
+    pads_can: torch.Tensor,      # [A, 34, 2] canonical sim_core pad order
+    arena_idxs: torch.Tensor,    # [B] long
+    slot_valid: torch.Tensor,    # [B, 6] float32
+    cmn_to_canon: torch.Tensor,  # [34] long
+    pad_perm_4: torch.Tensor,    # [4, 34] long
+    pa_mx_sign: torch.Tensor,    # [1, 8] float32
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """TorchScript-fused single-batch Chronos 225-dim obs across heterogeneous modes (1v1+2v2+3v3)."""
+    ego = cars_sel[:, 0, :]
+    inv = ego[:, 0] > 0.5
+    inv_ego_x = torch.where(inv, -ego[:, 1], ego[:, 1])
+    mirror_x = inv_ego_x > 0.0
+
+    inv_s = torch.where(inv, -1.0, 1.0)
+    mx_s = torch.where(mirror_x, -1.0, 1.0)
+    ones = torch.ones_like(inv_s)
+    s_vec = torch.stack([inv_s * mx_s, inv_s, ones], dim=-1)
+    s_ra = torch.stack([inv_s, inv_s * mx_s, mx_s], dim=-1)
+
+    b_sel = ball.index_select(0, arena_idxs)
+    b_pos = b_sel[:, 0:3] * s_vec
+    b_vel = b_sel[:, 3:6] * s_vec
+    b_ang = b_sel[:, 6:9] * s_ra
+
+    pa_raw = ego[:, 24:32]
+    pa = torch.where(mirror_x.unsqueeze(-1), pa_raw * pa_mx_sign, pa_raw)
+
+    p_sel = pads_can.index_select(0, arena_idxs).index_select(1, cmn_to_canon)
+    pad_vals = torch.where(
+        p_sel[..., 0] > 0.5, torch.ones_like(p_sel[..., 0]), 1.0 / (1.0 + p_sel[..., 1])
+    )
+    mode_id = inv.long() * 2 + mirror_x.long()
+    pad_obs = pad_vals.gather(1, pad_perm_4.index_select(0, mode_id))
+
+    sv = s_vec.unsqueeze(1)
+    sr = s_ra.unsqueeze(1)
+    pos = cars_sel[..., 1:4] * sv
+    vel = cars_sel[..., 4:7] * sv
+    ang = cars_sel[..., 7:10] * sr
+    fwd = cars_sel[..., 10:13] * sv
+    right = cars_sel[..., 13:16] * sr
+    up = cars_sel[..., 16:19] * sv
+
+    rot_t = torch.stack([fwd, right, up], dim=-2)
+    vecs = torch.stack(
+        [
+            ang * (1.0 / 3.0),
+            (b_pos.unsqueeze(1) - pos) * (1.0 / 5000.0),
+            (b_vel.unsqueeze(1) - vel) * (1.0 / 2300.0),
+        ],
+        dim=-1,
+    )
+    loc = torch.matmul(rot_t, vecs)
+    p_enc = (
+        torch.cat(
+            [
+                pos * (1.0 / 5000.0),
+                fwd,
+                up,
+                vel * (1.0 / 2300.0),
+                ang * (1.0 / 3.0),
+                loc[..., 0],
+                loc[..., 1],
+                loc[..., 2],
+                cars_sel[..., 19:20] * 0.01,
+                cars_sel[..., 20:24],
+            ],
+            dim=-1,
+        )
+        * slot_valid.unsqueeze(-1)
+    )
+    obs = torch.cat(
+        [
+            b_pos * (1.0 / 5000.0),
+            b_vel * (1.0 / 2300.0),
+            b_ang * (1.0 / 3.0),
+            pa,
+            pad_obs,
+            p_enc.reshape(cars_sel.shape[0], 174),
+        ],
+        dim=-1,
+    )
+    return obs, mirror_x
+
+
+_CHRONOS_OBS_FUSED_SCRIPT: Any = None
+
+
+def get_chronos_obs_fused_fn() -> Any:
+    """Return TorchScript-compiled fused Chronos obs builder (pure C++, zero torch.fx)."""
+    global _CHRONOS_OBS_FUSED_SCRIPT
+    if _CHRONOS_OBS_FUSED_SCRIPT is None:
+        _CHRONOS_OBS_FUSED_SCRIPT = torch.jit.script(_chronos_obs_fused_impl)
+    return _CHRONOS_OBS_FUSED_SCRIPT
 
 
 @torch.no_grad()

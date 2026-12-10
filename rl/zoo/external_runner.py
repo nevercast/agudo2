@@ -131,19 +131,50 @@ def _sample_unmasked_logits90_per_temp(
     """Sample native `DefaultAction(90)` indices `[B]` with heterogeneous per-sample temperatures.
 
     - Samples with `temp <= 0.0` take exact deterministic `argmax(dim=-1)`.
-    - Samples with `temp > 0.0` draw from `softmax(logits / temp)` via Gumbel-max (CUDA-safe,
-      no multinomial CPU sync, vectorized across heterogeneous temperatures in one op).
+    - Samples with `temp > 0.0` draw from `softmax(logits / temp)` via Gumbel-max (branchless,
+      100% non-blocking on CUDA with zero GPU->CPU sync).
     """
     greedy_idx = logits.argmax(dim=-1)
     is_stoch = temps > 0.0
-    if not bool(is_stoch.any()):
-        return greedy_idx
     safe_t = torch.where(is_stoch, temps.clamp_min(1e-4), torch.ones_like(temps)).unsqueeze(-1)
     scaled = logits.float() / safe_t
     u = torch.empty_like(scaled).uniform_(1e-6, 1.0 - 1e-6)
     gumbel = -torch.log(-torch.log(u))
     stoch_idx = (scaled + gumbel).argmax(dim=-1)
     return torch.where(is_stoch, stoch_idx, greedy_idx)
+
+
+@dataclass
+class _ChronosGroupPlan:
+    """Precomputed CPU slice indices for one SimGroup inside a fused multi-group Chronos batch."""
+
+    group_idx: int
+    raw_buf: Any
+    u_cpu: torch.Tensor              # [A_g] unique external arena indices in this group
+    cars_flat_idx_cpu: torch.Tensor  # [B_g * 6] flat indices into `rb.cars.reshape(-1, 32)`
+    a_start: int
+    a_end: int
+    b_start: int
+    b_end: int
+    fp_cpu: torch.Tensor             # [B_g] flat player indices in cpu_buffers[group_idx]
+
+
+@dataclass
+class _ChronosBatchPlan:
+    """Per-iteration static staging plan reused across all 100 ticks of an iteration (zero allocs!)."""
+
+    key: tuple[Any, ...]
+    groups: list[_ChronosGroupPlan]
+    total_arenas: int
+    total_players: int
+    pin_ball: torch.Tensor           # [A_tot, 9] pinned float32
+    pin_cars_flat: torch.Tensor      # [B_tot * 6, 32] pinned float32
+    pin_pads: torch.Tensor           # [A_tot, 34, 2] pinned float32
+    a_idx_all_dev: torch.Tensor      # [B_tot] long on device
+    slot_valid_all_dev: torch.Tensor # [B_tot, 6] float32 on device
+    t_all_dev: torch.Tensor          # [B_tot] float32 on device
+    cmn_to_canon_dev: torch.Tensor   # [34] long on device
+    group_slices: list[tuple[int, torch.Tensor, int, int]]
 
 
 @dataclass
@@ -185,6 +216,7 @@ class FastExternalRunner:
         self._action90_mirror_x: torch.Tensor | None = None
         self._action_table_90_np: np.ndarray | None = None
         self._pinned_out_buf: torch.Tensor | None = None
+        self._chronos_plan: _ChronosBatchPlan | None = None
 
     def _ensure_tables(self) -> tuple[torch.Tensor, np.ndarray]:
         if self._action90_mirror_x is None or self._action_table_90_np is None:
@@ -199,6 +231,7 @@ class FastExternalRunner:
         if self.ext_stream is not None:
             self.ext_stream.synchronize()
         self._raw_bufs.clear()
+        self._chronos_plan = None
 
     def get_bot(self, spec_or_name: str) -> Any:
         """Load & cache ONE shared model instance + functional weight tuple per base external bot."""
@@ -365,6 +398,105 @@ class FastExternalRunner:
         p_idx = torch.tensor([lp for (_, lp, _) in assignments], dtype=torch.long, device=self.device)
         return self._forward_logits90(base_name, bot, ball, cars, pads_cmn, a_idx, p_idx)
 
+    def _get_or_build_chronos_plan(
+        self,
+        chr_items: list[tuple[int, Any, list[Any]]],
+    ) -> _ChronosBatchPlan:
+        """Build static CPU/GPU staging plan ONCE per iteration (hits cache 99/100 ticks)."""
+        from rl.distill.fast_obs import _build_chronos_slot_table
+
+        key = tuple(
+            (
+                g_idx,
+                id(rb),
+                tuple(
+                    (id(e), tuple(e.assignments), float(e.temperature))
+                    for e in exts
+                ),
+            )
+            for g_idx, rb, exts in chr_items
+        )
+        if self._chronos_plan is not None and self._chronos_plan.key == key:
+            return self._chronos_plan
+
+        cpu_dev = torch.device("cpu")
+        groups: list[_ChronosGroupPlan] = []
+        a_idx_parts: list[torch.Tensor] = []
+        sv_parts: list[torch.Tensor] = []
+        t_parts: list[torch.Tensor] = []
+        group_slices: list[tuple[int, torch.Tensor, int, int]] = []
+        a_cursor = 0
+        b_cursor = 0
+        cmn_ref = chr_items[0][1].cmn_to_canon
+
+        for g_idx, rb, exts in chr_items:
+            uniq_arenas = sorted({a for e in exts for (a, _, _) in e.assignments})
+            a_map = {a: idx for idx, a in enumerate(uniq_arenas)}
+            u_cpu = torch.tensor(uniq_arenas, dtype=torch.long)
+            slot_idx_tbl, slot_valid_tbl = _build_chronos_slot_table(rb.team_size, cpu_dev)
+            p_per = int(rb.p_per_arena)
+
+            flat_a_list: list[int] = []
+            local_p_list: list[int] = []
+            flat_p_list: list[int] = []
+            remapped_a_list: list[int] = []
+            temp_list: list[float] = []
+            for e in exts:
+                t_val = float(e.temperature)
+                for a, lp, fp in e.assignments:
+                    flat_a_list.append(int(a))
+                    local_p_list.append(int(lp))
+                    flat_p_list.append(int(fp))
+                    remapped_a_list.append(a_cursor + a_map[a])
+                    temp_list.append(t_val)
+
+            a_t = torch.tensor(flat_a_list, dtype=torch.long)
+            lp_t = torch.tensor(local_p_list, dtype=torch.long)
+            fp_cpu = torch.tensor(flat_p_list, dtype=torch.long)
+            slot_lps = slot_idx_tbl[lp_t]               # [B_g, 6]
+            slot_valid = slot_valid_tbl[lp_t].float()   # [B_g, 6]
+            cars_flat_idx_cpu = (a_t.unsqueeze(-1) * p_per + slot_lps).reshape(-1).contiguous()
+
+            na = len(uniq_arenas)
+            nb = len(flat_a_list)
+            groups.append(
+                _ChronosGroupPlan(
+                    group_idx=g_idx,
+                    raw_buf=rb,
+                    u_cpu=u_cpu,
+                    cars_flat_idx_cpu=cars_flat_idx_cpu,
+                    a_start=a_cursor,
+                    a_end=a_cursor + na,
+                    b_start=b_cursor,
+                    b_end=b_cursor + nb,
+                    fp_cpu=fp_cpu,
+                )
+            )
+            a_idx_parts.append(torch.tensor(remapped_a_list, dtype=torch.long))
+            sv_parts.append(slot_valid)
+            t_parts.append(torch.tensor(temp_list, dtype=torch.float32))
+            group_slices.append((g_idx, fp_cpu, b_cursor, b_cursor + nb))
+            a_cursor += na
+            b_cursor += nb
+
+        pin = self.is_cuda
+        plan = _ChronosBatchPlan(
+            key=key,
+            groups=groups,
+            total_arenas=a_cursor,
+            total_players=b_cursor,
+            pin_ball=torch.empty((a_cursor, 9), dtype=torch.float32, pin_memory=pin),
+            pin_cars_flat=torch.empty((b_cursor * 6, 32), dtype=torch.float32, pin_memory=pin),
+            pin_pads=torch.empty((a_cursor, 34, 2), dtype=torch.float32, pin_memory=pin),
+            a_idx_all_dev=torch.cat(a_idx_parts, dim=0).to(self.device),
+            slot_valid_all_dev=torch.cat(sv_parts, dim=0).to(self.device),
+            t_all_dev=torch.cat(t_parts, dim=0).to(self.device),
+            cmn_to_canon_dev=cmn_ref.to(self.device),
+            group_slices=group_slices,
+        )
+        self._chronos_plan = plan
+        return plan
+
     @torch.no_grad()
     def launch_all_groups(
         self,
@@ -372,8 +504,8 @@ class FastExternalRunner:
         *,
         use_direct_controls: bool,
     ) -> _PendingExtBatch | None:
-        """Launch ONE fused BF16 GPU pass across ALL groups (`1v1+2v2+3v3`) on `ext_stream` (zero sync!)."""
-        from rl.distill.fast_obs import build_chronos_obs_batch
+        """Launch ONE fused TorchScript-obs + BF16 GPU pass across ALL groups on `ext_stream` (zero sync!)."""
+        from rl.distill.fast_obs import _consts, get_chronos_obs_fused_fn
 
         if not any(c is not None for c in captures):
             return None
@@ -383,91 +515,86 @@ class FastExternalRunner:
             [] for _ in range(n_groups)
         ]
 
-        # Collect Chronos observations across ALL groups into ONE single batched MLP forward pass!
-        chr_obs_parts: list[torch.Tensor] = []
-        chr_mx_parts: list[torch.Tensor] = []
-        chr_temp_parts: list[torch.Tensor] = []
+        chr_items: list[tuple[int, Any, list[Any]]] = []
+        for g_idx, cap in enumerate(captures):
+            if cap is None:
+                continue
+            if cap.raw_buf is None:
+                extra_per_group[g_idx] = self.infer_group(cap, use_direct_controls=use_direct_controls)
+                continue
+            chr_exts = [e for e in cap.active_externals if e.bot_name == "chronos" and e.assignments]
+            other_exts = [e for e in cap.active_externals if e.bot_name != "chronos" and e.assignments]
+            if chr_exts:
+                chr_items.append((g_idx, cap.raw_buf, chr_exts))
+            if other_exts:
+                sub_cap = _FastExternalCapture(
+                    group_idx=cap.group_idx,
+                    raw_buf=cap.raw_buf,
+                    active_externals=other_exts,
+                )
+                extra_per_group[g_idx] = self.infer_group(sub_cap, use_direct_controls=use_direct_controls)
+
+        done_event: torch.cuda.Event | None = None
+        pinned_idxs = torch.empty((0,), dtype=torch.int32)
         group_slices: list[tuple[int, torch.Tensor, int, int]] = []
-        cursor = 0
 
-        stream_ctx = (
-            torch.cuda.stream(self.ext_stream)
-            if (self.is_cuda and self.ext_stream is not None)
-            else contextlib.nullcontext()
-        )
-        with stream_ctx:
-            for g_idx, cap in enumerate(captures):
-                if cap is None:
-                    continue
-                if cap.raw_buf is None:
-                    extra_per_group[g_idx] = self.infer_group(cap, use_direct_controls=use_direct_controls)
-                    continue
+        if chr_items:
+            plan = self._get_or_build_chronos_plan(chr_items)
+            group_slices = plan.group_slices
+            # Stage ONLY the ~44 unique external arenas into contiguous pinned buffers (zero allocs!)
+            for gp in plan.groups:
+                rb = gp.raw_buf
+                torch.index_select(rb.ball, 0, gp.u_cpu, out=plan.pin_ball[gp.a_start : gp.a_end])
+                torch.index_select(rb.pads_canon, 0, gp.u_cpu, out=plan.pin_pads[gp.a_start : gp.a_end])
+                torch.index_select(
+                    rb.cars.reshape(-1, 32),
+                    0,
+                    gp.cars_flat_idx_cpu,
+                    out=plan.pin_cars_flat[gp.b_start * 6 : gp.b_end * 6],
+                )
 
-                chr_exts = [e for e in cap.active_externals if e.bot_name == "chronos" and e.assignments]
-                other_exts = [e for e in cap.active_externals if e.bot_name != "chronos" and e.assignments]
+            cs = _consts(self.device)
+            obs_fn = get_chronos_obs_fused_fn()
+            stream_ctx = (
+                torch.cuda.stream(self.ext_stream)
+                if (self.is_cuda and self.ext_stream is not None)
+                else contextlib.nullcontext()
+            )
+            with stream_ctx:
+                ball_dev = plan.pin_ball.to(self.device, non_blocking=True)
+                cars_sel_dev = plan.pin_cars_flat.to(self.device, non_blocking=True).view(
+                    plan.total_players, 6, 32
+                )
+                pads_dev = plan.pin_pads.to(self.device, non_blocking=True)
 
-                if chr_exts:
-                    ball, cars, pads_cmn, remapped = self._slice_raw_to_device(cap.raw_buf, chr_exts)
-                    a_idx = (
-                        remapped[id(chr_exts[0])]
-                        if len(chr_exts) == 1
-                        else torch.cat([remapped[id(e)] for e in chr_exts], dim=0)
-                    )
-                    p_idx = (
-                        chr_exts[0].local_p_idxs_dev
-                        if len(chr_exts) == 1
-                        else torch.cat([e.local_p_idxs_dev for e in chr_exts], dim=0)
-                    )
-                    fp_cpu = (
-                        chr_exts[0].flat_p_idxs_cpu
-                        if len(chr_exts) == 1
-                        else torch.cat([e.flat_p_idxs_cpu for e in chr_exts], dim=0)
-                    )
-                    t_vec = (
-                        torch.full((len(chr_exts[0].assignments),), float(chr_exts[0].temperature), dtype=torch.float32, device=self.device)
-                        if len(chr_exts) == 1
-                        else torch.cat(
-                            [
-                                torch.full((len(e.assignments),), float(e.temperature), dtype=torch.float32, device=self.device)
-                                for e in chr_exts
-                            ],
-                            dim=0,
-                        )
-                    )
-                    x, mx = build_chronos_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
-                    n_g = int(x.shape[0])
-                    chr_obs_parts.append(x)
-                    chr_mx_parts.append(mx)
-                    chr_temp_parts.append(t_vec)
-                    group_slices.append((g_idx, fp_cpu, cursor, cursor + n_g))
-                    cursor += n_g
-
-                if other_exts:
-                    sub_cap = _FastExternalCapture(
-                        group_idx=cap.group_idx,
-                        raw_buf=cap.raw_buf,
-                        active_externals=other_exts,
-                    )
-                    extra_per_group[g_idx] = self.infer_group(sub_cap, use_direct_controls=use_direct_controls)
-
-            done_event: torch.cuda.Event | None = None
-            pinned_idxs = torch.empty((0,), dtype=torch.int32)
-            if chr_obs_parts:
-                x_all = chr_obs_parts[0] if len(chr_obs_parts) == 1 else torch.cat(chr_obs_parts, dim=0)
-                mx_all = chr_mx_parts[0] if len(chr_mx_parts) == 1 else torch.cat(chr_mx_parts, dim=0)
-                t_all = chr_temp_parts[0] if len(chr_temp_parts) == 1 else torch.cat(chr_temp_parts, dim=0)
-
+                x_all, mx_all = obs_fn(
+                    ball_dev,
+                    cars_sel_dev,
+                    pads_dev,
+                    plan.a_idx_all_dev,
+                    plan.slot_valid_all_dev,
+                    plan.cmn_to_canon_dev,
+                    cs["pad_perm_4"],
+                    cs["pa_mx_sign"],
+                )
                 logits_all = _run_functional_mlp(x_all, self._mlp_cache["chronos"])
                 logits_all = torch.where(
                     mx_all.unsqueeze(-1),
                     logits_all.index_select(1, mirror_x_t),
                     logits_all,
                 )
-                idxs_dev = _sample_unmasked_logits90_per_temp(logits_all, t_all).to(dtype=torch.int32)
+                idxs_dev = _sample_unmasked_logits90_per_temp(logits_all, plan.t_all_dev).to(
+                    dtype=torch.int32
+                )
                 if self.is_cuda:
-                    if self._pinned_out_buf is None or self._pinned_out_buf.shape[0] < cursor:
-                        self._pinned_out_buf = torch.empty((max(cursor, 256),), dtype=torch.int32, pin_memory=True)
-                    pinned_idxs = self._pinned_out_buf[:cursor]
+                    if (
+                        self._pinned_out_buf is None
+                        or self._pinned_out_buf.shape[0] < plan.total_players
+                    ):
+                        self._pinned_out_buf = torch.empty(
+                            (max(plan.total_players, 256),), dtype=torch.int32, pin_memory=True
+                        )
+                    pinned_idxs = self._pinned_out_buf[: plan.total_players]
                     pinned_idxs.copy_(idxs_dev, non_blocking=True)
                     done_event = torch.cuda.Event()
                     done_event.record(self.ext_stream)
