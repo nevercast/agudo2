@@ -184,8 +184,13 @@ Bundle all 3 Rust changes into one build cycle:
 
 ---
 
-### Phase 4 — Gen-5 Scaling (`2B–4B`) & Tier-2 Structural Upgrades (Weeks 2–3, `~$25–$45` GPU Cost)
-*Only unlock Tier-2 upgrades one single-variable arm at a time once the Tier-1 Gen-5 Core Stack demonstrates monotonic climb past `Nexto (1102)` & `London (1297)` in open play:*
+### Phase 4 — Gen-5 Scaling (`0M -> 4B` **COMPLETED**, `\$1.89`!) & Tier-2 Structural Upgrades
+- **Phase 4 Core Run (`0M -> 1B -> 2B -> 3B -> 4B`, `gen5_core_4b`, `\$1.89` total on Vast RTX 5080 @ `~206k` SPS) — PASSED ALL GATES:**
+  - **Unified 27-Candidate BT Elo (`2,890` games):** `0M: 798.7` -> `500M: 849.8` -> `1B: 990.7` -> `2B: 973.0` -> `3B: 1143.6` -> **`4B: 1256.7 ± 59.7` `[1139.7, 1373.6]`** (entire 95% CI clears `Nexto 1102.0`!).
+  - **Open-Play Breakthroughs (`16g`/anchor):** `London` (uncopied) **`78.1%` (`10–5–1`, `OP 35–19`)**, `Nexto` **`71.9%` (`10–3–3`, `OP 24–26`)**, strictly held-out `Ripple (1501)` **`12.5%` (`2–0–14`, `KO 0–0`, `OP 36–88`)**, `Element`/`Necto` `100%` (`OP 262–0`).
+  - **N×N Anti-Cycling & Generational 90g H2Hs:** Strictly monotonic (`4B` beat `1B` `87.2%`, `2B` `72.2%`, `3B` `59.4%` winning all 3 modes), crushed `gen4_634b` **`95.0%` (`OP 432–21`, `1v1 30–0–0 / 243–0`)** and `gen4_1034b` **`95.6%` (`OP 343–35`)**.
+  - **Plasticity & Mechanics:** Ended `4.0B` at **`c_rk = 120.6`**, **`c_drm = 0.00`**, `c_drm_ffn = 0.00`, `a_rk = 163.0`; up to `11` aerial touches (`13.1%` high-air, `21.2%` supersonic) vs Necto and `4`/`3` vs Nexto/London. Triple-mirrored to Cloudflare R2 (`43` objects, `134.40 MB` incl. `latest_resume/`), local disk, and Google Drive.
+- **Tier-2 Upgrades (Unlocked! Branch cleanly from `gen5_core_4b` `latest_resume/` or scale `4B -> 8B` first):**
 1. **Exp 2.1a — `R-NaD / MMD` Moving Magnet KL (`1.0B`/arm):** Reuse `kl_prior_model` + `_raw_actor_loss_with_prior` (`learner.py:807-860`) with slow EMA updates of `kl_prior_model` (`kl_prior_coef ∈ {0.0, 0.01, 0.03}` passed as 0-d GPU tensor, zero recompile).
 2. **Exp 2.1b — Active Main Exploiter (`1.0B`/arm):** Reuse `PolicyZoo` `kind="exploiter"` (`pool.py:34,175`). Train an open-play-only Exploiter against current Main; promote to Zoo whenever open-play WR vs Main clears `>= 39/60` (`65.0%`, exact two-sided `p = 0.0273 < 0.05` on `--seed-pairs 30`) OR paired open-play GD 95% CI `> 0`.
 3. **Exp 2.3a — `SFL` Learnability Curriculum (`1.0B`/arm):** Pure Python via `SimGroup.push_snapshots()` (`setters.rs:100`) + 5 migrated `bucket_*.bin` files, reweighting clusters by $p(1-p)$ into `[0.20, 0.80]` conversion states.
