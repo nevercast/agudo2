@@ -116,9 +116,39 @@ export const LineageView: React.FC<LineageViewProps> = ({
       }
     }
 
+    const nodeTs = (n: LineageNode | undefined): number => {
+      if (!n?.created_at) return 0;
+      const ms = Date.parse(n.created_at);
+      return Number.isFinite(ms) ? ms : 0;
+    };
+
+    const subtreeTsCache = new Map<string, number>();
+    const subtreeLatestTs = (id: string, stack = new Set<string>()): number => {
+      const cached = subtreeTsCache.get(id);
+      if (cached !== undefined) return cached;
+      if (stack.has(id)) return nodeTs(byId.get(id));
+      stack.add(id);
+      let best = nodeTs(byId.get(id));
+      for (const cid of children.get(id) ?? []) {
+        best = Math.max(best, subtreeLatestTs(cid, stack));
+      }
+      subtreeTsCache.set(id, best);
+      return best;
+    };
+
+    const compareChronoDesc = (aId: string, bId: string): number => {
+      const stDiff = subtreeLatestTs(bId) - subtreeLatestTs(aId);
+      if (stDiff !== 0) return stDiff;
+      const na = byId.get(aId);
+      const nb = byId.get(bId);
+      const tsDiff = nodeTs(nb) - nodeTs(na);
+      if (tsDiff !== 0) return tsDiff;
+      return (na?.label ?? '').localeCompare(nb?.label ?? '');
+    };
+
     const roots = nodes
       .filter((n) => !hasParent.has(n.id))
-      .sort((a, b) => a.label.localeCompare(b.label));
+      .sort((a, b) => compareChronoDesc(a.id, b.id));
 
     const placedMap = new Map<string, PositionedNode>();
     const visited = new Set<string>();
@@ -131,7 +161,7 @@ export const LineageView: React.FC<LineageViewProps> = ({
       maxCol = Math.max(maxCol, depth);
 
       const kids = (children.get(id) ?? []).filter((cid) => !visited.has(cid));
-      kids.sort((a, b) => (byId.get(a)?.label ?? '').localeCompare(byId.get(b)?.label ?? ''));
+      kids.sort(compareChronoDesc);
 
       let y: number;
       if (kids.length === 0) {

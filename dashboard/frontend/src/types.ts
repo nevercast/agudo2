@@ -249,6 +249,7 @@ export interface LineageNode {
   step: number;
   cumulative_base_steps?: number;
   cumulative_step?: number;
+  created_at?: string | null;
   experiment_group: string;
   status: string;
   elo: number | null;
