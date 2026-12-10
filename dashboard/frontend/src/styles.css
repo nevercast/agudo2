@@ -1076,12 +1076,45 @@ select:focus-visible {
 
 /* Lineage DAG Canvas */
 .lineage-canvas {
-  background: var(--bg-card);
-  border: 1px solid var(--border-hairline);
+  background: #0A0C10;
+  border: 1px solid var(--border-strong);
   border-radius: 4px;
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y pinch-zoom;
+  -webkit-overflow-scrolling: touch;
   min-height: 440px;
   padding: 16px;
+  cursor: grab;
+  scrollbar-color: #3D4554 transparent;
+  scrollbar-width: thin;
+}
+
+.lineage-canvas.dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.lineage-canvas::-webkit-scrollbar {
+  height: 8px;
+}
+
+.lineage-canvas::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.lineage-canvas::-webkit-scrollbar-thumb {
+  background: #353C4A;
+  border-radius: 4px;
+}
+
+.lineage-canvas::-webkit-scrollbar-thumb:hover {
+  background: #4E5768;
+}
+
+.lineage-node.selectable:hover .lineage-node-box {
+  filter: brightness(1.16);
 }
 
 /* Alert Items */

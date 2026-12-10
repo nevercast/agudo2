@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { formatFixed, formatPct, formatSteps } from '../format';
 import type { LineageNode, LineageResponse } from '../types';
 
@@ -17,11 +17,23 @@ interface PositionedNode {
   y: number;
 }
 
+interface DragState {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  startScrollLeft: number;
+  startScrollTop: number;
+  startWindowY: number;
+  moved: boolean;
+}
+
 const NODE_W = 256;
 const NODE_H = 84;
 const COL_GAP = 104;
 const ROW_GAP = 22;
 const ISLAND_GAP = 42;
+const MIN_ZOOM = 0.4;
+const MAX_ZOOM = 1.5;
 
 function wrapNodeLabel(label: string, maxChars = 30): [string, string | null] {
   if (label.length <= maxChars) return [label, null];
@@ -71,6 +83,12 @@ export const LineageView: React.FC<LineageViewProps> = ({
   onCompareInBenchmarks,
   loading,
 }) => {
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<DragState | null>(null);
+  const suppressClickRef = useRef(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [zoom, setZoom] = useState(1);
+
   const layout = useMemo(() => {
     const nodes = lineage?.nodes ?? [];
     const edges = lineage?.edges ?? [];
@@ -162,14 +180,104 @@ export const LineageView: React.FC<LineageViewProps> = ({
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
 
-    const width = Math.max(760, 48 + (maxCol + 1) * (NODE_W + COL_GAP));
+    const width = Math.max(720, 48 + maxCol * (NODE_W + COL_GAP) + NODE_W);
     const height = Math.max(360, cursorY + 24);
     return { placed, edges: edgeLines, width, height };
   }, [lineage]);
 
+  // Mouse-only click-and-drag panning on desktop; touch uses native browser
+  // horizontal scroll + vertical page scroll + pinch-zoom untouched.
+  const handlePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'mouse' || e.button !== 0) return;
+    const el = canvasRef.current;
+    if (!el) return;
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startScrollLeft: el.scrollLeft,
+      startScrollTop: el.scrollTop,
+      startWindowY: window.scrollY,
+      moved: false,
+    };
+  }, []);
+
+  const handlePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    const el = canvasRef.current;
+    if (!drag || !el || drag.pointerId !== e.pointerId) return;
+
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+
+    if (!drag.moved) {
+      if (Math.hypot(dx, dy) < 5) return;
+      drag.moved = true;
+      setIsDragging(true);
+      try {
+        el.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture fails on detached element
+      }
+    }
+
+    el.scrollLeft = drag.startScrollLeft - dx;
+    if (el.scrollHeight > el.clientHeight + 2) {
+      el.scrollTop = drag.startScrollTop - dy;
+    } else {
+      window.scrollTo(window.scrollX, Math.max(0, drag.startWindowY - dy));
+    }
+  }, []);
+
+  const finishDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    const el = canvasRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+
+    if (drag.moved) {
+      suppressClickRef.current = true;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+      if (el && el.hasPointerCapture(e.pointerId)) {
+        try {
+          el.releasePointerCapture(e.pointerId);
+        } catch {
+          // Ignore
+        }
+      }
+      setIsDragging(false);
+    }
+    dragRef.current = null;
+  }, []);
+
+  const handleClickCapture = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (suppressClickRef.current) {
+      e.stopPropagation();
+      e.preventDefault();
+      suppressClickRef.current = false;
+    }
+  }, []);
+
+  const handleFitWidth = useCallback(() => {
+    const el = canvasRef.current;
+    if (!el || layout.width <= 0) return;
+    const avail = Math.max(280, el.clientWidth - 36);
+    const fitted = Math.min(1, Math.max(MIN_ZOOM, Math.floor((avail / layout.width) * 100) / 100));
+    setZoom(fitted);
+    el.scrollLeft = 0;
+  }, [layout.width]);
+
+  const adjustZoom = useCallback((delta: number) => {
+    setZoom((prev) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round((prev + delta) * 100) / 100)));
+  }, []);
+
   if (!lineage && loading) {
     return <div className="empty-state">Loading lineage tree…</div>;
   }
+
+  const scaledWidth = Math.round(layout.width * zoom);
+  const scaledHeight = Math.round(layout.height * zoom);
 
   return (
     <>
@@ -177,10 +285,46 @@ export const LineageView: React.FC<LineageViewProps> = ({
         <div className="toolbar-group">
           <div className="section-label">Model Lineage Tree</div>
           <span className="muted-text" style={{ fontSize: '12px' }}>
-            Click nodes to select models for side-by-side comparison ({selectedRunIds.length} selected)
+            Drag to pan · click nodes to select ({selectedRunIds.length} selected)
           </span>
         </div>
         <div className="toolbar-group">
+          <div className="segmented" role="group" aria-label="Lineage scale">
+            <button
+              type="button"
+              className="seg-btn"
+              onClick={() => adjustZoom(-0.15)}
+              disabled={zoom <= MIN_ZOOM}
+              title="Zoom out"
+            >
+              −
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${Math.abs(zoom - 1) < 0.005 ? 'active' : ''}`}
+              onClick={() => setZoom(1)}
+              title="Reset to 100%"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              className="seg-btn"
+              onClick={() => adjustZoom(0.15)}
+              disabled={zoom >= MAX_ZOOM}
+              title="Zoom in"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              className="seg-btn"
+              onClick={handleFitWidth}
+              title="Fit full lineage width in view"
+            >
+              Fit
+            </button>
+          </div>
           <button
             type="button"
             className="btn-control"
@@ -206,8 +350,21 @@ export const LineageView: React.FC<LineageViewProps> = ({
           No runs or checkpoints recorded yet. Once runs push lineage metadata, their family tree appears here.
         </div>
       ) : (
-        <div className="lineage-canvas">
-          <svg width={layout.width} height={layout.height} style={{ display: 'block' }}>
+        <div
+          ref={canvasRef}
+          className={`lineage-canvas ${isDragging ? 'dragging' : ''}`}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={finishDrag}
+          onPointerCancel={finishDrag}
+          onClickCapture={handleClickCapture}
+        >
+          <svg
+            viewBox={`0 0 ${layout.width} ${layout.height}`}
+            width={scaledWidth}
+            height={scaledHeight}
+            style={{ display: 'block' }}
+          >
             {layout.edges.map((e, i) => {
               const midX = (e.x1 + e.x2) / 2;
               const d = `M ${e.x1} ${e.y1} C ${midX} ${e.y1}, ${midX} ${e.y2}, ${e.x2} ${e.y2}`;
@@ -216,20 +373,21 @@ export const LineageView: React.FC<LineageViewProps> = ({
                   <path
                     d={d}
                     fill="none"
-                    stroke={e.isMidRun ? '#B86A14' : '#2E3340'}
-                    strokeDasharray={e.isMidRun ? '4 3' : undefined}
-                    strokeWidth={1.5}
+                    stroke={e.isMidRun ? '#E5942B' : '#7C8698'}
+                    strokeDasharray={e.isMidRun ? '5 3' : undefined}
+                    strokeWidth={e.isMidRun ? 1.8 : 1.65}
                   />
                   {e.label && (
                     <text
                       x={midX}
                       y={(e.y1 + e.y2) / 2 - 5}
                       textAnchor="middle"
-                      fill={e.isMidRun ? '#F59E2D' : '#6F7785'}
-                      stroke="#08090B"
-                      strokeWidth={3}
+                      fill={e.isMidRun ? '#FFB443' : '#C6CDD9'}
+                      stroke="#0A0C10"
+                      strokeWidth={3.5}
                       paintOrder="stroke"
-                      fontSize={9}
+                      fontSize={10}
+                      fontWeight={500}
                       className="tabular"
                     >
                       {e.label}
@@ -242,20 +400,26 @@ export const LineageView: React.FC<LineageViewProps> = ({
             {layout.placed.map(({ node, x, y }) => {
               const isSelectable = Boolean(node.run_id);
               const isSelected = Boolean(node.run_id && selectedRunIds.includes(node.run_id));
+              const isRunning = node.status === 'running';
               const border = isSelected
-                ? '#F59E2D'
-                : node.status === 'running'
-                  ? '#B86A14'
-                  : '#232730';
-              const bg = isSelected ? '#191611' : '#101216';
+                ? '#FFB443'
+                : isRunning
+                  ? '#F59E2D'
+                  : '#4E5768';
+              const bg = isSelected
+                ? '#1E1810'
+                : isRunning
+                  ? '#181510'
+                  : '#14171F';
 
               const [labelLine1, labelLine2] = wrapNodeLabel(node.label, 30);
 
               return (
                 <g
                   key={node.id}
+                  className={`lineage-node ${isSelectable ? 'selectable' : ''} ${isSelected ? 'selected' : ''}`}
                   transform={`translate(${x}, ${y})`}
-                  style={{ cursor: isSelectable ? 'pointer' : 'default' }}
+                  style={{ cursor: isDragging ? 'grabbing' : isSelectable ? 'pointer' : 'grab' }}
                   onClick={() => {
                     if (node.run_id) onToggleRunSelect(node.run_id);
                   }}
@@ -265,15 +429,24 @@ export const LineageView: React.FC<LineageViewProps> = ({
                     {node.policy_hash ? ` · ${node.policy_hash.slice(0, 12)}` : ''}
                   </title>
                   <rect
+                    className="lineage-node-box"
                     width={NODE_W}
                     height={NODE_H}
-                    rx={4}
+                    rx={5}
                     fill={bg}
                     stroke={border}
-                    strokeWidth={isSelected ? 1.5 : 1}
+                    strokeWidth={isSelected ? 2 : isRunning ? 1.6 : 1.25}
                   />
                   {/* Kind / Status header */}
-                  <text x={12} y={18} fill="#8B929E" fontSize={9.5} style={{ textTransform: 'uppercase' }}>
+                  <text
+                    x={12}
+                    y={18}
+                    fill="#AAB3C2"
+                    fontSize={10}
+                    fontWeight={500}
+                    letterSpacing="0.04em"
+                    style={{ textTransform: 'uppercase' }}
+                  >
                     {node.kind}
                   </text>
                   <text
@@ -281,13 +454,17 @@ export const LineageView: React.FC<LineageViewProps> = ({
                     y={18}
                     textAnchor="end"
                     fill={
-                      node.status === 'running'
+                      isRunning
                         ? '#FFB443'
                         : node.status === 'completed'
-                          ? '#34D399'
-                          : '#8B929E'
+                          ? '#3CE0A4'
+                          : node.status === 'failed'
+                            ? '#F06464'
+                            : '#AAB3C2'
                     }
-                    fontSize={9.5}
+                    fontSize={10}
+                    fontWeight={600}
+                    letterSpacing="0.03em"
                     style={{ textTransform: 'uppercase' }}
                   >
                     {node.status}
@@ -298,8 +475,8 @@ export const LineageView: React.FC<LineageViewProps> = ({
                     <>
                       <text
                         x={12}
-                        y={35}
-                        fill="#EAECEF"
+                        y={36}
+                        fill="#F4F6FA"
                         fontSize={11.5}
                         fontWeight={600}
                         className="mono"
@@ -308,8 +485,8 @@ export const LineageView: React.FC<LineageViewProps> = ({
                       </text>
                       <text
                         x={12}
-                        y={50}
-                        fill="#EAECEF"
+                        y={51}
+                        fill="#F4F6FA"
                         fontSize={11.5}
                         fontWeight={600}
                         className="mono"
@@ -320,8 +497,8 @@ export const LineageView: React.FC<LineageViewProps> = ({
                   ) : (
                     <text
                       x={12}
-                      y={42}
-                      fill="#EAECEF"
+                      y={43}
+                      fill="#F4F6FA"
                       fontSize={12}
                       fontWeight={600}
                       className="mono"
@@ -331,7 +508,7 @@ export const LineageView: React.FC<LineageViewProps> = ({
                   )}
 
                   {/* Metrics line */}
-                  <text x={12} y={70} fill="#8B929E" fontSize={10.5} className="tabular">
+                  <text x={12} y={70} fill="#C6CDD9" fontSize={10.5} className="tabular">
                     {node.step > 0 ? formatSteps(node.step) : '0'}
                     {node.elo != null ? ` · Elo ${Math.round(node.elo)}` : ''}
                     {node.ev_sparse != null ? ` · EV ${formatFixed(node.ev_sparse, 2)}` : ''}
