@@ -547,7 +547,7 @@ export const LeagueView: React.FC<LeagueViewProps> = ({
                           <td className="mono">{shortOpponentName(opp.entry_id)}</td>
                           <td>
                             <span
-                              className={`tag-plain ${opp.kind === 'external' ? 'accent' : ''}`}
+                              className={`tag-plain ${opp.kind === 'external' || opp.kind === 'exploiter' ? 'accent' : ''}`}
                             >
                               {opp.kind}
                             </span>
@@ -795,7 +795,7 @@ export const LeagueView: React.FC<LeagueViewProps> = ({
                           <td className="mono">{shortOpponentName(entry.entry_id)}</td>
                           <td>
                             <span
-                              className={`tag-plain ${entry.kind === 'external' ? 'accent' : ''}`}
+                              className={`tag-plain ${entry.kind === 'external' || entry.kind === 'exploiter' ? 'accent' : ''}`}
                             >
                               {entry.kind}
                             </span>

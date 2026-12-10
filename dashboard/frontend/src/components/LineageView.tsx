@@ -27,7 +27,7 @@ interface DragState {
   moved: boolean;
 }
 
-const NODE_W = 256;
+const NODE_W = 280;
 const NODE_H = 84;
 const COL_GAP = 104;
 const ROW_GAP = 22;
@@ -174,7 +174,7 @@ export const LineageView: React.FC<LineageViewProps> = ({
           y1: src.y + NODE_H / 2,
           x2: dst.x,
           y2: dst.y + NODE_H / 2,
-          label: formatEdgeLabel(e.relation, e.branch_step),
+          label: formatEdgeLabel(e.relation, e.cumulative_branch_step ?? e.branch_step),
           isMidRun,
         };
       })
@@ -412,7 +412,9 @@ export const LineageView: React.FC<LineageViewProps> = ({
                   ? '#181510'
                   : '#14171F';
 
-              const [labelLine1, labelLine2] = wrapNodeLabel(node.label, 30);
+              const [labelLine1, labelLine2] = wrapNodeLabel(node.label, 33);
+              const cumBase = node.cumulative_base_steps ?? 0;
+              const cumTotal = node.cumulative_step ?? node.step;
 
               return (
                 <g
@@ -427,6 +429,9 @@ export const LineageView: React.FC<LineageViewProps> = ({
                   <title>
                     {node.label}
                     {node.policy_hash ? ` · ${node.policy_hash.slice(0, 12)}` : ''}
+                    {cumBase > 0
+                      ? ` · Total ${formatSteps(cumTotal)} (Base ${formatSteps(cumBase)} + Run ${formatSteps(node.step)})`
+                      : ''}
                   </title>
                   <rect
                     className="lineage-node-box"
@@ -509,7 +514,16 @@ export const LineageView: React.FC<LineageViewProps> = ({
 
                   {/* Metrics line */}
                   <text x={12} y={70} fill="#C6CDD9" fontSize={10.5} className="tabular">
-                    {node.step > 0 ? formatSteps(node.step) : '0'}
+                    {cumBase > 0 ? (
+                      <>
+                        {formatSteps(cumTotal)}
+                        <tspan fill="#9099AA">{` (+${formatSteps(node.step)})`}</tspan>
+                      </>
+                    ) : node.step > 0 ? (
+                      formatSteps(node.step)
+                    ) : (
+                      '0'
+                    )}
                     {node.elo != null ? ` · Elo ${Math.round(node.elo)}` : ''}
                     {node.ev_sparse != null ? ` · EV ${formatFixed(node.ev_sparse, 2)}` : ''}
                     {node.zoo_winrate != null ? ` · WR ${formatPct(node.zoo_winrate, 0, true)}` : ''}

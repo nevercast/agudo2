@@ -497,6 +497,156 @@ def update_run_meta_data(db: TelemetryDB, run_id: str, payload: dict[str, Any]) 
     }
 
 
+def _resolve_cp_cumulative_step(
+    conn: Any,
+    policy_hash: str,
+    *,
+    run_cache: dict[str, tuple[float, float]],
+    cp_cache: dict[str, float],
+    visiting_runs: set[str],
+    visiting_cps: set[str],
+) -> float:
+    if policy_hash in cp_cache:
+        return cp_cache[policy_hash]
+    if policy_hash in visiting_cps:
+        return 0.0
+    visiting_cps.add(policy_hash)
+    row = conn.execute(
+        "SELECT policy_hash, run_id, step, parent_policy_hash FROM checkpoints WHERE policy_hash = ? LIMIT 1",
+        (policy_hash,),
+    ).fetchone()
+    if not row:
+        cp_cache[policy_hash] = 0.0
+        return 0.0
+    local_step = max(0.0, float(row["step"] or 0.0))
+    cp_run_id = row["run_id"]
+    if cp_run_id:
+        r_exists = conn.execute("SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", (cp_run_id,)).fetchone()
+        if r_exists:
+            base_steps, _ = _resolve_run_lineage_offsets(
+                conn,
+                cp_run_id,
+                run_cache=run_cache,
+                cp_cache=cp_cache,
+                visiting_runs=visiting_runs,
+                visiting_cps=visiting_cps,
+            )
+            total = base_steps + local_step
+            cp_cache[policy_hash] = total
+            return total
+    parent_ph = row["parent_policy_hash"]
+    if parent_ph and parent_ph != policy_hash:
+        parent_cum = _resolve_cp_cumulative_step(
+            conn,
+            parent_ph,
+            run_cache=run_cache,
+            cp_cache=cp_cache,
+            visiting_runs=visiting_runs,
+            visiting_cps=visiting_cps,
+        )
+        total = parent_cum + local_step
+        cp_cache[policy_hash] = total
+        return total
+    cp_cache[policy_hash] = local_step
+    return local_step
+
+
+def _resolve_run_lineage_offsets(
+    conn: Any,
+    run_id: str,
+    *,
+    run_cache: dict[str, tuple[float, float]],
+    cp_cache: dict[str, float],
+    visiting_runs: set[str],
+    visiting_cps: set[str],
+) -> tuple[float, float]:
+    """Return cumulative (step_offset, wall_offset) accrued by a run's full ancestor chain."""
+    if run_id in run_cache:
+        return run_cache[run_id]
+    if run_id in visiting_runs:
+        return (0.0, 0.0)
+    visiting_runs.add(run_id)
+
+    row = conn.execute(
+        "SELECT run_id, parent_run_id, parent_policy_hash FROM runs WHERE run_id = ? LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    if not row:
+        run_cache[run_id] = (0.0, 0.0)
+        return (0.0, 0.0)
+
+    pcp = None
+    if row["parent_policy_hash"]:
+        pcp = conn.execute(
+            "SELECT policy_hash, run_id, step, parent_policy_hash FROM checkpoints WHERE policy_hash = ? LIMIT 1",
+            (row["parent_policy_hash"],),
+        ).fetchone()
+
+    parent_run_id = row["parent_run_id"]
+    if not parent_run_id and pcp is not None and pcp["run_id"]:
+        parent_run_id = pcp["run_id"]
+
+    if parent_run_id and parent_run_id != run_id:
+        pr_exists = conn.execute("SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", (parent_run_id,)).fetchone()
+        if pr_exists:
+            parent_step_base, parent_wall_base = _resolve_run_lineage_offsets(
+                conn,
+                parent_run_id,
+                run_cache=run_cache,
+                cp_cache=cp_cache,
+                visiting_runs=visiting_runs,
+                visiting_cps=visiting_cps,
+            )
+            if pcp is not None:
+                branch_step = max(0.0, float(pcp["step"] or 0.0))
+            else:
+                mr = conn.execute(
+                    "SELECT MAX(timesteps) AS ts FROM metric_points WHERE run_id = ?",
+                    (parent_run_id,),
+                ).fetchone()
+                branch_step = max(0.0, float((mr["ts"] if mr else 0.0) or 0.0))
+
+            branch_wall = 0.0
+            if branch_step > 0.0:
+                wr = conn.execute(
+                    """
+                    SELECT wall_s FROM metric_points
+                    WHERE run_id = ? AND timesteps <= ?
+                    ORDER BY timesteps DESC
+                    LIMIT 1
+                    """,
+                    (parent_run_id, branch_step * 1.001),
+                ).fetchone()
+                if wr and wr["wall_s"] is not None:
+                    branch_wall = max(0.0, float(wr["wall_s"]))
+            if branch_wall == 0.0:
+                wr_max = conn.execute(
+                    "SELECT MAX(wall_s) AS ws FROM metric_points WHERE run_id = ?",
+                    (parent_run_id,),
+                ).fetchone()
+                branch_wall = max(0.0, float((wr_max["ws"] if wr_max else 0.0) or 0.0))
+
+            res = (parent_step_base + branch_step, parent_wall_base + branch_wall)
+            run_cache[run_id] = res
+            return res
+
+    if pcp is not None:
+        cp_cum = _resolve_cp_cumulative_step(
+            conn,
+            pcp["policy_hash"],
+            run_cache=run_cache,
+            cp_cache=cp_cache,
+            visiting_runs=visiting_runs,
+            visiting_cps=visiting_cps,
+        )
+        res = (cp_cum, 0.0)
+        run_cache[run_id] = res
+        return res
+
+    run_cache[run_id] = (0.0, 0.0)
+    return (0.0, 0.0)
+
+
 def compare_runs_data(
     db: TelemetryDB,
     cfg: ServerConfig,
@@ -512,6 +662,8 @@ def compare_runs_data(
     keep_keys = set(metrics_filter) if metrics_filter else None
     series_by_run: dict[str, dict[str, Any]] = {}
     configs_by_run: dict[str, dict[str, Any]] = {}
+    lineage_run_cache: dict[str, tuple[float, float]] = {}
+    lineage_cp_cache: dict[str, float] = {}
 
     with db.read_conn() as conn:
         for rid in ids:
@@ -676,6 +828,15 @@ def compare_runs_data(
                     if not resolved_parent_run_id and pcp["run_id"]:
                         resolved_parent_run_id = pcp["run_id"]
 
+            lineage_step_offset, lineage_wall_offset = _resolve_run_lineage_offsets(
+                conn,
+                rid,
+                run_cache=lineage_run_cache,
+                cp_cache=lineage_cp_cache,
+                visiting_runs=set(),
+                visiting_cps=set(),
+            )
+
             series_by_run[rid] = {
                 "run_id": rid,
                 "display_name": run["display_name"],
@@ -690,6 +851,8 @@ def compare_runs_data(
                 "parent_policy_hash": run["parent_policy_hash"],
                 "parent_relation": run["parent_relation"],
                 "parent_step": parent_step,
+                "lineage_step_offset": lineage_step_offset,
+                "lineage_wall_offset": lineage_wall_offset,
                 "total_rows": total_rows,
                 "returned_rows": len(sampled),
                 "summary": summary,
@@ -1213,15 +1376,50 @@ def get_lineage_data(
             }
         )
 
+    node_by_id = {n["id"]: n for n in nodes}
+    base_steps_cache: dict[str, int] = {}
+
+    def _node_base_steps(nid: str, visiting: set[str] | None = None) -> int:
+        if nid in base_steps_cache:
+            return base_steps_cache[nid]
+        n = node_by_id.get(nid)
+        if not n:
+            return 0
+        pid = n.get("parent_node_id")
+        if not pid or pid == nid or pid not in node_by_id:
+            base_steps_cache[nid] = 0
+            return 0
+        seen = set() if visiting is None else visiting
+        if nid in seen:
+            return 0
+        seen.add(nid)
+        parent_base = _node_base_steps(pid, seen)
+        parent_node = node_by_id[pid]
+        raw_ps = n.get("parent_step")
+        branch_local = int(raw_ps) if raw_ps is not None else int(parent_node.get("step", 0) or 0)
+        res = parent_base + max(0, branch_local)
+        base_steps_cache[nid] = res
+        return res
+
+    for n in nodes:
+        base_s = _node_base_steps(n["id"])
+        local_s = max(0, int(n.get("step", 0) or 0))
+        n["cumulative_base_steps"] = base_s
+        n["cumulative_step"] = base_s + local_s
+
     for n in nodes:
         pid = n.get("parent_node_id")
         if pid and pid in node_ids and pid != n["id"]:
+            raw_branch = n.get("parent_step")
+            parent_base = base_steps_cache.get(pid, 0)
+            cum_branch = (parent_base + max(0, int(raw_branch))) if raw_branch is not None else None
             edges.append(
                 {
                     "source": pid,
                     "target": n["id"],
                     "relation": n.get("parent_relation") or "branch",
-                    "branch_step": n.get("parent_step"),
+                    "branch_step": raw_branch,
+                    "cumulative_branch_step": cum_branch,
                 }
             )
 

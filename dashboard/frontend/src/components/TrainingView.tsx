@@ -243,15 +243,19 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
     ? stripCommonRunPrefix(runs.map((r) => r.display_name))
     : runs.map((r) => r.display_name);
 
-  // Compute lineage X offsets when comparing parent + child runs
+  // Compute full-ancestry lineage X offsets (walking all ancestor runs + checkpoints on backend)
   const runById = new Map(runs.map((r) => [r.run_id, r]));
-  const lineageOffsetFor = (run: RunCompareEntry, visited = new Set<string>()): number => {
+  const localFallbackOffset = (
+    run: RunCompareEntry,
+    axis: 'steps' | 'wall',
+    visited = new Set<string>()
+  ): number => {
     if (!run.parent_run_id || visited.has(run.run_id)) return 0;
     const parent = runById.get(run.parent_run_id);
     if (!parent) return 0;
     visited.add(run.run_id);
-    const parentBase = lineageOffsetFor(parent, visited);
-    if (xMode === 'wall') {
+    const parentBase = localFallbackOffset(parent, axis, visited);
+    if (axis === 'wall') {
       return parentBase + Number(parent.summary.wall_s ?? 0);
     }
     const stepOff =
@@ -260,8 +264,27 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
         : Number(parent.summary.timesteps ?? 0);
     return parentBase + stepOff;
   };
-  const lineageOffsets = new Map(runs.map((r) => [r.run_id, lineageOffsetFor(r)]));
-  const hasLineageChain = isMulti && runs.some((r) => (lineageOffsets.get(r.run_id) ?? 0) > 0);
+  const lineageStepOffsets = new Map(
+    runs.map((r) => [
+      r.run_id,
+      typeof r.lineage_step_offset === 'number'
+        ? r.lineage_step_offset
+        : localFallbackOffset(r, 'steps'),
+    ])
+  );
+  const lineageWallOffsets = new Map(
+    runs.map((r) => [
+      r.run_id,
+      typeof r.lineage_wall_offset === 'number'
+        ? r.lineage_wall_offset
+        : localFallbackOffset(r, 'wall'),
+    ])
+  );
+  const lineageOffsets = xMode === 'wall' ? lineageWallOffsets : lineageStepOffsets;
+  const distinctLineageStepOffsets = new Set(
+    runs.map((r) => Math.round(lineageStepOffsets.get(r.run_id) ?? 0))
+  );
+  const hasLineageChain = isMulti && distinctLineageStepOffsets.size > 1;
   const effectiveChain = chainLineage && hasLineageChain;
 
   // Compute shared overlap span across compared runs (for one-click Fit Overlap)
@@ -781,8 +804,8 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
                 <tr>
                   <th>Run</th>
                   <th>Status</th>
-                  <th className="num">Steps</th>
-                  <th className="num">Wall</th>
+                  <th className="num">{effectiveChain ? 'Total Steps' : 'Steps'}</th>
+                  <th className="num">{effectiveChain && xMode === 'wall' ? 'Total Wall' : 'Wall'}</th>
                   <th className="num">Steady SPS</th>
                   <th className="num">Value EV</th>
                   <th className="num">Zoo WR</th>
@@ -791,7 +814,10 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {runs.map((r, idx) => (
+                {runs.map((r, idx) => {
+                  const stepOff = lineageStepOffsets.get(r.run_id) ?? 0;
+                  const wallOff = lineageWallOffsets.get(r.run_id) ?? 0;
+                  return (
                   <tr key={r.run_id}>
                     <td>
                       <span
@@ -809,8 +835,33 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
                         {r.summary.effective_status}
                       </span>
                     </td>
-                    <td className="num">{formatSteps(r.summary.timesteps)}</td>
-                    <td className="num muted-text">{formatDuration(r.summary.wall_s)}</td>
+                    <td
+                      className="num"
+                      title={
+                        stepOff > 0
+                          ? `Total ${formatSteps(r.summary.timesteps + stepOff)} (Base ${formatSteps(stepOff)} + Run ${formatSteps(r.summary.timesteps)})`
+                          : undefined
+                      }
+                    >
+                      {effectiveChain && stepOff > 0 ? (
+                        <>
+                          {formatSteps(r.summary.timesteps + stepOff)}{' '}
+                          <span className="dim-text">(+{formatSteps(r.summary.timesteps)})</span>
+                        </>
+                      ) : (
+                        formatSteps(r.summary.timesteps)
+                      )}
+                    </td>
+                    <td className="num muted-text">
+                      {effectiveChain && xMode === 'wall' && wallOff > 0 ? (
+                        <>
+                          {formatDuration(r.summary.wall_s + wallOff)}{' '}
+                          <span className="dim-text">(+{formatDuration(r.summary.wall_s)})</span>
+                        </>
+                      ) : (
+                        formatDuration(r.summary.wall_s)
+                      )}
+                    </td>
                     <td className="num">{formatInteger(r.summary.steady_sps)}</td>
                     <td className="num">{formatFixed(r.summary.latest['ppo/ev_sparse'], 3)}</td>
                     <td className="num">
@@ -819,7 +870,8 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
                     <td className="num">{formatFixed(r.summary.latest['ppo/entropy'], 2)}</td>
                     <td className="num">{formatFixed(r.summary.latest['ppo/approx_kl'], 4)}</td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

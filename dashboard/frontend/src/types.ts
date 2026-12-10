@@ -113,6 +113,8 @@ export interface RunCompareEntry {
   parent_policy_hash: string | null;
   parent_relation: string;
   parent_step?: number | null;
+  lineage_step_offset?: number;
+  lineage_wall_offset?: number;
   total_rows: number;
   returned_rows: number;
   summary: RunSummary;
@@ -245,6 +247,8 @@ export interface LineageNode {
   run_id: string | null;
   policy_hash: string | null;
   step: number;
+  cumulative_base_steps?: number;
+  cumulative_step?: number;
   experiment_group: string;
   status: string;
   elo: number | null;
@@ -259,6 +263,7 @@ export interface LineageEdge {
   target: string;
   relation: string;
   branch_step?: number | null;
+  cumulative_branch_step?: number | null;
 }
 
 export interface LineageResponse {
