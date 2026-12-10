@@ -351,6 +351,7 @@ class PolicyZoo:
         kind_filter: set[str] | None = None,
         team_size: int | None = None,
         min_seed_fraction: float = 0.0,
+        min_exploiter_fraction: float = 0.0,
         rng: random.Random | None = None,
     ) -> list[ZooEntry]:
         if not self.entries or k <= 0:
@@ -391,11 +392,34 @@ class PolicyZoo:
 
         chosen: list[ZooEntry] = []
         chosen_ids: set[str] = set()
+
+        # AlphaStar Main Exploiter slot reservation: sample kind=='exploiter' entries
+        # via hard PFSP ((1 - w) + 0.05)^p so unbroken exploiters that beat Main get
+        # immediate priority, while solved exploiters naturally decay toward zero.
+        exp_frac = max(0.0, min(1.0, float(min_exploiter_fraction)))
+        if exp_frac > 0.0:
+            exp_ids = [i for i in weights_map if self.entries[i].kind == "exploiter"]
+            if exp_ids:
+                n_exp = min(len(exp_ids), k, int(math.ceil(k * exp_frac)))
+                hard_exp_weights = self.pfsp_weights(
+                    mode="hard",
+                    power=power,
+                    kind_filter={"exploiter"},
+                    team_size=team_size,
+                )
+                exp_probs = [hard_exp_weights.get(i, weights_map[i]) for i in exp_ids]
+                picked_exps = _draw_without_replacement(exp_ids, exp_probs, n_exp)
+                chosen.extend(picked_exps)
+                chosen_ids.update(e.entry_id for e in picked_exps)
+
         seed_frac = max(0.0, min(1.0, float(min_seed_fraction)))
-        if seed_frac > 0.0:
-            seed_ids = [i for i in weights_map if self.entries[i].kind == "seed"]
+        if seed_frac > 0.0 and len(chosen) < k:
+            seed_ids = [
+                i for i in weights_map
+                if self.entries[i].kind == "seed" and i not in chosen_ids
+            ]
             if seed_ids:
-                n_seeds = min(len(seed_ids), int(math.ceil(k * seed_frac)))
+                n_seeds = min(len(seed_ids), k - len(chosen), int(math.ceil(k * seed_frac)))
                 seed_probs = [weights_map[i] for i in seed_ids]
                 picked_seeds = _draw_without_replacement(seed_ids, seed_probs, n_seeds)
                 chosen.extend(picked_seeds)

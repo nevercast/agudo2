@@ -526,6 +526,7 @@ class ArenaPolicyRouter:
         max_active_external: int = 2,
         seed_temperature: float = 1.0,
         historical_temperature: float = 1.0,
+        exploiter_temperature: float | None = None,
         vram_cache_max_entries: int = 48,
         cache_device: str = "auto",
         group_team_sizes: list[int] | None = None,
@@ -576,6 +577,11 @@ class ArenaPolicyRouter:
         self.max_active_external = max(1, int(max_active_external))
         self.seed_temperature = max(1e-3, float(seed_temperature))
         self.historical_temperature = max(1e-3, float(historical_temperature))
+        self.exploiter_temperature = (
+            self.historical_temperature
+            if exploiter_temperature is None
+            else max(1e-3, float(exploiter_temperature))
+        )
         self.vram_cache_max_entries = max(0, int(vram_cache_max_entries))
 
         cdev = str(cache_device).strip().lower()
@@ -666,7 +672,11 @@ class ArenaPolicyRouter:
         return ids
 
     def _entry_temperature(self, entry: ZooEntry) -> float:
-        return self.seed_temperature if entry.kind == "seed" else self.historical_temperature
+        if entry.kind == "seed":
+            return self.seed_temperature
+        if entry.kind == "exploiter":
+            return self.exploiter_temperature
+        return self.historical_temperature
 
     def _get_external_bot(self, bot_key: str) -> Any:
         from rl.eval.bots import ChronosBot, ElementBot, LondonBot, NectoBot, NextoBot
@@ -897,6 +907,7 @@ class ArenaPolicyRouter:
         pfsp_sigma: float = 0.22,
         pfsp_floor: float = 0.03,
         min_seed_fraction: float = 0.0,
+        min_exploiter_fraction: float = 0.0,
     ) -> int:
         """PFSP-sample mode-compatible active Zoo policies + optional capped real external bots.
 
@@ -931,6 +942,7 @@ class ArenaPolicyRouter:
                 kind_filter=neural_kinds,
                 team_size=ts,
                 min_seed_fraction=min_seed_fraction,
+                min_exploiter_fraction=min_exploiter_fraction,
                 rng=self.rng,
             )
             if self.external_arena_fraction > 0.0:

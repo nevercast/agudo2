@@ -157,13 +157,16 @@ class LeagueConfig:
     pfsp_floor: float = 0.03              # Non-zero anti-forgetting & stretch floor
     max_active_opponents: int = 4         # Max frozen GPU opponent models active simultaneously
     min_seed_fraction: float = 0.0        # Guaranteed min fraction of active Zoo slots reserved for kind=='seed'
+    min_exploiter_fraction: float = 0.0   # Guaranteed min fraction of active Zoo slots reserved for kind=='exploiter' (AlphaStar hard PFSP)
     snapshot_add_interval_iters: int = 25 # Promote Main Agent snapshot into Zoo every N iters
     opponent_refresh_iters: int = 25      # Re-sample active Zoo opponents via PFSP every M iters
     seed_temperature: float = 1.0         # Inference temperature for kind=='seed' distilled clones (e.g. 0.3)
     historical_temperature: float = 1.0   # Inference temperature for historical self-play snapshots
+    exploiter_temperature: float | None = None  # Optional temperature for kind=='exploiter' (defaults to historical_temperature)
     vram_cache_max_entries: int = 48      # Max cached opponent actor weight dicts in cache_device (0=disabled)
     cache_device: str = "auto"            # auto (VRAM on CUDA, RAM on CPU) | cuda | cpu
     seed_bundles: list[str] = field(default_factory=list)
+    exploiter_bundles: list[str] = field(default_factory=list)  # Optional kind=='exploiter' bundles (AlphaStar Main Exploiters)
     external_opponents: list[str] = field(default_factory=list)  # e.g. ["element", "necto", "nexto", "london"]
     external_arena_fraction: float = 0.08 # Capped arena share for real external bots (e.g. ~40 of 512)
     max_active_external: int = 2          # Active external bots per refresh cycle

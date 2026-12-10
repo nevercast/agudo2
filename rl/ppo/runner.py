@@ -931,6 +931,17 @@ class AsyncPPORunner:
                     for pg in self.learner.critic_optimizer.param_groups:
                         pg["lr"] = float(cfg.ppo.critic_lr)
                         pg["weight_decay"] = c_wd
+                extra_state = init_train_state.get("extra")
+                if (
+                    isinstance(extra_state, dict)
+                    and self.learner.kl_prior_model is not None
+                    and "kl_prior_actor" in extra_state
+                ):
+                    self.learner.load_kl_prior_actor_state_dict(extra_state["kl_prior_actor"])
+                    print(
+                        "[INIT] Restored moving magnet kl_prior_actor weights from init_from_bundle train_state.pt",
+                        flush=True,
+                    )
                 self.learner.invalidate_step_graphs()
 
         # Frozen inference actor copy (fixed GPU addresses for CUDA-Graph reuse across weight syncs)
@@ -1031,6 +1042,8 @@ class AsyncPPORunner:
             self.zoo = PolicyZoo(zoo_dir, max_size=cfg.league.max_zoo_size)
             for bpath in cfg.league.seed_bundles:
                 self.zoo.register_bundle(bpath, kind="seed", added_iter=self.iteration)
+            for epath in cfg.league.exploiter_bundles:
+                self.zoo.register_bundle(epath, kind="exploiter", added_iter=self.iteration)
             for ext_name in cfg.league.external_opponents:
                 self.zoo.register_external(ext_name)
             self.router = ArenaPolicyRouter(
@@ -1049,6 +1062,7 @@ class AsyncPPORunner:
                 max_active_external=cfg.league.max_active_external,
                 seed_temperature=cfg.league.seed_temperature,
                 historical_temperature=cfg.league.historical_temperature,
+                exploiter_temperature=cfg.league.exploiter_temperature,
                 vram_cache_max_entries=cfg.league.vram_cache_max_entries,
                 cache_device=cfg.league.cache_device,
                 repo_root=Path(__file__).resolve().parents[2],
@@ -1064,6 +1078,7 @@ class AsyncPPORunner:
                     pfsp_sigma=cfg.league.pfsp_sigma,
                     pfsp_floor=cfg.league.pfsp_floor,
                     min_seed_fraction=cfg.league.min_seed_fraction,
+                    min_exploiter_fraction=cfg.league.min_exploiter_fraction,
                 )
             rg_params = inspect.signature(self.router.record_step_goals).parameters
             if "group_setter_modes" in rg_params:
@@ -1441,6 +1456,7 @@ class AsyncPPORunner:
                 pfsp_sigma=lc.pfsp_sigma,
                 pfsp_floor=lc.pfsp_floor,
                 min_seed_fraction=lc.min_seed_fraction,
+                min_exploiter_fraction=lc.min_exploiter_fraction,
             )
             refreshed = True
         zoo_push_iv = int(self.cfg.telemetry_zoo_interval_iters)

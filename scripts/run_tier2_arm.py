@@ -177,7 +177,8 @@ def main() -> None:
     cfg_dst = t2_root / "configs" / f"{arm_id}.yaml"
     gauntlet_out = t2_root / "gauntlet" / f"{arm_id}_gauntlet.json"
     probe_out = t2_root / "probes" / f"{arm_id}_probe.json"
-    h2h_parent_out = t2_root / "h2h" / f"{arm_id}_vs_gen5_core_4b.json"
+    parent_name = Path(args.parent_bundle).name
+    h2h_parent_out = t2_root / "h2h" / f"{arm_id}_vs_{parent_name}.json"
     summary_out = t2_root / "summaries" / f"{arm_id}_summary.json"
     work_run_dir = Path(f"/workspace/runs/{arm_id}")
     train_log = Path(f"/workspace/{arm_id}_train.log")
@@ -286,7 +287,7 @@ def main() -> None:
                 py, "-u", "scripts/eval_phase3_gate.py",
                 "--cand-name", arm_id,
                 "--cand-bundle", str(ckpt_dst),
-                "--ref-name", "gen5_core_4b",
+                "--ref-name", parent_name,
                 "--ref-bundle", str(parent_p),
                 "--modes", "1", "2", "3",
                 "--seed-pairs", "15",
@@ -299,7 +300,7 @@ def main() -> None:
         )
         h2h_parent_summary = json.loads(h2h_parent_out.read_text(encoding="utf-8"))
         print(
-            f"[5/5] H2H vs gen5_core_4b complete | wr={h2h_parent_summary.get('winrate')}",
+            f"[5/5] H2H vs {parent_name} complete | wr={h2h_parent_summary.get('winrate')}",
             flush=True,
         )
 
