@@ -30,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from rl.eval.bots import EntityTxPolicy, NextoBot, policy_act_controls
+from rl.eval.bots import ChronosBot, EntityTxPolicy, GalactusBot, NextoBot, policy_act_controls
 from rl.eval.domain import Candidate, anchor_elo_for_mode, fit_bradley_terry
 from rl.eval.ripple import RIPPLE_TICK_SKIP, RippleActionMode, RippleBot
 from rl.eval.runner import policy_cadence
@@ -63,6 +63,25 @@ class _TeamPolicy:
             self._ripple = None
             # Per-car NextoBot instances so each car maintains its own `_prev_action`
             self._bots = [NextoBot(tp / "nexto" / "nexto-model.pt", device="cpu") for _ in range(team_size)]
+        elif kind == "galactus":
+            self.tick_skip = 8
+            self.action_delay = 7
+            self._ripple = None
+            # Per-car GalactusBot instances so each car maintains its own `_prev_action` and ball-pred cache
+            self._bots = [
+                GalactusBot(
+                    tp / "galactus",
+                    device="cpu",
+                    collision_meshes_dir=repo_root / "assets",
+                    seed=int(seed) + i,
+                )
+                for i in range(team_size)
+            ]
+        elif kind == "chronos":
+            self.tick_skip = 8
+            self.action_delay = 7
+            self._ripple = None
+            self._bots = [ChronosBot(tp / "chronos", device="cpu") for _ in range(team_size)]
         elif kind == "agudo":
             self._ripple = None
             pol = EntityTxPolicy(spec, device="cpu", deterministic=True)
@@ -404,7 +423,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         required=True,
         help="Candidate specs as `label=bundle_path`",
     )
-    ap.add_argument("--opponents", nargs="+", default=["nexto", "ripple"], choices=["nexto", "ripple"])
+    ap.add_argument(
+        "--opponents",
+        nargs="+",
+        default=["nexto", "ripple"],
+        choices=["nexto", "ripple", "galactus", "chronos"],
+    )
     ap.add_argument("--modes", nargs="+", type=int, default=[1, 2, 3], choices=[1, 2, 3])
     ap.add_argument("--seed-pairs", type=int, default=8, help="Paired side-swapped seeds (8 = 16 games/matchup)")
     ap.add_argument("--regulation-seconds", type=float, default=300.0)
@@ -453,27 +477,30 @@ def main(argv: list[str] | None = None) -> None:
                                 "kickoff_window_seconds": float(args.kickoff_window_seconds),
                             }
                         )
-        if args.include_external_h2h and "nexto" in args.opponents and "ripple" in args.opponents:
-            for pi in range(int(args.seed_pairs)):
-                seed = int(args.base_seed) + mode * 100_000 + 90_000 + pi * 97
-                for side in (0, 1):
-                    jobs.append(
-                        {
-                            "repo_root": str(REPO_ROOT),
-                            "team_size": int(mode),
-                            "a_name": "external_ripple",
-                            "a_kind": "ripple",
-                            "a_spec": "ripple",
-                            "b_name": "external_nexto",
-                            "b_kind": "nexto",
-                            "b_spec": "nexto",
-                            "pair_idx": pi,
-                            "seed": seed,
-                            "side": side,
-                            "regulation_seconds": float(args.regulation_seconds),
-                            "kickoff_window_seconds": float(args.kickoff_window_seconds),
-                        }
-                    )
+        if args.include_external_h2h and len(args.opponents) >= 2:
+            for ei in range(len(args.opponents)):
+                for ej in range(ei + 1, len(args.opponents)):
+                    opp_a, opp_b = args.opponents[ei], args.opponents[ej]
+                    for pi in range(int(args.seed_pairs)):
+                        seed = int(args.base_seed) + mode * 100_000 + (80 + ei * 4 + ej) * 1000 + pi * 97
+                        for side in (0, 1):
+                            jobs.append(
+                                {
+                                    "repo_root": str(REPO_ROOT),
+                                    "team_size": int(mode),
+                                    "a_name": f"external_{opp_b}",
+                                    "a_kind": opp_b,
+                                    "a_spec": opp_b,
+                                    "b_name": f"external_{opp_a}",
+                                    "b_kind": opp_a,
+                                    "b_spec": opp_a,
+                                    "pair_idx": pi,
+                                    "seed": seed,
+                                    "side": side,
+                                    "regulation_seconds": float(args.regulation_seconds),
+                                    "kickoff_window_seconds": float(args.kickoff_window_seconds),
+                                }
+                            )
 
     # Sort heavier Ripple 3v3/2v2 jobs first (LPT scheduling) to minimize tail latency
     def _weight(j: dict[str, Any]) -> int:

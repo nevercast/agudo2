@@ -907,6 +907,328 @@ class ChronosBot:
 
 
 # ---------------------------------------------------------------------------
+# 3c) External Benchmark Bot: GalactusV2 (201.35B GigaLearnCPP 1v1/2v2/3v3)
+# ---------------------------------------------------------------------------
+_GALACTUS_BIG_BOOST_PAD_INDICES: tuple[int, ...] = (3, 4, 15, 18, 29, 30)
+_GALACTUS_BIG_BOOST_DIST_GATE_SQ: float = 1500.0 * 1500.0
+_GALACTUS_BALL_PRED_TICKS: tuple[int, ...] = (30, 60, 120, 180, 240)
+_GALACTUS_PRED_REFRESH_TICKS: int = 32
+
+
+class GalactusBot:
+    """Pure-PyTorch RocketSim adapter for SoldierDoge's GalactusV2 (201.35B, 1v1/2v2/3v3).
+
+    Exact parity with `SoldierDoge/GalactusV2`:
+      - `GalactusOBS(maxPlayers=3)` (`258` floats): ball (9), prev_action (8),
+        boost pad timers `1/(1+t)` (34), nearest active big boost pad within 1500 uu (3),
+        self + 2 teammates + 3 opponents × 29 (174), and 5 RocketSim ball prediction
+        samples at `{+30, +60, +120, +180, +240}` ticks (30).
+      - `DefaultAction` (`90` discrete actions), `tick_skip=8`, `action_delay=7`.
+      - `SHARED_HEAD.lt` (`258 -> 1024 -> 1024`) + `POLICY.lt` (`1024 x 4 -> 90`),
+        LayerNorm + LeakyReLU(0.01).
+    """
+
+    name = "external_galactus"
+    native_tick_skip: int = 8
+    native_action_delay: int = 7
+
+    def __init__(
+        self,
+        rlbot_dir: str | Path = "third_party_bots/galactus",
+        *,
+        device: str | torch.device = "cpu",
+        temperature: float = 0.0,
+        collision_meshes_dir: str | Path = "assets",
+        seed: int = 0,
+    ) -> None:
+        self.device = torch.device(device)
+        self.temperature = max(0.0, float(temperature))
+        self._collision_meshes_dir = Path(collision_meshes_dir)
+        self._rng = np.random.default_rng(int(seed))
+
+        root = Path(rlbot_dir)
+        sh_path = root / "SHARED_HEAD.lt"
+        if not sh_path.is_file():
+            sh_path = root / "shared_head.lt"
+        pol_path = root / "POLICY.lt"
+        if not pol_path.is_file():
+            pol_path = root / "policy.lt"
+
+        sh_jit = torch.jit.load(str(sh_path), map_location="cpu")
+        pol_jit = torch.jit.load(str(pol_path), map_location="cpu")
+
+        self.shared_head = nn.Sequential(
+            nn.Linear(258, 1024),
+            nn.LayerNorm(1024),
+            nn.LeakyReLU(),
+            nn.Linear(1024, 1024),
+            nn.LayerNorm(1024),
+            nn.LeakyReLU(),
+        )
+        self.policy = nn.Sequential(
+            nn.Linear(1024, 1024),
+            nn.LayerNorm(1024),
+            nn.LeakyReLU(),
+            nn.Linear(1024, 1024),
+            nn.LayerNorm(1024),
+            nn.LeakyReLU(),
+            nn.Linear(1024, 1024),
+            nn.LayerNorm(1024),
+            nn.LeakyReLU(),
+            nn.Linear(1024, 1024),
+            nn.LayerNorm(1024),
+            nn.LeakyReLU(),
+            nn.Linear(1024, 90),
+        )
+        self.shared_head.load_state_dict(sh_jit.state_dict())
+        self.policy.load_state_dict(pol_jit.state_dict())
+        self.shared_head.to(self.device).eval()
+        self.policy.to(self.device).eval()
+
+        self._prev_action = np.zeros(8, dtype=np.float32)
+        self._pad_map: list[int] | None = None
+        self._ball_pred: Any = None
+        self._last_pred_tick: int = -10_000
+
+    def reset(self) -> None:
+        self._prev_action.fill(0.0)
+        self._last_pred_tick = -10_000
+        if self._ball_pred is not None:
+            self._ball_pred.clear()
+
+    def _ensure_ball_pred(self):
+        if self._ball_pred is None:
+            from rl.eval.ripple import _RocketSimBallPredictor
+
+            # tick_skip=2 (60 Hz), ball_steps=3 (3.0s = 360 ticks) covers all sample ticks
+            # {30, 60, 120, 180, 240} + predAgeTicks <= 32 with exact integer slice indices.
+            self._ball_pred = _RocketSimBallPredictor(
+                tick_skip=2,
+                ball_steps=3,
+                collision_meshes_dir=self._collision_meshes_dir,
+            )
+        return self._ball_pred
+
+    def _ball_pred_samples(self, arena_state: dict[str, Any], inv: bool) -> list[float]:
+        pred = self._ensure_ball_pred()
+        b = arena_state["ball"]
+        cur_ball = np.array(
+            [
+                b["pos"][0], b["pos"][1], b["pos"][2],
+                b["vel"][0], b["vel"][1], b["vel"][2],
+                b["ang_vel"][0], b["ang_vel"][1], b["ang_vel"][2],
+            ],
+            dtype=np.float64,
+        )
+        tick_count = int(arena_state.get("tick_count", 0))
+        age_ticks = tick_count - self._last_pred_tick
+        need_refresh = (
+            self._last_pred_tick < 0
+            or age_ticks < 0
+            or age_ticks >= _GALACTUS_PRED_REFRESH_TICKS
+        )
+        if not need_refresh:
+            age_slice = age_ticks // 2
+            if age_slice >= pred.num_slices:
+                need_refresh = True
+            else:
+                expected = pred.predictions[age_slice]
+                # Refresh early whenever the ball was touched/diverged from free-flight prediction
+                if (
+                    np.max(np.abs(expected[0:3] - cur_ball[0:3])) > 8.0
+                    or np.max(np.abs(expected[3:6] - cur_ball[3:6])) > 15.0
+                ):
+                    need_refresh = True
+
+        if need_refresh:
+            pred.reset_slices(cur_ball)
+            self._last_pred_tick = tick_count
+            age_ticks = 0
+
+        out: list[float] = []
+        pos_coef = 1.0 / 5000.0
+        vel_coef = 1.0 / 2300.0
+        for sample_tick in _GALACTUS_BALL_PRED_TICKS:
+            sl = (sample_tick + max(0, age_ticks)) // 2
+            if sl < pred.num_slices:
+                row = pred.predictions[sl]
+                px, py, pz = float(row[0]), float(row[1]), float(row[2])
+                vx, vy, vz = float(row[3]), float(row[4]), float(row[5])
+                if inv:
+                    px, py = -px, -py
+                    vx, vy = -vx, -vy
+                out.extend((px * pos_coef, py * pos_coef, pz * pos_coef))
+                out.extend((vx * vel_coef, vy * vel_coef, vz * vel_coef))
+            else:
+                out.extend((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        return out
+
+    @staticmethod
+    def _inv_vec(v: tuple[float, float, float], inv: bool) -> np.ndarray:
+        x, y, z = float(v[0]), float(v[1]), float(v[2])
+        if inv:
+            x, y = -x, -y
+        return np.array([x, y, z], dtype=np.float32)
+
+    def _add_player_obs(
+        self,
+        out: list[float],
+        car: dict[str, Any],
+        inv: bool,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+    ) -> None:
+        pos_coef = 1.0 / 5000.0
+        vel_coef = 1.0 / 2300.0
+        ang_coef = 1.0 / 3.0
+
+        pos = self._inv_vec(car["pos"], inv)
+        vel = self._inv_vec(car["vel"], inv)
+        ang = self._inv_vec(car["ang_vel"], inv)
+        fwd = self._inv_vec(car["forward"], inv)
+        right = self._inv_vec(car["right"], inv)
+        up = self._inv_vec(car["up"], inv)
+
+        def dot_rot(vec: np.ndarray) -> list[float]:
+            return [float(np.dot(vec, fwd)), float(np.dot(vec, right)), float(np.dot(vec, up))]
+
+        out.extend((pos * pos_coef).tolist())
+        out.extend(fwd.tolist())
+        out.extend(up.tolist())
+        out.extend((vel * vel_coef).tolist())
+        out.extend((ang * ang_coef).tolist())
+        out.extend([x * ang_coef for x in dot_rot(ang)])
+        out.extend([x * pos_coef for x in dot_rot(ball_pos - pos)])
+        out.extend([x * vel_coef for x in dot_rot(ball_vel - vel)])
+        out.append(float(car["boost"]) / 100.0)
+        out.append(1.0 if car["is_on_ground"] else 0.0)
+        out.append(1.0 if car["has_flip_or_jump"] else 0.0)
+        out.append(1.0 if car["is_demoed"] else 0.0)
+        out.append(1.0 if car["has_jumped"] else 0.0)
+
+    def build_obs_258(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        prev_action: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Build exact GalactusOBS(maxPlayers=3) 258-float observation vector."""
+        cars = arena_state["cars"]
+        ego = cars[player_idx]
+        inv = int(ego["team"]) == 1
+
+        pads = arena_state["boost_pads"]
+        if self._pad_map is None:
+            self._pad_map = _build_pad_index_map(pads)
+
+        ball_pos = self._inv_vec(arena_state["ball"]["pos"], inv)
+        ball_vel = self._inv_vec(arena_state["ball"]["vel"], inv)
+        ball_ang = self._inv_vec(arena_state["ball"]["ang_vel"], inv)
+
+        out: list[float] = []
+        out.extend((ball_pos / 5000.0).tolist())
+        out.extend((ball_vel / 2300.0).tolist())
+        out.extend((ball_ang / 3.0).tolist())
+
+        pa = self._prev_action if prev_action is None else prev_action
+        out.extend(np.asarray(pa, dtype=np.float32).tolist())
+
+        pad_active: list[bool] = [False] * 34
+        for i in range(34):
+            cmn_idx = (33 - i) if inv else i
+            p = pads[self._pad_map[cmn_idx]]
+            is_act = bool(p["is_active"])
+            pad_active[i] = is_act
+            out.append(1.0 if is_act else (1.0 / (1.0 + float(p["cooldown"]))))
+
+        # Relative location of nearest active big boost pad within 1500 uu (2D)
+        ego_pos = self._inv_vec(ego["pos"], inv)
+        best_rel = np.zeros(3, dtype=np.float32)
+        best_d2 = _GALACTUS_BIG_BOOST_DIST_GATE_SQ
+        for pidx in _GALACTUS_BIG_BOOST_PAD_INDICES:
+            if not pad_active[pidx]:
+                continue
+            pad_pos = COMMON_BOOST_LOCATIONS[pidx]
+            dx = float(pad_pos[0]) - float(ego_pos[0])
+            dy = float(pad_pos[1]) - float(ego_pos[1])
+            d2 = dx * dx + dy * dy
+            if d2 <= best_d2:
+                best_d2 = d2
+                best_rel = np.array([dx, dy, float(pad_pos[2]) - float(ego_pos[2])], dtype=np.float32)
+        out.extend((best_rel / 5000.0).tolist())
+
+        # Self
+        self._add_player_obs(out, ego, inv, ball_pos, ball_vel)
+
+        # Teammates (2 slots) & Opponents (3 slots) padded with 29 zeros
+        teammates: list[list[float]] = []
+        opponents: list[list[float]] = []
+        for i, other in enumerate(cars):
+            if i == player_idx:
+                continue
+            p_obs: list[float] = []
+            self._add_player_obs(p_obs, other, inv, ball_pos, ball_vel)
+            if int(other["team"]) == int(ego["team"]):
+                teammates.append(p_obs)
+            else:
+                opponents.append(p_obs)
+
+        if len(teammates) > 2 or len(opponents) > 3:
+            raise ValueError(
+                f"GalactusBot supports up to 3v3 (got {len(teammates)} teammates, {len(opponents)} opponents)"
+            )
+        while len(teammates) < 2:
+            teammates.append([0.0] * 29)
+        while len(opponents) < 3:
+            opponents.append([0.0] * 29)
+
+        # Match GalactusOBS slot-shuffling invariance across teammate/opponent slots
+        tm_order = self._rng.permutation(len(teammates))
+        op_order = self._rng.permutation(len(opponents))
+        for k in tm_order:
+            out.extend(teammates[int(k)])
+        for k in op_order:
+            out.extend(opponents[int(k)])
+
+        # 5 RocketSim ball prediction samples (30 floats)
+        out.extend(self._ball_pred_samples(arena_state, inv))
+
+        arr = np.asarray(out, dtype=np.float32)
+        if arr.shape != (258,):
+            raise ValueError(f"GalactusBot expected 258 features, got {arr.shape}")
+        return arr
+
+    @torch.no_grad()
+    def act(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> int:
+        del entity_obs, entity_mask
+        obs = self.build_obs_258(arena_state, player_idx)
+        x = torch.from_numpy(obs).unsqueeze(0).to(self.device)
+        logits = self.policy(self.shared_head(x)).float().cpu().squeeze(0)
+        logits = logits.masked_fill(~action_mask.cpu().bool(), -1e9)
+        idx = int(_sample_logits(logits, self.temperature).item())
+        self._prev_action = ACTION_TABLE_90[idx].copy()
+        return idx
+
+    def act_controls(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> np.ndarray:
+        idx = self.act(arena_state, player_idx, entity_obs, entity_mask, action_mask)
+        return ACTION_TABLE_90[idx].copy()
+
+
+# ---------------------------------------------------------------------------
 # 4) External Benchmark Bot: Nexto (TorchScript Transformer + 90-action lookup)
 # ---------------------------------------------------------------------------
 class NextoBot:

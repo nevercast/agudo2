@@ -19,6 +19,7 @@ from rl.eval.bots import (
     ElementBot,
     EntityTxPolicy,
     EvalPolicy,
+    GalactusBot,
     GoalLineCamperBot,
     LondonBot,
     NectoBot,
@@ -286,6 +287,17 @@ def discover_bots(
     specs.extend(_discover_checkpoint_specs(root))
 
     tp = root / "third_party_bots"
+    if (tp / "galactus" / "SHARED_HEAD.lt").is_file() and (tp / "galactus" / "POLICY.lt").is_file():
+        specs.append(
+            BotSpec(
+                bot_id="ext:galactus",
+                display_name="Galactus v2 (201B)",
+                category="External Neural",
+                description="SoldierDoge's GalactusV2 201.35B GigaLearn MLP (CPU, native 1v1–3v3)",
+                path=str(tp / "galactus"),
+                supports_multicar_native=True,
+            )
+        )
     if (tp / "chronos" / "shared_head.lt").is_file() and (tp / "chronos" / "policy.lt").is_file():
         specs.append(
             BotSpec(
@@ -472,6 +484,16 @@ def instantiate_bot(
             cache[cache_key] = shared
         return _SharedEntityTxView(shared, deterministic=is_det, temperature=eff_temp)
 
+    if bid == "ext:galactus":
+        assert spec.path is not None
+        return GalactusBot(
+            spec.path,
+            device="cpu",
+            temperature=eff_temp,
+            collision_meshes_dir=root / "assets",
+            seed=int(seed),
+        )
+
     if bid == "ext:chronos":
         assert spec.path is not None
         return ChronosBot(spec.path, device="cpu", temperature=eff_temp)
@@ -533,6 +555,7 @@ _RLGYM_NEXTO_ELO: dict[str, float] = {
     "3v3": 1512.0,
 }
 _EXT_BOT_TO_LEDGER_NAME: dict[str, str] = {
+    "ext:galactus": "external_galactus",
     "ext:chronos": "external_chronos",
     "ext:ripple": "external_ripple",
     "ext:nexto": "external_nexto",
