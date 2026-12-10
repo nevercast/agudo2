@@ -11,7 +11,7 @@ from rl.config import CurriculumConfig, LeagueConfig, ModelConfig, PPOConfig, Si
 from rl.eval.bots import ACTION_TABLE_90, ChronosBot
 from rl.ppo.runner import AsyncPPORunner
 from rl.zoo.external_runner import FastExternalRunner, _sample_unmasked_logits90_per_temp
-from rl.zoo.pool import PolicyZoo, parse_external_spec
+from rl.zoo.pool import PolicyZoo, parse_external_spec, parse_external_spec_modes
 from rl.zoo.router import ArenaPolicyRouter
 from sim_core import make_sim_group
 
@@ -29,18 +29,46 @@ def test_parse_external_spec_and_ripple_guard(tmp_path: Path) -> None:
     assert parse_external_spec("chronos@t0.0") == ("chronos", 0.0, "external_chronos_t0", "external://chronos@t0")
     assert parse_external_spec("london") == ("london", 0.0, "external_london", "external://london")
 
-    # Ripple MUST be strictly rejected at both parse and Zoo registration layers!
-    for bad in ("ripple", "external://ripple", "ripple@t0.5", "RIPPLE"):
+    # Ripple MUST be strictly rejected at both parse and Zoo registration layers (even with mode filters)!
+    for bad in ("ripple", "external://ripple", "ripple@t0.5", "RIPPLE", "ripple#2,3", "ripple@t0.5[2,3]"):
         with pytest.raises(ValueError, match="Ripple"):
             parse_external_spec(bad)
+
+    # Optional mode filtering (`[2,3]` or `#2,3`) + native-mode validation
+    assert parse_external_spec_modes("chronos@t0.70[2,3]") == (
+        "chronos", 0.7, "external_chronos_t0.7", "external://chronos@t0.7", [2, 3]
+    )
+    assert parse_external_spec_modes("chronos@t0.45#2,3") == (
+        "chronos", 0.45, "external_chronos_t0.45", "external://chronos@t0.45", [2, 3]
+    )
+    assert parse_external_spec_modes("london@t0.0[1]") == (
+        "london", 0.0, "external_london_t0", "external://london@t0", [1]
+    )
+    assert parse_external_spec_modes("chronos@t0.15") == (
+        "chronos", 0.15, "external_chronos_t0.15", "external://chronos@t0.15", None
+    )
+    with pytest.raises(ValueError, match="only supports modes"):
+        parse_external_spec_modes("london@t0.0[2]")
+    with pytest.raises(ValueError, match="Invalid mode filter"):
+        parse_external_spec_modes("chronos@t0.70[abc]")
 
     zoo = PolicyZoo(tmp_path / "zoo")
     with pytest.raises(ValueError, match="Ripple"):
         zoo.register_external("ripple")
     e8 = zoo.register_external("chronos@t0.8")
-    e25 = zoo.register_external("chronos@t0.25")
+    e25 = zoo.register_external("chronos@t0.25[2,3]")
+    elon = zoo.register_external("london@t0.0[1]")
     assert e8.entry_id == "external_chronos_t0.8" and e8.supported_modes == [1, 2, 3]
-    assert e25.entry_id == "external_chronos_t0.25" and e25.supported_modes == [1, 2, 3]
+    assert e25.entry_id == "external_chronos_t0.25" and e25.supported_modes == [2, 3]
+    assert elon.entry_id == "external_london_t0" and elon.supported_modes == [1]
+
+    # Verify PFSP strictly isolates mode-filtered external bots
+    w1 = zoo.pfsp_weights(kind_filter={"external"}, team_size=1)
+    w2 = zoo.pfsp_weights(kind_filter={"external"}, team_size=2)
+    w3 = zoo.pfsp_weights(kind_filter={"external"}, team_size=3)
+    assert "external_london_t0" in w1 and "external_chronos_t0.25" not in w1
+    assert "external_chronos_t0.25" in w2 and "external_london_t0" not in w2
+    assert "external_chronos_t0.25" in w3 and "external_london_t0" not in w3
 
 
 @pytest.mark.skipif(

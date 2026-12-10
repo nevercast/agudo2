@@ -25,11 +25,12 @@ SUPPORTED_EXTERNAL_BOTS: frozenset[str] = frozenset(EXTERNAL_BOT_DEFAULT_TEMPS.k
 MULTIMODE_EXTERNAL_BOTS: frozenset[str] = frozenset({"necto", "nexto", "chronos"})
 
 
-def parse_external_spec(spec: str) -> tuple[str, float, str, str]:
-    """Parse an external League opponent spec into `(bot_name, temperature, entry_id, bundle_path)`.
+def parse_external_spec_modes(spec: str) -> tuple[str, float, str, str, list[int] | None]:
+    """Parse an external League opponent spec into `(bot_name, temperature, entry_id, bundle_path, modes)`.
 
-    Accepts bare names (`"chronos"`, `"external://chronos"`) or temperature-tiered specs
-    (`"chronos@t0.8"`, `"external://chronos@t0.5"`, `"chronos@0.25"`, `"chronos@t0.0"`).
+    Accepts bare names (`"chronos"`, `"external://chronos"`), temperature-tiered specs
+    (`"chronos@t0.70"`, `"external://chronos@t0.5"`, `"london@t0.0"`), and optional trailing mode
+    filters (`"chronos@t0.70[2,3]"`, `"chronos@t0.70#2,3"`, `"london@t0.0[1]"`).
     Explicitly rejects `ripple`, which is permanently held-out per AGENTS.md.
     """
     raw = str(spec).strip().lower()
@@ -37,6 +38,25 @@ def parse_external_spec(spec: str) -> tuple[str, float, str, str]:
         raw = raw[len("external://") :]
     if not raw:
         raise ValueError("Empty external opponent spec")
+
+    explicit_modes: list[int] | None = None
+    mode_tag: str | None = None
+    if raw.endswith("]") and "[" in raw:
+        raw, mode_tag = raw[:-1].rsplit("[", 1)
+    elif "#" in raw:
+        raw, mode_tag = raw.rsplit("#", 1)
+    raw = raw.strip()
+    if mode_tag is not None:
+        parts = [p.strip() for p in mode_tag.split(",") if p.strip()]
+        if not parts or not all(p.isdigit() for p in parts):
+            raise ValueError(
+                f"Invalid mode filter in external opponent spec {spec!r}; "
+                "expected e.g. 'chronos@t0.70[2,3]' or 'chronos@t0.70#2,3'"
+            )
+        parsed = sorted({int(p) for p in parts})
+        if any(m not in (1, 2, 3) for m in parsed):
+            raise ValueError(f"External opponent modes must be in {{1, 2, 3}}, got {parsed} in {spec!r}")
+        explicit_modes = parsed
 
     temp_explicit: float | None = None
     if "@" in raw:
@@ -66,9 +86,16 @@ def parse_external_spec(spec: str) -> tuple[str, float, str, str]:
             f"Unsupported external League opponent {spec!r}; supported: {sorted(SUPPORTED_EXTERNAL_BOTS)}"
         )
 
+    native_modes = {1, 2, 3} if base_name in MULTIMODE_EXTERNAL_BOTS else {1}
+    if explicit_modes is not None and not set(explicit_modes).issubset(native_modes):
+        raise ValueError(
+            f"External bot {base_name!r} only supports modes {sorted(native_modes)}, "
+            f"cannot restrict to {explicit_modes} in {spec!r}"
+        )
+
     if temp_explicit is None:
         temp = float(EXTERNAL_BOT_DEFAULT_TEMPS[base_name])
-        return base_name, temp, f"external_{base_name}", f"external://{base_name}"
+        return base_name, temp, f"external_{base_name}", f"external://{base_name}", explicit_modes
 
     t_tag = f"{temp_explicit:.4f}".rstrip("0").rstrip(".")
     if t_tag == "" or t_tag == "-0":
@@ -78,7 +105,14 @@ def parse_external_spec(spec: str) -> tuple[str, float, str, str]:
         float(temp_explicit),
         f"external_{base_name}_t{t_tag}",
         f"external://{base_name}@t{t_tag}",
+        explicit_modes,
     )
+
+
+def parse_external_spec(spec: str) -> tuple[str, float, str, str]:
+    """Parse an external League opponent spec into `(bot_name, temperature, entry_id, bundle_path)`."""
+    base_name, temp, entry_id, bundle_path, _modes = parse_external_spec_modes(spec)
+    return base_name, temp, entry_id, bundle_path
 
 
 def parse_bundle_mode_spec(spec: str | Path) -> tuple[str, list[int] | None]:
@@ -289,11 +323,21 @@ class PolicyZoo:
         *,
         initial_winrate: float = 0.25,
     ) -> ZooEntry:
-        """Register an external RLBot anchor (`element|necto|nexto|london|chronos`, optional `@t<temp>`)."""
-        base_name, _temp, entry_id, bundle_path = parse_external_spec(bot_name)
+        """Register an external RLBot anchor (`element|necto|nexto|london|chronos`, optional `@t<temp>` & `[modes]`)."""
+        base_name, _temp, entry_id, bundle_path, explicit_modes = parse_external_spec_modes(bot_name)
+        modes = (
+            explicit_modes
+            if explicit_modes is not None
+            else ([1, 2, 3] if base_name in MULTIMODE_EXTERNAL_BOTS else [1])
+        )
         if entry_id in self.entries:
-            return self.entries[entry_id]
-        modes = [1, 2, 3] if base_name in MULTIMODE_EXTERNAL_BOTS else [1]
+            existing = self.entries[entry_id]
+            if explicit_modes is not None and existing.supported_modes != modes:
+                existing.supported_modes = modes
+                for m in modes:
+                    existing.mode_stats.setdefault(m, _new_mode_stat(existing.ema_winrate))
+                self.save()
+            return existing
         entry = ZooEntry(
             entry_id=entry_id,
             bundle_path=bundle_path,

@@ -505,7 +505,7 @@ class FastExternalRunner:
         use_direct_controls: bool,
     ) -> _PendingExtBatch | None:
         """Launch ONE fused TorchScript-obs + BF16 GPU pass across ALL groups on `ext_stream` (zero sync!)."""
-        from rl.distill.fast_obs import _consts, get_chronos_obs_fused_fn
+        from rl.distill.fast_obs import _consts, build_london_obs_batch, get_chronos_obs_fused_fn
 
         if not any(c is not None for c in captures):
             return None
@@ -516,6 +516,7 @@ class FastExternalRunner:
         ]
 
         chr_items: list[tuple[int, Any, list[Any]]] = []
+        lon_items: list[tuple[int, Any, list[Any]]] = []
         for g_idx, cap in enumerate(captures):
             if cap is None:
                 continue
@@ -523,9 +524,14 @@ class FastExternalRunner:
                 extra_per_group[g_idx] = self.infer_group(cap, use_direct_controls=use_direct_controls)
                 continue
             chr_exts = [e for e in cap.active_externals if e.bot_name == "chronos" and e.assignments]
-            other_exts = [e for e in cap.active_externals if e.bot_name != "chronos" and e.assignments]
+            lon_exts = [e for e in cap.active_externals if e.bot_name == "london" and e.assignments]
+            other_exts = [
+                e for e in cap.active_externals if e.bot_name not in ("chronos", "london") and e.assignments
+            ]
             if chr_exts:
                 chr_items.append((g_idx, cap.raw_buf, chr_exts))
+            if lon_exts:
+                lon_items.append((g_idx, cap.raw_buf, lon_exts))
             if other_exts:
                 sub_cap = _FastExternalCapture(
                     group_idx=cap.group_idx,
@@ -538,68 +544,122 @@ class FastExternalRunner:
         pinned_idxs = torch.empty((0,), dtype=torch.int32)
         group_slices: list[tuple[int, torch.Tensor, int, int]] = []
 
-        if chr_items:
-            plan = self._get_or_build_chronos_plan(chr_items)
-            group_slices = plan.group_slices
-            # Stage ONLY the ~44 unique external arenas into contiguous pinned buffers (zero allocs!)
-            for gp in plan.groups:
-                rb = gp.raw_buf
-                torch.index_select(rb.ball, 0, gp.u_cpu, out=plan.pin_ball[gp.a_start : gp.a_end])
-                torch.index_select(rb.pads_canon, 0, gp.u_cpu, out=plan.pin_pads[gp.a_start : gp.a_end])
-                torch.index_select(
-                    rb.cars.reshape(-1, 32),
-                    0,
-                    gp.cars_flat_idx_cpu,
-                    out=plan.pin_cars_flat[gp.b_start * 6 : gp.b_end * 6],
-                )
-
-            cs = _consts(self.device)
-            obs_fn = get_chronos_obs_fused_fn()
+        if chr_items or lon_items:
             stream_ctx = (
                 torch.cuda.stream(self.ext_stream)
                 if (self.is_cuda and self.ext_stream is not None)
                 else contextlib.nullcontext()
             )
-            with stream_ctx:
-                ball_dev = plan.pin_ball.to(self.device, non_blocking=True)
-                cars_sel_dev = plan.pin_cars_flat.to(self.device, non_blocking=True).view(
-                    plan.total_players, 6, 32
-                )
-                pads_dev = plan.pin_pads.to(self.device, non_blocking=True)
+            idxs_parts: list[torch.Tensor] = []
+            cursor = 0
 
-                x_all, mx_all = obs_fn(
-                    ball_dev,
-                    cars_sel_dev,
-                    pads_dev,
-                    plan.a_idx_all_dev,
-                    plan.slot_valid_all_dev,
-                    plan.cmn_to_canon_dev,
-                    cs["pad_perm_4"],
-                    cs["pa_mx_sign"],
-                )
-                logits_all = _run_functional_mlp(x_all, self._mlp_cache["chronos"])
-                logits_all = torch.where(
-                    mx_all.unsqueeze(-1),
-                    logits_all.index_select(1, mirror_x_t),
-                    logits_all,
-                )
-                idxs_dev = _sample_unmasked_logits90_per_temp(logits_all, plan.t_all_dev).to(
-                    dtype=torch.int32
-                )
-                if self.is_cuda:
-                    if (
-                        self._pinned_out_buf is None
-                        or self._pinned_out_buf.shape[0] < plan.total_players
-                    ):
-                        self._pinned_out_buf = torch.empty(
-                            (max(plan.total_players, 256),), dtype=torch.int32, pin_memory=True
+            if chr_items:
+                plan = self._get_or_build_chronos_plan(chr_items)
+                for g_idx, fp_cpu, s, e in plan.group_slices:
+                    group_slices.append((g_idx, fp_cpu, cursor + s, cursor + e))
+                cursor += plan.total_players
+                # Stage ONLY the unique external arenas into contiguous pinned buffers (zero allocs!)
+                for gp in plan.groups:
+                    rb = gp.raw_buf
+                    torch.index_select(rb.ball, 0, gp.u_cpu, out=plan.pin_ball[gp.a_start : gp.a_end])
+                    torch.index_select(rb.pads_canon, 0, gp.u_cpu, out=plan.pin_pads[gp.a_start : gp.a_end])
+                    torch.index_select(
+                        rb.cars.reshape(-1, 32),
+                        0,
+                        gp.cars_flat_idx_cpu,
+                        out=plan.pin_cars_flat[gp.b_start * 6 : gp.b_end * 6],
+                    )
+
+                cs = _consts(self.device)
+                obs_fn = get_chronos_obs_fused_fn()
+                with stream_ctx:
+                    ball_dev = plan.pin_ball.to(self.device, non_blocking=True)
+                    cars_sel_dev = plan.pin_cars_flat.to(self.device, non_blocking=True).view(
+                        plan.total_players, 6, 32
+                    )
+                    pads_dev = plan.pin_pads.to(self.device, non_blocking=True)
+
+                    x_all, mx_all = obs_fn(
+                        ball_dev,
+                        cars_sel_dev,
+                        pads_dev,
+                        plan.a_idx_all_dev,
+                        plan.slot_valid_all_dev,
+                        plan.cmn_to_canon_dev,
+                        cs["pad_perm_4"],
+                        cs["pa_mx_sign"],
+                    )
+                    logits_all = _run_functional_mlp(x_all, self._mlp_cache["chronos"])
+                    logits_all = torch.where(
+                        mx_all.unsqueeze(-1),
+                        logits_all.index_select(1, mirror_x_t),
+                        logits_all,
+                    )
+                    idxs_parts.append(
+                        _sample_unmasked_logits90_per_temp(logits_all, plan.t_all_dev).to(dtype=torch.int32)
+                    )
+
+            if lon_items:
+                with stream_ctx:
+                    for g_idx, rb, lexts in lon_items:
+                        ball, cars, pads_cmn, remapped = self._slice_raw_to_device(rb, lexts)
+                        a_idx = (
+                            remapped[id(lexts[0])]
+                            if len(lexts) == 1
+                            else torch.cat([remapped[id(e)] for e in lexts], dim=0)
                         )
-                    pinned_idxs = self._pinned_out_buf[: plan.total_players]
-                    pinned_idxs.copy_(idxs_dev, non_blocking=True)
+                        p_idx = (
+                            lexts[0].local_p_idxs_dev
+                            if len(lexts) == 1
+                            else torch.cat([e.local_p_idxs_dev for e in lexts], dim=0)
+                        )
+                        fp_cpu = (
+                            lexts[0].flat_p_idxs_cpu
+                            if len(lexts) == 1
+                            else torch.cat([e.flat_p_idxs_cpu for e in lexts], dim=0)
+                        )
+                        t_vec = (
+                            torch.full(
+                                (len(lexts[0].assignments),),
+                                float(lexts[0].temperature),
+                                dtype=torch.float32,
+                                device=self.device,
+                            )
+                            if len(lexts) == 1
+                            else torch.cat(
+                                [
+                                    torch.full(
+                                        (len(e.assignments),),
+                                        float(e.temperature),
+                                        dtype=torch.float32,
+                                        device=self.device,
+                                    )
+                                    for e in lexts
+                                ],
+                                dim=0,
+                            )
+                        )
+                        x_lon = build_london_obs_batch(ball, cars, pads_cmn, a_idx, p_idx)
+                        logits_lon = _run_functional_mlp(x_lon, self._mlp_cache["london"])
+                        idxs_lon = _sample_unmasked_logits90_per_temp(logits_lon, t_vec).to(dtype=torch.int32)
+                        n_lon = int(idxs_lon.shape[0])
+                        idxs_parts.append(idxs_lon)
+                        group_slices.append((g_idx, fp_cpu, cursor, cursor + n_lon))
+                        cursor += n_lon
+
+            with stream_ctx:
+                idxs_all = idxs_parts[0] if len(idxs_parts) == 1 else torch.cat(idxs_parts, dim=0)
+                if self.is_cuda:
+                    if self._pinned_out_buf is None or self._pinned_out_buf.shape[0] < cursor:
+                        self._pinned_out_buf = torch.empty(
+                            (max(cursor, 256),), dtype=torch.int32, pin_memory=True
+                        )
+                    pinned_idxs = self._pinned_out_buf[:cursor]
+                    pinned_idxs.copy_(idxs_all, non_blocking=True)
                     done_event = torch.cuda.Event()
                     done_event.record(self.ext_stream)
                 else:
-                    pinned_idxs = idxs_dev.cpu()
+                    pinned_idxs = idxs_all.cpu()
 
         return _PendingExtBatch(
             group_slices=group_slices,
