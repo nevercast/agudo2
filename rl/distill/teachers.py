@@ -715,21 +715,38 @@ class DistillTeacher:
                     p_list = player_indices.tolist() if isinstance(player_indices, torch.Tensor) else list(player_indices)
                     raw_logits90 = self._raw_logits90_external(arena_states, p_list, am_dev, apply_mask=False)
 
-                # Marginalize unmasked DefaultAction(90) probabilities (T=1.0) onto physically
-                # equivalent legal Action90V2 indices BEFORE temperature scaling so `logits90`
-                # remains a consistent T=1.0 legal log-prob representation (softmax(logits90/T) == p90).
-                p_raw_t1 = F.softmax(raw_logits90, dim=-1)
-                p90_t1 = project_probs90_to_legal_mask(p_raw_t1, am_dev)
-                logits90_legal = torch.where(
-                    am_dev.bool(), p90_t1.clamp_min(1e-12).log(), torch.full_like(p90_t1, NEG_INF_MASK_VALUE)
-                )
+                # IMPORTANT: Apply temperature scaling to raw unmasked DefaultAction(90) logits BEFORE
+                # marginalizing onto physically equivalent legal Action90V2 indices!
+                # Marginalizing at T=1.0 first and then scaling by 1/T computes (sum_{i in S_j} exp(z_i))^(1/T),
+                # which amplifies equivalence-class cardinality |S_j|^(1/T) (up to 10^10x at T=0.10 for
+                # flat-logit GigaLearnCPP teachers like Chronos & GalactusV2!), hijacking airborne actions
+                # onto ground-steer action 6. Scaling first computes exact sum_{i in S_j} pi_T(i) with
+                # zero bucket-size distortion and preserves bit-identical behavior at T=1.0 (Nexto/London).
+                am_bool = am_dev.bool()
                 if use_fixed_temp:
-                    p90, temps, ent_b, ent_a = fixed_temperature_target(
-                        logits90_legal, am_dev.bool(), temperature=float(teacher_temp)
+                    t_val = float(teacher_temp)
+                    p_raw_t1 = F.softmax(raw_logits90, dim=-1)
+                    ent_b = -(p_raw_t1 * p_raw_t1.clamp_min(1e-12).log()).sum(dim=-1)
+                    p_raw_t = F.softmax(raw_logits90 / t_val, dim=-1)
+                    p90 = project_probs90_to_legal_mask(p_raw_t, am_bool)
+                    ent_a = -(p90 * p90.clamp_min(1e-12).log()).sum(dim=-1)
+                    temps = torch.full((raw_logits90.shape[0],), t_val, dtype=torch.float32, device=self.device)
+                    logits90_legal = torch.where(
+                        am_bool,
+                        p90.clamp_min(1e-12).log() * t_val,
+                        torch.full_like(p90, NEG_INF_MASK_VALUE),
                     )
                 else:
-                    p90, temps, ent_b, ent_a = solve_entropy_capped_temperature(
-                        logits90_legal, am_dev.bool(), h_max=h_max, t_min=t_min
+                    all_legal = torch.ones_like(am_bool)
+                    p_raw_t, temps, ent_b, _ = solve_entropy_capped_temperature(
+                        raw_logits90, all_legal, h_max=h_max, t_min=t_min
+                    )
+                    p90 = project_probs90_to_legal_mask(p_raw_t, am_bool)
+                    ent_a = -(p90 * p90.clamp_min(1e-12).log()).sum(dim=-1)
+                    logits90_legal = torch.where(
+                        am_bool,
+                        p90.clamp_min(1e-12).log() * temps.unsqueeze(-1),
+                        torch.full_like(p90, NEG_INF_MASK_VALUE),
                     )
                 idxs = p90.argmax(dim=-1).cpu().numpy().astype(np.int32)
                 ctrls = ACTION_TABLE_90[idxs].copy()

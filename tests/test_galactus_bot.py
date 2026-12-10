@@ -195,3 +195,45 @@ def test_galactus_and_chronos_distill_teacher_multimode_parity():
         assert torch.isfinite(out_c.target_probs).all()
         assert torch.allclose(out_c.target_probs.sum(dim=-1), torch.ones(total_p), atol=1e-4)
 
+    # Regression guard: temperature scaling MUST occur BEFORE Action90V2 equivalence-class projection
+    # so flat-logit teachers (Chronos T=0.15, Galactus T=0.10) never have airborne actions hijacked
+    # onto ground-steer action 6 by |S_j|^(1/T) bucket-size amplification!
+    grp, buf = make_sim_group(
+        num_arenas=1, team_size=1, base_seed=99000, num_threads=1,
+        tick_skip=8, action_delay=7, collision_meshes_dir="assets",
+        pin_memory=False, use_direct_controls=True,
+    )
+    grp.reset_all()
+    raw_buf = RawStateBuffers(grp)
+    a_idx = torch.tensor([0, 0], dtype=torch.long)
+    p_idx = torch.tensor([0, 1], dtype=torch.long)
+    airborne_checked = 0
+    airborne_matched = 0
+    for _ in range(18):
+        raw_buf.capture(grp)
+        rs = raw_buf.to_device(torch.device("cpu"))
+        out = tc.denoised_targets(
+            entities=buf.entities, entity_mask=buf.entity_mask, action_mask=buf.action_mask,
+            raw_states=rs, arena_indices=a_idx, player_indices=p_idx,
+            target_action_space="discrete90", teacher_temp=0.15,
+        )
+        st = grp.get_arena_state(0)
+        a_raw = int(
+            tc.bot.act_batch_world_logits([st], [0], buf.action_mask[0:1], use_last_controls=True)
+            .argmax(dim=-1)
+            .item()
+        )
+        a_proj = int(out.target_probs[0].argmax().item())
+        if not st["cars"][0]["is_on_ground"]:
+            airborne_checked += 1
+            assert a_proj != 6, "Airborne speedflip action was hijacked onto ground-steer action 6!"
+            if a_proj == a_raw:
+                airborne_matched += 1
+        buf.controls[0] = torch.from_numpy(out.controls[0])
+        buf.controls[1] = torch.from_numpy(out.controls[1])
+        grp.step_first_half_async(); grp.sync()
+        grp.step_second_half_async(); grp.sync()
+    assert airborne_checked >= 6 and airborne_matched >= airborne_checked - 1, (
+        f"Airborne speedflip projection mismatch: matched {airborne_matched}/{airborne_checked}"
+    )
+
