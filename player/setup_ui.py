@@ -646,11 +646,25 @@ class MatchSetupWidget(QtWidgets.QWidget):
 
         blue_default = default_bot_id(
             self.specs,
-            ("ckpt:checkpoints/gen4_2b_final", "ckpt:checkpoints/gen4_phasec_winner", "ext:nexto", "script:atba"),
+            (
+                "ckpt:tier2_ablations/checkpoints/t2_21b_exp",
+                "ckpt:tier2_ablations/checkpoints/t2_21a_mmd_003",
+                "ckpt:phase4_core/checkpoints/gen5_core_4b",
+                "ckpt:checkpoints/gen4_2b_final",
+                "ckpt:checkpoints/gen4_phasec_winner",
+                "ext:nexto",
+                "script:atba",
+            ),
         )
         orange_default = default_bot_id(
             self.specs,
-            ("ext:nexto", "ext:ripple", "ckpt:checkpoints/gen4_2b_1000m", "script:atba"),
+            (
+                "ckpt:tier2_ablations/checkpoints/t2_21b_ctrl",
+                "ext:nexto",
+                "ext:ripple",
+                "ckpt:checkpoints/gen4_2b_1000m",
+                "script:atba",
+            ),
         )
 
         self.blue_card = _TeamCard("Blue", "#3B82F6", (59, 130, 246), self.specs, blue_default)

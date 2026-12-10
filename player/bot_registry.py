@@ -228,14 +228,29 @@ def _discover_checkpoint_specs(repo_root: Path) -> list[BotSpec]:
             pass
         step_str = _format_step(meta.get("step", 0))
         folder = bundle_dir.name
-        is_primary = rel.startswith("checkpoints/")
+        is_gen5_primary = (
+            rel.startswith("tier2_ablations/checkpoints/")
+            or rel.startswith("phase4_core/checkpoints/")
+        )
+        is_primary = is_gen5_primary or rel.startswith("checkpoints/")
         prefix = "Agudo2" if is_primary else "Zoo Seed"
         label = f"{prefix}: {folder}" + (f" ({step_str})" if step_str and step_str != "0" else "")
         action_space = str(meta.get("action_space", "discrete90"))
         desc = f"EntityTx CPU checkpoint ({action_space}) — {rel}"
-        priority = 0 if is_primary else 1
-        # Prefer gen4_2b_final / gen4_phasec_winner near the top
-        sort_key = ("0_" + folder) if "final" in folder or "winner" in folder else ("1_" + folder)
+        if rel.startswith("tier2_ablations/checkpoints/"):
+            priority = 0
+            # Sort newest Tier-2 arms (21b before 21a) at the top
+            sort_key = ("0_" if "21b" in folder else "1_") + folder
+        elif rel.startswith("phase4_core/checkpoints/"):
+            priority = 1
+            sort_key = ("0_" if folder.endswith("_4b") else "1_") + folder
+        elif rel.startswith("checkpoints/"):
+            priority = 2
+            # Prefer gen4_2b_final / gen4_phasec_winner near the top of legacy checkpoints
+            sort_key = ("0_" + folder) if "final" in folder or "winner" in folder else ("1_" + folder)
+        else:
+            priority = 3
+            sort_key = folder
         found.append(
             (
                 priority,
