@@ -1231,6 +1231,18 @@ class GalactusBot:
 # ---------------------------------------------------------------------------
 # 4) External Benchmark Bot: Nexto (TorchScript Transformer + 90-action lookup)
 # ---------------------------------------------------------------------------
+_NEXTO_KICKOFF_NUMPY: np.ndarray = np.array(
+    [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]] * (11 * 4)
+    + [[1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]] * (4 * 4)
+    + [[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0]] * (2 * 4)
+    + [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]] * (1 * 4)
+    + [[1.0, 0.0, -0.7, 0.8, 0.0, 1.0, 1.0, 0.0]] * (1 * 4)
+    + [[1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]] * (13 * 4)
+    + [[1.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0]] * (10 * 4),
+    dtype=np.float32,
+)
+
+
 class NextoBot:
     """Standalone PyTorch adapter for Nexto v2 directly over sim_core RocketSim states."""
 
@@ -1244,19 +1256,37 @@ class NextoBot:
         *,
         device: str | torch.device = "cpu",
         temperature: float = 0.0,
+        hardcoded_kickoffs: bool = False,
+        stochastic_kickoffs: bool = False,
+        seed: int = 0,
     ) -> None:
         # Nexto's traced TorchScript graph hardcodes `torch.device("cpu")` on internal
-        self.temperature = max(0.0, float(temperature))
         # action-embedding constants, so it must always execute on CPU (also fastest at B=1).
         del device
+        self.temperature = max(0.0, float(temperature))
+        self.hardcoded_kickoffs = bool(hardcoded_kickoffs)
+        self.stochastic_kickoffs = bool(stochastic_kickoffs)
+        # Official RLBot Nexto's hardcoded kickoff has 4-tick (30 Hz) jump/flip steps while its
+        # neural net runs at tick_skip=8 (15 Hz). Use 4-tick cadence only when scripted KO is enabled.
+        self.native_tick_skip = 4 if self.hardcoded_kickoffs else 8
+        self.native_action_delay = 0 if self.hardcoded_kickoffs else 7
+        self.is_factored = bool(self.hardcoded_kickoffs)
         self.device = torch.device("cpu")
         self.actor = torch.jit.load(str(model_path), map_location=self.device)
         self.actor.eval()
         self._prev_action = np.zeros(8, dtype=np.float32)
+        self._last_nn_ctrl = np.zeros(8, dtype=np.float32)
         self._pad_map: list[int] | None = None
+        self._kickoff_index: int = -1
+        self._step_calls: int = 0
+        self._rng = torch.Generator(device="cpu")
+        self._rng.manual_seed(int(seed) & 0x7FFFFFFF)
 
     def reset(self) -> None:
         self._prev_action.fill(0.0)
+        self._last_nn_ctrl.fill(0.0)
+        self._kickoff_index = -1
+        self._step_calls = 0
 
     def build_obs(
         self,
@@ -1368,6 +1398,86 @@ class NextoBot:
         idxs = _sample_logits(out.reshape(len(arena_states), -1), self.temperature).cpu().numpy().astype(np.int32)
         return idxs, ACTION_TABLE_90[idxs].copy()
 
+    def _sample_action_idx(self, logits: torch.Tensor, temp: float) -> int:
+        if temp <= 0.0:
+            return int(torch.argmax(logits).item())
+        probs = torch.softmax(logits.float() / float(temp), dim=-1)
+        return int(torch.multinomial(probs, num_samples=1, generator=self._rng).item())
+
+    @staticmethod
+    def _is_kickoff_ball(arena_state: dict[str, Any]) -> bool:
+        bpos = arena_state["ball"]["pos"]
+        return abs(float(bpos[0])) < 1e-3 and abs(float(bpos[1])) < 1e-3
+
+    def _maybe_hardcoded_kickoff(self, arena_state: dict[str, Any], player_idx: int) -> np.ndarray | None:
+        """Exact port of official RLBot Nexto `maybe_do_kickoff` (closest car / left goes)."""
+        if not self._is_kickoff_ball(arena_state):
+            self._kickoff_index = -1
+            return None
+
+        if self._kickoff_index >= 0:
+            self._kickoff_index += self.native_tick_skip
+        elif self._kickoff_index == -1:
+            cars = arena_state["cars"]
+            ego = cars[player_idx]
+            ego_team = int(ego["team"])
+            bpos = np.array([float(arena_state["ball"]["pos"][0]), float(arena_state["ball"]["pos"][1])])
+            positions = np.array([[float(c["pos"][0]), float(c["pos"][1])] for c in cars], dtype=np.float64)
+            dists = np.linalg.norm(positions - bpos[None, :], axis=1)
+            is_taker = False
+            if abs(float(dists.min()) - float(dists[player_idx])) <= 10.0:
+                is_taker = True
+                for idx in np.argsort(dists):
+                    idx_i = int(idx)
+                    if (
+                        abs(float(dists[idx_i]) - float(dists[player_idx])) <= 10.0
+                        and int(cars[idx_i]["team"]) == ego_team
+                        and idx_i != player_idx
+                    ):
+                        is_left = (
+                            positions[idx_i, 0] < positions[player_idx, 0]
+                            if ego_team == 0
+                            else positions[idx_i, 0] > positions[player_idx, 0]
+                        )
+                        if not is_left:
+                            is_taker = False  # Left goes
+            self._kickoff_index = 0 if is_taker else -2
+
+        if 0 <= self._kickoff_index < len(_NEXTO_KICKOFF_NUMPY):
+            ctrl = _NEXTO_KICKOFF_NUMPY[self._kickoff_index].copy()
+            self._prev_action = ctrl.copy()
+            return ctrl
+        return None
+
+    @torch.no_grad()
+    def act_controls(
+        self,
+        arena_state: dict[str, Any],
+        player_idx: int,
+        entity_obs: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> np.ndarray:
+        del entity_obs, entity_mask, action_mask
+        is_ko = self._is_kickoff_ball(arena_state)
+        run_nn = (not self.hardcoded_kickoffs) or ((self._step_calls % 2) == 0)
+        if run_nn:
+            obs = self.build_obs(arena_state, player_idx)
+            out, _ = self.actor(obs)
+            logits = out.reshape(-1).cpu()
+            # Official RLBot Nexto uses beta=0.5 (T=1.0) during kickoff when stochastic_kickoffs=True
+            eff_temp = 1.0 if (self.stochastic_kickoffs and is_ko) else self.temperature
+            idx = self._sample_action_idx(logits, eff_temp)
+            self._last_nn_ctrl = ACTION_TABLE_90[idx].copy()
+            self._prev_action = self._last_nn_ctrl.copy()
+        self._step_calls += 1
+
+        if self.hardcoded_kickoffs:
+            ko_ctrl = self._maybe_hardcoded_kickoff(arena_state, player_idx)
+            if ko_ctrl is not None:
+                return ko_ctrl
+        return self._last_nn_ctrl.copy()
+
     @torch.no_grad()
     def act(
         self,
@@ -1380,7 +1490,9 @@ class NextoBot:
         obs = self.build_obs(arena_state, player_idx)
         out, _ = self.actor(obs)
         logits = out.reshape(-1).cpu()
-        idx = int(_sample_logits(logits, self.temperature).item())
+        is_ko = self._is_kickoff_ball(arena_state)
+        eff_temp = 1.0 if (self.stochastic_kickoffs and is_ko) else self.temperature
+        idx = self._sample_action_idx(logits, eff_temp)
         self._prev_action = ACTION_TABLE_90[idx].copy()
         return idx
 

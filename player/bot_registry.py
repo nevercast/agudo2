@@ -310,12 +310,17 @@ def discover_bots(
             )
         )
     if (tp / "ripple" / "ripple-v1.1.onnx").is_file():
+        has_bcm = (tp / "ripple" / "ripple-v1.1-bcm.onnx").is_file()
         specs.append(
             BotSpec(
                 bot_id="ext:ripple",
-                display_name="Ripple v1.1 (ONNX 30Hz)",
+                display_name="Ripple v1.1 (ONNX 30Hz + BCM)" if has_bcm else "Ripple v1.1 (ONNX 30Hz)",
                 category="External Neural",
-                description="Rolv-Arild's Ripple v1.1 ONNX bot (CPU, native 30Hz cadence, 1v1–3v3)",
+                description=(
+                    "Rolv-Arild's Ripple v1.1 ONNX bot (CPU, KL+BCM mode, stochastic kickoffs, native 30Hz, 1v1–3v3)"
+                    if has_bcm
+                    else "Rolv-Arild's Ripple v1.1 ONNX bot (CPU, native 30Hz cadence, 1v1–3v3)"
+                ),
                 path=str(tp / "ripple" / "ripple-v1.1.onnx"),
                 supports_multicar_native=True,
             )
@@ -324,9 +329,9 @@ def discover_bots(
         specs.append(
             BotSpec(
                 bot_id="ext:nexto",
-                display_name="Nexto v2",
+                display_name="Nexto v2 (RLBot KO)",
                 category="External Neural",
-                description="Nexto v2 TorchScript transformer (CPU, 1v1–3v3 & uneven)",
+                description="Nexto v2 TorchScript transformer (CPU, official RLBot scripted + stochastic kickoffs, 1v1–3v3)",
                 path=str(tp / "nexto" / "nexto-model.pt"),
                 supports_multicar_native=True,
             )
@@ -500,18 +505,34 @@ def instantiate_bot(
 
     if bid == "ext:ripple":
         assert spec.path is not None
-        mode = RippleActionMode.DETERMINISTIC if is_det else RippleActionMode.STOCHASTIC
+        bcm_path = Path(spec.path).with_name("ripple-v1.1-bcm.onnx")
+        if bcm_path.is_file():
+            # Match official RLBot Ripple: BCM-guided KL action selection + stochastic kickoffs
+            mode = RippleActionMode.KL
+            base_arg: Path | None = bcm_path
+        else:
+            mode = RippleActionMode.DETERMINISTIC if is_det else RippleActionMode.STOCHASTIC
+            base_arg = None
         return RippleBot(
             model_path=spec.path,
+            base_path=base_arg,
             mode=mode,
             temperature=eff_temp,
+            stochastic_kickoffs=True,
             seed=int(seed),
             collision_meshes_dir=root / "assets",
         )
 
     if bid == "ext:nexto":
         assert spec.path is not None
-        return NextoBot(spec.path, device="cpu", temperature=eff_temp)
+        return NextoBot(
+            spec.path,
+            device="cpu",
+            temperature=eff_temp,
+            hardcoded_kickoffs=True,
+            stochastic_kickoffs=True,
+            seed=int(seed),
+        )
 
     if bid == "ext:necto":
         assert spec.path is not None
