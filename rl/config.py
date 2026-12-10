@@ -148,11 +148,14 @@ class CurriculumConfig:
     sfl_interval_iters: int = 500
     sfl_candidates_per_mode: int = 128
     sfl_rollouts_per_candidate: int = 4
-    sfl_top_k_per_mode: int = 48
+    sfl_top_k_per_mode: int = 256
     sfl_explore_floor: float = 0.20
     sfl_active_pool_size: int = 2000
     sfl_eval_max_seconds: float = 25.0
     sfl_eval_temperature: float = 1.0
+    sfl_opponent_temperature: float = 0.15
+    sfl_max_drill_fraction: float = 0.18
+    sfl_bucket_weights: list[list[float]] | None = None
 
 
 @dataclass
@@ -177,6 +180,7 @@ class LeagueConfig:
     vram_cache_max_entries: int = 48      # Max cached opponent actor weight dicts in cache_device (0=disabled)
     cache_device: str = "auto"            # auto (VRAM on CUDA, RAM on CPU) | cuda | cpu
     seed_bundles: list[str] = field(default_factory=list)
+    historical_bundles: list[str] = field(default_factory=list)  # Optional pre-seeded kind=='historical' bundles (self-ancestors)
     exploiter_bundles: list[str] = field(default_factory=list)  # Optional kind=='exploiter' bundles (AlphaStar Main Exploiters)
     external_opponents: list[str] = field(default_factory=list)  # e.g. ["element", "necto", "nexto", "london"]
     external_arena_fraction: float = 0.08 # Capped arena share for real external bots (e.g. ~40 of 512)

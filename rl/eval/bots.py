@@ -1111,6 +1111,8 @@ class GalactusBot:
         arena_state: dict[str, Any],
         player_idx: int,
         prev_action: np.ndarray | None = None,
+        *,
+        shuffle_slots: bool = True,
     ) -> np.ndarray:
         """Build exact GalactusOBS(maxPlayers=3) 258-float observation vector."""
         cars = arena_state["cars"]
@@ -1183,8 +1185,12 @@ class GalactusBot:
             opponents.append([0.0] * 29)
 
         # Match GalactusOBS slot-shuffling invariance across teammate/opponent slots
-        tm_order = self._rng.permutation(len(teammates))
-        op_order = self._rng.permutation(len(opponents))
+        if shuffle_slots:
+            tm_order = self._rng.permutation(len(teammates))
+            op_order = self._rng.permutation(len(opponents))
+        else:
+            tm_order = range(len(teammates))
+            op_order = range(len(opponents))
         for k in tm_order:
             out.extend(teammates[int(k)])
         for k in op_order:

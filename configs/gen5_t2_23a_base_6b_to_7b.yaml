@@ -128,26 +128,23 @@ curriculum:
   snapshot_bank_path: null
   group_snapshot_banks: null
   group_snapshot_buckets:
-    # 1v1: 5 SSL tactical buckets + 4 gameplay-audit drills
+    # 1v1: 5 SSL tactical buckets + 3 non-kickoff gameplay-audit drills (drills capped <= 18%)
     - - data/kaggle_replays_v2/bucket_aerial_backboard.bin
       - data/kaggle_replays_v2/bucket_close_inflection.bin
       - data/kaggle_replays_v2/bucket_reverse_ladder.bin
       - data/kaggle_replays_v2/bucket_supersonic_transition.bin
       - data/kaggle_replays_v2/bucket_wall_play.bin
       - data/kaggle_replays_v2/drill_goal_line_slow_roller_1v1.bin
-      - data/kaggle_replays_v2/drill_diagonal_kickoff_1v1.bin
       - data/kaggle_replays_v2/drill_demo_pressure_1v1.bin
       - data/kaggle_replays_v2/drill_dribble_bump_defense_1v1.bin
-    # 2v2: SSL subgames + 4 gameplay-audit drills
+    # 2v2: SSL subgames (>=82%) + 3 non-kickoff gameplay-audit drills (<=18%)
     - - data/kaggle_replays/subgames_2v2.bin
       - data/kaggle_replays_v2/drill_goal_line_slow_roller_2v2.bin
-      - data/kaggle_replays_v2/drill_diagonal_kickoff_2v2.bin
       - data/kaggle_replays_v2/drill_demo_pressure_2v2.bin
       - data/kaggle_replays_v2/drill_dribble_bump_defense_2v2.bin
-    # 3v3: SSL subgames + 4 gameplay-audit drills
+    # 3v3: SSL subgames (>=82%) + 3 non-kickoff gameplay-audit drills (<=18%)
     - - data/kaggle_replays/subgames_3v3.bin
       - data/kaggle_replays_v2/drill_goal_line_slow_roller_3v3.bin
-      - data/kaggle_replays_v2/drill_diagonal_kickoff_3v3.bin
       - data/kaggle_replays_v2/drill_demo_pressure_3v3.bin
       - data/kaggle_replays_v2/drill_dribble_bump_defense_3v3.bin
   group_kickoff_weights: [0.40, 0.35, 0.35]
@@ -159,16 +156,18 @@ curriculum:
   max_ball_z: null
   phi_replay_pbrs_path: null
   phi_replay_pbrs_weight: 0.0
-  # SFL Learnability Curriculum (strict single variable toggled via --set curriculum.sfl_enabled=true)
+  # SFL v2 Learnability Curriculum (strict single variable toggled via --set curriculum.sfl_enabled=true)
   sfl_enabled: false
-  sfl_interval_iters: 500
-  sfl_candidates_per_mode: 128
+  sfl_interval_iters: 800
+  sfl_candidates_per_mode: 512
   sfl_rollouts_per_candidate: 4
-  sfl_top_k_per_mode: 48
+  sfl_top_k_per_mode: 256
   sfl_explore_floor: 0.20
   sfl_active_pool_size: 2000
   sfl_eval_max_seconds: 25.0
   sfl_eval_temperature: 1.0
+  sfl_opponent_temperature: 0.15
+  sfl_max_drill_fraction: 0.18
 
 league:
   enabled: true
@@ -196,6 +195,7 @@ league:
     - runs/zoo_seeds/distil_element_d90@1
     - runs/zoo_seeds/distil_london_d90_v2_r1@1
     - runs/zoo_seeds/challenger_chronos_d90_stage2_109m@1
+  historical_bundles:
     - runs/tier2_ablations/checkpoints/t2_21a_ctrl@1,2,3
     - runs/tier2_ablations/checkpoints/t2_21a_mmd_001@1,2,3
     - runs/tier2_ablations/checkpoints/t2_21b_ctrl@1,2,3

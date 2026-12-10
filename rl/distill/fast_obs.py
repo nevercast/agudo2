@@ -1,8 +1,8 @@
-"""Zero-dict, vectorized GPU/PyTorch observation builders for all 5 external bots.
+"""Zero-dict, vectorized GPU/PyTorch observation builders for external bots.
 
 Replaces per-arena Python dict construction (`SimGroup.get_arena_state`) and Python
-per-car / per-pad observation loops (`build_obs_225`, `build_obs_109`, `build_obs_107`,
-`NextoBot.build_obs`, `NectoBot.build_obs`) with:
+per-car / per-pad observation loops (`build_obs_225`, `build_obs_258`, `build_obs_109`,
+`build_obs_107`, `NextoBot.build_obs`, `NectoBot.build_obs`) with:
   1. Single GIL-released Rust call `SimGroup.fill_raw_states(...)` (<0.05 ms for 128 arenas).
   2. Vectorized PyTorch tensor obs builders running on GPU/CPU (~0.15 ms for B=256).
 
@@ -11,6 +11,7 @@ Verified to <1e-5 max absolute difference against the reference Python builders 
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,10 @@ import torch
 from rl.eval.bots import (
     BOOST_PAD_MIRROR_X,
     COMMON_BOOST_LOCATIONS,
+    _GALACTUS_BALL_PRED_TICKS,
+    _GALACTUS_BIG_BOOST_DIST_GATE_SQ,
+    _GALACTUS_BIG_BOOST_PAD_INDICES,
+    _GALACTUS_PRED_REFRESH_TICKS,
     _build_pad_index_map,
 )
 from sim_core import NUM_BOOST_PADS
@@ -71,6 +76,7 @@ def _consts(device: torch.device) -> dict[str, torch.Tensor]:
             "nexto_invert": _NEXTO_INVERT.to(device),
             "necto_norm": _NECTO_NORM.to(device),
             "necto_invert": _NECTO_INVERT.to(device),
+            "galactus_big_idx": torch.tensor(_GALACTUS_BIG_BOOST_PAD_INDICES, dtype=torch.long, device=device),
         }
         _CONST_CACHE[device] = c
     return c
@@ -540,3 +546,164 @@ def build_necto_obs_batch(
     kv = qkv.clone()
     kv[:, :, 5:11] = kv[:, :, 5:11] - q[:, :, 5:11]
     return q, kv, mask
+
+
+class BatchedGalactusBallPredictor:
+    """Per-arena cached RocketSim ball trajectory predictor for fast batched GalactusV2 obs.
+
+    Uses a single lightweight `_RocketSimBallPredictor(tick_skip=2, ball_steps=3)` arena
+    and caches per-arena `[A, num_slices, 6]` free-flight trajectories, refreshing an arena
+    only every 32 ticks or when a car touch / reset causes >8 uu pos or >15 uu/s vel divergence.
+    All `2 * team_size` players in an arena share the exact same ball trajectory.
+    """
+
+    def __init__(self, collision_meshes_dir: str | Path = "assets") -> None:
+        self._collision_meshes_dir = Path(collision_meshes_dir)
+        self._pred: Any = None
+        self._cache: np.ndarray | None = None  # [A, num_slices, 6] float32
+        self._age_ticks: np.ndarray | None = None  # [A] int32
+
+    def _ensure_pred(self) -> Any:
+        if self._pred is None:
+            from rl.eval.ripple import _RocketSimBallPredictor
+
+            self._pred = _RocketSimBallPredictor(
+                tick_skip=2,
+                ball_steps=3,
+                collision_meshes_dir=self._collision_meshes_dir,
+            )
+        return self._pred
+
+    def reset(self) -> None:
+        self._cache = None
+        self._age_ticks = None
+        if self._pred is not None:
+            self._pred.clear()
+
+    def update(self, ball_cpu: torch.Tensor, *, step_ticks: int = 8) -> torch.Tensor:
+        """Return `[A, 5, 6]` float32 ball prediction samples at `{+30, +60, +120, +180, +240}` ticks."""
+        pred = self._ensure_pred()
+        b_np = ball_cpu.detach().cpu().numpy()
+        n_arenas = int(b_np.shape[0])
+        num_slices = int(pred.num_slices)
+
+        if self._cache is None or self._cache.shape[0] != n_arenas:
+            self._cache = np.zeros((n_arenas, num_slices, 6), dtype=np.float32)
+            self._age_ticks = np.full((n_arenas,), _GALACTUS_PRED_REFRESH_TICKS + 1, dtype=np.int32)
+        else:
+            assert self._age_ticks is not None
+            self._age_ticks += int(step_ticks)
+
+        assert self._cache is not None and self._age_ticks is not None
+        out = np.zeros((n_arenas, len(_GALACTUS_BALL_PRED_TICKS), 6), dtype=np.float32)
+        for a in range(n_arenas):
+            age = int(self._age_ticks[a])
+            cur = b_np[a]
+            need_refresh = age < 0 or age >= _GALACTUS_PRED_REFRESH_TICKS
+            if not need_refresh:
+                age_sl = age // 2
+                if age_sl >= num_slices:
+                    need_refresh = True
+                else:
+                    exp = self._cache[a, age_sl]
+                    if (
+                        np.max(np.abs(exp[0:3] - cur[0:3])) > 8.0
+                        or np.max(np.abs(exp[3:6] - cur[3:6])) > 15.0
+                    ):
+                        need_refresh = True
+            if need_refresh:
+                pred.reset_slices(cur.astype(np.float64, copy=False))
+                self._cache[a] = pred.predictions[:, :6].astype(np.float32, copy=False)
+                self._age_ticks[a] = 0
+                age = 0
+            for k, sample_tick in enumerate(_GALACTUS_BALL_PRED_TICKS):
+                sl = (sample_tick + max(0, age)) // 2
+                if sl < num_slices:
+                    out[a, k] = self._cache[a, sl]
+        return torch.from_numpy(out)
+
+
+@torch.no_grad()
+def build_galactus_obs_batch(
+    ball: torch.Tensor,             # [A, 9]
+    cars: torch.Tensor,             # [A, P, 32]
+    pads_cmn: torch.Tensor,         # [A, 34, 2]
+    ball_pred_5x6: torch.Tensor,    # [A, 5, 6] (raw world pos/vel at +30,+60,+120,+180,+240 ticks)
+    arena_idxs: torch.Tensor,       # [B] long
+    player_idxs: torch.Tensor,      # [B] long
+) -> torch.Tensor:
+    """Vectorized GalactusOBS(maxPlayers=3) [B, 258] matching `GalactusBot.build_obs_258(..., shuffle_slots=False)`."""
+    device = ball.device
+    bsz = int(arena_idxs.shape[0])
+    p_per = int(cars.shape[1])
+    team_size = p_per // 2
+    cs = _consts(device)
+
+    ego = cars[arena_idxs, player_idxs]  # [B, 32]
+    inv = ego[:, 0] > 0.5                # [B]
+    s_vec, s_ra = _xform_signs(inv, None)
+
+    b_sel = ball[arena_idxs]             # [B, 9]
+    b_pos = b_sel[:, 0:3] * s_vec
+    b_vel = b_sel[:, 3:6] * s_vec
+    b_ang = b_sel[:, 6:9] * s_ra
+
+    pa = ego[:, 24:32]                   # [B, 8]
+
+    # Boost pad timers: 1.0 if active else 1/(1+cooldown), reversed for Orange
+    p_sel = pads_cmn[arena_idxs]         # [B, 34, 2]
+    p_act_raw = p_sel[..., 0] > 0.5      # [B, 34]
+    pad_vals = torch.where(p_act_raw, torch.ones_like(p_sel[..., 0]), 1.0 / (1.0 + p_sel[..., 1]))
+    pad_rev = cs["pad_rev"]
+    inv_u = inv.unsqueeze(-1)
+    pad_obs = torch.where(inv_u, pad_vals.index_select(1, pad_rev), pad_vals)
+    pad_active = torch.where(inv_u, p_act_raw.index_select(1, pad_rev), p_act_raw)
+
+    # Relative location of nearest active big boost pad within 1500 uu (2D)
+    big_idx = cs["galactus_big_idx"]                      # [6]
+    big_active = pad_active.index_select(1, big_idx)      # [B, 6]
+    big_locs = cs["pad_locs"].index_select(0, big_idx)    # [6, 3]
+    ego_pos = ego[:, 1:4] * s_vec                         # [B, 3]
+    rel_big = big_locs.unsqueeze(0) - ego_pos.unsqueeze(1)  # [B, 6, 3]
+    d2 = rel_big[..., 0] * rel_big[..., 0] + rel_big[..., 1] * rel_big[..., 1]  # [B, 6]
+    valid_big = big_active & (d2 <= _GALACTUS_BIG_BOOST_DIST_GATE_SQ)
+    d2_masked = torch.where(valid_big, d2, torch.full_like(d2, 1e18))
+    best_i = d2_masked.argmin(dim=-1)                     # [B]
+    has_big = valid_big.any(dim=-1)                       # [B]
+    batch_ar = torch.arange(bsz, device=device)
+    best_rel = rel_big[batch_ar, best_i] * has_big.unsqueeze(-1).float()  # [B, 3]
+
+    # 6 padded player slots: [ego, tm0, tm1, opp0, opp1, opp2]
+    slot_idx_tbl, slot_valid_tbl = _build_chronos_slot_table(team_size, device)
+    slot_lps = slot_idx_tbl[player_idxs]                  # [B, 6]
+    slot_valid = slot_valid_tbl[player_idxs]              # [B, 6]
+    cars_sel = cars[arena_idxs.unsqueeze(-1), slot_lps]   # [B, 6, 32]
+    p_enc = _encode_advanced_players_29(
+        cars_sel,
+        b_pos.unsqueeze(1),
+        b_vel.unsqueeze(1),
+        s_vec.unsqueeze(1),
+        s_ra.unsqueeze(1),
+    )
+    p_enc = p_enc * slot_valid.unsqueeze(-1).float()
+
+    # 5 RocketSim ball prediction samples (30 floats)
+    bp = ball_pred_5x6[arena_idxs]                        # [B, 5, 6]
+    s_vec_u = s_vec.unsqueeze(1)                          # [B, 1, 3]
+    bp_pos = (bp[..., 0:3] * s_vec_u) / 5000.0
+    bp_vel = (bp[..., 3:6] * s_vec_u) / 2300.0
+    bp_obs = torch.cat([bp_pos, bp_vel], dim=-1).reshape(bsz, 30)
+
+    return torch.cat(
+        [
+            b_pos / 5000.0,
+            b_vel / 2300.0,
+            b_ang / 3.0,
+            pa,
+            pad_obs,
+            best_rel / 5000.0,
+            p_enc.reshape(bsz, 174),
+            bp_obs,
+        ],
+        dim=-1,
+    )

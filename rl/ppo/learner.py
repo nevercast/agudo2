@@ -28,6 +28,33 @@ from rl.ppo.gae import (
 )
 
 
+def actor_alive_mask(entities: torch.Tensor) -> torch.Tensor:
+    """Return float32 mask (1.0 alive or pre-respawn, 0.0 demoed with timer > 0.126s).
+
+    While a car is demolished (3.0s / ~45 steps), RocketSim ignores control inputs so
+    actor PG/entropy/KL updates on those frames are pure exogenous noise. Leaving the
+    final 1-2 pre-respawn steps active (`demo_respawn_timer/3.0 <= 0.042`, i.e. <= 0.126s)
+    preserves action preparation for `action_delay=7, tick_skip=8`.
+    Critic loss and GAE stay 100% active on demoed frames so V(s_demoed, tau) learns demo cost.
+    """
+    is_demoed = entities[..., 0, 21] > 0.5
+    waiting_respawn = entities[..., 0, 22] > 0.042
+    return (~(is_demoed & waiting_respawn)).to(dtype=torch.float32)
+
+
+def _demo_masked_actor_weights(mb_weights: torch.Tensor, entities: torch.Tensor) -> torch.Tensor:
+    """Apply demolition actor-mask to `mb_weights` while preserving microbatch weight sum."""
+    w_base = mb_weights.float()
+    w_raw = w_base * actor_alive_mask(entities)
+    w_sum = w_raw.sum()
+    target_sum = w_base.sum()
+    return torch.where(
+        w_sum > 1e-8,
+        w_raw * (target_sum / w_sum.clamp_min(1e-8)),
+        torch.zeros_like(w_raw),
+    )
+
+
 def _explained_variance_t(y_pred: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
     """Pure tensor explained variance (zero GPU-CPU host sync)."""
     var_y = torch.var(y_true, unbiased=False)
@@ -1018,31 +1045,32 @@ class PPOLearner:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         with self._autocast():
             logits = self.model.actor_logits(entities, entity_mask, action_mask, pads=pads)
+        w_f = _demo_masked_actor_weights(mb_weights, entities)
         if self.is_factored:
             active_mask = factored_active_axis_mask(entities, action_mask)
             new_lp, ent_per, _ = evaluate_factored_actions(logits, actions, active_mask)
-            entropy = (ent_per * mb_weights).sum()
+            entropy = (ent_per * w_f).sum()
         else:
-            log_probs_all = F.log_softmax(logits, dim=-1)
+            log_probs_all = F.log_softmax(logits.float(), dim=-1)
             new_lp = log_probs_all.gather(1, actions.long().unsqueeze(-1)).squeeze(-1)
             legal = action_mask.bool()
             probs = log_probs_all.exp()
             ent_per = -torch.where(legal, probs * log_probs_all, torch.zeros_like(probs)).sum(
                 dim=-1
             )
-            entropy = (ent_per * mb_weights).sum()
+            entropy = (ent_per * w_f).sum()
 
-        log_ratio = (new_lp - old_log_probs).clamp(-20.0, 20.0)
+        log_ratio = (new_lp - old_log_probs.float()).clamp(-20.0, 20.0)
         ratio = log_ratio.exp()
         clip_eps = self.cfg.clip_range
-        pg1 = ratio * advantages
-        pg2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * advantages
-        pg_loss = -(torch.min(pg1, pg2) * mb_weights).sum()
-        actor_loss = pg_loss - ent_coef * entropy
+        pg1 = ratio * advantages.float()
+        pg2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * advantages.float()
+        pg_loss = -(torch.min(pg1, pg2) * w_f).sum()
+        actor_loss = pg_loss - ent_coef.float() * entropy
 
         with torch.no_grad():
-            approx_kl = (((ratio - 1.0) - log_ratio) * mb_weights).sum()
-            clip_frac = (((ratio - 1.0).abs() > clip_eps).float() * mb_weights).sum()
+            approx_kl = (((ratio - 1.0) - log_ratio) * w_f).sum()
+            clip_frac = (((ratio - 1.0).abs() > clip_eps).float() * w_f).sum()
         return actor_loss, pg_loss.detach(), entropy.detach(), approx_kl, clip_frac
 
     def _raw_actor_loss_with_prior(
@@ -1061,7 +1089,7 @@ class PPOLearner:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         with self._autocast():
             logits = self.model.actor_logits(entities, entity_mask, action_mask, pads=pads)
-        w_f = mb_weights.float()
+        w_f = _demo_masked_actor_weights(mb_weights, entities)
         if self.is_factored:
             active_mask = factored_active_axis_mask(entities, action_mask)
             new_lp, ent_per, kl_prior_per = evaluate_factored_actions(
@@ -1617,11 +1645,13 @@ class PPOLearner:
             )
             else None
         )
+        actor_alive_2d = actor_alive_mask(sel_ent) > 0.5
         pol_adv = combine_advantages(
             advantages_2ch,
             shape_weight=shape_lambda,
             normalize=self.cfg.normalize_advantages,
             mode_slices=eff_mode_slices,
+            valid_mask=actor_alive_2d,
         ).reshape(n_train)
 
         flat_tgt_sparse = targets_2ch[..., 0].reshape(n_train)

@@ -86,3 +86,112 @@ def test_galactus_player_registry_and_beats_atba():
         collision_meshes_dir="assets",
     )
     assert res["blue_goals"] >= 2 and res["blue_goals"] > res["orange_goals"], f"Unexpected ATBA sanity match: {res}"
+
+
+@pytest.mark.skipif(
+    not (GALACTUS_DIR / "SHARED_HEAD.lt").is_file() or not (GALACTUS_DIR / "POLICY.lt").is_file(),
+    reason="GalactusV2 weights not installed under third_party_bots/galactus/",
+)
+def test_galactus_and_chronos_distill_teacher_multimode_parity():
+    """Verify fast vectorized Galactus & Chronos DistillTeacher parity across 1v1/2v2/3v3."""
+    from rl.distill.fast_obs import BatchedGalactusBallPredictor, RawStateBuffers, build_galactus_obs_batch
+    from rl.distill.teachers import DEFAULT_TEACHER_TEMP, DistillTeacher
+
+    assert DEFAULT_TEACHER_TEMP["galactus"] == pytest.approx(0.10, abs=1e-6)
+    tg = DistillTeacher("galactus", device="cpu")
+    tc = DistillTeacher("chronos", device="cpu")
+    assert tg.supported_modes == [1, 2, 3] and tg.is_action90_native is True
+    assert tc.supported_modes == [1, 2, 3] and tc.is_action90_native is True
+
+    pred = BatchedGalactusBallPredictor("assets")
+    for ts in (1, 2, 3):
+        grp, buf = make_sim_group(
+            num_arenas=4,
+            team_size=ts,
+            base_seed=100 + ts,
+            num_threads=1,
+            tick_skip=8,
+            action_delay=7,
+            collision_meshes_dir="assets",
+            pin_memory=False,
+            use_direct_controls=True,
+        )
+        grp.reset_all()
+        # Step 4 ticks so cars/ball/pads move into diverse non-zero states
+        buf.controls.zero_()
+        buf.controls[:, 0] = 1.0
+        for _ in range(4):
+            grp.step_first_half_async()
+            grp.sync()
+            grp.step_second_half_async()
+            grp.sync()
+
+        raw_buf = RawStateBuffers(grp)
+        raw_buf.capture(grp)
+        ball, cars, pads_cmn = raw_buf.to_device(torch.device("cpu"))
+        ppa = 2 * ts
+        total_p = 4 * ppa
+        a_idx = torch.arange(total_p, dtype=torch.long) // ppa
+        p_idx = torch.arange(total_p, dtype=torch.long) % ppa
+
+        # 1. Vectorized obs parity vs GalactusBot.build_obs_258(..., shuffle_slots=False)
+        pred.reset()
+        bp = pred.update(ball)
+        x_fast = build_galactus_obs_batch(ball, cars, pads_cmn, bp, a_idx, p_idx).numpy()
+        x_slow = []
+        for a, p in zip(a_idx.tolist(), p_idx.tolist()):
+            st = grp.get_arena_state(a)
+            tg.bot._last_pred_tick = -10_000
+            pa = np.asarray(st["cars"][p]["last_controls"], dtype=np.float32)
+            x_slow.append(tg.bot.build_obs_258(st, p, prev_action=pa, shuffle_slots=False))
+        x_slow_arr = np.stack(x_slow, axis=0)
+        obs_diff = np.abs(x_fast - x_slow_arr)
+        assert float(obs_diff[:, :228].max()) < 1e-5
+        assert float(obs_diff.max()) < 1e-4
+
+        # 2. Fast vs slow DistillTeacher("galactus") discrete90 targets
+        tg.reset_caches()
+        arena_states = [grp.get_arena_state(int(a)) for a in a_idx.tolist()]
+        out_fast = tg.denoised_targets(
+            entities=buf.entities,
+            entity_mask=buf.entity_mask,
+            action_mask=buf.action_mask,
+            raw_states=(ball, cars, pads_cmn),
+            arena_indices=a_idx,
+            player_indices=p_idx,
+            target_action_space="discrete90",
+            teacher_temp=0.10,
+            return_logits90=True,
+        )
+        out_slow = tg.denoised_targets(
+            entities=buf.entities,
+            entity_mask=buf.entity_mask,
+            action_mask=buf.action_mask,
+            arena_states=arena_states,
+            player_indices=p_idx.tolist(),
+            target_action_space="discrete90",
+            teacher_temp=0.10,
+            return_logits90=True,
+        )
+        assert out_fast.target_probs.shape == (total_p, NUM_ACTIONS)
+        assert torch.isfinite(out_fast.target_probs).all()
+        assert torch.allclose(out_fast.target_probs.sum(dim=-1), torch.ones(total_p), atol=1e-4)
+        assert float((out_fast.target_probs - out_slow.target_probs).abs().max().item()) < 5e-4
+        assert float(np.abs(out_fast.controls - out_slow.controls).max()) == 0.0
+
+        # 3. Chronos multi-mode smoke
+        out_c = tc.denoised_targets(
+            entities=buf.entities,
+            entity_mask=buf.entity_mask,
+            action_mask=buf.action_mask,
+            raw_states=(ball, cars, pads_cmn),
+            arena_indices=a_idx,
+            player_indices=p_idx,
+            target_action_space="discrete90",
+            teacher_temp=0.15,
+            return_logits90=True,
+        )
+        assert out_c.target_probs.shape == (total_p, NUM_ACTIONS)
+        assert torch.isfinite(out_c.target_probs).all()
+        assert torch.allclose(out_c.target_probs.sum(dim=-1), torch.ones(total_p), atol=1e-4)
+

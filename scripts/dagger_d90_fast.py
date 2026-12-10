@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Unified GPU-resident Exact Action90 Soft-KL DAgger distiller for Gen-5 Zoo seeds.
 
-Supports all native 15 Hz external teachers (`nexto`, `necto`, `element`, `london`, `chronos`)
+Supports all native 15 Hz external teachers (`nexto`, `necto`, `element`, `london`, `chronos`, `galactus`)
 across 1v1 / 2v2 / 3v3 modes using zero-dict GPU-vectorized `DistillTeacher.denoised_targets`
-(`rl/distill/teachers.py`, exact 90-way Soft-KL for Nexto/London/Chronos and exact masked
+(`rl/distill/teachers.py`, exact 90-way Soft-KL for Nexto/London/Chronos/Galactus and exact masked
 `probs29_to_action90_logits` joint log-likelihood projection for Necto/Element).
 
 Note: `Ripple` (1468 Elo) is intentionally excluded and permanently held-out per AGENTS.md.
@@ -39,12 +39,13 @@ import torch.nn.functional as F
 from rl.config import ModelConfig
 from rl.curriculum.dataset import load_snapshot_bank
 from rl.distill.fast_obs import RawStateBuffers
-from rl.distill.teachers import DistillTeacher
+from rl.distill.teachers import DEFAULT_TEACHER_TEMP, DistillTeacher
 from rl.eval.bots import (
     ACTION_TABLE_90,
     ChronosBot,
     ElementBot,
     EntityTxPolicy,
+    GalactusBot,
     LondonBot,
     NectoBot,
     NextoBot,
@@ -62,7 +63,7 @@ DEFAULT_BANKS = {
 
 
 def _default_teacher_temp(teacher: str) -> float:
-    return 0.15 if teacher == "chronos" else 1.0
+    return float(DEFAULT_TEACHER_TEMP.get(teacher, 1.0))
 
 
 def _collect_mode_gpu(
@@ -108,6 +109,7 @@ def _collect_mode_gpu(
         grp.push_snapshots(snaps)
         grp.set_setter_weights((kickoff_weight, 0.0, 1.0 - kickoff_weight))
     grp.reset_all()
+    teacher.reset_caches()
     raw_buf = RawStateBuffers(grp, pin_memory=(device.type == "cuda"))
 
     ppa = 2 * team_size
@@ -186,9 +188,13 @@ def _collect_mode_gpu(
                         s_act[sel] = torch.multinomial(sp, 1).squeeze(-1).numpy()
                 exec_ctrls[stu_idxs_np] = ACTION_TABLE_90[s_act]
 
-        take = min(int(rec_idxs_t.numel()), target_frames - collected)
+        # Filter out demolished ego frames with > 0.126s (>15 ticks) left on respawn timer
+        # (matching `actor_alive_mask` in `rl/ppo/learner.py` so dead controls never pollute distillation).
+        alive_rec = ~((ent_cpu[rec_idxs_t, 0, 21] > 0.5) & (ent_cpu[rec_idxs_t, 0, 22] > 0.042))
+        live_rec_t = rec_idxs_t[alive_rec]
+        take = min(int(live_rec_t.numel()), target_frames - collected)
         if take > 0:
-            sel = rec_idxs_t[:take]
+            sel = live_rec_t[:take]
             dyn_out[collected : collected + take] = ent_cpu[sel, :8, :].to(torch.float16)
             pad_out[collected : collected + take] = ent_cpu[sel, 8:42, :11].to(torch.float16)
             em_out[collected : collected + take] = em_cpu[sel, :8]
@@ -222,6 +228,8 @@ def _eval_one_1v1(args: tuple[Any, ...]) -> dict[str, Any]:
         opp = LondonBot(tp / "redd", device="cpu")
     elif teacher_name == "chronos":
         opp = ChronosBot(tp / "chronos", device="cpu")
+    elif teacher_name == "galactus":
+        opp = GalactusBot(tp / "galactus", device="cpu", collision_meshes_dir=repo_root / "assets")
     else:
         raise ValueError(f"Unsupported teacher: {teacher_name}")
     blue, orange = (stu, opp) if side == 0 else (opp, stu)
@@ -396,7 +404,7 @@ def _train_round_gpu(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Unified GPU-resident Exact Action90 Soft-KL DAgger distiller")
-    ap.add_argument("--teacher", required=True, choices=["nexto", "necto", "element", "london", "chronos"])
+    ap.add_argument("--teacher", required=True, choices=["nexto", "necto", "element", "london", "chronos", "galactus"])
     ap.add_argument("--modes", nargs="+", type=int, default=[1], help="Team sizes to distill (e.g. 1, 2 3, or 1 2 3)")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--export-seed-dir", default=None, help="Copy final bundle to runs/zoo_seeds/<name>")

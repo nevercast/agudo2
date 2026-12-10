@@ -24,8 +24,10 @@ import torch
 import torch.nn.functional as F
 
 from rl.distill.fast_obs import (
+    BatchedGalactusBallPredictor,
     build_chronos_obs_batch,
     build_element_obs_batch,
+    build_galactus_obs_batch,
     build_london_obs_batch,
     build_necto_obs_batch,
     build_nexto_obs_batch,
@@ -41,6 +43,7 @@ from rl.eval.bots import (
     ACTION_TABLE_90,
     ChronosBot,
     ElementBot,
+    GalactusBot,
     LondonBot,
     NectoBot,
     NextoBot,
@@ -58,13 +61,15 @@ from rl.models.heads import NEG_INF_MASK_VALUE, _logits29_to_padded8x5
 from rl.zoo.bundle import load_checkpoint_bundle
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-EXTERNAL_TEACHERS = frozenset({"necto", "nexto", "element", "london", "chronos"})
-MULTIMODE_TEACHERS = frozenset({"necto", "nexto", "chronos"})
+EXTERNAL_TEACHERS = frozenset({"necto", "nexto", "element", "london", "chronos", "galactus"})
+MULTIMODE_TEACHERS = frozenset({"necto", "nexto", "chronos", "galactus"})
 # Default confidence-preserving constant softmax temperature per teacher.
-# Chronos has unusually flat raw logits (mean raw H ~ 2.9 nats, top-2 margin ~ 0.1-0.6) so T=0.15
-# sharpens decisive states monotonically without inverting confidence across states.
+# GigaLearnCPP teachers (Chronos, GalactusV2) have flat raw logits (H~3.1-4.05 nats at T=1.0),
+# so T=0.15 (Chronos) and T=0.10 (Galactus) sharpen decisive states monotonically to H~1.0-1.8 nats
+# without inverting confidence across states.
 DEFAULT_TEACHER_TEMP: dict[str, float] = {
     "chronos": 0.15,
+    "galactus": 0.10,
     "london": 1.0,
     "nexto": 1.0,
     "necto": 1.0,
@@ -301,9 +306,10 @@ class DistillTeacher:
             self.kind = "external"
             self.name = key
             self.supported_modes = [1, 2, 3] if key in MULTIMODE_TEACHERS else [1]
-            self.is_action90_native = key in {"nexto", "london", "chronos"}
+            self.is_action90_native = key in {"nexto", "london", "chronos", "galactus"}
             self.needs_arena_state = True
             tp = self.repo_root / "third_party_bots"
+            self._galactus_ball_pred: BatchedGalactusBallPredictor | None = None
             if key == "necto":
                 self.bot: Any = NectoBot(tp / "necto" / "necto-model.pt", device=self.device)
             elif key == "nexto":
@@ -314,6 +320,15 @@ class DistillTeacher:
                 self.bot = LondonBot(tp / "redd", device=self.device)
             elif key == "chronos":
                 self.bot = ChronosBot(tp / "chronos", device=self.device)
+            elif key == "galactus":
+                self.bot = GalactusBot(
+                    tp / "galactus",
+                    device=self.device,
+                    collision_meshes_dir=self.repo_root / "assets",
+                )
+                self._galactus_ball_pred = BatchedGalactusBallPredictor(
+                    collision_meshes_dir=self.repo_root / "assets"
+                )
             self.entity_model: ActorCriticEntityTx | None = None
         else:
             p = Path(teacher_spec)
@@ -330,12 +345,20 @@ class DistillTeacher:
             self.is_action90_native = not bool(getattr(model, "is_factored", True))
             self.needs_arena_state = False
             self.bot = None
+            self._galactus_ball_pred = None
             self.entity_model = model
 
         self.default_teacher_temp: float = float(DEFAULT_TEACHER_TEMP.get(self.name, 1.0))
         self._m90_to_29 = M_90_TO_29.to(self.device)
         self._action90_mirror_x = ACTION90_MIRROR_X_T.to(self.device)
         self._action_table_90 = torch.from_numpy(ACTION_TABLE_90.astype(np.float32)).to(self.device)
+
+    def reset_caches(self) -> None:
+        """Reset any stateful per-arena observation caches (e.g. Galactus ball predictor) between runs/modes."""
+        if self._galactus_ball_pred is not None:
+            self._galactus_ball_pred.reset()
+        if self.bot is not None and hasattr(self.bot, "reset"):
+            self.bot.reset()
 
     @torch.no_grad()
     def _raw_logits90_external_fast(
@@ -362,6 +385,13 @@ class DistillTeacher:
                 logits.index_select(1, self._action90_mirror_x),
                 logits,
             )
+            return logits.masked_fill(~am, NEG_INF_MASK_VALUE) if apply_mask else logits
+
+        if self.name == "galactus":
+            assert self._galactus_ball_pred is not None
+            bp_5x6 = self._galactus_ball_pred.update(ball).to(device=self.device, non_blocking=True)
+            x = build_galactus_obs_batch(ball, cars, pads_cmn, bp_5x6, a_idx, p_idx)
+            logits = self.bot.policy(self.bot.shared_head(x)).float()
             return logits.masked_fill(~am, NEG_INF_MASK_VALUE) if apply_mask else logits
 
         if self.name == "london":
@@ -516,6 +546,18 @@ class DistillTeacher:
         if self.name == "chronos":
             mask_arg = action_masks if apply_mask else torch.ones_like(action_masks)
             logits90 = self.bot.act_batch_world_logits(arena_states, player_indices, mask_arg).to(self.device).float()
+            return logits90.masked_fill(~am, NEG_INF_MASK_VALUE) if apply_mask else logits90
+
+        if self.name == "galactus":
+            obs_list = []
+            for st, pidx in zip(arena_states, player_indices):
+                # Multi-arena dict batch has no persistent arena identity; force exact fresh ball prediction per state
+                if bsz > 1:
+                    self.bot._last_pred_tick = -10_000
+                pa = np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32)
+                obs_list.append(self.bot.build_obs_258(st, pidx, prev_action=pa, shuffle_slots=False))
+            x = torch.from_numpy(np.stack(obs_list, axis=0)).to(self.device)
+            logits90 = self.bot.policy(self.bot.shared_head(x)).float()
             return logits90.masked_fill(~am, NEG_INF_MASK_VALUE) if apply_mask else logits90
 
         raise RuntimeError(f"_raw_logits90_external called on non-90 external teacher {self.name!r}")

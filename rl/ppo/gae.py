@@ -184,6 +184,7 @@ def combine_advantages(
     normalize: bool = True,
     eps: float = 1e-8,
     mode_slices: list[tuple[int, int]] | None = None,
+    valid_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Combine decoupled [A_sparse, A_shape] strictly in the policy objective.
 
@@ -194,23 +195,35 @@ def combine_advantages(
     When `mode_slices` is provided (e.g. `[(0, p1), (p1, p2), (p2, p3)]` for 1v1/2v2/3v3)
     and `normalize=True`, normalizes each player-axis mode slice independently so one mode's
     return variance cannot compress another mode's policy gradient.
+    When `valid_mask` is provided (e.g. non-demoed actor-alive mask), computes normalization
+    mean/std strictly over valid frames and zeroes invalid frames (CUDA-Graph safe).
     """
     a_s = advantages_2ch[..., 0]
     a_h = advantages_2ch[..., 1]
     w = float(shape_weight)
+    vm = valid_mask.to(device=a_s.device, dtype=torch.bool) if valid_mask is not None else None
     if not normalize:
-        return a_s + w * a_h
+        out = a_s + w * a_h
+        return torch.where(vm, out, torch.zeros_like(out)) if vm is not None else out
 
-    def _safe_norm(x: torch.Tensor) -> torch.Tensor:
-        xm = x - x.mean()
-        sd = xm.std(unbiased=False)
-        return torch.where(sd > 1e-6, xm / (sd + eps), torch.zeros_like(xm))
+    def _safe_norm(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+        if mask is None:
+            xm = x - x.mean()
+            sd = xm.std(unbiased=False)
+            return torch.where(sd > 1e-6, xm / (sd + eps), torch.zeros_like(xm))
+        mf = mask.to(dtype=x.dtype)
+        cnt = mf.sum()
+        mean = (x * mf).sum() / cnt.clamp_min(1.0)
+        xm = (x - mean) * mf
+        sd = (xm.pow(2).sum() / cnt.clamp_min(1.0)).sqrt()
+        normed = torch.where((cnt > 0.5) & (sd > 1e-6), xm / (sd + eps), torch.zeros_like(xm))
+        return torch.where(mask, normed, torch.zeros_like(normed))
 
-    def _mix_norm(xs: torch.Tensor, xh: torch.Tensor) -> torch.Tensor:
+    def _mix_norm(xs: torch.Tensor, xh: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         if w == 0.0:
-            return _safe_norm(xs)
-        combined = _safe_norm(xs) + w * _safe_norm(xh)
-        return _safe_norm(combined)
+            return _safe_norm(xs, mask)
+        combined = _safe_norm(xs, mask) + w * _safe_norm(xh, mask)
+        return _safe_norm(combined, mask)
 
     if mode_slices:
         out = torch.empty_like(a_s)
@@ -218,14 +231,16 @@ def combine_advantages(
             # [T, P] -> slice player axis (dim=1)
             for p_start, p_end in mode_slices:
                 if p_end > p_start:
-                    out[:, p_start:p_end] = _mix_norm(a_s[:, p_start:p_end], a_h[:, p_start:p_end])
+                    m_sl = vm[:, p_start:p_end] if vm is not None else None
+                    out[:, p_start:p_end] = _mix_norm(a_s[:, p_start:p_end], a_h[:, p_start:p_end], m_sl)
         elif a_s.ndim == 1:
             # [N] -> slice sample axis (dim=0)
             for s_start, s_end in mode_slices:
                 if s_end > s_start:
-                    out[s_start:s_end] = _mix_norm(a_s[s_start:s_end], a_h[s_start:s_end])
+                    m_sl = vm[s_start:s_end] if vm is not None else None
+                    out[s_start:s_end] = _mix_norm(a_s[s_start:s_end], a_h[s_start:s_end], m_sl)
         else:
-            return _mix_norm(a_s, a_h)
+            return _mix_norm(a_s, a_h, vm)
         return out
 
-    return _mix_norm(a_s, a_h)
+    return _mix_norm(a_s, a_h, vm)

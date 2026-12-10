@@ -273,29 +273,51 @@ def _validate_and_expand(
     *,
     expand_4way: bool = True,
 ) -> list[ArenaSnapshot]:
-    """Validate snapshot geometry/velocities inside RocketSim v3 and apply 4-way Klein symmetry."""
-    # Quick batch verify via SimGroup reset to confirm zero RocketSim panics/NaNs
+    """Settle each synthetic snapshot for 1 physics tick (1/120s) in RocketSim v3, then 4-way Klein-expand.
+
+    Guarantees exact RocketSim ground contacts, wheel suspension, finite obs, and angular-velocity
+    clamping before serialization.
+    """
+    n_raw = len(raw_snaps)
+    batch_sz = min(64, max(1, n_raw))
     grp, buf = make_sim_group(
-        num_arenas=min(32, max(1, len(raw_snaps))),
+        num_arenas=batch_sz,
         team_size=team_size,
         base_seed=12345,
         num_threads=1,
-        tick_skip=8,
-        action_delay=7,
+        tick_skip=1,
+        action_delay=0,
         collision_meshes_dir="assets",
         pin_memory=False,
+        use_direct_controls=True,
     )
-    grp.push_snapshots(raw_snaps)
-    grp.set_setter_weights([0.0, 0.0, 1.0])
-    grp.reset_all()
-    if not np.isfinite(buf.entities.numpy()).all():
-        raise RuntimeError(f"Non-finite obs detected after resetting {team_size}v{team_size} drill snapshots")
+    buf.controls.zero_()
+
+    settled: list[ArenaSnapshot] = []
+    for start in range(0, n_raw, batch_sz):
+        chunk = raw_snaps[start : start + batch_sz]
+        n_c = len(chunk)
+        padded = list(chunk)
+        while len(padded) < batch_sz:
+            padded.append(chunk[0])
+        grp.restore_snapshots(padded)
+        if not np.isfinite(buf.entities.numpy()).all():
+            raise RuntimeError(f"Non-finite pre-settle obs detected in {team_size}v{team_size} drill snapshots")
+        grp.step_first_half_async()
+        grp.sync()
+        grp.step_second_half_async()
+        grp.sync()
+        if not np.isfinite(buf.entities.numpy()).all():
+            raise RuntimeError(f"Non-finite post-settle obs detected in {team_size}v{team_size} drill snapshots")
+        terms = buf.terminals.numpy().reshape(batch_sz, 2 * team_size)[:, 0]
+        for i in range(n_c):
+            settled.append(grp.capture_snapshot(i) if int(terms[i]) == 0 else chunk[i])
 
     if not expand_4way:
-        return list(raw_snaps)
+        return settled
 
     out: list[ArenaSnapshot] = []
-    for s in raw_snaps:
+    for s in settled:
         ms = mirror_snapshot(s)
         sw = swap_snapshot_teams(s)
         msw = swap_snapshot_teams(ms)
@@ -304,9 +326,16 @@ def _validate_and_expand(
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="Build 4 physics-validated SFL drill buckets for 1v1, 2v2, and 3v3")
+    ap = argparse.ArgumentParser(description="Build physics-validated SFL drill buckets for 1v1, 2v2, and 3v3")
     ap.add_argument("--out-dir", type=str, default="data/kaggle_replays_v2")
     ap.add_argument("--base-per-bucket", type=int, default=600, help="Unique base states per bucket/mode (x4 Klein = 2400)")
+    ap.add_argument(
+        "--drills",
+        nargs="+",
+        default=["goal_line_slow_roller", "demo_pressure", "dribble_bump_defense"],
+        choices=list(_GENERATORS.keys()),
+        help="Drill buckets to generate (diagonal_kickoff excluded by default; kickoffs controlled via group_kickoff_weights)",
+    )
     ap.add_argument("--seed", type=int, default=20261211)
     args = ap.parse_args(argv)
 
@@ -315,8 +344,8 @@ def main(argv: list[str] | None = None) -> None:
     rng = np.random.default_rng(int(args.seed))
 
     for mode in (1, 2, 3):
-        for bname, fn in _GENERATORS.items():
-            # Diagonal kickoff has few discrete spawns; 400 base x 4 = 1600 is plenty
+        for bname in args.drills:
+            fn = _GENERATORS[bname]
             n_base = min(400, int(args.base_per_bucket)) if bname == "diagonal_kickoff" else int(args.base_per_bucket)
             raw = [fn(rng, mode) for _ in range(n_base)]
             expanded = _validate_and_expand(raw, mode, expand_4way=True)
@@ -326,6 +355,8 @@ def main(argv: list[str] | None = None) -> None:
                 expanded,
                 metadata={
                     "bucket": bname,
+                    "is_drill": True,
+                    "settled_ticks": 1,
                     "mode": f"{mode}v{mode}",
                     "team_size": mode,
                     "ang_vel_fixed": True,

@@ -621,6 +621,8 @@ class AsyncPPORunner:
             self.sfl_manager = SFLCurriculumManager(
                 group_team_sizes=self.group_team_sizes,
                 group_bucket_paths=bucket_lists,
+                group_bucket_weights=cfg.curriculum.sfl_bucket_weights,
+                max_drill_fraction=cfg.curriculum.sfl_max_drill_fraction,
                 candidates_per_mode=cfg.curriculum.sfl_candidates_per_mode,
                 rollouts_per_candidate=cfg.curriculum.sfl_rollouts_per_candidate,
                 top_k_per_mode=cfg.curriculum.sfl_top_k_per_mode,
@@ -628,6 +630,7 @@ class AsyncPPORunner:
                 active_pool_size=cfg.curriculum.sfl_active_pool_size,
                 eval_max_seconds=cfg.curriculum.sfl_eval_max_seconds,
                 eval_temperature=cfg.curriculum.sfl_eval_temperature,
+                opponent_temperature=cfg.curriculum.sfl_opponent_temperature,
                 tick_skip=cfg.sim.tick_skip,
                 action_delay=cfg.sim.action_delay,
                 no_touch_seconds=cfg.sim.no_touch_seconds,
@@ -1103,6 +1106,8 @@ class AsyncPPORunner:
             self.zoo = PolicyZoo(zoo_dir, max_size=cfg.league.max_zoo_size)
             for bpath in cfg.league.seed_bundles:
                 self.zoo.register_bundle(bpath, kind="seed", added_iter=self.iteration)
+            for hpath in getattr(cfg.league, "historical_bundles", []) or []:
+                self.zoo.register_bundle(hpath, kind="historical", added_iter=self.iteration)
             for epath in cfg.league.exploiter_bundles:
                 self.zoo.register_bundle(epath, kind="exploiter", added_iter=self.iteration)
             for ext_name in cfg.league.external_opponents:
@@ -1751,6 +1756,7 @@ class AsyncPPORunner:
 
         pending_future: concurrent.futures.Future[dict[str, float]] | None = None
         pending_iter_info: tuple[int, int, dict[str, float]] | None = None
+        pending_sfl_metrics: dict[str, float] = {}
         prior_wall_s = self._load_prior_wall_s()
         start_wall = time.perf_counter()
         last_finalize_wall = start_wall
@@ -1837,7 +1843,7 @@ class AsyncPPORunner:
                 low_sps_streak = 0
 
         def _finalize_pending() -> None:
-            nonlocal pending_future, pending_iter_info, last_finalize_wall
+            nonlocal pending_future, pending_iter_info, last_finalize_wall, pending_sfl_metrics
             if pending_future is None or pending_iter_info is None:
                 return
             learn_metrics = pending_future.result()
@@ -1856,7 +1862,10 @@ class AsyncPPORunner:
                 / max(learn_metrics["ppo/update_ms"] / 1000.0, 1e-9),
                 **col_metrics,
                 **learn_metrics,
+                **pending_sfl_metrics,
             }
+            if pending_sfl_metrics:
+                pending_sfl_metrics = {}
             history.append(row)
             self._record_metrics(row)
 
@@ -1990,7 +1999,10 @@ class AsyncPPORunner:
                         / max(learn_metrics["ppo/update_ms"] / 1000.0, 1e-9),
                         **col_metrics,
                         **learn_metrics,
+                        **pending_sfl_metrics,
                     }
+                    if pending_sfl_metrics:
+                        pending_sfl_metrics = {}
                     history.append(row)
                     self._record_metrics(row)
                     if self.cfg.log_interval_iters > 0 and (
@@ -2052,40 +2064,75 @@ class AsyncPPORunner:
                         if self.learn_stream is not None:
                             self.learn_stream.synchronize()
                     probe_threads = min(16, max(4, _detect_cgroup_cpus()))
+                    # Load up to 3 hardest active GPU Zoo opponents per mode (prefers seed/exploiter)
+                    group_probe_opps: list[list[ActorCriticEntityTx]] | None = None
+                    if self.zoo is not None and len(self.zoo) > 0:
+                        loaded_cache: dict[str, ActorCriticEntityTx] = {}
+                        group_probe_opps = []
+                        for ts_g in self.group_team_sizes:
+                            elig = [
+                                e for e in self.zoo.entries.values()
+                                if e.kind in ("seed", "exploiter", "historical")
+                                and e.bundle_path
+                                and Path(str(e.bundle_path)).is_dir()
+                                and (not e.supported_modes or ts_g in e.supported_modes)
+                            ]
+                            # Prefer strong external seeds & exploiters, ranked hardest-first (lowest Main WR)
+                            elig.sort(
+                                key=lambda e: (
+                                    0 if e.kind in ("seed", "exploiter") else 1,
+                                    float((e.mode_stats.get(ts_g) or {}).get("ema_winrate", e.ema_winrate)),
+                                )
+                            )
+                            m_opps: list[ActorCriticEntityTx] = []
+                            for e in elig[:3]:
+                                bp = str(e.bundle_path)
+                                if bp not in loaded_cache:
+                                    om, _, _ = load_checkpoint_bundle(
+                                        bp, device=self.device, load_train_state=False
+                                    )
+                                    if self.use_bf16_infer:
+                                        om.actor_trunk = om.actor_trunk.to(dtype=torch.bfloat16)
+                                    om.eval()
+                                    for p_o in om.parameters():
+                                        p_o.requires_grad_(False)
+                                    loaded_cache[bp] = om
+                                m_opps.append(loaded_cache[bp])
+                            group_probe_opps.append(m_opps)
                     sfl_summary = self.sfl_manager.refresh(
                         self.groups,
                         self.infer_actor,
                         self.device,
+                        group_opponent_models=group_probe_opps,
                         use_bf16=self.cfg.ppo.use_bf16,
                         probe_threads=probe_threads,
                     )
+                    if group_probe_opps is not None:
+                        del group_probe_opps
                     if self.is_cuda:
                         torch.cuda.synchronize(self.device)
                     # Reset SPS watchdog timer so periodic SFL scoring pause never false-triggers
                     last_finalize_wall = time.perf_counter()
                     low_sps_streak = 0
 
-                    sfl_metrics_row: dict[str, Any] = {
-                        "event": "sfl_refresh",
-                        "iteration": float(self.iteration),
-                        "timesteps": float(self.timesteps),
-                        "wall_s": prior_wall_s + (time.perf_counter() - start_wall),
+                    # Attach SFL scalars onto the next finalized iteration's telemetry row (no duplicate-iter PK collision!)
+                    pending_sfl_metrics = {
                         "curriculum/sfl_mean_learnability": float(sfl_summary["mean_learnability"]),
                         "curriculum/sfl_decisive_frac": float(sfl_summary["mean_decisive_frac"]),
                         "curriculum/sfl_wall_s": float(sfl_summary["wall_s"]),
+                        "curriculum/sfl_refresh_count": float(self.sfl_manager.refresh_count),
                     }
                     mode_parts: list[str] = []
                     for m_key, m_st in sfl_summary["per_mode"].items():
-                        sfl_metrics_row[f"curriculum/sfl_{m_key}_learnability"] = float(m_st["mean_learnability"])
-                        sfl_metrics_row[f"curriculum/sfl_{m_key}_decisive_frac"] = float(m_st["decisive_frac"])
+                        pending_sfl_metrics[f"curriculum/sfl_{m_key}_learnability"] = float(m_st["mean_learnability"])
+                        pending_sfl_metrics[f"curriculum/sfl_{m_key}_decisive_frac"] = float(m_st["decisive_frac"])
                         top_b = sorted(
                             m_st["bucket_shares"].items(), key=lambda kv: kv[1], reverse=True
                         )[:3]
                         top_b_str = ",".join(f"{k}:{v*100:.0f}%" for k, v in top_b)
                         mode_parts.append(
-                            f"{m_key}(L={m_st['mean_learnability']:.3f},dec={m_st['decisive_frac']*100:.0f}%,top=[{top_b_str}])"
+                            f"{m_key}(L={m_st['mean_learnability']:.3f},dec={m_st['decisive_frac']*100:.0f}%,zoo={m_st.get('num_probe_opponents',0)},top=[{top_b_str}])"
                         )
-                    self._record_metrics(sfl_metrics_row)
                     with (self.output_dir / "sfl_history.jsonl").open("a", encoding="utf-8") as sfh:
                         sfh.write(
                             json.dumps(
