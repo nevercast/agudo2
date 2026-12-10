@@ -17,6 +17,7 @@ import torch
 
 from rl.config import TrainConfig, save_config
 from rl.curriculum.dataset import load_snapshot_bank
+from rl.curriculum.sfl import SFLCurriculumManager
 from rl.curriculum.value_model import load_replay_value_model
 from rl.models import (
     ActorCriticEntityTx,
@@ -56,13 +57,15 @@ def _resolve_curriculum_for_group(
     team_size: int,
     bank_path: str | None,
     kickoff_weight_override: float | None = None,
+    preloaded_snapshots: list[ArenaSnapshot] | None = None,
 ) -> tuple[list[float], list[ArenaSnapshot], dict[str, Any]]:
     """Validate and resolve per-group setter weights + optional mined snapshot bank."""
     cc = cfg.curriculum
+    has_snaps = bool(preloaded_snapshots) or bool(bank_path)
     if kickoff_weight_override is not None:
         wk = float(kickoff_weight_override)
         wp = float(cc.procedural_weight)
-        ws = max(0.0, 1.0 - wk - wp) if bank_path else 0.0
+        ws = max(0.0, 1.0 - wk - wp) if has_snaps else 0.0
         raw_weights = [wk, wp, ws]
     else:
         raw_weights = [
@@ -89,7 +92,10 @@ def _resolve_curriculum_for_group(
 
     snapshots: list[ArenaSnapshot] = []
     bank_meta: dict[str, Any] = {}
-    if bank_path:
+    if preloaded_snapshots is not None:
+        snapshots = list(preloaded_snapshots)
+        bank_meta = {"source": "group_snapshot_buckets", "count": len(snapshots)}
+    elif bank_path:
         snapshots, bank_meta = load_snapshot_bank(bank_path)
         if not snapshots:
             raise ValueError(f"Loaded snapshot bank is empty: {bank_path}")
@@ -111,7 +117,7 @@ def _resolve_curriculum_for_group(
         snapshots = matching
     elif w_snap > 0.0:
         raise ValueError(
-            "curriculum.snapshot_weight > 0 requires curriculum.snapshot_bank_path to be set"
+            "curriculum.snapshot_weight > 0 requires curriculum.snapshot_bank_path or curriculum.group_snapshot_buckets"
         )
 
     return norm_w, snapshots, bank_meta
@@ -574,7 +580,7 @@ class AsyncPPORunner:
         else:
             self.group_num_arenas = [int(cfg.sim.num_arenas_per_group)] * self.num_groups
 
-        # Resolve per-group mixed curriculum state-setter & snapshot banks
+        # Resolve per-group mixed curriculum state-setter & snapshot banks (or multi-bucket SFL archive)
         group_banks = (
             list(cfg.curriculum.group_snapshot_banks)
             if cfg.curriculum.group_snapshot_banks is not None
@@ -594,17 +600,72 @@ class AsyncPPORunner:
                 f"curriculum.group_kickoff_weights length ({len(group_ko)}) != num_groups ({self.num_groups})"
             )
 
+        self.sfl_manager: SFLCurriculumManager | None = None
+        bucket_lists: list[list[str]] | None = None
+        if cfg.curriculum.group_snapshot_buckets is not None:
+            if len(cfg.curriculum.group_snapshot_buckets) != self.num_groups:
+                raise ValueError(
+                    f"curriculum.group_snapshot_buckets length ({len(cfg.curriculum.group_snapshot_buckets)}) "
+                    f"!= num_groups ({self.num_groups})"
+                )
+            bucket_lists = [list(bs) for bs in cfg.curriculum.group_snapshot_buckets]
+        elif bool(cfg.curriculum.sfl_enabled):
+            if any(b is None for b in group_banks):
+                raise ValueError(
+                    "curriculum.sfl_enabled=True requires group_snapshot_buckets or non-null group_snapshot_banks"
+                )
+            bucket_lists = [[str(b)] for b in group_banks]
+
+        preloaded_per_group: list[list[ArenaSnapshot] | None] = [None] * self.num_groups
+        if bucket_lists is not None:
+            self.sfl_manager = SFLCurriculumManager(
+                group_team_sizes=self.group_team_sizes,
+                group_bucket_paths=bucket_lists,
+                candidates_per_mode=cfg.curriculum.sfl_candidates_per_mode,
+                rollouts_per_candidate=cfg.curriculum.sfl_rollouts_per_candidate,
+                top_k_per_mode=cfg.curriculum.sfl_top_k_per_mode,
+                explore_floor=cfg.curriculum.sfl_explore_floor,
+                active_pool_size=cfg.curriculum.sfl_active_pool_size,
+                eval_max_seconds=cfg.curriculum.sfl_eval_max_seconds,
+                eval_temperature=cfg.curriculum.sfl_eval_temperature,
+                tick_skip=cfg.sim.tick_skip,
+                action_delay=cfg.sim.action_delay,
+                no_touch_seconds=cfg.sim.no_touch_seconds,
+                collision_meshes_dir=cfg.sim.collision_meshes_dir,
+                seed=cfg.seed + 31337,
+                max_ball_z=cfg.curriculum.max_ball_z,
+            )
+            # Identical balanced iter-0 pool for both Control (sfl_enabled=False) and SFL (sfl_enabled=True)
+            preloaded_per_group = [
+                self.sfl_manager.build_uniform_static_pool(g) for g in range(self.num_groups)
+            ]
+            mode_desc = ", ".join(
+                f"{self.group_team_sizes[g]}v{self.group_team_sizes[g]}:{len(self.sfl_manager.group_buckets[g])}b/{len(preloaded_per_group[g] or [])}s"
+                for g in range(self.num_groups)
+            )
+            print(
+                f"[CURRICULUM] Multi-bucket snapshot pool loaded ({mode_desc}) | "
+                f"SFL={'ENABLED' if cfg.curriculum.sfl_enabled else 'STATIC_CONTROL'} "
+                f"(interval={cfg.curriculum.sfl_interval_iters} iters, M={cfg.curriculum.sfl_candidates_per_mode}, "
+                f"R={cfg.curriculum.sfl_rollouts_per_candidate}, topK={cfg.curriculum.sfl_top_k_per_mode}, "
+                f"floor={cfg.curriculum.sfl_explore_floor:.2f})",
+                flush=True,
+            )
+
         group_curricula = [
             _resolve_curriculum_for_group(
                 cfg,
                 team_size=self.group_team_sizes[g],
-                bank_path=group_banks[g],
+                bank_path=None if preloaded_per_group[g] is not None else group_banks[g],
                 kickoff_weight_override=group_ko[g],
+                preloaded_snapshots=preloaded_per_group[g],
             )
             for g in range(self.num_groups)
         ]
         self.curriculum_weights = group_curricula[0][0]
-        if cfg.curriculum.group_snapshot_banks is None:
+        if preloaded_per_group[0] is not None:
+            self.curriculum_snapshot_count = sum(len(group_curricula[g][1]) for g in range(self.num_groups))
+        elif cfg.curriculum.group_snapshot_banks is None:
             self.curriculum_snapshot_count = len(group_curricula[0][1])
         else:
             seen_banks: set[tuple[str | None, int]] = set()
@@ -1971,6 +2032,78 @@ class AsyncPPORunner:
                         low_sps_streak = 0
                     else:
                         _check_sps_watchdog(self.iteration, row["perf/overall_sps"])
+
+                if (
+                    self.sfl_manager is not None
+                    and bool(self.cfg.curriculum.sfl_enabled)
+                    and int(self.cfg.curriculum.sfl_interval_iters) > 0
+                    and self.iteration > 0
+                    and (self.iteration % int(self.cfg.curriculum.sfl_interval_iters) == 0)
+                ):
+                    # Drain pending learner & SimGroup steps cleanly; zero CUDA-graph disruption!
+                    _finalize_pending()
+                    for g in range(self.num_groups):
+                        if self._second_half_in_flight[g]:
+                            self.groups[g].sync()
+                            self._second_half_in_flight[g] = False
+                    if self.is_cuda:
+                        if self.infer_stream is not None:
+                            self.infer_stream.synchronize()
+                        if self.learn_stream is not None:
+                            self.learn_stream.synchronize()
+                    probe_threads = min(16, max(4, _detect_cgroup_cpus()))
+                    sfl_summary = self.sfl_manager.refresh(
+                        self.groups,
+                        self.infer_actor,
+                        self.device,
+                        use_bf16=self.cfg.ppo.use_bf16,
+                        probe_threads=probe_threads,
+                    )
+                    if self.is_cuda:
+                        torch.cuda.synchronize(self.device)
+                    # Reset SPS watchdog timer so periodic SFL scoring pause never false-triggers
+                    last_finalize_wall = time.perf_counter()
+                    low_sps_streak = 0
+
+                    sfl_metrics_row: dict[str, Any] = {
+                        "event": "sfl_refresh",
+                        "iteration": float(self.iteration),
+                        "timesteps": float(self.timesteps),
+                        "wall_s": prior_wall_s + (time.perf_counter() - start_wall),
+                        "curriculum/sfl_mean_learnability": float(sfl_summary["mean_learnability"]),
+                        "curriculum/sfl_decisive_frac": float(sfl_summary["mean_decisive_frac"]),
+                        "curriculum/sfl_wall_s": float(sfl_summary["wall_s"]),
+                    }
+                    mode_parts: list[str] = []
+                    for m_key, m_st in sfl_summary["per_mode"].items():
+                        sfl_metrics_row[f"curriculum/sfl_{m_key}_learnability"] = float(m_st["mean_learnability"])
+                        sfl_metrics_row[f"curriculum/sfl_{m_key}_decisive_frac"] = float(m_st["decisive_frac"])
+                        top_b = sorted(
+                            m_st["bucket_shares"].items(), key=lambda kv: kv[1], reverse=True
+                        )[:3]
+                        top_b_str = ",".join(f"{k}:{v*100:.0f}%" for k, v in top_b)
+                        mode_parts.append(
+                            f"{m_key}(L={m_st['mean_learnability']:.3f},dec={m_st['decisive_frac']*100:.0f}%,top=[{top_b_str}])"
+                        )
+                    self._record_metrics(sfl_metrics_row)
+                    with (self.output_dir / "sfl_history.jsonl").open("a", encoding="utf-8") as sfh:
+                        sfh.write(
+                            json.dumps(
+                                {
+                                    "iteration": int(self.iteration),
+                                    "timesteps": int(self.timesteps),
+                                    **sfl_summary,
+                                },
+                                sort_keys=True,
+                            )
+                            + "\n"
+                        )
+                    print(
+                        f"[SFL #{sfl_summary['refresh_count']} step={self.timesteps:,} iter={self.iteration}] "
+                        f"L={sfl_summary['mean_learnability']:.3f} dec={sfl_summary['mean_decisive_frac']*100:.1f}% "
+                        f"wall={sfl_summary['wall_s']:.2f}s | {' | '.join(mode_parts)}",
+                        flush=True,
+                    )
 
                 if self.exit_phase is not None and self.exit_phase.should_trigger(self.timesteps):
                     # 1) Drain all async learner, checkpoint I/O, and SimGroup work before ExIt phase

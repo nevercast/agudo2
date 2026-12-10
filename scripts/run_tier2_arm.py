@@ -336,6 +336,11 @@ def main() -> None:
             if k in h2h_parent_summary
         },
     }
+    sfl_hist_dst = t2_root / "summaries" / f"{arm_id}_sfl_history.jsonl"
+    if (work_run_dir / "sfl_history.jsonl").is_file():
+        shutil.copy2(work_run_dir / "sfl_history.jsonl", sfl_hist_dst)
+        print(f"  [SFL] Preserved SFL refresh trajectory -> {sfl_hist_dst}", flush=True)
+
     summary_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     if not args.skip_r2:
@@ -351,6 +356,8 @@ def main() -> None:
             uploads.append(ckpt_dst / "train_state.pt")
         if h2h_parent_out.is_file():
             uploads.append(h2h_parent_out)
+        if sfl_hist_dst.is_file():
+            uploads.append(sfl_hist_dst)
         _upload_to_r2(uploads)
 
     shutil.rmtree(work_run_dir, ignore_errors=True)

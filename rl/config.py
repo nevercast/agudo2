@@ -133,6 +133,7 @@ class PPOConfig:
 class CurriculumConfig:
     snapshot_bank_path: str | None = None
     group_snapshot_banks: list[str | None] | None = None  # Optional per-group snapshot bank paths
+    group_snapshot_buckets: list[list[str]] | None = None  # Optional multi-bucket banks per group (SFL + balanced static pool)
     group_kickoff_weights: list[float] | None = None      # Optional per-group kickoff weights
     kickoff_weight: float = 1.0           # Permanent kickoff floor (>= 0.20) when mixed curriculum is active
     procedural_weight: float = 0.0
@@ -142,6 +143,16 @@ class CurriculumConfig:
     max_ball_z: float | None = None                   # Optional Stage-1 ground-only filter (e.g. 300.0 uu)
     phi_replay_pbrs_path: str | None = None           # Optional frozen Phi_replay(s) for learned GPU PBRS
     phi_replay_pbrs_weight: float = 0.0               # Weight on (gamma * Phi_replay(s') - Phi_replay(s))
+    # Sampling for Learnability (SFL — Rutherford et al., ICLR 2025; inert when sfl_enabled=False)
+    sfl_enabled: bool = False
+    sfl_interval_iters: int = 500
+    sfl_candidates_per_mode: int = 128
+    sfl_rollouts_per_candidate: int = 4
+    sfl_top_k_per_mode: int = 48
+    sfl_explore_floor: float = 0.20
+    sfl_active_pool_size: int = 2000
+    sfl_eval_max_seconds: float = 25.0
+    sfl_eval_temperature: float = 1.0
 
 
 @dataclass
