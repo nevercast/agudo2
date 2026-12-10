@@ -729,6 +729,11 @@ select:focus-visible {
   text-align: right;
 }
 
+.data-table th.center,
+.data-table td.center {
+  text-align: center;
+}
+
 .data-table td {
   padding: 8px 12px;
   border-bottom: 1px solid var(--border-hairline);
@@ -781,6 +786,118 @@ select:focus-visible {
 
 .gauge-fill.silver {
   background: var(--silver);
+}
+
+/* Centered KO vs Open-Play Split Bar */
+.ko-open-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--slate);
+  font-variant-numeric: tabular-nums;
+}
+
+.ko-open-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ko-open-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 4px;
+  border-radius: 1px;
+}
+
+.ko-open-swatch.ko {
+  background: var(--silver);
+}
+
+.ko-open-swatch.open {
+  background: var(--accent);
+}
+
+.ko-open-bar {
+  display: grid;
+  grid-template-columns: 1fr 38px 1fr;
+  align-items: center;
+  width: 172px;
+  margin: 0 auto;
+  cursor: default;
+}
+
+.ko-open-track {
+  height: 6px;
+  background: rgba(35, 39, 48, 0.55);
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+}
+
+.ko-open-track.unrecorded {
+  background: rgba(35, 39, 48, 0.22);
+}
+
+.ko-open-track.left {
+  justify-content: flex-end;
+  border-radius: 2px 0 0 2px;
+}
+
+.ko-open-track.right {
+  justify-content: flex-start;
+  border-radius: 0 2px 2px 0;
+}
+
+.ko-open-fill {
+  display: block;
+  height: 100%;
+}
+
+.ko-open-fill.ko {
+  background: var(--silver);
+  border-radius: 2px 0 0 2px;
+}
+
+.ko-open-fill.open {
+  background: var(--accent);
+  border-radius: 0 2px 2px 0;
+}
+
+.ko-open-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  min-width: 38px;
+  max-width: 38px;
+  height: 18px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--text-primary);
+  z-index: 1;
+}
+
+.ko-open-chip.compact {
+  font-size: 10px;
+}
+
+.ko-open-chip.zero {
+  color: var(--muted);
+  border-color: var(--border-hairline);
+  font-weight: 500;
+}
+
+.ko-open-chip.no-split {
+  color: var(--silver);
+  border-color: var(--border-hairline);
 }
 
 .polarity-pos {

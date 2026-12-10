@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { RUN_PALETTE, formatInteger, formatPct, formatSteps } from '../format';
 import type { BenchmarksResponse, LeaderboardEntry } from '../types';
+import { KoOpenLegend, KoOpenSplitBar } from './KoOpenSplitBar';
 import { TelemetryChart, type MultiSeriesSpec } from './TelemetryChart';
 
 interface BenchmarksViewProps {
@@ -15,12 +16,7 @@ interface BenchmarksViewProps {
   loading: boolean;
 }
 
-type AnchorSortKey = 'elo' | 'winrate' | 'name' | 'goals_for' | 'goals_against';
-
-function formatKoOpen(ko: number | null, open: number | null): string {
-  if (ko == null && open == null) return '—';
-  return `${ko ?? 0} KO / ${open ?? 0} Open`;
-}
+type AnchorSortKey = 'elo' | 'winrate' | 'name';
 
 export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
   benchmarks,
@@ -102,6 +98,20 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
     });
     return rows;
   }, [focusedModel, anchors, anchorSortKey, anchorSortAsc]);
+
+  const anchorMatrixMaxGpg = useMemo(() => {
+    let maxGpg = 0;
+    for (const r of sortedAnchorMatrix) {
+      const g = r.games > 0 ? r.games : 1;
+      if (r.goals_for != null && (r.ko_for != null || r.open_for != null)) {
+        maxGpg = Math.max(maxGpg, r.goals_for / g);
+      }
+      if (r.goals_against != null && (r.ko_against != null || r.open_against != null)) {
+        maxGpg = Math.max(maxGpg, r.goals_against / g);
+      }
+    }
+    return maxGpg;
+  }, [sortedAnchorMatrix]);
 
   const handleAnchorSort = (key: AnchorSortKey) => {
     if (anchorSortKey === key) setAnchorSortAsc((p) => !p);
@@ -364,20 +374,23 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
         <>
           <div className="section-toolbar">
             <div className="section-label">Anchor Matrix · {focusedModel.name}</div>
-            {nonAnchorModels.length > 1 && (
-              <select
-                className="select-control"
-                value={focusedModel.policy_hash}
-                onChange={(e) => setFocusedPolicyHash(e.target.value)}
-                aria-label="Inspect model anchor matrix"
-              >
-                {nonAnchorModels.map((m) => (
-                  <option key={m.policy_hash} value={m.policy_hash}>
-                    {m.name} {m.elo != null ? `(Elo ${Math.round(m.elo)})` : ''}
-                  </option>
-                ))}
-              </select>
-            )}
+            <div className="toolbar-group">
+              <KoOpenLegend />
+              {nonAnchorModels.length > 1 && (
+                <select
+                  className="select-control"
+                  value={focusedModel.policy_hash}
+                  onChange={(e) => setFocusedPolicyHash(e.target.value)}
+                  aria-label="Inspect model anchor matrix"
+                >
+                  {nonAnchorModels.map((m) => (
+                    <option key={m.policy_hash} value={m.policy_hash}>
+                      {m.name} {m.elo != null ? `(Elo ${Math.round(m.elo)})` : ''}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
           </div>
 
           <div className="table-card">
@@ -394,14 +407,8 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
                     <th className="num sortable" onClick={() => handleAnchorSort('winrate')}>
                       Agudo Winrate{sortInd('winrate')}
                     </th>
-                    <th className="num sortable" onClick={() => handleAnchorSort('goals_for')}>
-                      Goals For{sortInd('goals_for')}
-                    </th>
-                    <th className="num">For (KO / Open)</th>
-                    <th className="num sortable" onClick={() => handleAnchorSort('goals_against')}>
-                      Goals Against{sortInd('goals_against')}
-                    </th>
-                    <th className="num">Against (KO / Open)</th>
+                    <th className="center">Goals For</th>
+                    <th className="center">Goals Against</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -423,10 +430,26 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
                             </div>
                           )}
                         </td>
-                        <td className="num">{formatInteger(r.goals_for)}</td>
-                        <td className="num muted-text">{formatKoOpen(r.ko_for, r.open_for)}</td>
-                        <td className="num">{formatInteger(r.goals_against)}</td>
-                        <td className="num muted-text">{formatKoOpen(r.ko_against, r.open_against)}</td>
+                        <td className="center">
+                          <KoOpenSplitBar
+                            total={r.goals_for}
+                            ko={r.ko_for}
+                            open={r.open_for}
+                            games={r.games}
+                            maxGoalsPerGame={anchorMatrixMaxGpg}
+                            label="For"
+                          />
+                        </td>
+                        <td className="center">
+                          <KoOpenSplitBar
+                            total={r.goals_against}
+                            ko={r.ko_against}
+                            open={r.open_against}
+                            games={r.games}
+                            maxGoalsPerGame={anchorMatrixMaxGpg}
+                            label="Against"
+                          />
+                        </td>
                       </tr>
                     );
                   })}
@@ -440,7 +463,10 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
       {/* 3. Direct Head-to-Head Comparisons */}
       <div className="section-toolbar">
         <div className="section-label">Direct Head-to-Head Comparisons</div>
-        <span className="dim-text">{h2h.length} matchups</span>
+        <div className="toolbar-group">
+          <KoOpenLegend />
+          <span className="dim-text">{h2h.length} matchups</span>
+        </div>
       </div>
 
       <div className="table-card">
@@ -457,8 +483,8 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
                   <th className="num">Games</th>
                   <th className="num">A Winrate ± 95% CI</th>
                   <th className="num">Δ Elo</th>
-                  <th className="num">Goals (A–B)</th>
-                  <th className="num">Kickoff / Open Split</th>
+                  <th className="center">A Goals</th>
+                  <th className="center">B Goals</th>
                 </tr>
               </thead>
               <tbody>
@@ -471,6 +497,8 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
                       : m.elo_diff_a_minus_b < 0
                         ? 'polarity-neg'
                         : 'muted-text';
+                  const safeGames = m.games > 0 ? m.games : 1;
+                  const rowMaxGpg = Math.max(m.a_goals / safeGames, m.b_goals / safeGames);
                   return (
                     <tr key={m.id}>
                       <td>
@@ -497,13 +525,25 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
                         {eloSign}
                         {Math.round(m.elo_diff_a_minus_b)}
                       </td>
-                      <td className="num">
-                        {m.a_goals}–{m.b_goals}
+                      <td className="center">
+                        <KoOpenSplitBar
+                          total={m.a_goals}
+                          ko={m.a_ko_goals}
+                          open={m.a_open_goals}
+                          games={m.games}
+                          maxGoalsPerGame={rowMaxGpg}
+                          label={m.a}
+                        />
                       </td>
-                      <td className="num muted-text">
-                        {m.a_ko_goals != null
-                          ? `A ${m.a_ko_goals}KO/${m.a_open_goals}Op · B ${m.b_ko_goals}KO/${m.b_open_goals}Op`
-                          : '—'}
+                      <td className="center">
+                        <KoOpenSplitBar
+                          total={m.b_goals}
+                          ko={m.b_ko_goals}
+                          open={m.b_open_goals}
+                          games={m.games}
+                          maxGoalsPerGame={rowMaxGpg}
+                          label={m.b}
+                        />
                       </td>
                     </tr>
                   );
