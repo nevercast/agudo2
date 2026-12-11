@@ -61,6 +61,7 @@ class ModelConfig:
     critic_hl_vmin: float = -1.0
     critic_hl_vmax: float = 1.0
     critic_hl_sigma_ratio: float = 0.75
+    aux_critic_enabled: bool = False      # Opt-in KataGo aux critic heads + Multi-Gamma HL-Gauss (critic-only, inert by default)
 
 
 @dataclass
@@ -127,6 +128,13 @@ class PPOConfig:
     kl_prior_init_from_self: bool = False # Initialize magnet rho from starting actor weights (no separate bundle needed)
     kl_prior_ema_tau: float = 0.0         # In-place Polyak EMA rate theta_rho <- (1-tau)*theta_rho + tau*theta_pi (0=frozen)
     kl_prior_ema_interval_iters: int = 1  # Update moving magnet every N learner iterations (tau=1.0 -> R-NaD periodic snap)
+    # KataGo Auxiliary Critic Heads + Multi-Gamma HL-Gauss (Exp 2.2; active only when model.aux_critic_enabled=True)
+    aux_gamma_short: float = 0.985        # Tactical horizon (~4.4s at 15 Hz)
+    aux_gamma_long: float = 0.999         # Macro horizon (~67s at 15 Hz)
+    aux_lookahead_steps: int = 15         # Physical short-horizon lookahead Delta (15 steps = 1.0s at 15 Hz)
+    aux_gamma_coef: float = 0.25          # Loss weight per multi-gamma HL-Gauss head (short & long)
+    aux_ball_coef: float = 0.50           # Loss weight for right-censored future ball (pos, vel) prediction
+    aux_boost_coef: float = 0.25          # Loss weight for right-censored future team boost-control delta prediction
 
 
 @dataclass

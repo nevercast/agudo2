@@ -638,6 +638,7 @@ class HLGaussTwoHeadCritic(nn.Module):
         v_min: float = -1.0,
         v_max: float = 1.0,
         sigma_ratio: float = 0.75,
+        aux_critic_enabled: bool = False,
     ) -> None:
         super().__init__()
         if int(num_bins) < 2:
@@ -648,14 +649,26 @@ class HLGaussTwoHeadCritic(nn.Module):
         self.v_min = float(v_min)
         self.v_max = float(v_max)
         self.sigma_ratio = float(sigma_ratio)
+        self.aux_critic_enabled = bool(aux_critic_enabled)
         self.bin_width = (self.v_max - self.v_min) / float(self.num_bins)
         self.sigma = max(1e-4, self.sigma_ratio * self.bin_width)
         self._inv_sqrt2_sigma = 1.0 / (math.sqrt(2.0) * self.sigma)
 
+        # Primary heads MUST be registered first so parameter indices 0..3 stay identical
+        # when loading an existing non-aux 8.0B checkpoint + partial critic optimizer state.
         self.v_sparse = nn.Linear(d_model, self.num_bins)
         self.v_shape = nn.Linear(d_model, 1)
         nn.init.orthogonal_(self.v_sparse.weight, gain=0.01)
         nn.init.zeros_(self.v_sparse.bias)
+
+        if self.aux_critic_enabled:
+            self.v_sparse_short = nn.Linear(d_model, self.num_bins)
+            self.v_sparse_long = nn.Linear(d_model, self.num_bins)
+            self.aux_ball = nn.Linear(d_model, 6)
+            self.aux_boost = nn.Linear(d_model, 1)
+            for head in (self.v_sparse_short, self.v_sparse_long, self.aux_ball, self.aux_boost):
+                nn.init.orthogonal_(head.weight, gain=0.01)
+                nn.init.zeros_(head.bias)
 
         edges = torch.linspace(self.v_min, self.v_max, self.num_bins + 1, dtype=torch.float32)
         centers = 0.5 * (edges[:-1] + edges[1:])
@@ -674,6 +687,47 @@ class HLGaussTwoHeadCritic(nn.Module):
             v_s = (probs_s * centers).sum(dim=-1)
             v_h = self.v_shape(f32).float().squeeze(-1)
             return logits_s, v_s, v_h
+
+    def forward_all_values(
+        self, features: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute `(v_sparse, v_shape, v_short, v_long)` strictly in FP32 for multi-gamma GAE."""
+        if not self.aux_critic_enabled:
+            raise RuntimeError("forward_all_values requires aux_critic_enabled=True")
+        with torch.amp.autocast(device_type=features.device.type, enabled=False):
+            f32 = features.float()
+            centers = self.bin_centers.to(device=f32.device, dtype=torch.float32)
+            v_s = (F.softmax(self.v_sparse(f32).float(), dim=-1) * centers).sum(dim=-1)
+            v_h = self.v_shape(f32).float().squeeze(-1)
+            v_short = (F.softmax(self.v_sparse_short(f32).float(), dim=-1) * centers).sum(dim=-1)
+            v_long = (F.softmax(self.v_sparse_long(f32).float(), dim=-1) * centers).sum(dim=-1)
+            return v_s, v_h, v_short, v_long
+
+    def forward_with_aux(
+        self, features: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Compute `(logits_s, v_s, v_h, logits_short, logits_long, pred_ball6, pred_boost1)` strictly in FP32."""
+        if not self.aux_critic_enabled:
+            raise RuntimeError("forward_with_aux requires aux_critic_enabled=True")
+        with torch.amp.autocast(device_type=features.device.type, enabled=False):
+            f32 = features.float()
+            centers = self.bin_centers.to(device=f32.device, dtype=torch.float32)
+            logits_s = self.v_sparse(f32).float()
+            v_s = (F.softmax(logits_s, dim=-1) * centers).sum(dim=-1)
+            v_h = self.v_shape(f32).float().squeeze(-1)
+            logits_short = self.v_sparse_short(f32).float()
+            logits_long = self.v_sparse_long(f32).float()
+            pred_ball6 = self.aux_ball(f32).float()
+            pred_boost1 = self.aux_boost(f32).float().squeeze(-1)
+            return logits_s, v_s, v_h, logits_short, logits_long, pred_ball6, pred_boost1
 
     def forward(self, features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         _, v_s, v_h = self.forward_logits_and_values(features)

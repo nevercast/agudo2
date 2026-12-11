@@ -18,7 +18,7 @@ from rl.models import (
     factored_active_axis_mask,
 )
 from rl.models.diagnostics import ffn_dormant_neuron_fraction, recycle_dormant_ffn_neurons
-from rl.models.entity_tx import NUM_DYNAMIC_TOKENS, PAD_FEATURE_DIM
+from rl.models.entity_tx import NUM_DYNAMIC_TOKENS, PAD_FEATURE_DIM, compute_x_mirror_mask
 from rl.models.heads import HLGaussTwoHeadCritic, NEG_INF_MASK_VALUE, _logits29_to_padded8x5
 from rl.ppo.buffer import RolloutSlot
 from rl.ppo.gae import (
@@ -73,6 +73,65 @@ def _pad_to_batch(t: torch.Tensor, target_bs: int) -> torch.Tensor:
     return torch.cat([t, pad_t], dim=0)
 
 
+@torch.no_grad()
+def compute_katago_aux_targets(
+    entities: torch.Tensor,
+    entity_mask: torch.Tensor,
+    terminals: torch.Tensor,
+    *,
+    lookahead_steps: int = 15,
+    equivariant_x_mirror: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute right-censored KataGo physical short-horizon targets at `t + Delta`.
+
+    - Future ball `(pos.xyz, vel.xyz)` at `t + Delta` (6 dims from slot 1, dims `[0..2, 6..8]`).
+      When `equivariant_x_mirror=True`, applies exact `compute_x_mirror_mask(s_t)` sign-flip
+      to future `(ball_pos.x, ball_vel.x)` so predictions from the X-mirror-invariant critic
+      trunk are mathematically exact under X-reflection.
+    - Future team boost-control delta `mean(own_boost) - mean(opp_boost)` at `t + Delta`
+      (1 dim from car slots `[0,2,3]` vs `[4,5,6]`, feature `18`, masked by `entity_mask[t+Delta]`,
+      inherently X-mirror invariant).
+    - Right-censoring mask `valid_mask[t, p] == 1.0` iff `t + Delta < T` AND no step `k` in
+      `[t, t + Delta - 1]` has `terminals[k] != 0` (zero cross-episode leakage).
+    """
+    t_len, p_len = int(entities.shape[0]), int(entities.shape[1])
+    delta = int(lookahead_steps)
+    dev = entities.device
+    tgt_ball6 = torch.zeros((t_len, p_len, 6), dtype=torch.float32, device=dev)
+    tgt_boost1 = torch.zeros((t_len, p_len), dtype=torch.float32, device=dev)
+    valid_mask = torch.zeros((t_len, p_len), dtype=torch.float32, device=dev)
+    if delta <= 0 or delta >= t_len or p_len <= 0:
+        return tgt_ball6, tgt_boost1, valid_mask
+
+    done_i = (terminals != 0).to(dtype=torch.int32)
+    cs = torch.zeros((t_len + 1, p_len), dtype=torch.int32, device=dev)
+    cs[1:] = done_i.cumsum(dim=0)
+    n_span = t_len - delta
+    valid_slice = ((cs[delta:t_len] - cs[:n_span]) == 0).to(dtype=torch.float32)
+    valid_mask[:n_span] = valid_slice
+
+    fut_ent = entities[delta:t_len]
+    fut_ball6 = torch.cat(
+        [fut_ent[:, :, 1, 0:3].float(), fut_ent[:, :, 1, 6:9].float()],
+        dim=-1,
+    )
+    if equivariant_x_mirror:
+        cur_ent_flat = entities[:n_span].reshape(n_span * p_len, entities.shape[2], entities.shape[3])
+        flip_t = compute_x_mirror_mask(cur_ent_flat).view(n_span, p_len)
+        sgn = torch.where(flip_t, -1.0, 1.0).to(dtype=torch.float32)
+        fut_ball6[..., 0] = fut_ball6[..., 0] * sgn
+        fut_ball6[..., 3] = fut_ball6[..., 3] * sgn
+    tgt_ball6[:n_span] = fut_ball6 * valid_slice.unsqueeze(-1)
+
+    fut_emask = entity_mask[delta:t_len]
+    own_m = (fut_emask[:, :, (0, 2, 3)] > 0).to(dtype=torch.float32)
+    opp_m = (fut_emask[:, :, (4, 5, 6)] > 0).to(dtype=torch.float32)
+    own_b = (fut_ent[:, :, (0, 2, 3), 18].float() * own_m).sum(dim=-1) / own_m.sum(dim=-1).clamp_min(1.0)
+    opp_b = (fut_ent[:, :, (4, 5, 6), 18].float() * opp_m).sum(dim=-1) / opp_m.sum(dim=-1).clamp_min(1.0)
+    tgt_boost1[:n_span] = (own_b - opp_b) * valid_slice
+    return tgt_ball6, tgt_boost1, valid_mask
+
+
 class PPOLearner:
     """Decoupled Actor & Critic 2-head PPO learner with BF16 + static-shape torch.compile.
 
@@ -104,6 +163,15 @@ class PPOLearner:
         self.model = model.to(device)
         self.is_factored = bool(getattr(model, "is_factored", False))
         self._is_hl_gauss_critic = isinstance(self.model.critic_head, HLGaussTwoHeadCritic)
+        self._aux_critic_enabled = bool(
+            self._is_hl_gauss_critic and getattr(self.model.critic_head, "aux_critic_enabled", False)
+        )
+        self._aux_gamma_short = float(getattr(cfg, "aux_gamma_short", 0.985))
+        self._aux_gamma_long = float(getattr(cfg, "aux_gamma_long", 0.999))
+        self._aux_lookahead_steps = int(getattr(cfg, "aux_lookahead_steps", 15))
+        self._aux_gamma_coef = float(getattr(cfg, "aux_gamma_coef", 0.25))
+        self._aux_ball_coef = float(getattr(cfg, "aux_ball_coef", 0.50))
+        self._aux_boost_coef = float(getattr(cfg, "aux_boost_coef", 0.25))
         self._critic_max_grad_norm = (
             float(cfg.max_grad_norm)
             if getattr(cfg, "critic_max_grad_norm", None) is None
@@ -186,7 +254,9 @@ class PPOLearner:
         self._actor_loss_prior_fn = self._raw_actor_loss_with_prior
         self._actor_loss_magnet_fn = self._raw_actor_loss_with_magnet
         self._critic_loss_fn = self._raw_critic_loss
+        self._critic_loss_aux_fn = self._raw_critic_loss_aux
         self._critic_eval_fn = self._raw_critic_fwd
+        self._critic_multi_eval_fn = self._raw_critic_multi_fwd
         self._actor_lp_eval_fn = self._raw_actor_lp_fwd
         self._gae_fn = compute_two_head_gae
         self._compile_mode = str(getattr(cfg, "compile_learner_mode", "default") or "default")
@@ -199,8 +269,12 @@ class PPOLearner:
             self._actor_loss_prior_fn = torch.compile(self._raw_actor_loss_with_prior, **c_kw)
             if self.kl_prior_model is not None:
                 self._actor_loss_magnet_fn = torch.compile(self._raw_actor_loss_with_magnet, **c_kw)
-            self._critic_loss_fn = torch.compile(self._raw_critic_loss, **c_kw)
-            self._critic_eval_fn = torch.compile(self._raw_critic_fwd, **c_kw)
+            if self._aux_critic_enabled:
+                self._critic_loss_aux_fn = torch.compile(self._raw_critic_loss_aux, **c_kw)
+                self._critic_multi_eval_fn = torch.compile(self._raw_critic_multi_fwd, **c_kw)
+            else:
+                self._critic_loss_fn = torch.compile(self._raw_critic_loss, **c_kw)
+                self._critic_eval_fn = torch.compile(self._raw_critic_fwd, **c_kw)
             self._actor_lp_eval_fn = torch.compile(self._raw_actor_lp_fwd, **c_kw)
 
         # Optional PPO-phase ExIt auxiliary forward-KL (100% inert when inactive: zero allocs/compiles)
@@ -466,6 +540,16 @@ class PPOLearner:
             "actor_warmup": 0,
             "actor_prior_warmup": 0,
         }
+        if self._aux_critic_enabled:
+            st["s_tgt_short"] = torch.empty((mb_size,), dtype=torch.float32, device=dev)
+            st["s_tgt_long"] = torch.empty((mb_size,), dtype=torch.float32, device=dev)
+            st["s_tgt_ball"] = torch.empty((mb_size, 6), dtype=torch.float32, device=dev)
+            st["s_tgt_boost"] = torch.empty((mb_size,), dtype=torch.float32, device=dev)
+            st["s_aux_w"] = torch.empty((mb_size,), dtype=torch.float32, device=dev)
+            st["out_vs_short"] = torch.zeros((), dtype=torch.float32, device=dev)
+            st["out_vs_long"] = torch.zeros((), dtype=torch.float32, device=dev)
+            st["out_aux_ball"] = torch.zeros((), dtype=torch.float32, device=dev)
+            st["out_aux_boost"] = torch.zeros((), dtype=torch.float32, device=dev)
         self._step_graph_state = st
         return st
 
@@ -496,6 +580,59 @@ class PPOLearner:
 
         def _body() -> None:
             self.critic_optimizer.zero_grad(set_to_none=False)
+            if self._aux_critic_enabled:
+                if accum == 1:
+                    loss, l_vs, l_vh, l_short, l_long, l_ball, l_boost = self._critic_loss_aux_fn(
+                        st["s_ent"],
+                        st["s_emask"],
+                        st["s_tgt_s"],
+                        st["s_tgt_h"],
+                        st["s_tgt_short"],
+                        st["s_tgt_long"],
+                        st["s_tgt_ball"],
+                        st["s_tgt_boost"],
+                        st["s_aux_w"],
+                        st["s_w"],
+                        st["s_pads"],
+                    )
+                    loss.backward()
+                else:
+                    l_vs = l_vh = l_short = l_long = l_ball = l_boost = None
+                    s_pads = st["s_pads"]
+                    for k in range(accum):
+                        a = k * micro_bs
+                        b = a + micro_bs
+                        loss, k_vs, k_vh, k_sh, k_lg, k_bl, k_bo = self._critic_loss_aux_fn(
+                            st["s_ent"][a:b],
+                            st["s_emask"][a:b],
+                            st["s_tgt_s"][a:b],
+                            st["s_tgt_h"][a:b],
+                            st["s_tgt_short"][a:b],
+                            st["s_tgt_long"][a:b],
+                            st["s_tgt_ball"][a:b],
+                            st["s_tgt_boost"][a:b],
+                            st["s_aux_w"][a:b],
+                            st["s_w"][a:b],
+                            s_pads[a:b] if s_pads is not None else None,
+                        )
+                        loss.backward()
+                        l_vs = k_vs if l_vs is None else (l_vs + k_vs)
+                        l_vh = k_vh if l_vh is None else (l_vh + k_vh)
+                        l_short = k_sh if l_short is None else (l_short + k_sh)
+                        l_long = k_lg if l_long is None else (l_long + k_lg)
+                        l_ball = k_bl if l_ball is None else (l_ball + k_bl)
+                        l_boost = k_bo if l_boost is None else (l_boost + k_bo)
+                c_gn, c_cf = self._clip_critic_grads()
+                self.critic_optimizer.step()
+                st["out_vs"].copy_(l_vs)
+                st["out_vh"].copy_(l_vh)
+                st["out_vs_short"].copy_(l_short)
+                st["out_vs_long"].copy_(l_long)
+                st["out_aux_ball"].copy_(l_ball)
+                st["out_aux_boost"].copy_(l_boost)
+                st["out_c_gn"].copy_(c_gn)
+                st["out_c_cf"].copy_(c_cf)
+                return
             if accum == 1:
                 loss, l_vs, l_vh = self._critic_loss_fn(
                     st["s_ent"], st["s_emask"], st["s_tgt_s"], st["s_tgt_h"], st["s_w"], st["s_pads"]
@@ -984,6 +1121,15 @@ class PPOLearner:
         with self._autocast():
             return self.model.critic_values(entities, entity_mask, pads=pads)
 
+    def _raw_critic_multi_fwd(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        with self._autocast():
+            return self.model.critic_values_multi(entities, entity_mask, pads=pads)
+
     def _raw_actor_lp_fwd(
         self,
         entities: torch.Tensor,
@@ -1030,6 +1176,69 @@ class PPOLearner:
             loss_vh = ((v_h - tgt_shape).pow(2) * mb_weights).sum()
         total = self.cfg.v_sparse_coef * loss_vs + self.cfg.v_shape_coef * loss_vh
         return total, loss_vs.detach(), loss_vh.detach()
+
+    def _raw_critic_loss_aux(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        tgt_sparse: torch.Tensor,
+        tgt_shape: torch.Tensor,
+        tgt_short: torch.Tensor,
+        tgt_long: torch.Tensor,
+        tgt_ball: torch.Tensor,
+        tgt_boost: torch.Tensor,
+        aux_w: torch.Tensor,
+        mb_weights: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        with self._autocast():
+            features = self.model.critic_trunk(entities, entity_mask, pads=pads)
+        # Strictly FP32 outside autocast for primary + multi-gamma HL-Gauss CE & physical aux losses.
+        with torch.amp.autocast(device_type=features.device.type, enabled=False):
+            (
+                logits_s,
+                _,
+                v_h,
+                logits_short,
+                logits_long,
+                pred_ball6,
+                pred_boost1,
+            ) = self.model.critic_head.forward_with_aux(features)
+            w_f = mb_weights.float()
+            ce_s = -(self.model.critic_head.target_probs(tgt_sparse) * F.log_softmax(logits_s.float(), dim=-1)).sum(dim=-1)
+            ce_short = -(self.model.critic_head.target_probs(tgt_short) * F.log_softmax(logits_short.float(), dim=-1)).sum(dim=-1)
+            ce_long = -(self.model.critic_head.target_probs(tgt_long) * F.log_softmax(logits_long.float(), dim=-1)).sum(dim=-1)
+            loss_vs = (ce_s * w_f).sum()
+            loss_vh = ((v_h.float() - tgt_shape.float()).pow(2) * w_f).sum()
+            loss_vs_short = (ce_short * w_f).sum()
+            loss_vs_long = (ce_long * w_f).sum()
+            w_phys = w_f * aux_w.float()
+            loss_ball = ((pred_ball6.float() - tgt_ball.float()).pow(2).mean(dim=-1) * w_phys).sum()
+            loss_boost = ((pred_boost1.float() - tgt_boost.float()).pow(2) * w_phys).sum()
+        total = (
+            self.cfg.v_sparse_coef * loss_vs
+            + self.cfg.v_shape_coef * loss_vh
+            + self._aux_gamma_coef * (loss_vs_short + loss_vs_long)
+            + self._aux_ball_coef * loss_ball
+            + self._aux_boost_coef * loss_boost
+        )
+        return (
+            total,
+            loss_vs.detach(),
+            loss_vh.detach(),
+            loss_vs_short.detach(),
+            loss_vs_long.detach(),
+            loss_ball.detach(),
+            loss_boost.detach(),
+        )
 
     def _raw_actor_loss(
         self,
@@ -1379,6 +1588,94 @@ class PPOLearner:
         return out_flat, horizon_vals, boot_vals
 
     @torch.no_grad()
+    def _eval_critic_multi_all_static(
+        self,
+        flat_entities: torch.Tensor,
+        flat_emask: torch.Tensor,
+        flat_pads: torch.Tensor | None,
+        horizon_entities: torch.Tensor,
+        horizon_emask: torch.Tensor,
+        horizon_pads: torch.Tensor | None,
+        boot_entities: torch.Tensor | None,
+        boot_emask: torch.Tensor | None,
+        boot_pads: torch.Tensor | None,
+        batch_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Single-pass static-shape eval returning `[N, 4]` = `(v_sparse, v_shape, v_short, v_long)`."""
+        n_flat = flat_entities.shape[0]
+        n_hor = horizon_entities.shape[0]
+        n_boot = boot_entities.shape[0] if boot_entities is not None else 0
+        out_flat = torch.empty((n_flat, 4), dtype=torch.float32, device=self.device)
+
+        use_static_pad = bool(self.cfg.compile_learner and self.is_cuda)
+        n_full = (n_flat // batch_size) * batch_size
+        for start in range(0, n_full, batch_size):
+            end = start + batch_size
+            mb_p = flat_pads[start:end] if flat_pads is not None else None
+            vs, vh, vsh, vlg = self._critic_multi_eval_fn(flat_entities[start:end], flat_emask[start:end], mb_p)
+            out_flat[start:end, 0] = vs
+            out_flat[start:end, 1] = vh
+            out_flat[start:end, 2] = vsh
+            out_flat[start:end, 3] = vlg
+
+        tail_e_parts: list[torch.Tensor] = []
+        tail_m_parts: list[torch.Tensor] = []
+        tail_p_parts: list[torch.Tensor] = []
+        n_flat_tail = n_flat - n_full
+        if n_flat_tail > 0:
+            tail_e_parts.append(flat_entities[n_full:])
+            tail_m_parts.append(flat_emask[n_full:])
+            if flat_pads is not None:
+                tail_p_parts.append(flat_pads[n_full:])
+        tail_e_parts.append(horizon_entities)
+        tail_m_parts.append(horizon_emask)
+        if horizon_pads is not None:
+            tail_p_parts.append(horizon_pads)
+        if n_boot > 0 and boot_entities is not None and boot_emask is not None:
+            tail_e_parts.append(boot_entities)
+            tail_m_parts.append(boot_emask)
+            if boot_pads is not None:
+                tail_p_parts.append(boot_pads)
+
+        comb_e = torch.cat(tail_e_parts, dim=0)
+        comb_m = torch.cat(tail_m_parts, dim=0)
+        comb_p = torch.cat(tail_p_parts, dim=0) if tail_p_parts else None
+        n_comb = comb_e.shape[0]
+        out_comb = torch.empty((n_comb, 4), dtype=torch.float32, device=self.device)
+
+        for start in range(0, n_comb, batch_size):
+            end = min(start + batch_size, n_comb)
+            rem = end - start
+            ce = comb_e[start:end]
+            cm = comb_m[start:end]
+            cp = comb_p[start:end] if comb_p is not None else None
+            if use_static_pad and rem < batch_size:
+                ce = _pad_to_batch(ce, batch_size)
+                cm = _pad_to_batch(cm, batch_size)
+                if cp is not None:
+                    cp = _pad_to_batch(cp, batch_size)
+                vs, vh, vsh, vlg = self._critic_multi_eval_fn(ce, cm, cp)
+                out_comb[start:end, 0] = vs[:rem]
+                out_comb[start:end, 1] = vh[:rem]
+                out_comb[start:end, 2] = vsh[:rem]
+                out_comb[start:end, 3] = vlg[:rem]
+            else:
+                vs, vh, vsh, vlg = self._critic_multi_eval_fn(ce, cm, cp)
+                out_comb[start:end, 0] = vs
+                out_comb[start:end, 1] = vh
+                out_comb[start:end, 2] = vsh
+                out_comb[start:end, 3] = vlg
+
+        cursor = 0
+        if n_flat_tail > 0:
+            out_flat[n_full:] = out_comb[cursor : cursor + n_flat_tail]
+            cursor += n_flat_tail
+        horizon_vals = out_comb[cursor : cursor + n_hor]
+        cursor += n_hor
+        boot_vals = out_comb[cursor : cursor + n_boot] if n_boot > 0 else None
+        return out_flat, horizon_vals, boot_vals
+
+    @torch.no_grad()
     def _eval_actor_log_probs_batched(
         self,
         entities: torch.Tensor,
@@ -1554,19 +1851,43 @@ class PPOLearner:
         train_old_lp = sel_old_lp.reshape(n_train)
 
         # 1) Static-shape critic eval across rollout + horizon + boot in one unified pass
-        flat_vals, horizon_vals, boot_vals = self._eval_critic_all_static(
-            train_entities,
-            train_emask,
-            train_pads,
-            hor_ent,
-            hor_emask,
-            hor_pad,
-            boot_ent,
-            boot_emask,
-            boot_pad,
-            batch_size=eval_bs,
-        )
-        values = flat_vals.view(t_len, p_len, 2)
+        values_aux: torch.Tensor | None = None
+        bootstrap_values_aux: torch.Tensor | None = None
+        if self._aux_critic_enabled:
+            flat_vals4, horizon_vals4, boot_vals4 = self._eval_critic_multi_all_static(
+                train_entities,
+                train_emask,
+                train_pads,
+                hor_ent,
+                hor_emask,
+                hor_pad,
+                boot_ent,
+                boot_emask,
+                boot_pad,
+                batch_size=eval_bs,
+            )
+            values = flat_vals4[:, :2].view(t_len, p_len, 2)
+            values_aux = flat_vals4[:, 2:4].view(t_len, p_len, 2)
+            horizon_vals = horizon_vals4[:, :2]
+            boot_vals = boot_vals4[:, :2] if boot_vals4 is not None else None
+            bootstrap_values_aux = torch.zeros((t_len, p_len, 2), dtype=torch.float32, device=self.device)
+            bootstrap_values_aux[-1] = horizon_vals4[:, 2:4]
+            if n_boot > 0 and boot_vals4 is not None:
+                bootstrap_values_aux[boot_t, boot_p] = boot_vals4[:, 2:4]
+        else:
+            flat_vals, horizon_vals, boot_vals = self._eval_critic_all_static(
+                train_entities,
+                train_emask,
+                train_pads,
+                hor_ent,
+                hor_emask,
+                hor_pad,
+                boot_ent,
+                boot_emask,
+                boot_pad,
+                batch_size=eval_bs,
+            )
+            values = flat_vals.view(t_len, p_len, 2)
 
         bootstrap_values = torch.zeros((t_len, p_len, 2), dtype=torch.float32, device=self.device)
         has_bootstrap: torch.Tensor | None = None
@@ -1657,6 +1978,54 @@ class PPOLearner:
         flat_tgt_sparse = targets_2ch[..., 0].reshape(n_train)
         flat_tgt_shape = targets_2ch[..., 1].reshape(n_train)
 
+        # Optional KataGo Auxiliary Critic + Multi-Gamma HL-Gauss targets (critic-only, zero policy confound)
+        flat_tgt_short: torch.Tensor | None = None
+        flat_tgt_long: torch.Tensor | None = None
+        flat_tgt_ball: torch.Tensor | None = None
+        flat_tgt_boost: torch.Tensor | None = None
+        flat_aux_w: torch.Tensor | None = None
+        ev_short_t: torch.Tensor | None = None
+        ev_long_t: torch.Tensor | None = None
+        aux_valid_frac_t: torch.Tensor | None = None
+        if self._aux_critic_enabled:
+            assert values_aux is not None and bootstrap_values_aux is not None
+            aux_rewards_2ch = eff_rewards[..., 0:1].expand(-1, -1, 2).contiguous()
+            _, targets_aux_2ch = self._gae_fn(
+                aux_rewards_2ch,
+                sel_terminals,
+                values_aux,
+                bootstrap_values_aux,
+                gamma_sparse=self._aux_gamma_short,
+                gamma_shape=self._aux_gamma_long,
+                gae_lambda=self.cfg.gae_lambda,
+                has_bootstrap=has_bootstrap,
+            )
+            ev_short_t = _explained_variance_t(
+                values_aux[..., 0].reshape(-1), targets_aux_2ch[..., 0].reshape(-1)
+            )
+            ev_long_t = _explained_variance_t(
+                values_aux[..., 1].reshape(-1), targets_aux_2ch[..., 1].reshape(-1)
+            )
+            flat_tgt_short = targets_aux_2ch[..., 0].reshape(n_train)
+            flat_tgt_long = targets_aux_2ch[..., 1].reshape(n_train)
+
+            tgt_ball6, tgt_boost1, aux_valid_mask = compute_katago_aux_targets(
+                sel_ent,
+                sel_emask,
+                sel_terminals,
+                lookahead_steps=self._aux_lookahead_steps,
+                equivariant_x_mirror=bool(getattr(self.model, "equivariant_x_mirror", False)),
+            )
+            aux_valid_frac_t = aux_valid_mask.mean()
+            aux_phys_w = torch.where(
+                aux_valid_mask > 0.5,
+                aux_valid_mask / aux_valid_frac_t.clamp_min(1e-4),
+                torch.zeros_like(aux_valid_mask),
+            )
+            flat_tgt_ball = tgt_ball6.reshape(n_train, 6)
+            flat_tgt_boost = tgt_boost1.reshape(n_train)
+            flat_aux_w = aux_phys_w.reshape(n_train)
+
         cur_ent_coef = (
             float(ent_coef_override)
             if ent_coef_override is not None
@@ -1739,6 +2108,10 @@ class PPOLearner:
         sum_clip_frac = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_vs_loss = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_vh_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_vs_short_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_vs_long_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_aux_ball_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_aux_boost_loss = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_critic_grad_norm = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_critic_clip_frac = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_exit_aux_kl: torch.Tensor | None = (
@@ -1801,10 +2174,28 @@ class PPOLearner:
                     if do_critic:
                         torch.index_select(flat_tgt_sparse, 0, idx, out=step_st["s_tgt_s"])
                         torch.index_select(flat_tgt_shape, 0, idx, out=step_st["s_tgt_h"])
+                        if self._aux_critic_enabled:
+                            assert (
+                                flat_tgt_short is not None
+                                and flat_tgt_long is not None
+                                and flat_tgt_ball is not None
+                                and flat_tgt_boost is not None
+                                and flat_aux_w is not None
+                            )
+                            torch.index_select(flat_tgt_short, 0, idx, out=step_st["s_tgt_short"])
+                            torch.index_select(flat_tgt_long, 0, idx, out=step_st["s_tgt_long"])
+                            torch.index_select(flat_tgt_ball, 0, idx, out=step_st["s_tgt_ball"])
+                            torch.index_select(flat_tgt_boost, 0, idx, out=step_st["s_tgt_boost"])
+                            torch.index_select(flat_aux_w, 0, idx, out=step_st["s_aux_w"])
                         # --- Critic update (single CUDA Graph replay: zero_grad + fwd + bwd + clip + AdamW) ---
                         loss_vs, loss_vh, c_gn, c_cf = self._run_graphed_critic_step(step_st)
                         sum_vs_loss += loss_vs
                         sum_vh_loss += loss_vh
+                        if self._aux_critic_enabled:
+                            sum_vs_short_loss += step_st["out_vs_short"]
+                            sum_vs_long_loss += step_st["out_vs_long"]
+                            sum_aux_ball_loss += step_st["out_aux_ball"]
+                            sum_aux_boost_loss += step_st["out_aux_boost"]
                         sum_critic_grad_norm += c_gn
                         sum_critic_clip_frac += c_cf
                         critic_updates += 1
@@ -1913,19 +2304,61 @@ class PPOLearner:
                         # --- Critic update (independent trunk + optimizer; always completes) ---
                         self.critic_optimizer.zero_grad(set_to_none=True)
                         loss_vs = loss_vh = None
-                        for a in range(0, mb_n, step_micro):
-                            b = a + step_micro
-                            k_loss, k_vs, k_vh = self._critic_loss_fn(
-                                mb_ent[a:b],
-                                mb_emask[a:b],
-                                mb_tgt_s[a:b],
-                                mb_tgt_h[a:b],
-                                mb_w[a:b],
-                                mb_pads[a:b] if mb_pads is not None else None,
+                        if self._aux_critic_enabled:
+                            assert (
+                                flat_tgt_short is not None
+                                and flat_tgt_long is not None
+                                and flat_tgt_ball is not None
+                                and flat_tgt_boost is not None
+                                and flat_aux_w is not None
                             )
-                            k_loss.backward()
-                            loss_vs = k_vs if loss_vs is None else (loss_vs + k_vs)
-                            loss_vh = k_vh if loss_vh is None else (loss_vh + k_vh)
+                            mb_tgt_short = flat_tgt_short[idx]
+                            mb_tgt_long = flat_tgt_long[idx]
+                            mb_tgt_ball = flat_tgt_ball[idx]
+                            mb_tgt_boost = flat_tgt_boost[idx]
+                            mb_aux_w = flat_aux_w[idx]
+                            loss_sh = loss_lg = loss_bl = loss_bo = None
+                            for a in range(0, mb_n, step_micro):
+                                b = a + step_micro
+                                k_loss, k_vs, k_vh, k_sh, k_lg, k_bl, k_bo = self._critic_loss_aux_fn(
+                                    mb_ent[a:b],
+                                    mb_emask[a:b],
+                                    mb_tgt_s[a:b],
+                                    mb_tgt_h[a:b],
+                                    mb_tgt_short[a:b],
+                                    mb_tgt_long[a:b],
+                                    mb_tgt_ball[a:b],
+                                    mb_tgt_boost[a:b],
+                                    mb_aux_w[a:b],
+                                    mb_w[a:b],
+                                    mb_pads[a:b] if mb_pads is not None else None,
+                                )
+                                k_loss.backward()
+                                loss_vs = k_vs if loss_vs is None else (loss_vs + k_vs)
+                                loss_vh = k_vh if loss_vh is None else (loss_vh + k_vh)
+                                loss_sh = k_sh if loss_sh is None else (loss_sh + k_sh)
+                                loss_lg = k_lg if loss_lg is None else (loss_lg + k_lg)
+                                loss_bl = k_bl if loss_bl is None else (loss_bl + k_bl)
+                                loss_bo = k_bo if loss_bo is None else (loss_bo + k_bo)
+                            assert loss_sh is not None and loss_lg is not None and loss_bl is not None and loss_bo is not None
+                            sum_vs_short_loss += loss_sh
+                            sum_vs_long_loss += loss_lg
+                            sum_aux_ball_loss += loss_bl
+                            sum_aux_boost_loss += loss_bo
+                        else:
+                            for a in range(0, mb_n, step_micro):
+                                b = a + step_micro
+                                k_loss, k_vs, k_vh = self._critic_loss_fn(
+                                    mb_ent[a:b],
+                                    mb_emask[a:b],
+                                    mb_tgt_s[a:b],
+                                    mb_tgt_h[a:b],
+                                    mb_w[a:b],
+                                    mb_pads[a:b] if mb_pads is not None else None,
+                                )
+                                k_loss.backward()
+                                loss_vs = k_vs if loss_vs is None else (loss_vs + k_vs)
+                                loss_vh = k_vh if loss_vh is None else (loss_vh + k_vh)
                         c_gn, c_cf = self._clip_critic_grads()
                         self.critic_optimizer.step()
 
@@ -2109,6 +2542,18 @@ class PPOLearner:
         if exit_aux_step_active and sum_exit_aux_kl is not None:
             exit_aux_idx = len(scalar_tensors)
             scalar_tensors.append(sum_exit_aux_kl)
+        aux_critic_idx = -1
+        if self._aux_critic_enabled and ev_short_t is not None and ev_long_t is not None and aux_valid_frac_t is not None:
+            aux_critic_idx = len(scalar_tensors)
+            scalar_tensors.extend([
+                sum_vs_short_loss,
+                sum_vs_long_loss,
+                sum_aux_ball_loss,
+                sum_aux_boost_loss,
+                ev_short_t,
+                ev_long_t,
+                aux_valid_frac_t,
+            ])
 
         vals_cpu = torch.stack(scalar_tensors).detach().cpu().tolist()
         (
@@ -2171,6 +2616,14 @@ class PPOLearner:
         if phi_replay_mean_t is not None and phi_replay_pbrs_std_t is not None:
             metrics["ppo/phi_replay_mean"] = float(vals_cpu[17])
             metrics["ppo/phi_replay_pbrs_std"] = float(vals_cpu[18])
+        if aux_critic_idx >= 0:
+            metrics["ppo/aux_v_short_loss"] = float(vals_cpu[aux_critic_idx]) / denom_c
+            metrics["ppo/aux_v_long_loss"] = float(vals_cpu[aux_critic_idx + 1]) / denom_c
+            metrics["ppo/aux_ball_loss"] = float(vals_cpu[aux_critic_idx + 2]) / denom_c
+            metrics["ppo/aux_boost_loss"] = float(vals_cpu[aux_critic_idx + 3]) / denom_c
+            metrics["ppo/ev_short"] = float(vals_cpu[aux_critic_idx + 4])
+            metrics["ppo/ev_long"] = float(vals_cpu[aux_critic_idx + 5])
+            metrics["ppo/aux_valid_frac"] = float(vals_cpu[aux_critic_idx + 6])
         if self._exit_aux_active and self._exit_buffer is not None:
             v_exit_aux_kl = float(vals_cpu[exit_aux_idx]) if exit_aux_idx >= 0 else 0.0
             fresh_n, mean_age = self._exit_buffer_stats(eff_step)

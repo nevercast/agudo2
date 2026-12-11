@@ -891,10 +891,18 @@ class AsyncPPORunner:
                     }
                     if matched_ch:
                         model.critic_head.load_state_dict(matched_ch, strict=False)
-                    if init_train_state and "critic_optimizer" in init_train_state:
+                    # Check if mismatch is strictly additive (e.g. new Exp 2.2 aux critic heads appended)
+                    # so we can preserve warm critic_trunk + primary head Adam moments!
+                    additive_critic_aux = all(
+                        (k in dst_sd and src_sd[k].shape == dst_sd[k].shape)
+                        for k in src_sd
+                        if k.startswith("critic_head.")
+                    )
+                    if init_train_state and "critic_optimizer" in init_train_state and not additive_critic_aux:
                         init_train_state = dict(init_train_state)
                         init_train_state["critic_optimizer"] = None
                 else:
+                    additive_critic_aux = False
                     model.load_state_dict(src_sd)
                 del src_model
                 self._parent_policy_hash = src_meta.policy_hash
@@ -986,7 +994,45 @@ class AsyncPPORunner:
                         pg["lr"] = float(cfg.ppo.actor_lr)
                         pg["weight_decay"] = float(cfg.ppo.weight_decay)
                 if init_train_state.get("critic_optimizer"):
-                    self.learner.critic_optimizer.load_state_dict(init_train_state["critic_optimizer"])
+                    src_copt = init_train_state["critic_optimizer"]
+                    dst_cparams = self.learner.critic_params
+                    src_groups = src_copt.get("param_groups", [])
+                    src_n = len(src_groups[0]["params"]) if len(src_groups) == 1 else -1
+                    if src_n == len(dst_cparams):
+                        self.learner.critic_optimizer.load_state_dict(src_copt)
+                    elif 0 < src_n < len(dst_cparams):
+                        # Partial warm restore: copy Adam state for existing critic_trunk + primary head
+                        # params [0..src_n-1] and freshly zero-init only newly added aux head slots.
+                        src_state = src_copt.get("state", {})
+                        shapes_ok = all(
+                            (i not in src_state)
+                            or (
+                                "exp_avg" in src_state[i]
+                                and tuple(src_state[i]["exp_avg"].shape) == tuple(dst_cparams[i].shape)
+                            )
+                            for i in range(src_n)
+                        )
+                        if shapes_ok:
+                            merged_groups = [dict(src_groups[0], params=list(range(len(dst_cparams))))]
+                            merged_state: dict[int, Any] = {}
+                            for i in range(src_n):
+                                if i in src_state:
+                                    merged_state[i] = src_state[i]
+                            for i in range(src_n, len(dst_cparams)):
+                                p = dst_cparams[i]
+                                merged_state[i] = {
+                                    "step": torch.zeros((), dtype=torch.float32),
+                                    "exp_avg": torch.zeros_like(p, device="cpu"),
+                                    "exp_avg_sq": torch.zeros_like(p, device="cpu"),
+                                }
+                            self.learner.critic_optimizer.load_state_dict(
+                                {"state": merged_state, "param_groups": merged_groups}
+                            )
+                            print(
+                                f"[INIT] Partially restored critic_optimizer ({src_n}/{len(dst_cparams)} warm slots; "
+                                f"{len(dst_cparams) - src_n} new aux head slots freshly initialized)",
+                                flush=True,
+                            )
                     c_wd = (
                         float(cfg.ppo.weight_decay)
                         if cfg.ppo.critic_weight_decay is None

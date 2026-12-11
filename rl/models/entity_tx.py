@@ -402,6 +402,7 @@ class ActorCriticEntityTx(nn.Module):
 
         self.critic_trunk = EntityTxTrunk(cfg)
         self.critic_type = str(getattr(cfg, "critic_type", "scalar") or "scalar").strip().lower()
+        aux_critic = bool(getattr(cfg, "aux_critic_enabled", False))
         if self.critic_type == "hl_gauss":
             self.critic_head: nn.Module = HLGaussTwoHeadCritic(
                 cfg.d_model,
@@ -409,8 +410,11 @@ class ActorCriticEntityTx(nn.Module):
                 v_min=float(getattr(cfg, "critic_hl_vmin", -1.0)),
                 v_max=float(getattr(cfg, "critic_hl_vmax", 1.0)),
                 sigma_ratio=float(getattr(cfg, "critic_hl_sigma_ratio", 0.75)),
+                aux_critic_enabled=aux_critic,
             )
         elif self.critic_type == "scalar":
+            if aux_critic:
+                raise ValueError("ModelConfig.aux_critic_enabled=True requires critic_type='hl_gauss'")
             self.critic_head = TwoHeadCritic(cfg.d_model)
         else:
             raise ValueError(f"Unsupported ModelConfig.critic_type: {self.critic_type!r}")
@@ -444,6 +448,17 @@ class ActorCriticEntityTx(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         features = self.critic_trunk(entities, entity_mask, pads=pads)
         return self.critic_head(features)
+
+    def critic_values_multi(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute `(v_sparse, v_shape, v_short, v_long)` in a single critic_trunk pass."""
+        features = self.critic_trunk(entities, entity_mask, pads=pads)
+        assert isinstance(self.critic_head, HLGaussTwoHeadCritic)
+        return self.critic_head.forward_all_values(features)
 
     def critic_logits_and_values(
         self,
