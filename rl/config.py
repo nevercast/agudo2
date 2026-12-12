@@ -20,6 +20,7 @@ class RewardConfig:
     touch_accel_weight: float = 0.0       # |dv_ball|/2000 on touch (channel 1, unlocks power-shots/flips)
     aerial_touch_weight: float = 0.0      # clamp((ball_z-150)/850, 0, 1) on touch (channel 1, unlocks aerials)
     boost_pickup_weight: float = 0.0      # Positive boost pickup delta/100 (channel 1, unlocks pad routing)
+    demo_weight: float = 0.0              # Pure-Python exploiter-only demo shaping bonus (channel 1; 0.0 on Main)
     normalization_distance: float = 12000.0
     potential_gamma: float = 0.99
 

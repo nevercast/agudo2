@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from rl.config import EvalConfig
+from rl.eval.behavioral_metrics import BehavioralTracker
 from rl.eval.bots import (
     EntityTxPolicy,
     EvalPolicy,
@@ -113,14 +114,18 @@ def run_match_1v1_native_cadence(
     blue_decisions = 0
     orange_decisions = 0
     is_snapshot_mode = bool(open_play_snapshots)
+    tracker = BehavioralTracker(team_size=1)
 
     for _ in range(total_ticks):
         need_b = (ticks_since_reset % b_skip) == 0
         need_o = (ticks_since_reset % o_skip) == 0
+        need_obs = (ticks_since_reset % 8) == 0
         b_dirty = False
         o_dirty = False
-        if need_b or need_o:
+        if need_b or need_o or need_obs:
             state = grp.get_arena_state(0)
+            if need_obs:
+                tracker.observe(state, 8.0 / 120.0)
             if need_b:
                 c0 = policy_act_controls(
                     blue_policy, state, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0]
@@ -175,12 +180,16 @@ def run_match_1v1_native_cadence(
                     blue_kickoff_goals += 1
                 else:
                     blue_open_play_goals += 1
+                tracker.on_goal(0)
             elif r_blue_sparse < 0.0:
                 orange_goals += 1
                 if is_kickoff_goal:
                     orange_kickoff_goals += 1
                 else:
                     orange_open_play_goals += 1
+                tracker.on_goal(1)
+            else:
+                tracker.reset_kickoff()
             ticks_since_reset = 0
             active_ctrl[0] = zero_ctrl.copy()
             active_ctrl[1] = zero_ctrl.copy()
@@ -207,6 +216,7 @@ def run_match_1v1_native_cadence(
         "orange_decisions": orange_decisions,
         "start_mode": "open_play_snapshot" if is_snapshot_mode else "kickoff",
         "termination": "regulation",
+        "behavioral_raw": tracker.export_raw(),
     }
 
 
@@ -264,9 +274,11 @@ def run_match_1v1(
     blue_open_play_goals = 0
     orange_open_play_goals = 0
     steps_since_kickoff = 0
+    tracker = BehavioralTracker(team_size=1)
 
     for _ in range(total_steps):
         state = grp.get_arena_state(0)
+        tracker.observe(state, step_dt)
         if use_direct:
             c0 = policy_act_controls(blue_policy, state, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0])
             c1 = policy_act_controls(orange_policy, state, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1])
@@ -293,12 +305,16 @@ def run_match_1v1(
                     blue_kickoff_goals += 1
                 else:
                     blue_open_play_goals += 1
+                tracker.on_goal(0)
             elif r_blue_sparse < 0.0:
                 orange_goals += 1
                 if is_kickoff_goal:
                     orange_kickoff_goals += 1
                 else:
                     orange_open_play_goals += 1
+                tracker.on_goal(1)
+            else:
+                tracker.reset_kickoff()
             steps_since_kickoff = 0
             blue_policy.reset()
             orange_policy.reset()
@@ -313,6 +329,7 @@ def run_match_1v1(
         "kickoff_window_seconds": float(kickoff_window_seconds),
         "duration_seconds": float(regulation_seconds),
         "termination": "regulation",
+        "behavioral_raw": tracker.export_raw(),
     }
 
 

@@ -37,6 +37,7 @@ from rl.zoo.bundle import (
     snapshot_checkpoint_payload,
     write_checkpoint_payload,
 )
+from rl.zoo.exploiter import apply_demo_shaping_to_slot
 from rl.zoo.pool import PolicyZoo
 from rl.zoo.router import ArenaPolicyRouter
 from sim_core import (
@@ -1436,10 +1437,16 @@ class AsyncPPORunner:
                     train_local_indices_cpu=group_train_local_cpu[g],
                 )
 
+        demo_w = float(getattr(self.cfg.sim.reward, "demo_weight", 0.0) or 0.0)
         if self.is_cuda:
             assert self.infer_stream is not None
+            if demo_w > 0.0:
+                with torch.cuda.stream(self.infer_stream):
+                    apply_demo_shaping_to_slot(slot, demo_w)
             assert self.collect_done_events[slot_idx] is not None
             self.collect_done_events[slot_idx].record(self.infer_stream)
+        elif demo_w > 0.0:
+            apply_demo_shaping_to_slot(slot, demo_w)
 
         dt = time.perf_counter() - t0
         out: dict[str, float] = {

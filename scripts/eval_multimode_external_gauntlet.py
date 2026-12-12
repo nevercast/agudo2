@@ -30,6 +30,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from rl.eval.behavioral_metrics import (
+    BehavioralTracker,
+    aggregate_behavioral_records,
+    format_behavioral_line,
+)
 from rl.eval.bots import ChronosBot, EntityTxPolicy, GalactusBot, NextoBot, policy_act_controls
 from rl.eval.domain import Candidate, anchor_elo_for_mode, fit_bradley_terry
 from rl.eval.ripple import RIPPLE_TICK_SKIP, RippleActionMode, RippleBot
@@ -158,9 +163,11 @@ def _run_match_multimode(
         ko_steps = int(round(kickoff_window_seconds * 15.0))
         bg = og = bko = oko = bop = oop = 0
         steps_since_ko = 0
+        tracker = BehavioralTracker(team_size=team_size)
 
         for _ in range(total_steps):
             st = grp.get_arena_state(0)
+            tracker.observe(st, 8.0 / 120.0)
             bc = blue_team.act_team(st, blue_idxs, buf.entities, buf.entity_mask, buf.action_mask)
             oc = orange_team.act_team(st, orange_idxs, buf.entities, buf.entity_mask, buf.action_mask)
             buf.controls[:team_size].copy_(torch.from_numpy(bc))
@@ -178,10 +185,14 @@ def _run_match_multimode(
                     bg += 1
                     bko += int(is_ko)
                     bop += int(not is_ko)
+                    tracker.on_goal(0)
                 elif r0 < 0.0:
                     og += 1
                     oko += int(is_ko)
                     oop += int(not is_ko)
+                    tracker.on_goal(1)
+                else:
+                    tracker.reset_kickoff()
                 steps_since_ko = 0
                 blue_team.reset()
                 orange_team.reset()
@@ -207,6 +218,7 @@ def _run_match_multimode(
         ko_ticks = int(round(kickoff_window_seconds * 120.0))
         bg = og = bko = oko = bop = oop = 0
         ticks_since_ko = 0
+        tracker = BehavioralTracker(team_size=team_size)
 
         active_b = np.zeros((team_size, 8), dtype=np.float32)
         active_o = np.zeros((team_size, 8), dtype=np.float32)
@@ -219,10 +231,13 @@ def _run_match_multimode(
         for _ in range(total_ticks):
             need_b = (ticks_since_ko % b_skip) == 0
             need_o = (ticks_since_ko % o_skip) == 0
+            need_obs = (ticks_since_ko % 8) == 0
             b_dirty = False
             o_dirty = False
-            if need_b or need_o:
+            if need_b or need_o or need_obs:
                 st = grp.get_arena_state(0)
+                if need_obs:
+                    tracker.observe(st, 8.0 / 120.0)
                 if need_b:
                     cb = blue_team.act_team(st, blue_idxs, buf.entities, buf.entity_mask, buf.action_mask)
                     if b_delay == 0:
@@ -269,10 +284,14 @@ def _run_match_multimode(
                     bg += 1
                     bko += int(is_ko)
                     bop += int(not is_ko)
+                    tracker.on_goal(0)
                 elif r0 < 0.0:
                     og += 1
                     oko += int(is_ko)
                     oop += int(not is_ko)
+                    tracker.on_goal(1)
+                else:
+                    tracker.reset_kickoff()
                 ticks_since_ko = 0
                 active_b.fill(0.0)
                 active_o.fill(0.0)
@@ -291,6 +310,7 @@ def _run_match_multimode(
         "orange_ko": oko,
         "blue_op": bop,
         "orange_op": oop,
+        "behavioral_raw": tracker.export_raw(),
     }
 
 
@@ -365,6 +385,7 @@ def _worker_game(job: dict[str, Any]) -> dict[str, Any]:
         "b_op": bop,
         "a_score": a_score,
         "wall_s": round(time.perf_counter() - t0, 2),
+        "behavioral_raw": r.get("behavioral_raw"),
     }
 
 
@@ -412,6 +433,7 @@ def _summarize_matchup(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "pair_op_gd_mean": round(p_mean, 3),
         "pair_op_gd_se": round(p_se, 3),
         "pair_op_gd_ci95": p_ci,
+        "behavioral": aggregate_behavioral_records(rows, side_key="side", raw_key="behavioral_raw"),
     }
 
 
@@ -612,6 +634,9 @@ def main(argv: list[str] | None = None) -> None:
                 f"pairOP={s['pair_op_gd_mean']:+.2f} {s['pair_op_gd_ci95']}",
                 flush=True,
             )
+            beh_line = format_behavioral_line(s.get("behavioral") or {})
+            if beh_line:
+                print(f"      beh(Ag/Opp): {beh_line}", flush=True)
         if bt_elos:
             ranked = sorted(bt_elos.items(), key=lambda kv: kv[1]["elo"], reverse=True)
             print("  Per-mode BT Elo:", ", ".join(f"{k}={v['elo']:.1f}±{v['se']:.1f}" for k, v in ranked), flush=True)
@@ -627,7 +652,7 @@ def main(argv: list[str] | None = None) -> None:
         "total_games": len(results),
         "wall_seconds": wall_s,
         "by_mode": by_mode,
-        "games": results,
+        "games": [{k: v for k, v in r.items() if k != "behavioral_raw"} for r in results],
     }
     out = Path(args.json_out)
     out.parent.mkdir(parents=True, exist_ok=True)

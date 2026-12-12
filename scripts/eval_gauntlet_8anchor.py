@@ -34,6 +34,11 @@ if str(REPO_ROOT) not in sys.path:
 import numpy as np
 import torch
 
+from rl.eval.behavioral_metrics import (
+    BehavioralTracker,
+    aggregate_behavioral_records,
+    format_behavioral_line,
+)
 from rl.eval.bots import (
     ACTION90_MIRROR_X_T,
     ACTION_TABLE_90,
@@ -161,6 +166,7 @@ def _run_one_fixture(task: dict[str, Any]) -> dict[str, Any]:
         "draw": left_goals == right_goals,
         "duration_seconds": float(res["duration_seconds"]),
         "termination": str(res["termination"]),
+        "behavioral_raw": res.get("behavioral_raw"),
     }
 
 
@@ -199,11 +205,14 @@ def _run_chronos_gpu_fixtures(
     bop = np.zeros(n, dtype=int); oop = np.zeros(n, dtype=int)
     steps_since = np.zeros(n, dtype=int)
     opp_prev = np.zeros((n, 8), dtype=np.float32)
+    trackers = [BehavioralTracker(team_size=1) for _ in range(n)]
 
     total_steps = int(round(regulation_seconds * 120.0 / 8.0))
     step_dt = 8.0 / 120.0
     for _ in range(total_steps):
         states = [grps[i].get_arena_state(0) for i in range(n)]
+        for i in range(n):
+            trackers[i].observe(states[i], step_dt)
         s_dyn = torch.stack([bufs[i].entities[stu_sides[i], :8, :] for i in range(n)], 0).to(device)
         s_pad = torch.stack([bufs[i].entities[stu_sides[i], 8:42, :11] for i in range(n)], 0).to(device)
         s_em = torch.stack([bufs[i].entity_mask[stu_sides[i], :8] for i in range(n)], 0).to(device)
@@ -251,8 +260,12 @@ def _run_chronos_gpu_fixtures(
                 is_ko = (steps_since[i] * step_dt) <= 10.0
                 if rb > 0.0:
                     bg[i] += 1; (bko if is_ko else bop)[i] += 1
+                    trackers[i].on_goal(0)
                 elif rb < 0.0:
                     og[i] += 1; (oko if is_ko else oop)[i] += 1
+                    trackers[i].on_goal(1)
+                else:
+                    trackers[i].reset_kickoff()
                 steps_since[i] = 0
                 opp_prev[i] = 0.0
 
@@ -270,6 +283,7 @@ def _run_chronos_gpu_fixtures(
             "left_open_play_goals": lop, "right_open_play_goals": rop,
             "left_score": float(ls), "draw": lg == rg,
             "duration_seconds": float(regulation_seconds), "termination": "regulation",
+            "behavioral_raw": trackers[i].export_raw(),
         })
     del model, opp
     torch.cuda.empty_cache()
@@ -294,6 +308,7 @@ def _summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
         "kickoff_goals_against": sum(int(r.get("right_kickoff_goals", 0)) for r in records),
         "open_play_goals_for": sum(int(r.get("left_open_play_goals", 0)) for r in records),
         "open_play_goals_against": sum(int(r.get("right_open_play_goals", 0)) for r in records),
+        "behavioral": aggregate_behavioral_records(records, side_key="side", raw_key="behavioral_raw"),
     }
 
 
@@ -408,6 +423,9 @@ def main() -> None:
                 f"[{time.perf_counter()-pm_t0:5.1f}s]",
                 flush=True,
             )
+            beh_line = format_behavioral_line(summ.get("behavioral") or {})
+            if beh_line:
+                print(f"      beh(Ag/Opp): {beh_line}", flush=True)
 
     # 9th matchup: GPU-batched Chronos (16 side-swapped 180s games in ~18s!)
     pm_t0 = time.perf_counter()
@@ -427,6 +445,9 @@ def main() -> None:
         f"[{time.perf_counter()-pm_t0:5.1f}s GPU]",
         flush=True,
     )
+    beh_line_c = format_behavioral_line(summ_c.get("behavioral") or {})
+    if beh_line_c:
+        print(f"      beh(Ag/Opp): {beh_line_c}", flush=True)
 
     wall_s = time.perf_counter() - t0
     nexto_hash = anchor_cands[RLGYM_ANCHOR_NAME].policy_hash
@@ -461,7 +482,7 @@ def main() -> None:
                 "seed_pairs": args.seed_pairs, "h2h_pairs": args.h2h_pairs if cand_ref is not None else 0,
                 "tournament_seed": TOURNAMENT_SEED, "anchor_elo": nexto_elo,
             },
-            games=all_records, ratings=ratings, anchor_hash=nexto_hash, wall_seconds=wall_s,
+            games=[{k: v for k, v in r.items() if k != "behavioral_raw"} for r in all_records], ratings=ratings, anchor_hash=nexto_hash, wall_seconds=wall_s,
         )
 
     name_by_hash = {c.policy_hash: c.name for c in all_cands}
