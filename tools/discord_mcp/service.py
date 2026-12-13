@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ from typing import Any, Literal
 
 import anyio
 
-from tools.discord_mcp.client import DiscordRestClient
+from tools.discord_mcp.client import DiscordAPIError, DiscordRestClient, normalize_reaction_emoji
 from tools.discord_mcp.config import DiscordConfig, normalize_snowflake
 from tools.discord_mcp.policy import (
     FORUM_CHANNEL_TYPE,
@@ -21,9 +22,12 @@ from tools.discord_mcp.policy import (
 )
 from tools.discord_mcp.state import DiscordStateStore
 
+logger = logging.getLogger("discord_mcp.service")
+
 DISCORD_MAX_CONTENT = 2000
 DISCORD_MAX_TOPIC_TITLE = 100
 DISCORD_MAX_APPLIED_TAGS = 5
+EYES_EMOJI = "\U0001f440"
 URGENT_SEVERITIES = frozenset({"high", "critical"})
 
 _SEVERITY_COLORS = {
@@ -416,6 +420,12 @@ class DiscordService:
             if posted.get("id"):
                 message_ids.append(str(posted["id"]))
 
+        eyes_cleared = await self._clear_pending_eyes(
+            verified_topic_id,
+            verified_parent_id=forum_id,
+            topic_id=verified_topic_id,
+        )
+
         return {
             "topic_id": verified_topic_id,
             "title": thread.get("name") or "",
@@ -423,6 +433,77 @@ class DiscordService:
             "conversation_id_short": caller.short_conversation_id,
             "chunks_sent": len(chunks),
             "message_ids": message_ids,
+            "eyes_cleared_message_ids": eyes_cleared,
+        }
+
+    async def react_to_topic_message(
+        self,
+        *,
+        topic_id: str,
+        message_id: str,
+        emoji: str,
+        clear_existing: bool = True,
+    ) -> dict[str, Any]:
+        """Add a bot reaction to a message in an `agents` Forum topic thread."""
+        forum_id, _, _ = await self._fetch_forum_meta()
+        thread = await self._fetch_verified_topic(topic_id)
+        verified_topic_id = str(thread["id"])
+        norm_msg_id = normalize_snowflake(message_id, field_name="message_id", required=True)
+        clean_emoji = normalize_reaction_emoji(emoji)
+
+        cleared_reactions: list[str] = []
+        if clear_existing:
+            cleared_reactions = await self._clear_existing_bot_reactions(
+                verified_topic_id,
+                norm_msg_id,
+                keep_emoji=clean_emoji,
+                verified_parent_id=forum_id,
+                topic_id=verified_topic_id,
+            )
+
+        await self.client.add_reaction(
+            verified_topic_id,
+            norm_msg_id,
+            clean_emoji,
+            verified_parent_id=forum_id,
+        )
+
+        return {
+            "topic_id": verified_topic_id,
+            "message_id": norm_msg_id,
+            "emoji": clean_emoji,
+            "cleared_reactions": cleared_reactions,
+        }
+
+    async def unreact_to_topic_message(
+        self,
+        *,
+        topic_id: str,
+        message_id: str,
+        emoji: str,
+    ) -> dict[str, Any]:
+        """Remove the bot's own `@me` reaction from a message in an `agents` Forum topic thread."""
+        forum_id, _, _ = await self._fetch_forum_meta()
+        thread = await self._fetch_verified_topic(topic_id)
+        verified_topic_id = str(thread["id"])
+        norm_msg_id = normalize_snowflake(message_id, field_name="message_id", required=True)
+        clean_emoji = normalize_reaction_emoji(emoji)
+
+        removed = await self.client.remove_own_reaction(
+            verified_topic_id,
+            norm_msg_id,
+            clean_emoji,
+            ignore_not_found=True,
+            verified_parent_id=forum_id,
+        )
+        if clean_emoji == EYES_EMOJI:
+            self.state.pop_pending_topic_eyes_message_ids(verified_topic_id, norm_msg_id)
+
+        return {
+            "topic_id": verified_topic_id,
+            "message_id": norm_msg_id,
+            "emoji": clean_emoji,
+            "removed": removed,
         }
 
     async def raise_urgent_alert(
@@ -535,6 +616,98 @@ class DiscordService:
                 "pinged_user": bool(content),
             }
 
+    @staticmethod
+    def _extract_bot_reaction_emojis(message_obj: Mapping[str, Any]) -> list[str]:
+        emojis: list[str] = []
+        for entry in message_obj.get("reactions") or []:
+            if not isinstance(entry, Mapping) or not entry.get("me"):
+                continue
+            emoji_obj = entry.get("emoji") or {}
+            if not isinstance(emoji_obj, Mapping):
+                continue
+            name = str(emoji_obj.get("name") or "").strip()
+            eid = str(emoji_obj.get("id") or "").strip()
+            if not name:
+                continue
+            formatted = f"{name}:{eid}" if eid else name
+            if formatted not in emojis:
+                emojis.append(formatted)
+        return emojis
+
+    async def _clear_pending_eyes(
+        self,
+        channel_id: str,
+        *,
+        target_message_id: str | None = None,
+        verified_parent_id: str | None = None,
+        topic_id: str | None = None,
+    ) -> list[str]:
+        if topic_id is not None:
+            target_ids = self.state.pop_pending_topic_eyes_message_ids(topic_id, target_message_id)
+        else:
+            target_ids = self.state.pop_pending_eyes_message_ids(target_message_id)
+        cleared: list[str] = []
+        for mid in target_ids:
+            try:
+                removed = await self.client.remove_own_reaction(
+                    channel_id,
+                    mid,
+                    EYES_EMOJI,
+                    ignore_not_found=True,
+                    verified_parent_id=verified_parent_id,
+                )
+                if removed:
+                    cleared.append(mid)
+            except DiscordAPIError as exc:
+                logger.warning("Failed clearing bot eyes reaction on %s: %s", mid, exc)
+        return cleared
+
+    async def _clear_existing_bot_reactions(
+        self,
+        channel_id: str,
+        message_id: str,
+        *,
+        keep_emoji: str,
+        verified_parent_id: str | None = None,
+        topic_id: str | None = None,
+    ) -> list[str]:
+        candidates: list[str] = []
+        try:
+            msg_obj = await self.client.get_message(
+                channel_id,
+                message_id,
+                verified_parent_id=verified_parent_id,
+            )
+            candidates.extend(self._extract_bot_reaction_emojis(msg_obj))
+        except DiscordAPIError as exc:
+            logger.warning("Failed inspecting existing reactions on %s: %s", message_id, exc)
+
+        if keep_emoji != EYES_EMOJI:
+            if topic_id is not None:
+                self.state.pop_pending_topic_eyes_message_ids(topic_id, message_id)
+            else:
+                self.state.pop_pending_eyes_message_ids(message_id)
+            if EYES_EMOJI not in candidates:
+                candidates.append(EYES_EMOJI)
+
+        cleared: list[str] = []
+        for existing in candidates:
+            if existing == keep_emoji:
+                continue
+            try:
+                removed = await self.client.remove_own_reaction(
+                    channel_id,
+                    message_id,
+                    existing,
+                    ignore_not_found=True,
+                    verified_parent_id=verified_parent_id,
+                )
+                if removed:
+                    cleared.append(existing)
+            except DiscordAPIError as exc:
+                logger.warning("Failed removing existing reaction %r on %s: %s", existing, message_id, exc)
+        return cleared
+
     async def director_reply(
         self,
         *,
@@ -548,6 +721,7 @@ class DiscordService:
         if not message.strip():
             raise ValueError("Reply message cannot be empty.")
 
+        norm_ref: str | None = None
         ref: dict[str, Any] | None = None
         if reply_to_message_id and reply_to_message_id.strip():
             norm_ref = normalize_snowflake(reply_to_message_id, field_name="reply_to_message_id", required=True)
@@ -565,11 +739,79 @@ class DiscordService:
             if posted.get("id"):
                 message_ids.append(str(posted["id"]))
 
+        eyes_cleared = await self._clear_pending_eyes(
+            director_channel,
+            target_message_id=norm_ref,
+        )
+
         return {
             "channel_id": director_channel,
             "director_conversation_id": verified_director_id,
             "chunks_sent": len(chunks),
             "message_ids": message_ids,
+            "eyes_cleared_message_ids": eyes_cleared,
+        }
+
+    async def director_react(
+        self,
+        *,
+        message_id: str,
+        emoji: str,
+        caller: CallerContext,
+        clear_existing: bool = True,
+    ) -> dict[str, Any]:
+        """Add a bot reaction to a `#director` message (optionally clearing prior bot reactions)."""
+        verified_director_id = self.policy.authorize_director(caller)
+        director_channel = self.policy.assert_director_channel_target()
+        norm_msg_id = normalize_snowflake(message_id, field_name="message_id", required=True)
+        clean_emoji = normalize_reaction_emoji(emoji)
+
+        cleared_reactions: list[str] = []
+        if clear_existing:
+            cleared_reactions = await self._clear_existing_bot_reactions(
+                director_channel,
+                norm_msg_id,
+                keep_emoji=clean_emoji,
+            )
+
+        await self.client.add_reaction(director_channel, norm_msg_id, clean_emoji)
+
+        return {
+            "channel_id": director_channel,
+            "director_conversation_id": verified_director_id,
+            "message_id": norm_msg_id,
+            "emoji": clean_emoji,
+            "cleared_reactions": cleared_reactions,
+        }
+
+    async def director_unreact(
+        self,
+        *,
+        message_id: str,
+        emoji: str,
+        caller: CallerContext,
+    ) -> dict[str, Any]:
+        """Remove the bot's own `@me` reaction from a `#director` message."""
+        verified_director_id = self.policy.authorize_director(caller)
+        director_channel = self.policy.assert_director_channel_target()
+        norm_msg_id = normalize_snowflake(message_id, field_name="message_id", required=True)
+        clean_emoji = normalize_reaction_emoji(emoji)
+
+        removed = await self.client.remove_own_reaction(
+            director_channel,
+            norm_msg_id,
+            clean_emoji,
+            ignore_not_found=True,
+        )
+        if clean_emoji == EYES_EMOJI:
+            self.state.pop_pending_eyes_message_ids(norm_msg_id)
+
+        return {
+            "channel_id": director_channel,
+            "director_conversation_id": verified_director_id,
+            "message_id": norm_msg_id,
+            "emoji": clean_emoji,
+            "removed": removed,
         }
 
     async def director_read_channel(

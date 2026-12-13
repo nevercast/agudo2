@@ -179,6 +179,40 @@ def build_mcp_server(
             raise _translate_errors(exc) from exc
 
     @mcp.tool(annotations=_rw)
+    async def react_to_topic_message(
+        topic_id: str,
+        message_id: str,
+        emoji: str,
+        clear_existing: bool = True,
+    ) -> dict[str, Any]:
+        """Add a bot reaction to a message in an `agents` Forum topic thread (clearing existing bot reactions by default)."""
+        try:
+            return await svc.react_to_topic_message(
+                topic_id=topic_id,
+                message_id=message_id,
+                emoji=emoji,
+                clear_existing=clear_existing,
+            )
+        except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
+            raise _translate_errors(exc) from exc
+
+    @mcp.tool(annotations=_rw)
+    async def unreact_to_topic_message(
+        topic_id: str,
+        message_id: str,
+        emoji: str,
+    ) -> dict[str, Any]:
+        """Remove the bot's own `@me` reaction from a message in an `agents` Forum topic thread."""
+        try:
+            return await svc.unreact_to_topic_message(
+                topic_id=topic_id,
+                message_id=message_id,
+                emoji=emoji,
+            )
+        except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
+            raise _translate_errors(exc) from exc
+
+    @mcp.tool(annotations=_rw)
     async def raise_urgent_alert(
         ctx: Context,
         title: str,
@@ -254,6 +288,56 @@ def build_mcp_server(
                     limit=limit,
                     before=before,
                     after=after,
+                )
+            except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
+                raise _translate_errors(exc) from exc
+
+        @mcp.tool(annotations=_rw)
+        async def director_react(
+            ctx: Context,
+            message_id: str,
+            emoji: str,
+            clear_existing: bool = True,
+            conversation_id: str | None = None,
+            director_token: str | None = None,
+        ) -> dict[str, Any]:
+            """Research Director ONLY: react with an emoji on a `#director` message (clearing existing bot reactions like `👀` by default). General agents are strictly blocked."""
+            caller = resolve_caller_context(
+                ctx=ctx,
+                declared_conversation_id=conversation_id,
+                director_token=director_token,
+                agent_role="Research Director",
+            )
+            try:
+                return await svc.director_react(
+                    message_id=message_id,
+                    emoji=emoji,
+                    caller=caller,
+                    clear_existing=clear_existing,
+                )
+            except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
+                raise _translate_errors(exc) from exc
+
+        @mcp.tool(annotations=_rw)
+        async def director_unreact(
+            ctx: Context,
+            message_id: str,
+            emoji: str,
+            conversation_id: str | None = None,
+            director_token: str | None = None,
+        ) -> dict[str, Any]:
+            """Research Director ONLY: remove the bot's own `@me` reaction from a `#director` message. General agents are strictly blocked."""
+            caller = resolve_caller_context(
+                ctx=ctx,
+                declared_conversation_id=conversation_id,
+                director_token=director_token,
+                agent_role="Research Director",
+            )
+            try:
+                return await svc.director_unreact(
+                    message_id=message_id,
+                    emoji=emoji,
+                    caller=caller,
                 )
             except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
                 raise _translate_errors(exc) from exc

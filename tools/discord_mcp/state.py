@@ -46,6 +46,9 @@ class DiscordStateStore:
     alert_history: list[AlertRecord] = field(default_factory=list)
     last_director_message_id: str | None = None
     processed_director_message_ids: list[str] = field(default_factory=list)
+    pending_eyes_message_ids: list[str] = field(default_factory=list)
+    processed_forum_message_ids: list[str] = field(default_factory=list)
+    pending_topic_eyes: dict[str, list[str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.path = Path(self.path)
@@ -76,6 +79,19 @@ class DiscordStateStore:
         self.last_director_message_id = str(last_id) if last_id else None
         recent_ids = raw.get("processed_director_message_ids") or []
         self.processed_director_message_ids = [str(mid) for mid in recent_ids if mid][-200:]
+        pending_eyes = raw.get("pending_eyes_message_ids") or []
+        self.pending_eyes_message_ids = [str(mid) for mid in pending_eyes if mid][-50:]
+        forum_ids = raw.get("processed_forum_message_ids") or []
+        self.processed_forum_message_ids = [str(mid) for mid in forum_ids if mid][-200:]
+        raw_topic_eyes = raw.get("pending_topic_eyes") or {}
+        if isinstance(raw_topic_eyes, dict):
+            self.pending_topic_eyes = {
+                str(tid): [str(mid) for mid in mids if mid][-50:]
+                for tid, mids in raw_topic_eyes.items()
+                if tid and isinstance(mids, list) and mids
+            }
+        else:
+            self.pending_topic_eyes = {}
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,6 +100,11 @@ class DiscordStateStore:
             "alert_history": [rec.to_dict() for rec in self.alert_history],
             "last_director_message_id": self.last_director_message_id,
             "processed_director_message_ids": self.processed_director_message_ids[-200:],
+            "pending_eyes_message_ids": self.pending_eyes_message_ids[-50:],
+            "processed_forum_message_ids": self.processed_forum_message_ids[-200:],
+            "pending_topic_eyes": {
+                tid: mids[-50:] for tid, mids in self.pending_topic_eyes.items() if mids
+            },
         }
         tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
@@ -103,6 +124,7 @@ class DiscordStateStore:
         dedupe_s: float,
     ) -> tuple[bool, str | None, float]:
         """Return (allowed, reason, retry_after_s) without mutating history."""
+        self.load()
         now_ts = self.now()
         self.prune_alerts(retention_s=max(window_s, min_cooldown_s, dedupe_s))
 
@@ -151,6 +173,7 @@ class DiscordStateStore:
         title: str,
         retention_s: float,
     ) -> None:
+        self.load()
         self.prune_alerts(retention_s=retention_s)
         self.alert_history.append(
             AlertRecord(
@@ -163,13 +186,93 @@ class DiscordStateStore:
         self.save()
 
     def is_director_message_processed(self, message_id: str | int) -> bool:
+        self.load()
         return str(message_id) in self.processed_director_message_ids
 
-    def mark_director_message_processed(self, message_id: str | int) -> None:
+    def mark_director_message_processed(
+        self,
+        message_id: str | int,
+        *,
+        mark_pending_eyes: bool = False,
+    ) -> None:
+        self.load()
         mid = str(message_id)
         if mid not in self.processed_director_message_ids:
             self.processed_director_message_ids.append(mid)
             if len(self.processed_director_message_ids) > 200:
                 self.processed_director_message_ids = self.processed_director_message_ids[-200:]
+        if mark_pending_eyes:
+            if mid in self.pending_eyes_message_ids:
+                self.pending_eyes_message_ids.remove(mid)
+            self.pending_eyes_message_ids.append(mid)
+            if len(self.pending_eyes_message_ids) > 50:
+                self.pending_eyes_message_ids = self.pending_eyes_message_ids[-50:]
         self.last_director_message_id = mid
         self.save()
+
+    def pop_pending_eyes_message_ids(self, target_message_id: str | None = None) -> list[str]:
+        """Pop either a specific target message ID or all pending eyes IDs from state."""
+        self.load()
+        if target_message_id:
+            mid = str(target_message_id)
+            if mid in self.pending_eyes_message_ids:
+                self.pending_eyes_message_ids = [x for x in self.pending_eyes_message_ids if x != mid]
+                self.save()
+            return [mid]
+
+        pending = list(self.pending_eyes_message_ids)
+        if pending:
+            self.pending_eyes_message_ids.clear()
+            self.save()
+        return pending
+
+    def is_forum_message_processed(self, message_id: str | int) -> bool:
+        self.load()
+        return str(message_id) in self.processed_forum_message_ids
+
+    def mark_forum_message_processed(
+        self,
+        topic_id: str | int,
+        message_id: str | int,
+        *,
+        mark_pending_eyes: bool = False,
+    ) -> None:
+        self.load()
+        tid = str(topic_id)
+        mid = str(message_id)
+        if mid not in self.processed_forum_message_ids:
+            self.processed_forum_message_ids.append(mid)
+            if len(self.processed_forum_message_ids) > 200:
+                self.processed_forum_message_ids = self.processed_forum_message_ids[-200:]
+        if mark_pending_eyes:
+            mids = list(self.pending_topic_eyes.get(tid) or [])
+            if mid in mids:
+                mids.remove(mid)
+            mids.append(mid)
+            self.pending_topic_eyes[tid] = mids[-50:]
+        self.save()
+
+    def pop_pending_topic_eyes_message_ids(
+        self,
+        topic_id: str | int,
+        target_message_id: str | None = None,
+    ) -> list[str]:
+        """Pop either a specific target message ID or all pending eyes IDs for a forum topic."""
+        self.load()
+        tid = str(topic_id)
+        mids = list(self.pending_topic_eyes.get(tid) or [])
+        if target_message_id:
+            mid = str(target_message_id)
+            if mid in mids:
+                remaining = [x for x in mids if x != mid]
+                if remaining:
+                    self.pending_topic_eyes[tid] = remaining
+                else:
+                    self.pending_topic_eyes.pop(tid, None)
+                self.save()
+            return [mid]
+
+        if mids:
+            self.pending_topic_eyes.pop(tid, None)
+            self.save()
+        return mids

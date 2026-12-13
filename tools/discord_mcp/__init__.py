@@ -6,6 +6,7 @@ from tools.discord_mcp.bridge import (
     BridgeDeliveryError,
     DeliveryResult,
     format_inbound_discord_message,
+    format_inbound_forum_mention,
     resolve_agentapi_prefix,
 )
 from tools.discord_mcp.client import DiscordAPIError, DiscordRestClient
@@ -54,6 +55,7 @@ __all__ = [
     "build_minimal_intents",
     "chunk_discord_message",
     "format_inbound_discord_message",
+    "format_inbound_forum_mention",
     "redact_secret",
     "resolve_agentapi_prefix",
     "resolve_caller_context",

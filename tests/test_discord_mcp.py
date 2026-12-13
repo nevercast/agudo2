@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import unquote
 
 import anyio
 import discord
@@ -35,6 +36,7 @@ from tools.discord_mcp import (
     build_minimal_intents,
     chunk_discord_message,
     format_inbound_discord_message,
+    format_inbound_forum_mention,
     redact_secret,
     resolve_agentapi_prefix,
     resolve_caller_context,
@@ -301,6 +303,55 @@ class FakeDiscordTransport:
                     }
                     self.messages.setdefault(cid, []).append(msg)
                     return 200, {}, copy.deepcopy(msg)
+
+            if len(parts) == 4 and parts[2] == "messages" and method == "GET":
+                mid = parts[3]
+                for m in self.messages.get(cid, []):
+                    if str(m.get("id")) == mid:
+                        return 200, {}, copy.deepcopy(m)
+                return 404, {}, {"message": "Unknown Message"}
+
+            if (
+                len(parts) == 7
+                and parts[2] == "messages"
+                and parts[4] == "reactions"
+                and parts[6] == "@me"
+            ):
+                mid = parts[3]
+                emoji = unquote(parts[5])
+                target_msg = next(
+                    (m for m in self.messages.get(cid, []) if str(m.get("id")) == mid),
+                    None,
+                )
+                if target_msg is None:
+                    return 404, {}, {"message": "Unknown Message"}
+                reactions = target_msg.setdefault("reactions", [])
+                if method == "PUT":
+                    existing = next(
+                        (r for r in reactions if r["emoji"]["name"] == emoji),
+                        None,
+                    )
+                    if existing is None:
+                        reactions.append(
+                            {"count": 1, "me": True, "emoji": {"id": None, "name": emoji}}
+                        )
+                    else:
+                        if not existing.get("me"):
+                            existing["count"] = int(existing.get("count", 0)) + 1
+                        existing["me"] = True
+                    return 204, {}, None
+                if method == "DELETE":
+                    existing = next(
+                        (r for r in reactions if r["emoji"]["name"] == emoji and r.get("me")),
+                        None,
+                    )
+                    if existing is None:
+                        return 404, {}, {"message": "Unknown Reaction"}
+                    existing["me"] = False
+                    existing["count"] = max(0, int(existing.get("count", 1)) - 1)
+                    if existing["count"] == 0:
+                        reactions.remove(existing)
+                    return 204, {}, None
 
         return 404, {}, {"message": f"Unhandled mock route: {method} {path}"}
 
@@ -901,9 +952,15 @@ class FakeDiscordMessage:
         author_id: int,
         is_bot: bool,
         content: str,
+        parent_id: int | None = None,
+        mentions: list[Any] | None = None,
     ) -> None:
         self.id = int(msg_id)
-        self.channel = SimpleNamespace(id=channel_id, name=channel_name) if channel_id else None
+        self.channel = (
+            SimpleNamespace(id=channel_id, name=channel_name, parent_id=parent_id)
+            if channel_id
+            else None
+        )
         self.guild = SimpleNamespace(id=guild_id) if guild_id else None
         self.author = SimpleNamespace(
             id=author_id,
@@ -913,6 +970,7 @@ class FakeDiscordMessage:
             global_name="Josh",
         )
         self.content = content
+        self.mentions = list(mentions or [])
         self.attachments = []
         self.reactions: list[str] = []
 
@@ -929,9 +987,10 @@ async def test_discord_bridge_bot_strictly_filters_inbound_messages(tmp_path: Pa
     runner = FakeSubprocessRunner([(0, "{}", ""), (0, "{}", "")])
     bridge = AntigravityBridge(config=cfg, runner=runner)
     state = DiscordStateStore(cfg.state_path)  # type: ignore[arg-type]
+    bot_uid = 999888777666555444
 
     async def _exercise() -> None:
-        bot = DiscordBridgeBot(config=cfg, state=state, bridge=bridge)
+        bot = DiscordBridgeBot(config=cfg, state=state, bridge=bridge, bot_user_id=bot_uid)
 
         # 1. #general ignored completely.
         assert (
@@ -993,7 +1052,7 @@ async def test_discord_bridge_bot_strictly_filters_inbound_messages(tmp_path: Pa
             )
             is False
         )
-        # 5. Non-#director channel (#alerts / agents topic) ignored.
+        # 5. Non-#director channel (#alerts) ignored.
         assert (
             await bot.handle_inbound_message(
                 FakeDiscordMessage(
@@ -1008,9 +1067,51 @@ async def test_discord_bridge_bot_strictly_filters_inbound_messages(tmp_path: Pa
             )
             is False
         )
+        # 6. Passive forum note without @bot mention -> ignored with zero reactions!
+        passive_forum = FakeDiscordMessage(
+            msg_id="10055",
+            channel_id=int(TOPIC_1_ID),
+            channel_name="Gen5 PPO hyperparams",
+            parent_id=int(FORUM_ID),
+            guild_id=int(GUILD_ID),
+            author_id=int(USER_ID),
+            is_bot=False,
+            content="Just leaving a note for myself here",
+        )
+        assert await bot.handle_inbound_message(passive_forum) is False
+        assert passive_forum.reactions == []
+
+        # 7. Thread inside #general with @bot mention -> still hard-blocked!
+        general_thread_mention = FakeDiscordMessage(
+            msg_id="10056",
+            channel_id=int(GENERAL_THREAD_ID),
+            channel_name="chat-in-general",
+            parent_id=int(GENERAL_ID),
+            guild_id=int(GUILD_ID),
+            author_id=int(USER_ID),
+            is_bot=False,
+            content=f"<@{bot_uid}> help",
+            mentions=[SimpleNamespace(id=bot_uid)],
+        )
+        assert await bot.handle_inbound_message(general_thread_mention) is False
+        assert general_thread_mention.reactions == []
+
+        # 8. Unauthorized user @mentioning bot in agents forum -> blocked!
+        unauth_forum = FakeDiscordMessage(
+            msg_id="10057",
+            channel_id=int(TOPIC_1_ID),
+            channel_name="Gen5 PPO hyperparams",
+            parent_id=int(FORUM_ID),
+            guild_id=int(GUILD_ID),
+            author_id=int(OTHER_USER_ID),
+            is_bot=False,
+            content=f"<@{bot_uid}> hijack",
+            mentions=[SimpleNamespace(id=bot_uid)],
+        )
+        assert await bot.handle_inbound_message(unauth_forum) is False
         assert len(runner.invocations) == 0
 
-        # 6. Allowlisted user in #director -> delivered & acked!
+        # 9. Allowlisted user in #director -> delivered & acked with 👀 (never ✅)!
         good_msg = FakeDiscordMessage(
             msg_id="1006",
             channel_id=int(DIRECTOR_CH_ID),
@@ -1021,13 +1122,33 @@ async def test_discord_bridge_bot_strictly_filters_inbound_messages(tmp_path: Pa
             content="Run Ripple gauntlet tonight",
         )
         assert await bot.handle_inbound_message(good_msg) is True
-        assert good_msg.reactions == ["\u2705"]
+        assert good_msg.reactions == ["\U0001f440"]
+        assert "1006" in state.pending_eyes_message_ids
         assert len(runner.invocations) == 1
         assert "[via Discord #director]" in runner.invocations[0][-1]
 
-        # 7. Duplicate replay of same message ID skipped.
+        # 10. Allowlisted user @mentioning bot in agents Forum topic -> forwarded & acked with 👀!
+        forum_mention = FakeDiscordMessage(
+            msg_id="1007",
+            channel_id=int(TOPIC_1_ID),
+            channel_name="Gen5 PPO hyperparams",
+            parent_id=int(FORUM_ID),
+            guild_id=int(GUILD_ID),
+            author_id=int(USER_ID),
+            is_bot=False,
+            content=f"<@{bot_uid}> please compare KL=0.01 vs 0.02",
+            mentions=[SimpleNamespace(id=bot_uid)],
+        )
+        assert await bot.handle_inbound_message(forum_mention) is True
+        assert forum_mention.reactions == ["\U0001f440"]
+        assert state.pending_topic_eyes[TOPIC_1_ID] == ["1007"]
+        assert len(runner.invocations) == 2
+        assert f"[via Discord agents/Gen5 PPO hyperparams (topic_id:{TOPIC_1_ID})]" in runner.invocations[1][-1]
+
+        # 11. Duplicate replays of same message IDs skipped.
         assert await bot.handle_inbound_message(good_msg) is False
-        assert len(runner.invocations) == 1
+        assert await bot.handle_inbound_message(forum_mention) is False
+        assert len(runner.invocations) == 2
 
     await _exercise()
 
@@ -1040,6 +1161,142 @@ async def test_discord_bridge_bot_strictly_filters_inbound_messages(tmp_path: Pa
     )
     assert formatted.startswith("[via Discord #director] Josh")
     assert "log.txt" in formatted
+
+    formatted_forum = format_inbound_forum_mention(
+        topic_id=TOPIC_1_ID,
+        topic_title="Gen5 PPO hyperparams",
+        author_name="Josh",
+        author_id=USER_ID,
+        content="Compare runs",
+        message_id="43",
+    )
+    assert formatted_forum.startswith(
+        f"[via Discord agents/Gen5 PPO hyperparams (topic_id:{TOPIC_1_ID})] Josh"
+    )
+
+
+@pytest.mark.anyio
+async def test_eyes_clearing_and_reactions_director_and_forum(tmp_path: Path) -> None:
+    svc, transport, _ = _make_service(tmp_path)
+    dir_caller = CallerContext(verified_conversation_id=DEFAULT_DIRECTOR_CONVERSATION_ID, verification_source="meta")
+    agent_caller = CallerContext(verified_conversation_id="18a4db44-9e44-4e98-8997-3ec1fd3ca5b1", verification_source="env_conv")
+
+    # Seed bot 👀 reaction on #director message 900000000000000010 and track in state.json.
+    transport.messages[DIRECTOR_CH_ID][0]["reactions"] = [
+        {"count": 1, "me": True, "emoji": {"id": None, "name": "\U0001f440"}},
+        {"count": 1, "me": False, "emoji": {"id": None, "name": "\u2764\ufe0f"}},
+    ]
+    svc.state.mark_director_message_processed("900000000000000010", mark_pending_eyes=True)
+
+    # 1. director_react(clear_existing=True) clears bot's 👀 (keeps non-me ❤️) and adds 👍.
+    react_res = await svc.director_react(
+        message_id="900000000000000010",
+        emoji="\U0001f44d",
+        caller=dir_caller,
+        clear_existing=True,
+    )
+    assert react_res["cleared_reactions"] == ["\U0001f440"]
+    dir_rxns = transport.messages[DIRECTOR_CH_ID][0]["reactions"]
+    assert {r["emoji"]["name"] for r in dir_rxns if r.get("me")} == {"\U0001f44d"}
+    assert {r["emoji"]["name"] for r in dir_rxns if not r.get("me")} == {"\u2764\ufe0f"}
+    assert svc.state.pending_eyes_message_ids == []
+
+    # 2. Switching to 🔥 with clear_existing=True clears 👍 and keeps 🔥; clear_existing=False keeps both.
+    react_res2 = await svc.director_react(
+        message_id="900000000000000010",
+        emoji="\U0001f525",
+        caller=dir_caller,
+        clear_existing=True,
+    )
+    assert react_res2["cleared_reactions"] == ["\U0001f44d"]
+    assert {r["emoji"]["name"] for r in transport.messages[DIRECTOR_CH_ID][0]["reactions"] if r.get("me")} == {"\U0001f525"}
+
+    react_res3 = await svc.director_react(
+        message_id="900000000000000010",
+        emoji="\u2705",
+        caller=dir_caller,
+        clear_existing=False,
+    )
+    assert react_res3["cleared_reactions"] == []
+    assert {r["emoji"]["name"] for r in transport.messages[DIRECTOR_CH_ID][0]["reactions"] if r.get("me")} == {"\U0001f525", "\u2705"}
+
+    # 3. director_unreact removes only the requested bot reaction (404 ignored cleanly).
+    unreact_res = await svc.director_unreact(
+        message_id="900000000000000010",
+        emoji="\U0001f525",
+        caller=dir_caller,
+    )
+    assert unreact_res["removed"] is True
+    unreact_missing = await svc.director_unreact(
+        message_id="900000000000000010",
+        emoji="\U0001f525",
+        caller=dir_caller,
+    )
+    assert unreact_missing["removed"] is False
+
+    # 4. director_reply with omitted reply_to_message_id clears all pending 👀 from state.json (ignoring 404).
+    transport.messages[DIRECTOR_CH_ID][0]["reactions"].append(
+        {"count": 1, "me": True, "emoji": {"id": None, "name": "\U0001f440"}}
+    )
+    svc.state.mark_director_message_processed("900000000000000010", mark_pending_eyes=True)
+    svc.state.mark_director_message_processed("900000000000000099", mark_pending_eyes=True)
+    reply_res = await svc.director_reply(message="All caught up.", caller=dir_caller)
+    assert reply_res["eyes_cleared_message_ids"] == ["900000000000000010"]
+    assert svc.state.pending_eyes_message_ids == []
+
+    # 5. General agents strictly blocked from director_react / director_unreact.
+    with pytest.raises(DirectorAccessDeniedError):
+        await svc.director_react(message_id="900000000000000010", emoji="\U0001f44d", caller=agent_caller)
+    with pytest.raises(DirectorAccessDeniedError):
+        await svc.director_unreact(message_id="900000000000000010", emoji="\U0001f44d", caller=agent_caller)
+
+    # 6. agents Forum topic reactions + post_to_topic auto-clearing pending_topic_eyes!
+    topic_msg_id = transport.messages[TOPIC_1_ID][0]["id"]
+    transport.messages[TOPIC_1_ID][0]["reactions"] = [
+        {"count": 1, "me": True, "emoji": {"id": None, "name": "\U0001f440"}}
+    ]
+    svc.state.mark_forum_message_processed(TOPIC_1_ID, topic_msg_id, mark_pending_eyes=True)
+
+    f_react = await svc.react_to_topic_message(
+        topic_id=TOPIC_1_ID,
+        message_id=topic_msg_id,
+        emoji="\U0001f44d",
+        clear_existing=True,
+    )
+    assert f_react["cleared_reactions"] == ["\U0001f440"]
+    assert {r["emoji"]["name"] for r in transport.messages[TOPIC_1_ID][0]["reactions"] if r.get("me")} == {"\U0001f44d"}
+
+    f_unreact = await svc.unreact_to_topic_message(
+        topic_id=TOPIC_1_ID,
+        message_id=topic_msg_id,
+        emoji="\U0001f44d",
+    )
+    assert f_unreact["removed"] is True
+
+    # Re-seed 👀 on topic message and verify post_to_topic clears it automatically.
+    transport.messages[TOPIC_1_ID][0]["reactions"] = [
+        {"count": 1, "me": True, "emoji": {"id": None, "name": "\U0001f440"}}
+    ]
+    svc.state.mark_forum_message_processed(TOPIC_1_ID, topic_msg_id, mark_pending_eyes=True)
+    post_res = await svc.post_to_topic(
+        topic_id=TOPIC_1_ID,
+        message="Tested both KL values.",
+        caller=agent_caller,
+        sender_role="PPO Researcher",
+    )
+    assert post_res["eyes_cleared_message_ids"] == [topic_msg_id]
+    assert TOPIC_1_ID not in svc.state.pending_topic_eyes
+
+    # 7. Reaction REST policy blocks #general, #alerts, unknown channels, and non-@me deletion.
+    with pytest.raises(GeneralChannelBlockedError):
+        await svc.react_to_topic_message(topic_id=GENERAL_ID, message_id="999", emoji="\U0001f44d")
+    with pytest.raises(ChannelAccessDeniedError):
+        await svc.react_to_topic_message(topic_id=ALERTS_CH_ID, message_id="999", emoji="\U0001f44d")
+    with pytest.raises(ChannelAccessDeniedError):
+        await svc.client.request(
+            "DELETE",
+            f"/channels/{DIRECTOR_CH_ID}/messages/900000000000000010/reactions/%F0%9F%91%80/{USER_ID}",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1077,9 +1334,13 @@ async def test_mcp_server_tool_schemas_and_access_control_roundtrip(
                     "read_topic",
                     "create_agent_topic",
                     "post_to_topic",
+                    "react_to_topic_message",
+                    "unreact_to_topic_message",
                     "raise_urgent_alert",
                     "director_reply",
                     "director_read_channel",
+                    "director_react",
+                    "director_unreact",
                 }
                 # No general #alerts posting tool or general channel read/write tools exist.
                 assert "post_to_alerts" not in tools_by_name
@@ -1182,11 +1443,15 @@ async def test_hide_director_tools_option(tmp_path: Path) -> None:
                 names = {t.name for t in listed.tools}
                 assert "director_reply" not in names
                 assert "director_read_channel" not in names
+                assert "director_react" not in names
+                assert "director_unreact" not in names
                 assert {
                     "list_agent_topics",
                     "read_topic",
                     "create_agent_topic",
                     "post_to_topic",
+                    "react_to_topic_message",
+                    "unreact_to_topic_message",
                     "raise_urgent_alert",
                 } == names
             tg.cancel_scope.cancel()
@@ -1227,4 +1492,8 @@ async def test_stdio_entrypoint_roundtrip(tmp_path: Path) -> None:
             assert "list_agent_topics" in names
             assert "raise_urgent_alert" in names
             assert "director_reply" in names
+            assert "director_react" in names
+            assert "director_unreact" in names
+            assert "react_to_topic_message" in names
+            assert "unreact_to_topic_message" in names
 

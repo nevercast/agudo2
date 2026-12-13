@@ -8,6 +8,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import unquote
 
 from tools.discord_mcp.config import DiscordConfig, normalize_snowflake
 
@@ -16,6 +17,10 @@ FORUM_CHANNEL_TYPE: int = 15
 
 _CHANNEL_PATH_RE = re.compile(r"^/channels/(?P<channel_id>[^/]+)(?P<suffix>/.*)?$")
 _GUILD_ACTIVE_THREADS_RE = re.compile(r"^/guilds/(?P<guild_id>[^/]+)/threads/active$")
+_SINGLE_MESSAGE_SUFFIX_RE = re.compile(r"^/messages/(?P<message_id>[^/]+)$")
+_REACTION_SUFFIX_RE = re.compile(
+    r"^/messages/(?P<message_id>[^/]+)/reactions/(?P<emoji>[^/]+)/@me$"
+)
 
 
 class DiscordPolicyError(PermissionError):
@@ -377,6 +382,53 @@ class DiscordAccessPolicy:
                 "must be an allowlisted channel or verified agents forum topic."
             )
 
+        single_msg_match = _SINGLE_MESSAGE_SUFFIX_RE.match(suffix)
+        if single_msg_match:
+            if norm_method != "GET":
+                raise ChannelAccessDeniedError(
+                    f"Method {norm_method} is not permitted on {clean_path}."
+                )
+            normalize_snowflake(
+                single_msg_match.group("message_id"),
+                field_name="message_id",
+                required=True,
+            )
+            if channel_id == self.config.director_channel_id or (
+                self.config.agents_forum_id and verified_parent_id == self.config.agents_forum_id
+            ):
+                return
+            raise ChannelAccessDeniedError(
+                f"Reading single message blocked for channel {channel_id}."
+            )
+
+        reaction_match = _REACTION_SUFFIX_RE.match(suffix)
+        if reaction_match:
+            if norm_method not in ("PUT", "DELETE"):
+                raise ChannelAccessDeniedError(
+                    f"Method {norm_method} is not permitted on {clean_path}."
+                )
+            if not (
+                (self.config.director_channel_id and channel_id == self.config.director_channel_id)
+                or (self.config.agents_forum_id and verified_parent_id == self.config.agents_forum_id)
+            ):
+                raise ChannelAccessDeniedError(
+                    f"Bot reaction edits are restricted to #director and verified agents forum topics; "
+                    f"blocked for channel {channel_id}."
+                )
+            normalize_snowflake(
+                reaction_match.group("message_id"),
+                field_name="message_id",
+                required=True,
+            )
+            decoded_emoji = unquote(reaction_match.group("emoji")).strip()
+            if (
+                not decoded_emoji
+                or decoded_emoji in (".", "..")
+                or any(bad in decoded_emoji for bad in ("/", "\\", "?", "#", "@", "\r", "\n"))
+            ):
+                raise ChannelAccessDeniedError("Invalid reaction emoji path segment.")
+            return
+
         raise ChannelAccessDeniedError(f"Discord REST path blocked by allowlist: {norm_method} {clean_path}")
 
     def authorize_director(self, caller: CallerContext) -> str:
@@ -425,6 +477,59 @@ class DiscordAccessPolicy:
             "(ANTIGRAVITY_CONVERSATION_ID / _meta) or DIRECTOR_AUTH_TOKEN is required."
         )
 
+    def authorize_inbound_event(
+        self,
+        *,
+        guild_id: str | int | None,
+        channel_id: str | int | None,
+        user_id: str | int | None,
+        is_bot: bool,
+        channel_name: str | None = None,
+        parent_id: str | int | None = None,
+        bot_mentioned: bool = False,
+    ) -> tuple[Literal["director", "forum"] | None, str]:
+        """Strictly gate inbound Discord events for `#director` and `@bot`-mentioned `agents` forum topics."""
+        if is_bot:
+            return None, "ignored_bot"
+
+        if guild_id is None:
+            return None, "ignored_dm"
+
+        norm_guild = str(guild_id).strip()
+        if self.config.guild_id and norm_guild != self.config.guild_id:
+            return None, "ignored_other_guild"
+
+        if channel_id is None:
+            return None, "ignored_missing_channel"
+
+        norm_channel = str(channel_id).strip()
+        norm_parent = str(parent_id).strip() if parent_id is not None else ""
+        if (
+            (self.config.general_channel_id and norm_channel == self.config.general_channel_id)
+            or (self.config.general_channel_id and norm_parent == self.config.general_channel_id)
+            or _is_general_name(channel_name)
+        ):
+            return None, "blocked_general"
+
+        route: Literal["director", "forum"] | None = None
+        if self.config.director_channel_id and norm_channel == self.config.director_channel_id:
+            route = "director"
+        elif self.config.agents_forum_id and norm_parent == self.config.agents_forum_id:
+            if not bot_mentioned:
+                return None, "ignored_forum_no_mention"
+            route = "forum"
+        else:
+            return None, "ignored_non_bridged_channel"
+
+        if not self.config.allowed_user_ids:
+            return None, "blocked_no_user_allowlist"
+
+        norm_user = str(user_id or "").strip()
+        if norm_user not in self.config.allowed_user_ids:
+            return None, "blocked_unauthorized_user"
+
+        return route, "allowed"
+
     def authorize_inbound_user(
         self,
         *,
@@ -435,33 +540,11 @@ class DiscordAccessPolicy:
         channel_name: str | None = None,
     ) -> tuple[bool, str]:
         """Strictly gate inbound Discord messages for the #director -> Antigravity bridge."""
-        if is_bot:
-            return False, "ignored_bot"
-
-        if guild_id is None:
-            return False, "ignored_dm"
-
-        norm_guild = str(guild_id).strip()
-        if self.config.guild_id and norm_guild != self.config.guild_id:
-            return False, "ignored_other_guild"
-
-        if channel_id is None:
-            return False, "ignored_missing_channel"
-
-        norm_channel = str(channel_id).strip()
-        if (self.config.general_channel_id and norm_channel == self.config.general_channel_id) or _is_general_name(
-            channel_name
-        ):
-            return False, "blocked_general"
-
-        if not self.config.director_channel_id or norm_channel != self.config.director_channel_id:
-            return False, "ignored_non_director_channel"
-
-        if not self.config.allowed_user_ids:
-            return False, "blocked_no_user_allowlist"
-
-        norm_user = str(user_id or "").strip()
-        if norm_user not in self.config.allowed_user_ids:
-            return False, "blocked_unauthorized_user"
-
-        return True, "allowed"
+        route, reason = self.authorize_inbound_event(
+            guild_id=guild_id,
+            channel_id=channel_id,
+            user_id=user_id,
+            is_bot=is_bot,
+            channel_name=channel_name,
+        )
+        return route == "director", reason

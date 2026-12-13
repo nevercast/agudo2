@@ -43,13 +43,26 @@ class DiscordBridgeBot(discord.Client):
         state: DiscordStateStore | None = None,
         bridge: AntigravityBridge | None = None,
         intents: discord.Intents | None = None,
+        bot_user_id: int | str | None = None,
     ) -> None:
         super().__init__(intents=intents or build_minimal_intents())
         self.config = config
         self.policy = policy or DiscordAccessPolicy(config)
         self.state = state or DiscordStateStore(config.state_path)  # type: ignore[arg-type]
         self.bridge = bridge or AntigravityBridge(config=config)
+        self._bot_user_id_override = str(bot_user_id) if bot_user_id is not None else None
         self._inflight_ids: set[str] = set()
+
+    def _is_bot_mentioned(self, message: Any, content: str) -> bool:
+        bot_id = self._bot_user_id_override or (
+            str(self.user.id) if getattr(self, "user", None) is not None else None
+        )
+        if not bot_id:
+            return False
+        for user in getattr(message, "mentions", None) or ():
+            if str(getattr(user, "id", "")) == bot_id:
+                return True
+        return f"<@{bot_id}>" in content or f"<@!{bot_id}>" in content
 
     async def on_ready(self) -> None:
         bot_tag = str(self.user) if self.user else "unknown"
@@ -85,31 +98,39 @@ class DiscordBridgeBot(discord.Client):
         author = getattr(message, "author", None)
         channel = getattr(message, "channel", None)
         guild = getattr(message, "guild", None)
+        content = str(getattr(message, "content", "") or "")
+        bot_mentioned = self._is_bot_mentioned(message, content)
 
-        allowed, reason = self.policy.authorize_inbound_user(
+        route, reason = self.policy.authorize_inbound_event(
             guild_id=getattr(guild, "id", None),
             channel_id=getattr(channel, "id", None),
             user_id=getattr(author, "id", None),
             is_bot=bool(getattr(author, "bot", False)),
             channel_name=getattr(channel, "name", None),
+            parent_id=getattr(channel, "parent_id", None),
+            bot_mentioned=bot_mentioned,
         )
-        if not allowed:
+        if route is None:
             if reason == "blocked_unauthorized_user":
                 logger.warning(
-                    "Ignored unauthorized user %s in #director (%s).",
+                    "Ignored unauthorized user %s on %s (%s).",
                     getattr(author, "id", "?"),
+                    getattr(channel, "name", "?"),
                     getattr(channel, "id", "?"),
                 )
             return False
 
         msg_id = str(getattr(message, "id", "") or "")
-        if msg_id and (
-            self.state.is_director_message_processed(msg_id) or msg_id in self._inflight_ids
-        ):
-            logger.debug("Skipping duplicate #director message %s", msg_id)
-            return False
+        if msg_id:
+            already_done = (
+                self.state.is_director_message_processed(msg_id)
+                if route == "director"
+                else self.state.is_forum_message_processed(msg_id)
+            )
+            if already_done or msg_id in self._inflight_ids:
+                logger.debug("Skipping duplicate %s message %s", route, msg_id)
+                return False
 
-        content = str(getattr(message, "content", "") or "")
         attachments = [
             (str(getattr(att, "filename", "attachment")), str(getattr(att, "url", "")))
             for att in (getattr(message, "attachments", None) or ())
@@ -125,36 +146,64 @@ class DiscordBridgeBot(discord.Client):
             or "Operator"
         )
         author_id = str(getattr(author, "id", ""))
+        channel_id = str(getattr(channel, "id", "") or "")
+        channel_name = str(getattr(channel, "name", "") or "topic")
 
         if msg_id:
             self._inflight_ids.add(msg_id)
         try:
-            result = await self.bridge.deliver_director_message(
-                author_name=str(author_name),
-                author_id=author_id,
-                content=content,
-                attachments=attachments,
-                message_id=msg_id or None,
-            )
-            if msg_id:
-                self.state.mark_director_message_processed(msg_id)
+            if route == "director":
+                result = await self.bridge.deliver_director_message(
+                    author_name=str(author_name),
+                    author_id=author_id,
+                    content=content,
+                    attachments=attachments,
+                    message_id=msg_id or None,
+                )
+                if msg_id:
+                    self.state.mark_director_message_processed(
+                        msg_id,
+                        mark_pending_eyes=self.config.bridge_ack_reactions,
+                    )
+            else:
+                result = await self.bridge.deliver_forum_mention(
+                    topic_id=channel_id,
+                    topic_title=channel_name,
+                    author_name=str(author_name),
+                    author_id=author_id,
+                    content=content,
+                    attachments=attachments,
+                    message_id=msg_id or None,
+                )
+                if msg_id:
+                    self.state.mark_forum_message_processed(
+                        channel_id,
+                        msg_id,
+                        mark_pending_eyes=self.config.bridge_ack_reactions,
+                    )
             logger.info(
-                "Delivered #director message %s -> conv=%s (mode=%s)",
+                "Delivered %s message %s -> conv=%s (mode=%s)",
+                route,
                 msg_id or "<unknown>",
                 result.conversation_id,
                 result.mode,
             )
             if self.config.bridge_ack_reactions and hasattr(message, "add_reaction"):
                 try:
-                    await message.add_reaction("\u2705")
+                    await message.add_reaction("\U0001f440")
                 except Exception:
                     pass
             return True
         except BridgeDeliveryError as exc:
             logger.error(
-                "Failed delivering #director message %s: %s",
+                "Failed delivering %s message %s: %s",
+                route,
                 msg_id or "<unknown>",
-                redact_secret(str(exc), self.config.bot_token, self.config.director_auth_token),
+                redact_secret(
+                    str(exc),
+                    self.config.bot_token,
+                    self.config.resolve_director_auth_token(),
+                ),
             )
             if self.config.bridge_ack_reactions and hasattr(message, "add_reaction"):
                 try:

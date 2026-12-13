@@ -2,13 +2,36 @@
 from __future__ import annotations
 
 from typing import Any, Protocol
-from urllib.parse import urlencode
+import re
+from urllib.parse import quote, urlencode
 
 import anyio
 import httpx
 
 from tools.discord_mcp.config import DiscordConfig, redact_secret
 from tools.discord_mcp.policy import DiscordAccessPolicy
+
+_CUSTOM_EMOJI_RE = re.compile(r"^<a?:(?P<name>[A-Za-z0-9_]+):(?P<id>\d{15,22})>$")
+_RAW_CUSTOM_EMOJI_RE = re.compile(r"^[A-Za-z0-9_]+:\d{15,22}$")
+
+
+def normalize_reaction_emoji(emoji: str) -> str:
+    """Validate and normalize a Unicode or custom Discord emoji (`name:id`)."""
+    cleaned = str(emoji or "").strip()
+    if not cleaned:
+        raise ValueError("Reaction emoji cannot be empty.")
+    custom_match = _CUSTOM_EMOJI_RE.match(cleaned)
+    if custom_match:
+        cleaned = f"{custom_match.group('name')}:{custom_match.group('id')}"
+    elif not _RAW_CUSTOM_EMOJI_RE.match(cleaned):
+        if len(cleaned) > 64 or any(bad in cleaned for bad in ("/", "\\", "?", "#", "@", "\r", "\n")):
+            raise ValueError(f"Invalid Discord reaction emoji: {emoji!r}")
+    return cleaned
+
+
+def encode_reaction_emoji(emoji: str) -> str:
+    """URL-encode a validated Discord reaction emoji for `/reactions/{emoji}/@me`."""
+    return quote(normalize_reaction_emoji(emoji), safe=":")
 
 
 class DiscordAPIError(RuntimeError):
@@ -240,3 +263,53 @@ class DiscordRestClient:
             payload=payload,
             verified_parent_id=verified_parent_id,
         )
+
+    async def get_message(
+        self,
+        channel_id: str,
+        message_id: str,
+        *,
+        verified_parent_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"/channels/{channel_id}/messages/{message_id}",
+            verified_parent_id=verified_parent_id,
+        )
+
+    async def add_reaction(
+        self,
+        channel_id: str,
+        message_id: str,
+        emoji: str,
+        *,
+        verified_parent_id: str | None = None,
+    ) -> None:
+        encoded = encode_reaction_emoji(emoji)
+        await self.request(
+            "PUT",
+            f"/channels/{channel_id}/messages/{message_id}/reactions/{encoded}/@me",
+            verified_parent_id=verified_parent_id,
+        )
+
+    async def remove_own_reaction(
+        self,
+        channel_id: str,
+        message_id: str,
+        emoji: str,
+        *,
+        ignore_not_found: bool = True,
+        verified_parent_id: str | None = None,
+    ) -> bool:
+        encoded = encode_reaction_emoji(emoji)
+        try:
+            await self.request(
+                "DELETE",
+                f"/channels/{channel_id}/messages/{message_id}/reactions/{encoded}/@me",
+                verified_parent_id=verified_parent_id,
+            )
+            return True
+        except DiscordAPIError as exc:
+            if ignore_not_found and exc.status_code == 404:
+                return False
+            raise

@@ -128,18 +128,18 @@ def resolve_agentapi_prefix(explicit_path: str = "") -> list[str]:
     )
 
 
-def format_inbound_discord_message(
+def _format_tagged_inbound_message(
     *,
+    tag_prefix: str,
     author_name: str,
     author_id: str | int,
     content: str,
     attachments: Sequence[tuple[str, str]] = (),
     message_id: str | int | None = None,
 ) -> str:
-    """Format an allowlisted #director Discord message with `[via Discord #director]` tag."""
     body = content.strip()
     parts: list[str] = []
-    header = f"[via Discord #director] {author_name} (user:{author_id}):"
+    header = f"{tag_prefix} {author_name} (user:{author_id}):"
     if body:
         parts.append(f"{header}\n{body}")
     else:
@@ -153,6 +153,47 @@ def format_inbound_discord_message(
         parts.append(f"[discord_message_id:{message_id}]")
 
     return "\n\n".join(parts)
+
+
+def format_inbound_discord_message(
+    *,
+    author_name: str,
+    author_id: str | int,
+    content: str,
+    attachments: Sequence[tuple[str, str]] = (),
+    message_id: str | int | None = None,
+) -> str:
+    """Format an allowlisted #director Discord message with `[via Discord #director]` tag."""
+    return _format_tagged_inbound_message(
+        tag_prefix="[via Discord #director]",
+        author_name=author_name,
+        author_id=author_id,
+        content=content,
+        attachments=attachments,
+        message_id=message_id,
+    )
+
+
+def format_inbound_forum_mention(
+    *,
+    topic_id: str | int,
+    topic_title: str,
+    author_name: str,
+    author_id: str | int,
+    content: str,
+    attachments: Sequence[tuple[str, str]] = (),
+    message_id: str | int | None = None,
+) -> str:
+    """Format an allowlisted `@bot` mention in an `agents` Forum topic thread."""
+    clean_title = (topic_title or "").strip() or "topic"
+    return _format_tagged_inbound_message(
+        tag_prefix=f"[via Discord agents/{clean_title} (topic_id:{topic_id})]",
+        author_name=author_name,
+        author_id=author_id,
+        content=content,
+        attachments=attachments,
+        message_id=message_id,
+    )
 
 
 def _extract_agentapi_error(stdout: str, stderr: str) -> str:
@@ -169,7 +210,7 @@ def _extract_agentapi_error(stdout: str, stderr: str) -> str:
 
 
 class AntigravityBridge:
-    """Delivers allowlisted inbound `#director` messages to Director via `agentapi send-message`."""
+    """Delivers allowlisted inbound `#director` and `agents` Forum `@mention` messages via `agentapi`."""
 
     def __init__(
         self,
@@ -182,7 +223,14 @@ class AntigravityBridge:
         self.runner: SubprocessRunner = runner or AsyncioSubprocessRunner()
         self.timeout_s = timeout_s
 
-    def _build_args(self, prefix: list[str], *, as_user: bool, formatted_text: str) -> list[str]:
+    def _build_args(
+        self,
+        prefix: list[str],
+        *,
+        as_user: bool,
+        formatted_text: str,
+        title: str = "[via Discord #director]",
+    ) -> list[str]:
         target_conv = self.config.primary_director_conversation_id
         args = [*prefix, "send-message"]
         if as_user:
@@ -190,9 +238,62 @@ class AntigravityBridge:
             if self.config.bridge_model:
                 args.append(f"--model={self.config.bridge_model}")
         else:
-            args.append("--title=[via Discord #director]")
+            args.append(f"--title={title}")
         args.extend([target_conv, formatted_text])
         return args
+
+    async def _deliver_formatted(self, formatted: str, *, title: str) -> DeliveryResult:
+        prefix = resolve_agentapi_prefix(self.config.agentapi_exe)
+        mode_setting = self.config.bridge_as_user
+        target_conv = self.config.primary_director_conversation_id
+
+        env = dict(os.environ)
+        if self.config.env_file is not None:
+            for key, val in load_env_file(self.config.env_file).items():
+                if key.startswith("ANTIGRAVITY_") and val and not env.get(key):
+                    env[key] = val
+
+        if mode_setting in ("auto", "true"):
+            argv = self._build_args(prefix, as_user=True, formatted_text=formatted, title=title)
+            rc, stdout, stderr = await self.runner.run(argv, env=env, timeout_s=self.timeout_s)
+            if rc == 0:
+                return DeliveryResult(
+                    conversation_id=target_conv,
+                    mode="as-user",
+                    command=argv,
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+            err = _extract_agentapi_error(stdout, stderr)
+            is_sidecar_only = "only be used by a sidecar" in err.lower()
+            if mode_setting == "true" or not is_sidecar_only:
+                raise BridgeDeliveryError(
+                    redact_secret(
+                        f"agentapi send-message --as-user failed (rc={rc}): {err}",
+                        self.config.bot_token,
+                        self.config.resolve_director_auth_token(),
+                    )
+                )
+
+        # Fallback (mode=auto outside sidecar) or explicit mode=false:
+        argv = self._build_args(prefix, as_user=False, formatted_text=formatted, title=title)
+        rc, stdout, stderr = await self.runner.run(argv, env=env, timeout_s=self.timeout_s)
+        if rc != 0:
+            err = _extract_agentapi_error(stdout, stderr)
+            raise BridgeDeliveryError(
+                redact_secret(
+                    f"agentapi send-message failed (rc={rc}): {err}",
+                    self.config.bot_token,
+                    self.config.resolve_director_auth_token(),
+                )
+            )
+        return DeliveryResult(
+            conversation_id=target_conv,
+            mode="agent-message",
+            command=argv,
+            stdout=stdout,
+            stderr=stderr,
+        )
 
     async def deliver_director_message(
         self,
@@ -210,54 +311,30 @@ class AntigravityBridge:
             attachments=attachments,
             message_id=message_id,
         )
-        prefix = resolve_agentapi_prefix(self.config.agentapi_exe)
-        mode_setting = self.config.bridge_as_user
-        target_conv = self.config.primary_director_conversation_id
+        return await self._deliver_formatted(formatted, title="[via Discord #director]")
 
-        env = dict(os.environ)
-        if self.config.env_file is not None:
-            for key, val in load_env_file(self.config.env_file).items():
-                if key.startswith("ANTIGRAVITY_") and val and not env.get(key):
-                    env[key] = val
-
-        if mode_setting in ("auto", "true"):
-            argv = self._build_args(prefix, as_user=True, formatted_text=formatted)
-            rc, stdout, stderr = await self.runner.run(argv, env=env, timeout_s=self.timeout_s)
-            if rc == 0:
-                return DeliveryResult(
-                    conversation_id=target_conv,
-                    mode="as-user",
-                    command=argv,
-                    stdout=stdout,
-                    stderr=stderr,
-                )
-            err = _extract_agentapi_error(stdout, stderr)
-            is_sidecar_only = "only be used by a sidecar" in err.lower()
-            if mode_setting == "true" or not is_sidecar_only:
-                raise BridgeDeliveryError(
-                    redact_secret(
-                        f"agentapi send-message --as-user failed (rc={rc}): {err}",
-                        self.config.bot_token,
-                        self.config.director_auth_token,
-                    )
-                )
-
-        # Fallback (mode=auto outside sidecar) or explicit mode=false:
-        argv = self._build_args(prefix, as_user=False, formatted_text=formatted)
-        rc, stdout, stderr = await self.runner.run(argv, env=env, timeout_s=self.timeout_s)
-        if rc != 0:
-            err = _extract_agentapi_error(stdout, stderr)
-            raise BridgeDeliveryError(
-                redact_secret(
-                    f"agentapi send-message failed (rc={rc}): {err}",
-                    self.config.bot_token,
-                    self.config.director_auth_token,
-                )
-            )
-        return DeliveryResult(
-            conversation_id=target_conv,
-            mode="agent-message",
-            command=argv,
-            stdout=stdout,
-            stderr=stderr,
+    async def deliver_forum_mention(
+        self,
+        *,
+        topic_id: str | int,
+        topic_title: str,
+        author_name: str,
+        author_id: str | int,
+        content: str,
+        attachments: Sequence[tuple[str, str]] = (),
+        message_id: str | int | None = None,
+    ) -> DeliveryResult:
+        formatted = format_inbound_forum_mention(
+            topic_id=topic_id,
+            topic_title=topic_title,
+            author_name=author_name,
+            author_id=author_id,
+            content=content,
+            attachments=attachments,
+            message_id=message_id,
+        )
+        clean_title = (topic_title or "").strip() or "topic"
+        return await self._deliver_formatted(
+            formatted,
+            title=f"[via Discord agents/{clean_title}]",
         )
