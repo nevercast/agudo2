@@ -251,7 +251,7 @@ def list_runs_data(
             SELECT r.*,
                    (SELECT COUNT(*) FROM checkpoints c WHERE c.run_id = r.run_id) AS checkpoint_count,
                    (SELECT COUNT(*) FROM alert_events ae WHERE ae.run_id = r.run_id AND ae.acknowledged = 0) AS unread_alerts,
-                   (SELECT COUNT(*) FROM zoo_snapshots zs WHERE zs.run_id = r.run_id) AS zoo_rows
+                   EXISTS(SELECT 1 FROM zoo_snapshots zs WHERE zs.run_id = r.run_id) AS has_zoo
             FROM runs r
             {where_sql}
             ORDER BY r.last_heartbeat_at DESC
@@ -259,21 +259,21 @@ def list_runs_data(
         ).fetchall()
 
         latest_by_run: dict[str, dict[str, Any]] = {}
-        latest_rows = conn.execute(
-            """
-            SELECT mp.run_id, mp.iteration, mp.timesteps, mp.wall_s,
-                   mp.overall_sps, mp.ev_sparse, mp.zoo_winrate,
-                   mp.approx_kl, mp.entropy, mp.goals_per_min
-            FROM metric_points mp
-            INNER JOIN (
-                SELECT run_id, MAX(iteration) AS max_iter
+        for r in rows:
+            lr = conn.execute(
+                """
+                SELECT run_id, iteration, timesteps, wall_s,
+                       overall_sps, ev_sparse, zoo_winrate,
+                       approx_kl, entropy, goals_per_min
                 FROM metric_points
-                GROUP BY run_id
-            ) m ON mp.run_id = m.run_id AND mp.iteration = m.max_iter
-            """
-        ).fetchall()
-        for lr in latest_rows:
-            latest_by_run[lr["run_id"]] = dict(lr)
+                WHERE run_id = ?
+                ORDER BY iteration DESC
+                LIMIT 1
+                """,
+                (r["run_id"],),
+            ).fetchone()
+            if lr is not None:
+                latest_by_run[r["run_id"]] = dict(lr)
 
         latest_cp: dict[str, dict[str, Any]] = {}
         cp_rows = conn.execute(
@@ -328,7 +328,7 @@ def list_runs_data(
                 "checkpoint_count": int(d["checkpoint_count"] or 0),
                 "latest_checkpoint": lcp,
                 "unread_alerts": int(d["unread_alerts"] or 0),
-                "has_zoo": int(d["zoo_rows"] or 0) > 0,
+                "has_zoo": bool(d["has_zoo"]),
                 "latest_metrics": {
                     "iteration": lm.get("iteration", 0),
                     "timesteps": lm.get("timesteps", 0.0),
@@ -1264,17 +1264,20 @@ def get_lineage_data(
             "SELECT policy_hash FROM checkpoints WHERE name = ? LIMIT 1",
             (anchor_pref,),
         ).fetchone()
-        latest_metrics = {
-            lr["run_id"]: dict(lr)
-            for lr in conn.execute(
+        latest_metrics: dict[str, dict[str, Any]] = {}
+        for r in run_rows:
+            lr = conn.execute(
                 """
-                SELECT mp.run_id, mp.timesteps, mp.wall_s, mp.ev_sparse, mp.zoo_winrate, mp.overall_sps
-                FROM metric_points mp
-                INNER JOIN (SELECT run_id, MAX(iteration) AS mi FROM metric_points GROUP BY run_id) m
-                  ON mp.run_id = m.run_id AND mp.iteration = m.mi
-                """
-            ).fetchall()
-        }
+                SELECT run_id, timesteps, wall_s, ev_sparse, zoo_winrate, overall_sps
+                FROM metric_points
+                WHERE run_id = ?
+                ORDER BY iteration DESC
+                LIMIT 1
+                """,
+                (r["run_id"],),
+            ).fetchone()
+            if lr is not None:
+                latest_metrics[r["run_id"]] = dict(lr)
 
     ref_hash = anchor_ref["policy_hash"] if anchor_ref else None
     anchor_elo = get_anchor_elo_for_mode(mode)

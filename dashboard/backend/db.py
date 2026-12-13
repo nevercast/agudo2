@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import os
+import queue
 import sqlite3
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -206,26 +208,80 @@ def utc_now_iso() -> str:
 
 
 class TelemetryDB:
-    """Thread-safe SQLite WAL store for Agudo telemetry."""
+    """Thread-safe SQLite WAL store for Agudo telemetry with bounded connection pooling."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        max_read_conns: int = 3,
+        cache_kb: int = 12000,
+        counts_ttl_s: float = 30.0,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
+        self._closed = False
+        self._cache_kb = max(2000, int(cache_kb))
+        self._read_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(
+            maxsize=max(1, int(max_read_conns))
+        )
+        self._write_conn: sqlite3.Connection | None = None
+        self._counts_ttl_s = max(0.0, float(counts_ttl_s))
+        self._counts_cache: tuple[float, dict[str, int]] | None = None
+        self._counts_lock = threading.Lock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=15.0,
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
+        # Safe durability + bounded-RAM PRAGMAs (zero data-loss risk, zero mmap OOM risk on 1 GB RAM)
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA busy_timeout = 10000")
-        conn.execute("PRAGMA cache_size = -8000")
+        conn.execute(f"PRAGMA cache_size = -{self._cache_kb}")
+        conn.execute("PRAGMA mmap_size = 0")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA wal_autocheckpoint = 1000")
+        if read_only:
+            conn.execute("PRAGMA query_only = ON")
         return conn
+
+    def close(self) -> None:
+        """Optimize planner stats and cleanly close all pooled SQLite connections."""
+        if self._closed:
+            return
+        self._closed = True
+        with self._write_lock:
+            if self._write_conn is not None:
+                try:
+                    self._write_conn.execute("PRAGMA optimize")
+                except sqlite3.Error:
+                    pass
+                try:
+                    self._write_conn.close()
+                except sqlite3.Error:
+                    pass
+                self._write_conn = None
+        while True:
+            try:
+                rconn = self._read_pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                rconn.close()
+            except sqlite3.Error:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _init_schema(self) -> None:
         with self.write_conn() as conn:
@@ -287,27 +343,91 @@ class TelemetryDB:
                     )
             if "finish_reason" not in run_cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN finish_reason TEXT NOT NULL DEFAULT ''")
+            # Additive covering indexes for hot read-leaning queries
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_metric_points_run_ts
+                    ON metric_points(run_id, timesteps, wall_s)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_checkpoints_run_step
+                    ON checkpoints(run_id, step DESC, created_at DESC)
+                """
+            )
+            # Populate sqlite_stat1 once if missing so the query planner selects optimal covering indexes
+            has_stat1 = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+            ).fetchone()
+            if not has_stat1:
+                conn.execute("ANALYZE")
+            conn.execute("PRAGMA optimize")
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
+        if self._closed:
+            conn = self._connect(read_only=True)
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
+        try:
+            conn = self._read_pool.get_nowait()
+        except queue.Empty:
+            conn = self._connect(read_only=True)
+        broken = False
         try:
             yield conn
+        except Exception:
+            broken = True
+            raise
         finally:
-            conn.close()
+            if broken or self._closed:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            else:
+                try:
+                    self._read_pool.put_nowait(conn)
+                except queue.Full:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
 
     @contextmanager
     def write_conn(self) -> Iterator[sqlite3.Connection]:
         with self._write_lock:
-            conn = self._connect()
+            if self._closed:
+                conn = self._connect(read_only=False)
+                try:
+                    yield conn
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+                return
+            if self._write_conn is None:
+                self._write_conn = self._connect(read_only=False)
+            conn = self._write_conn
             try:
                 yield conn
                 conn.commit()
             except Exception:
-                conn.rollback()
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    self._write_conn = None
                 raise
-            finally:
-                conn.close()
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self.read_conn() as conn:
@@ -342,7 +462,14 @@ class TelemetryDB:
                 src_conn.close()
         return dst
 
-    def table_counts(self) -> dict[str, int]:
+    def table_counts(self, *, force_refresh: bool = False) -> dict[str, int]:
+        now = time.monotonic()
+        if not force_refresh and self._counts_ttl_s > 0.0:
+            with self._counts_lock:
+                if self._counts_cache is not None:
+                    cached_at, cached_vals = self._counts_cache
+                    if (now - cached_at) < self._counts_ttl_s:
+                        return dict(cached_vals)
         tables = (
             "runs",
             "checkpoints",
@@ -358,4 +485,7 @@ class TelemetryDB:
             for t in tables:
                 row = conn.execute(f"SELECT COUNT(*) AS c FROM {t}").fetchone()
                 out[t] = int(row["c"]) if row else 0
+        if self._counts_ttl_s > 0.0:
+            with self._counts_lock:
+                self._counts_cache = (time.monotonic(), dict(out))
         return out

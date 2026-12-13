@@ -69,6 +69,7 @@ def create_app(
                     await task
                 except asyncio.CancelledError:
                     pass
+            database.close()
 
     app = FastAPI(
         title="Agudo Telemetry Dashboard v2",
