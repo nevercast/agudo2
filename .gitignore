@@ -39,11 +39,17 @@ wandb/
 # Secrets & local tooling
 .env
 .env.*
+.env.discord
+.env.discord.*
 !.env.example
+!.env.discord.example
 bin/
 tools/gpu_mcp/state.json
 tools/gpu_mcp/state.json.*
 tools/gpu_mcp/*.state.json
+tools/discord_mcp/state.json
+tools/discord_mcp/state.json.*
+tools/discord_mcp/*.state.json
 
 # Dashboard local artifacts & secrets
 dashboard/.env.local

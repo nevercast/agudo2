@@ -1,0 +1,1193 @@
+"""Unit and MCP integration tests for tools/discord_mcp."""
+from __future__ import annotations
+
+import copy
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import anyio
+import discord
+import pytest
+from mcp import ClientSession, StdioServerParameters, stdio_client
+from mcp.shared.memory import create_client_server_memory_streams
+from mcp.types import RequestParamsMeta
+
+from tools.discord_mcp import (
+    DEFAULT_DIRECTOR_CONVERSATION_ID,
+    AlertPolicyError,
+    AlertRateLimitError,
+    AntigravityBridge,
+    BridgeDeliveryError,
+    CallerContext,
+    ChannelAccessDeniedError,
+    DirectorAccessDeniedError,
+    DiscordAccessPolicy,
+    DiscordBridgeBot,
+    DiscordConfig,
+    DiscordRestClient,
+    DiscordService,
+    DiscordStateStore,
+    GeneralChannelBlockedError,
+    build_mcp_server,
+    build_minimal_intents,
+    chunk_discord_message,
+    format_inbound_discord_message,
+    redact_secret,
+    resolve_agentapi_prefix,
+    resolve_caller_context,
+)
+
+GUILD_ID = "111111111111111111"
+USER_ID = "222222222222222222"
+OTHER_USER_ID = "222222222222222999"
+GENERAL_ID = "333333333333333333"
+FORUM_ID = "444444444444444444"
+DIRECTOR_CH_ID = "555555555555555555"
+ALERTS_CH_ID = "666666666666666666"
+TOPIC_1_ID = "777777777777777771"
+TOPIC_2_ID = "777777777777777772"
+GENERAL_THREAD_ID = "888888888888888881"
+UNKNOWN_CH_ID = "999999999999999991"
+
+TAG_TRAINING_ID = "101010101010101010"
+TAG_EVAL_ID = "101010101010101011"
+
+
+class VirtualClock:
+    def __init__(self, start: float = 1_750_000_000.0) -> None:
+        self.now_ts = start
+
+    def __call__(self) -> float:
+        return self.now_ts
+
+    def advance(self, seconds: float) -> float:
+        self.now_ts += seconds
+        return self.now_ts
+
+
+class FakeDiscordTransport:
+    """In-memory mock Discord REST v10 API server."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
+        self.channels: dict[str, dict[str, Any]] = {
+            GENERAL_ID: {
+                "id": GENERAL_ID,
+                "guild_id": GUILD_ID,
+                "name": "general",
+                "type": 0,
+            },
+            FORUM_ID: {
+                "id": FORUM_ID,
+                "guild_id": GUILD_ID,
+                "name": "agents",
+                "type": 15,
+                "available_tags": [
+                    {"id": TAG_TRAINING_ID, "name": "training", "moderated": False},
+                    {"id": TAG_EVAL_ID, "name": "eval", "moderated": False},
+                ],
+            },
+            DIRECTOR_CH_ID: {
+                "id": DIRECTOR_CH_ID,
+                "guild_id": GUILD_ID,
+                "name": "director",
+                "type": 0,
+            },
+            ALERTS_CH_ID: {
+                "id": ALERTS_CH_ID,
+                "guild_id": GUILD_ID,
+                "name": "alerts",
+                "type": 0,
+            },
+            TOPIC_1_ID: {
+                "id": TOPIC_1_ID,
+                "guild_id": GUILD_ID,
+                "parent_id": FORUM_ID,
+                "name": "Gen5 PPO hyperparams",
+                "type": 11,
+                "applied_tags": [TAG_TRAINING_ID],
+                "message_count": 2,
+                "total_message_sent": 2,
+                "last_message_id": "900000000000000002",
+                "thread_metadata": {
+                    "archived": False,
+                    "locked": False,
+                    "create_timestamp": "2026-12-13T01:00:00Z",
+                },
+            },
+            TOPIC_2_ID: {
+                "id": TOPIC_2_ID,
+                "guild_id": GUILD_ID,
+                "parent_id": FORUM_ID,
+                "name": "8-anchor gauntlet drift",
+                "type": 11,
+                "applied_tags": [TAG_EVAL_ID],
+                "message_count": 1,
+                "total_message_sent": 1,
+                "last_message_id": "900000000000000003",
+                "thread_metadata": {
+                    "archived": True,
+                    "locked": False,
+                    "create_timestamp": "2026-12-12T10:00:00Z",
+                },
+            },
+            GENERAL_THREAD_ID: {
+                "id": GENERAL_THREAD_ID,
+                "guild_id": GUILD_ID,
+                "parent_id": GENERAL_ID,
+                "name": "chat-in-general",
+                "type": 11,
+                "thread_metadata": {"archived": False, "locked": False},
+            },
+            UNKNOWN_CH_ID: {
+                "id": UNKNOWN_CH_ID,
+                "guild_id": GUILD_ID,
+                "name": "random-human-chat",
+                "type": 0,
+            },
+        }
+        self.messages: dict[str, list[dict[str, Any]]] = {
+            TOPIC_1_ID: [
+                {
+                    "id": "900000000000000002",
+                    "timestamp": "2026-12-13T01:05:00Z",
+                    "author": {"id": "123", "username": "bot", "global_name": "Agudo", "bot": True},
+                    "content": "Second message",
+                    "attachments": [],
+                    "embeds": [],
+                },
+                {
+                    "id": "900000000000000001",
+                    "timestamp": "2026-12-13T01:00:00Z",
+                    "author": {"id": "123", "username": "bot", "global_name": "Agudo", "bot": True},
+                    "content": "First message",
+                    "attachments": [],
+                    "embeds": [],
+                },
+            ],
+            TOPIC_2_ID: [
+                {
+                    "id": "900000000000000003",
+                    "timestamp": "2026-12-12T10:05:00Z",
+                    "author": {"id": USER_ID, "username": "josh", "global_name": "Josh", "bot": False},
+                    "content": "Check Ripple seed",
+                    "attachments": [],
+                    "embeds": [],
+                }
+            ],
+            DIRECTOR_CH_ID: [
+                {
+                    "id": "900000000000000010",
+                    "timestamp": "2026-12-13T02:00:00Z",
+                    "author": {"id": USER_ID, "username": "josh", "global_name": "Josh", "bot": False},
+                    "content": "Hold the 5090 pod for Exp 2.3.",
+                    "attachments": [],
+                    "embeds": [],
+                }
+            ],
+            ALERTS_CH_ID: [],
+            GENERAL_ID: [
+                {
+                    "id": "999",
+                    "timestamp": "2026-12-13T00:00:00Z",
+                    "author": {"id": USER_ID, "username": "josh", "bot": False},
+                    "content": "TOP SECRET HUMAN MESSAGE",
+                }
+            ],
+        }
+        self._msg_seq = 900000000000000100
+        self._thread_seq = 777777777777777800
+        self.raise_error_once_429 = False
+
+    async def request_json(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any] | None,
+        timeout_s: float,
+    ) -> tuple[int, dict[str, str], Any]:
+        assert headers.get("Authorization", "").startswith("Bot ")
+        path = url.split("/api/v10", 1)[-1].split("?", 1)[0]
+        self.calls.append((method, path, copy.deepcopy(payload)))
+
+        if self.raise_error_once_429:
+            self.raise_error_once_429 = False
+            return 429, {"Retry-After": "0.01"}, {"message": "rate limited", "retry_after": 0.01}
+
+        if method == "GET" and path == f"/guilds/{GUILD_ID}/threads/active":
+            active = [
+                copy.deepcopy(c)
+                for c in self.channels.values()
+                if c.get("type") in (10, 11, 12)
+                and not (c.get("thread_metadata") or {}).get("archived", False)
+            ]
+            return 200, {}, {"threads": active}
+
+        if method == "GET" and path == f"/channels/{FORUM_ID}/threads/archived/public":
+            archived = [
+                copy.deepcopy(c)
+                for c in self.channels.values()
+                if c.get("parent_id") == FORUM_ID
+                and (c.get("thread_metadata") or {}).get("archived", False)
+            ]
+            return 200, {}, {"threads": archived, "has_more": False}
+
+        if method == "POST" and path == f"/channels/{FORUM_ID}/threads":
+            assert payload is not None
+            self._thread_seq += 1
+            self._msg_seq += 1
+            tid = str(self._thread_seq)
+            mid = str(self._msg_seq)
+            msg = {
+                "id": mid,
+                "timestamp": "2026-12-13T05:00:00Z",
+                "author": {"id": "123", "username": "bot", "bot": True},
+                "content": payload["message"]["content"],
+                "allowed_mentions": payload["message"].get("allowed_mentions"),
+                "attachments": [],
+                "embeds": [],
+            }
+            thread = {
+                "id": tid,
+                "guild_id": GUILD_ID,
+                "parent_id": FORUM_ID,
+                "name": payload["name"],
+                "type": 11,
+                "applied_tags": payload.get("applied_tags") or [],
+                "last_message_id": mid,
+                "message_count": 1,
+                "total_message_sent": 1,
+                "thread_metadata": {"archived": False, "locked": False},
+                "message": msg,
+            }
+            self.channels[tid] = copy.deepcopy(thread)
+            self.messages[tid] = [msg]
+            return 201, {}, copy.deepcopy(thread)
+
+        if path.startswith("/channels/"):
+            parts = path.strip("/").split("/")
+            cid = parts[1]
+            if len(parts) == 2 and method == "GET":
+                if cid not in self.channels:
+                    return 404, {}, {"message": "Unknown Channel"}
+                return 200, {}, copy.deepcopy(self.channels[cid])
+
+            if len(parts) == 2 and method == "PATCH":
+                ch = self.channels[cid]
+                if "archived" in (payload or {}):
+                    ch.setdefault("thread_metadata", {})["archived"] = bool(payload["archived"])
+                return 200, {}, copy.deepcopy(ch)
+
+            if len(parts) == 3 and parts[2] == "messages":
+                if method == "GET":
+                    return 200, {}, copy.deepcopy(self.messages.get(cid, []))
+                if method == "POST":
+                    assert payload is not None
+                    self._msg_seq += 1
+                    mid = str(self._msg_seq)
+                    msg = {
+                        "id": mid,
+                        "timestamp": "2026-12-13T06:00:00Z",
+                        "author": {"id": "123", "username": "bot", "bot": True},
+                        "content": payload.get("content") or "",
+                        "embeds": payload.get("embeds") or [],
+                        "allowed_mentions": payload.get("allowed_mentions"),
+                        "message_reference": payload.get("message_reference"),
+                        "attachments": [],
+                    }
+                    self.messages.setdefault(cid, []).append(msg)
+                    return 200, {}, copy.deepcopy(msg)
+
+        return 404, {}, {"message": f"Unhandled mock route: {method} {path}"}
+
+
+def _make_config(
+    tmp_path: Path,
+    *,
+    director_auth_token: str = "",
+    allow_unverified_director_id: bool = False,
+    hide_director_tools: bool = False,
+    bridge_as_user: str = "auto",
+) -> DiscordConfig:
+    return DiscordConfig(
+        repo_root=tmp_path,
+        state_path=tmp_path / "discord_state.json",
+        bot_token="secret-bot-token-xyz",
+        guild_id=GUILD_ID,
+        allowed_user_ids=(USER_ID,),
+        general_channel_id=GENERAL_ID,
+        agents_forum_id=FORUM_ID,
+        director_channel_id=DIRECTOR_CH_ID,
+        alerts_channel_id=ALERTS_CH_ID,
+        director_conversation_ids=(DEFAULT_DIRECTOR_CONVERSATION_ID,),
+        director_auth_token=director_auth_token,
+        allow_unverified_director_id=allow_unverified_director_id,
+        hide_director_tools=hide_director_tools,
+        alerts_rate_limit_max=2,
+        alerts_rate_limit_window_s=600.0,
+        alerts_min_cooldown_s=30.0,
+        alerts_dedupe_seconds=180.0,
+        bridge_as_user=bridge_as_user,
+        agentapi_exe="agentapi",
+    )
+
+
+def _make_service(
+    tmp_path: Path,
+    *,
+    director_auth_token: str = "",
+    hide_director_tools: bool = False,
+) -> tuple[DiscordService, FakeDiscordTransport, VirtualClock]:
+    cfg = _make_config(
+        tmp_path,
+        director_auth_token=director_auth_token,
+        hide_director_tools=hide_director_tools,
+    )
+    clock = VirtualClock()
+    policy = DiscordAccessPolicy(cfg)
+    transport = FakeDiscordTransport()
+    client = DiscordRestClient(config=cfg, policy=policy, transport=transport)
+    state = DiscordStateStore(cfg.state_path, clock=clock)  # type: ignore[arg-type]
+    svc = DiscordService(config=cfg, policy=policy, client=client, state=state)
+    return svc, transport, clock
+
+
+# ---------------------------------------------------------------------------
+# 1. Configuration & Secret Redaction Tests
+# ---------------------------------------------------------------------------
+
+
+def test_config_rejects_general_channel_collision_and_duplicates(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="human-only"):
+        DiscordConfig(
+            repo_root=tmp_path,
+            general_channel_id=GENERAL_ID,
+            agents_forum_id=GENERAL_ID,
+            director_channel_id=DIRECTOR_CH_ID,
+            alerts_channel_id=ALERTS_CH_ID,
+        )
+
+    with pytest.raises(ValueError, match="collides"):
+        DiscordConfig(
+            repo_root=tmp_path,
+            general_channel_id=GENERAL_ID,
+            agents_forum_id=FORUM_ID,
+            director_channel_id=ALERTS_CH_ID,
+            alerts_channel_id=ALERTS_CH_ID,
+        )
+
+    with pytest.raises(ValueError, match="snowflake"):
+        DiscordConfig(repo_root=tmp_path, general_channel_id="not-a-snowflake")
+
+    with pytest.raises(ValueError, match="UUID"):
+        DiscordConfig(repo_root=tmp_path, director_conversation_ids=("not-a-uuid",))
+
+
+def test_config_loads_env_file_without_overwriting_environ(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env.discord"
+    env_file.write_text(
+        "\n".join(
+            [
+                "DISCORD_BOT_TOKEN=file-token-123",
+                f"DISCORD_GUILD_ID={GUILD_ID}",
+                f"DISCORD_USER_ID={USER_ID}",
+                f"DISCORD_GENERAL_CHANNEL_ID={GENERAL_ID}",
+                f"DISCORD_AGENTS_FORUM_ID={FORUM_ID}",
+                f"DISCORD_DIRECTOR_CHANNEL_ID={DIRECTOR_CH_ID}",
+                f"DISCORD_ALERTS_CHANNEL_ID={ALERTS_CH_ID}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cfg = DiscordConfig.from_env(
+        repo_root=tmp_path,
+        env_file=env_file,
+        environ={"DISCORD_BOT_TOKEN": "override-token-999"},
+    )
+    assert cfg.bot_token == "override-token-999"
+    assert cfg.general_channel_id == GENERAL_ID
+    assert cfg.primary_director_conversation_id == DEFAULT_DIRECTOR_CONVERSATION_ID
+    assert redact_secret("fail token=override-token-999", cfg.bot_token) == "fail token=[REDACTED]"
+
+
+# ---------------------------------------------------------------------------
+# 2. #general Hard Block & Channel Allowlist Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_general_channel_hard_blocked_zero_reads_zero_writes(tmp_path: Path) -> None:
+    svc, transport, _ = _make_service(tmp_path)
+    caller = CallerContext(verified_conversation_id="18a4db44-9e44-4e98-8997-3ec1fd3ca5b1")
+
+    with pytest.raises(GeneralChannelBlockedError, match="HUMAN-ONLY"):
+        await svc.read_topic(topic_id=GENERAL_ID)
+
+    with pytest.raises(GeneralChannelBlockedError, match="HUMAN-ONLY"):
+        await svc.post_to_topic(topic_id=GENERAL_ID, message="hi", caller=caller)
+
+    # Even a thread nested inside #general must be blocked before reading any messages!
+    with pytest.raises(GeneralChannelBlockedError, match="blocked"):
+        await svc.read_topic(topic_id=GENERAL_THREAD_ID)
+
+    with pytest.raises(GeneralChannelBlockedError, match="blocked"):
+        await svc.post_to_topic(topic_id=GENERAL_THREAD_ID, message="hi", caller=caller)
+
+    # Confirm zero /messages calls hit #general or #general thread.
+    msg_calls = [c for c in transport.calls if c[1].endswith("/messages")]
+    assert msg_calls == []
+
+
+@pytest.mark.anyio
+async def test_rest_client_blocks_general_alerts_read_and_unknown_channels(tmp_path: Path) -> None:
+    svc, transport, _ = _make_service(tmp_path)
+    client = svc.client
+
+    with pytest.raises(GeneralChannelBlockedError):
+        await client.get_messages(GENERAL_ID)
+
+    with pytest.raises(GeneralChannelBlockedError):
+        await client.send_message(GENERAL_ID, content="nope")
+
+    # Reading #alerts history is strictly prohibited.
+    with pytest.raises(ChannelAccessDeniedError, match="Reading #alerts"):
+        await client.get_messages(ALERTS_CH_ID)
+
+    # Unknown channel outside allowlist is blocked.
+    with pytest.raises(ChannelAccessDeniedError):
+        await client.get_messages(UNKNOWN_CH_ID)
+
+    with pytest.raises(ChannelAccessDeniedError):
+        await client.send_message(UNKNOWN_CH_ID, content="nope")
+
+    # Arbitrary non-allowlisted REST paths (e.g., DMs, guild members) are blocked.
+    with pytest.raises(ChannelAccessDeniedError):
+        await client.request("GET", "/users/@me/channels")
+
+    # Forum tools cannot target #director, #alerts, or unknown channels.
+    caller = CallerContext(verified_conversation_id="18a4db44-9e44-4e98-8997-3ec1fd3ca5b1")
+    with pytest.raises(ChannelAccessDeniedError):
+        await svc.read_topic(topic_id=DIRECTOR_CH_ID)
+    with pytest.raises(ChannelAccessDeniedError):
+        await svc.post_to_topic(topic_id=ALERTS_CH_ID, message="spam", caller=caller)
+    with pytest.raises(ChannelAccessDeniedError):
+        await svc.read_topic(topic_id=UNKNOWN_CH_ID)
+
+    assert [c for c in transport.calls if UNKNOWN_CH_ID in c[1] and c[1].endswith("/messages")] == []
+
+
+# ---------------------------------------------------------------------------
+# 3. agents Forum Tools (Topic-Based, Sender Stamping, Tag Resolution)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_agents_forum_topic_lifecycle_and_stamping(tmp_path: Path) -> None:
+    svc, transport, _ = _make_service(tmp_path)
+    transport.raise_error_once_429 = True
+
+    topics = await svc.list_agent_topics(include_archived=True)
+    assert topics["forum_id"] == FORUM_ID
+    assert topics["count"] == 2
+    assert {t["id"] for t in topics["topics"]} == {TOPIC_1_ID, TOPIC_2_ID}
+
+    eval_only = await svc.list_agent_topics(tag="eval")
+    assert [t["id"] for t in eval_only["topics"]] == [TOPIC_2_ID]
+
+    read_res = await svc.read_topic(topic_id=TOPIC_1_ID)
+    # Chronological oldest -> newest
+    assert [m["content"] for m in read_res["messages"]] == ["First message", "Second message"]
+
+    caller = CallerContext(
+        verified_conversation_id="18a4db44-9e44-4e98-8997-3ec1fd3ca5b1",
+        verification_source="env_conv",
+    )
+    created = await svc.create_agent_topic(
+        title="Ripple calibration notes",
+        message="Observed kickoff gap on seed 8.",
+        caller=caller,
+        sender_role="Eval Engineer",
+        tags=["Eval"],
+    )
+    assert created["tag_ids"] == [TAG_EVAL_ID]
+    assert created["conversation_id_short"] == "18a4db44"
+    new_tid = created["topic_id"]
+    assert transport.messages[new_tid][0]["content"].startswith(
+        "**[Agent: Eval Engineer | conv:18a4db44]**\nObserved kickoff gap"
+    )
+    assert transport.messages[new_tid][0]["allowed_mentions"] == {"parse": []}
+
+    # Unknown tags fail clearly.
+    with pytest.raises(ValueError, match="Unknown forum tag"):
+        await svc.create_agent_topic(
+            title="Bad tag",
+            message="test",
+            caller=caller,
+            tags=["nonexistent"],
+        )
+
+    # Posting to archived topic unarchives it and stamps sender.
+    posted = await svc.post_to_topic(
+        topic_id=TOPIC_2_ID,
+        message="Follow-up @everyone should not ping",
+        caller=caller,
+        sender_role="PPO Researcher",
+    )
+    assert posted["topic_id"] == TOPIC_2_ID
+    assert transport.channels[TOPIC_2_ID]["thread_metadata"]["archived"] is False
+    latest = transport.messages[TOPIC_2_ID][-1]
+    assert latest["content"].startswith("**[Agent: PPO Researcher | conv:18a4db44]**")
+    assert latest["allowed_mentions"] == {"parse": []}
+
+
+def test_chunk_discord_message_splits_cleanly() -> None:
+    text = ("word " * 700).strip()
+    chunks = chunk_discord_message(text, max_len=2000, max_chunks=5)
+    assert len(chunks) >= 2
+    assert all(len(c) <= 2000 for c in chunks)
+    assert chunks[0].endswith("[part 1/2]")
+    assert chunks[1].endswith("[part 2/2]")
+
+    with pytest.raises(ValueError, match="exceeds maximum"):
+        chunk_discord_message("x" * 15000, max_len=2000, max_chunks=3)
+
+
+# ---------------------------------------------------------------------------
+# 4. #alerts Urgent-Only Guard & Rate-Limiting
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_raise_urgent_alert_policy_and_rate_limiting(tmp_path: Path) -> None:
+    svc, transport, clock = _make_service(tmp_path)
+    caller = CallerContext(verified_conversation_id="18a4db44-9e44-4e98-8997-3ec1fd3ca5b1")
+
+    with pytest.raises(AlertPolicyError, match="urgent severities"):
+        await svc.raise_urgent_alert(
+            title="Epoch 10 done",
+            summary="Routine update",
+            action_needed="None",
+            severity="info",
+            caller=caller,
+        )
+
+    with pytest.raises(AlertPolicyError, match="non-empty"):
+        await svc.raise_urgent_alert(
+            title="Crash",
+            summary="OOM",
+            action_needed="   ",
+            severity="high",
+            caller=caller,
+        )
+
+    # 1st critical alert succeeds and pings primary user.
+    res1 = await svc.raise_urgent_alert(
+        title="Runaway RunPod pod spend",
+        summary="Pod pod_xyz failed auto-reap and is still billing $2.89/hr.",
+        action_needed="Terminate pod_xyz in RunPod console immediately.",
+        severity="critical",
+        caller=caller,
+        sender_role="GPU Reaper",
+    )
+    assert res1["pinged_user"] is True
+    assert transport.messages[ALERTS_CH_ID][-1]["allowed_mentions"] == {
+        "parse": [],
+        "users": [USER_ID],
+    }
+
+    # Immediate 2nd alert blocked by min cooldown (30s).
+    with pytest.raises(AlertRateLimitError, match="cooldown"):
+        await svc.raise_urgent_alert(
+            title="Billing exhausted",
+            summary="Vast balance $0.05",
+            action_needed="Top up balance",
+            severity="high",
+            caller=caller,
+        )
+
+    # Advance past min cooldown (35s), same fingerprint blocked by dedupe (180s).
+    clock.advance(35.0)
+    with pytest.raises(AlertRateLimitError, match="Duplicate"):
+        await svc.raise_urgent_alert(
+            title="Runaway   RunPod pod spend",
+            summary="Still billing",
+            action_needed="Terminate pod_xyz",
+            severity="critical",
+            caller=caller,
+        )
+
+    # Different alert passes after min cooldown.
+    res2 = await svc.raise_urgent_alert(
+        title="Vast.ai billing exhausted",
+        summary="Balance < $0.10",
+        action_needed="Add funds",
+        severity="high",
+        caller=caller,
+    )
+    assert res2["pinged_user"] is False
+
+    # 3rd alert within window (max=2) blocked even after cooldown!
+    clock.advance(40.0)
+    with pytest.raises(AlertRateLimitError, match="rate limit exceeded"):
+        await svc.raise_urgent_alert(
+            title="Unrecoverable C++ crash",
+            summary="Segfault on sim_core",
+            action_needed="Inspect core dump",
+            severity="critical",
+            caller=caller,
+        )
+
+    # Reload state from disk on a new service instance -> rate limit persists!
+    cfg2 = _make_config(tmp_path)
+    state2 = DiscordStateStore(cfg2.state_path, clock=clock)  # type: ignore[arg-type]
+    svc2 = DiscordService(
+        config=cfg2,
+        policy=DiscordAccessPolicy(cfg2),
+        client=DiscordRestClient(config=cfg2, policy=DiscordAccessPolicy(cfg2), transport=transport),
+        state=state2,
+    )
+    with pytest.raises(AlertRateLimitError, match="rate limit exceeded"):
+        await svc2.raise_urgent_alert(
+            title="Another crash",
+            summary="Still within 600s window",
+            action_needed="Check",
+            severity="high",
+            caller=caller,
+        )
+
+    # Once window expires, alerting resumes.
+    clock.advance(605.0)
+    res3 = await svc2.raise_urgent_alert(
+        title="Auth token revoked",
+        summary="R2 credentials rejected",
+        action_needed="Rotate R2 secret",
+        severity="critical",
+        caller=caller,
+    )
+    assert res3["severity"] == "critical"
+
+
+# ---------------------------------------------------------------------------
+# 5. #director Strict Director-Only Authorization Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_director_tools_block_general_agents_and_spoofing(tmp_path: Path) -> None:
+    svc, transport, _ = _make_service(tmp_path, director_auth_token="dir-secret-token")
+
+    # 1. Unverified caller with no token -> blocked.
+    with pytest.raises(DirectorAccessDeniedError):
+        await svc.director_reply(message="hello", caller=CallerContext())
+
+    # 2. General agent verified by host env attempting to spoof Director ID -> blocked.
+    spoof_caller = CallerContext(
+        verified_conversation_id="18a4db44-9e44-4e98-8997-3ec1fd3ca5b1",
+        verification_source="env_conv",
+        declared_conversation_id=DEFAULT_DIRECTOR_CONVERSATION_ID,
+        director_token="dir-secret-token",
+    )
+    with pytest.raises(DirectorAccessDeniedError, match="allowlist"):
+        await svc.director_reply(message="sneaky", caller=spoof_caller)
+    with pytest.raises(DirectorAccessDeniedError, match="allowlist"):
+        await svc.director_read_channel(caller=spoof_caller)
+
+    # 3. Declared Director ID without valid token -> blocked.
+    bad_tok_caller = CallerContext(
+        declared_conversation_id=DEFAULT_DIRECTOR_CONVERSATION_ID,
+        director_token="wrong-token",
+    )
+    with pytest.raises(DirectorAccessDeniedError, match="director_token"):
+        await svc.director_reply(message="nope", caller=bad_tok_caller)
+
+    # 4. Verified Director conversation ID -> allowed!
+    dir_caller = CallerContext(
+        verified_conversation_id=DEFAULT_DIRECTOR_CONVERSATION_ID,
+        verification_source="meta",
+    )
+    reply_res = await svc.director_reply(
+        message="Ack, pausing 5090 sweep until Gauntlet finishes.",
+        caller=dir_caller,
+        reply_to_message_id="900000000000000010",
+    )
+    assert reply_res["channel_id"] == DIRECTOR_CH_ID
+    assert transport.messages[DIRECTOR_CH_ID][-1]["message_reference"] == {
+        "message_id": "900000000000000010",
+        "fail_if_not_exists": False,
+    }
+
+    # 5. Token-authenticated Director (when MCP host doesn't inject env/_meta) -> allowed!
+    tok_caller = CallerContext(
+        declared_conversation_id=DEFAULT_DIRECTOR_CONVERSATION_ID,
+        director_token="dir-secret-token",
+    )
+    hist = await svc.director_read_channel(caller=tok_caller)
+    assert hist["count"] == 2
+    assert hist["messages"][0]["content"] == "Hold the 5090 pod for Exp 2.3."
+
+
+def test_resolve_caller_context_precedence() -> None:
+    fake_ctx = SimpleNamespace(
+        request_context=SimpleNamespace(
+            meta=RequestParamsMeta(conversationId=DEFAULT_DIRECTOR_CONVERSATION_ID)
+        )
+    )
+    ctx_caller = resolve_caller_context(
+        ctx=fake_ctx,
+        environ={"ANTIGRAVITY_CONVERSATION_ID": "18a4db44-9e44-4e98-8997-3ec1fd3ca5b1"},
+    )
+    assert ctx_caller.verified_conversation_id == DEFAULT_DIRECTOR_CONVERSATION_ID
+    assert ctx_caller.verification_source == "meta"
+
+    src_caller = resolve_caller_context(
+        environ={
+            "ANTIGRAVITY_SOURCE_METADATA": json.dumps(
+                {"tool": {"conversationId": "18a4db44-9e44-4e98-8997-3ec1fd3ca5b1"}}
+            )
+        }
+    )
+    assert src_caller.verified_conversation_id == "18a4db44-9e44-4e98-8997-3ec1fd3ca5b1"
+    assert src_caller.verification_source == "env_source_meta"
+
+
+# ---------------------------------------------------------------------------
+# 6. Inbound #director -> Antigravity Bridge & discord.py Bot Tests
+# ---------------------------------------------------------------------------
+
+
+class FakeSubprocessRunner:
+    def __init__(self, plan: list[tuple[int, str, str]]) -> None:
+        self.plan = list(plan)
+        self.invocations: list[list[str]] = []
+
+    async def run(
+        self,
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+    ) -> tuple[int, str, str]:
+        self.invocations.append(list(argv))
+        if not self.plan:
+            return 0, "{}", ""
+        return self.plan.pop(0)
+
+
+@pytest.mark.anyio
+async def test_antigravity_bridge_as_user_and_auto_fallback(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "language_server.exe"
+    fake_exe.write_bytes(b"")
+    cfg = _make_config(tmp_path, bridge_as_user="auto")
+    cfg.agentapi_exe = str(fake_exe)
+
+    # Case 1: Sidecar mode succeeds directly with --as-user (and NEVER passes --title with --as-user).
+    runner_ok = FakeSubprocessRunner([(0, '{"response":{}}', "")])
+    bridge_ok = AntigravityBridge(config=cfg, runner=runner_ok)
+    res_ok = await bridge_ok.deliver_director_message(
+        author_name="Josh",
+        author_id=USER_ID,
+        content="Pause Exp 2.2",
+        message_id="12345",
+    )
+    assert res_ok.mode == "as-user"
+    argv = runner_ok.invocations[0]
+    assert argv[:4] == [str(fake_exe), "agentapi", "send-message", "--as-user"]
+    assert "--title" not in " ".join(argv)
+    assert DEFAULT_DIRECTOR_CONVERSATION_ID in argv
+    assert "[via Discord #director]" in argv[-1]
+
+    # Case 2: Outside sidecar in 'auto' mode -> falls back to --title=[via Discord #director].
+    runner_fb = FakeSubprocessRunner(
+        [
+            (1, '{"error":"--as-user can only be used by a sidecar, such as a scheduled automation"}', ""),
+            (0, '{"response":{}}', ""),
+        ]
+    )
+    bridge_fb = AntigravityBridge(config=cfg, runner=runner_fb)
+    res_fb = await bridge_fb.deliver_director_message(
+        author_name="Josh",
+        author_id=USER_ID,
+        content="Start gauntlet",
+    )
+    assert res_fb.mode == "agent-message"
+    assert len(runner_fb.invocations) == 2
+    assert "--as-user" not in runner_fb.invocations[1]
+    assert "--title=[via Discord #director]" in runner_fb.invocations[1]
+
+    # Case 3: Strict sidecar mode ('true') refuses fallback.
+    cfg_strict = _make_config(tmp_path, bridge_as_user="true")
+    cfg_strict.agentapi_exe = str(fake_exe)
+    runner_strict = FakeSubprocessRunner(
+        [(1, '{"error":"--as-user can only be used by a sidecar"}', "")]
+    )
+    bridge_strict = AntigravityBridge(config=cfg_strict, runner=runner_strict)
+    with pytest.raises(BridgeDeliveryError, match="sidecar"):
+        await bridge_strict.deliver_director_message(
+            author_name="Josh",
+            author_id=USER_ID,
+            content="Strict check",
+        )
+
+
+def test_resolve_agentapi_prefix_extracts_exe_from_bat(tmp_path: Path) -> None:
+    ls_exe = tmp_path / "language_server.exe"
+    ls_exe.write_bytes(b"")
+    bat = tmp_path / "agentapi.bat"
+    bat.write_text(f'@echo off\n"{ls_exe}" agentapi %*\n', encoding="utf-8")
+    assert resolve_agentapi_prefix(str(bat)) == [str(ls_exe), "agentapi"]
+
+
+def test_minimal_intents_exclude_voice_presence_members() -> None:
+    intents = build_minimal_intents()
+    assert isinstance(intents, discord.Intents)
+    assert intents.guilds is True
+    assert intents.guild_messages is True
+    assert intents.message_content is True
+    assert intents.voice_states is False
+    assert intents.presences is False
+    assert intents.members is False
+    assert intents.dm_messages is False
+
+
+class FakeDiscordMessage:
+    def __init__(
+        self,
+        *,
+        msg_id: str,
+        channel_id: int | None,
+        channel_name: str,
+        guild_id: int | None,
+        author_id: int,
+        is_bot: bool,
+        content: str,
+    ) -> None:
+        self.id = int(msg_id)
+        self.channel = SimpleNamespace(id=channel_id, name=channel_name) if channel_id else None
+        self.guild = SimpleNamespace(id=guild_id) if guild_id else None
+        self.author = SimpleNamespace(
+            id=author_id,
+            bot=is_bot,
+            display_name="Josh",
+            name="josh",
+            global_name="Josh",
+        )
+        self.content = content
+        self.attachments = []
+        self.reactions: list[str] = []
+
+    async def add_reaction(self, emoji: str) -> None:
+        self.reactions.append(emoji)
+
+
+@pytest.mark.anyio
+async def test_discord_bridge_bot_strictly_filters_inbound_messages(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "language_server.exe"
+    fake_exe.write_bytes(b"")
+    cfg = _make_config(tmp_path, bridge_as_user="auto")
+    cfg.agentapi_exe = str(fake_exe)
+    runner = FakeSubprocessRunner([(0, "{}", ""), (0, "{}", "")])
+    bridge = AntigravityBridge(config=cfg, runner=runner)
+    state = DiscordStateStore(cfg.state_path)  # type: ignore[arg-type]
+
+    async def _exercise() -> None:
+        bot = DiscordBridgeBot(config=cfg, state=state, bridge=bridge)
+
+        # 1. #general ignored completely.
+        assert (
+            await bot.handle_inbound_message(
+                FakeDiscordMessage(
+                    msg_id="1001",
+                    channel_id=int(GENERAL_ID),
+                    channel_name="general",
+                    guild_id=int(GUILD_ID),
+                    author_id=int(USER_ID),
+                    is_bot=False,
+                    content="Human chat in general",
+                )
+            )
+            is False
+        )
+        # 2. Bot messages ignored.
+        assert (
+            await bot.handle_inbound_message(
+                FakeDiscordMessage(
+                    msg_id="1002",
+                    channel_id=int(DIRECTOR_CH_ID),
+                    channel_name="director",
+                    guild_id=int(GUILD_ID),
+                    author_id=int(USER_ID),
+                    is_bot=True,
+                    content="Echo",
+                )
+            )
+            is False
+        )
+        # 3. DMs ignored.
+        assert (
+            await bot.handle_inbound_message(
+                FakeDiscordMessage(
+                    msg_id="1003",
+                    channel_id=int(DIRECTOR_CH_ID),
+                    channel_name="director",
+                    guild_id=None,
+                    author_id=int(USER_ID),
+                    is_bot=False,
+                    content="DM attempt",
+                )
+            )
+            is False
+        )
+        # 4. Unauthorized user in #director ignored.
+        assert (
+            await bot.handle_inbound_message(
+                FakeDiscordMessage(
+                    msg_id="1004",
+                    channel_id=int(DIRECTOR_CH_ID),
+                    channel_name="director",
+                    guild_id=int(GUILD_ID),
+                    author_id=int(OTHER_USER_ID),
+                    is_bot=False,
+                    content="Unauthorized user",
+                )
+            )
+            is False
+        )
+        # 5. Non-#director channel (#alerts / agents topic) ignored.
+        assert (
+            await bot.handle_inbound_message(
+                FakeDiscordMessage(
+                    msg_id="1005",
+                    channel_id=int(ALERTS_CH_ID),
+                    channel_name="alerts",
+                    guild_id=int(GUILD_ID),
+                    author_id=int(USER_ID),
+                    is_bot=False,
+                    content="Comment in alerts",
+                )
+            )
+            is False
+        )
+        assert len(runner.invocations) == 0
+
+        # 6. Allowlisted user in #director -> delivered & acked!
+        good_msg = FakeDiscordMessage(
+            msg_id="1006",
+            channel_id=int(DIRECTOR_CH_ID),
+            channel_name="director",
+            guild_id=int(GUILD_ID),
+            author_id=int(USER_ID),
+            is_bot=False,
+            content="Run Ripple gauntlet tonight",
+        )
+        assert await bot.handle_inbound_message(good_msg) is True
+        assert good_msg.reactions == ["\u2705"]
+        assert len(runner.invocations) == 1
+        assert "[via Discord #director]" in runner.invocations[0][-1]
+
+        # 7. Duplicate replay of same message ID skipped.
+        assert await bot.handle_inbound_message(good_msg) is False
+        assert len(runner.invocations) == 1
+
+    await _exercise()
+
+    formatted = format_inbound_discord_message(
+        author_name="Josh",
+        author_id=USER_ID,
+        content="Check status",
+        attachments=[("log.txt", "https://cdn.discordapp.com/attachments/1/log.txt")],
+        message_id="42",
+    )
+    assert formatted.startswith("[via Discord #director] Josh")
+    assert "log.txt" in formatted
+
+
+# ---------------------------------------------------------------------------
+# 7. Full MCP Protocol Round-Trip & Schema Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_mcp_server_tool_schemas_and_access_control_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_SOURCE_METADATA", raising=False)
+    monkeypatch.delenv("DISCORD_MCP_CALLER_CONVERSATION_ID", raising=False)
+
+    svc, _, _ = _make_service(tmp_path)
+    mcp, _ = build_mcp_server(service=svc)
+
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                mcp._lowlevel_server.run,
+                server_streams[0],
+                server_streams[1],
+                mcp._lowlevel_server.create_initialization_options(),
+            )
+            async with ClientSession(client_streams[0], client_streams[1]) as session:
+                await session.initialize()
+                listed = await session.list_tools()
+                tools_by_name = {t.name: t for t in listed.tools}
+
+                assert set(tools_by_name) == {
+                    "list_agent_topics",
+                    "read_topic",
+                    "create_agent_topic",
+                    "post_to_topic",
+                    "raise_urgent_alert",
+                    "director_reply",
+                    "director_read_channel",
+                }
+                # No general #alerts posting tool or general channel read/write tools exist.
+                assert "post_to_alerts" not in tools_by_name
+                assert "read_channel" not in tools_by_name
+
+                alert_schema = tools_by_name["raise_urgent_alert"].input_schema
+                assert alert_schema["properties"]["severity"]["enum"] == ["high", "critical"]
+                assert "NEVER use for routine status updates" in (
+                    tools_by_name["raise_urgent_alert"].description or ""
+                )
+
+                # #general blocked over MCP.
+                res_gen = await session.call_tool("read_topic", {"topic_id": GENERAL_ID})
+                assert res_gen.is_error is True
+                assert "HUMAN-ONLY" in res_gen.content[0].text
+
+                # General agent blocked from #director over MCP (both unverified and wrong _meta).
+                res_dir_denied = await session.call_tool(
+                    "director_reply",
+                    {
+                        "message": "hijack",
+                        "conversation_id": DEFAULT_DIRECTOR_CONVERSATION_ID,
+                    },
+                )
+                assert res_dir_denied.is_error is True
+                assert "Access denied" in res_dir_denied.content[0].text
+
+                res_dir_other_meta = await session.call_tool(
+                    "director_reply",
+                    {
+                        "message": "hijack2",
+                        "conversation_id": DEFAULT_DIRECTOR_CONVERSATION_ID,
+                    },
+                    meta=RequestParamsMeta(
+                        conversationId="18a4db44-9e44-4e98-8997-3ec1fd3ca5b1"
+                    ),
+                )
+                assert res_dir_other_meta.is_error is True
+                assert "allowlist" in res_dir_other_meta.content[0].text
+
+                # Routine severity rejected at MCP schema/validation level.
+                res_low = await session.call_tool(
+                    "raise_urgent_alert",
+                    {
+                        "title": "Routine",
+                        "summary": "All good",
+                        "action_needed": "None",
+                        "severity": "low",
+                    },
+                )
+                assert res_low.is_error is True
+
+                # Topic creation & listing works over MCP.
+                res_list = await session.call_tool("list_agent_topics", {})
+                assert res_list.is_error is False
+                payload = json.loads(res_list.content[0].text)
+                assert payload["count"] == 2
+
+                # Director allowed via wire _meta.conversationId even without env var.
+                res_dir_meta_ok = await session.call_tool(
+                    "director_reply",
+                    {"message": "Wire meta check."},
+                    meta=RequestParamsMeta(conversationId=DEFAULT_DIRECTOR_CONVERSATION_ID),
+                )
+                assert res_dir_meta_ok.is_error is False
+                meta_payload = json.loads(res_dir_meta_ok.content[0].text)
+                assert meta_payload["channel_id"] == DIRECTOR_CH_ID
+                assert meta_payload["director_conversation_id"] == DEFAULT_DIRECTOR_CONVERSATION_ID
+
+                # Director allowed when ANTIGRAVITY_CONVERSATION_ID matches allowlist.
+                monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", DEFAULT_DIRECTOR_CONVERSATION_ID)
+                res_dir_ok = await session.call_tool(
+                    "director_reply",
+                    {"message": "Proceed with 8B->9B run."},
+                )
+                assert res_dir_ok.is_error is False
+                ok_payload = json.loads(res_dir_ok.content[0].text)
+                assert ok_payload["channel_id"] == DIRECTOR_CH_ID
+                assert ok_payload["director_conversation_id"] == DEFAULT_DIRECTOR_CONVERSATION_ID
+
+            tg.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_hide_director_tools_option(tmp_path: Path) -> None:
+    svc, _, _ = _make_service(tmp_path, hide_director_tools=True)
+    mcp, _ = build_mcp_server(service=svc)
+
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                mcp._lowlevel_server.run,
+                server_streams[0],
+                server_streams[1],
+                mcp._lowlevel_server.create_initialization_options(),
+            )
+            async with ClientSession(client_streams[0], client_streams[1]) as session:
+                await session.initialize()
+                listed = await session.list_tools()
+                names = {t.name for t in listed.tools}
+                assert "director_reply" not in names
+                assert "director_read_channel" not in names
+                assert {
+                    "list_agent_topics",
+                    "read_topic",
+                    "create_agent_topic",
+                    "post_to_topic",
+                    "raise_urgent_alert",
+                } == names
+            tg.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_stdio_entrypoint_roundtrip(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    env_file = tmp_path / ".env.discord"
+    env_file.write_text(
+        "\n".join(
+            [
+                f"DISCORD_GENERAL_CHANNEL_ID={GENERAL_ID}",
+                f"DISCORD_AGENTS_FORUM_ID={FORUM_ID}",
+                f"DISCORD_DIRECTOR_CHANNEL_ID={DIRECTOR_CH_ID}",
+                f"DISCORD_ALERTS_CHANNEL_ID={ALERTS_CH_ID}",
+                f"DISCORD_MCP_STATE_PATH={tmp_path / 'state.json'}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "tools.discord_mcp"],
+        env={
+            "PYTHONPATH": str(repo_root),
+            "AGUDO2_REPO_ROOT": str(repo_root),
+            "DISCORD_ENV_FILE": str(env_file),
+            "PYTHONUNBUFFERED": "1",
+        },
+    )
+    async with stdio_client(params) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            init_res = await session.initialize()
+            assert init_res.server_info.name == "agudo2-discord"
+            listed = await session.list_tools()
+            names = {t.name for t in listed.tools}
+            assert "list_agent_topics" in names
+            assert "raise_urgent_alert" in names
+            assert "director_reply" in names
+

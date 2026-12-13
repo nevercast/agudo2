@@ -1,0 +1,604 @@
+"""Core Discord MCP domain service implementing strict channel isolation and topic collaboration."""
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+import anyio
+
+from tools.discord_mcp.client import DiscordRestClient
+from tools.discord_mcp.config import DiscordConfig, normalize_snowflake
+from tools.discord_mcp.policy import (
+    FORUM_CHANNEL_TYPE,
+    AlertPolicyError,
+    AlertRateLimitError,
+    CallerContext,
+    ChannelAccessDeniedError,
+    DiscordAccessPolicy,
+)
+from tools.discord_mcp.state import DiscordStateStore
+
+DISCORD_MAX_CONTENT = 2000
+DISCORD_MAX_TOPIC_TITLE = 100
+DISCORD_MAX_APPLIED_TAGS = 5
+URGENT_SEVERITIES = frozenset({"high", "critical"})
+
+_SEVERITY_COLORS = {
+    "high": 0xF59E0B,
+    "critical": 0xDC2626,
+}
+
+
+def chunk_discord_message(text: str, *, max_len: int = DISCORD_MAX_CONTENT, max_chunks: int = 5) -> list[str]:
+    """Split a long message cleanly into <=2000 char Discord chunks with continuation tags."""
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("Message content cannot be empty.")
+    if len(stripped) <= max_len:
+        return [stripped]
+
+    # Reserve space for continuation tag like "\n[cont. 2/5]"
+    reserve = 16
+    budget = max(200, max_len - reserve)
+    raw_chunks: list[str] = []
+    remaining = stripped
+
+    while remaining:
+        if len(remaining) <= max_len and (not raw_chunks or len(remaining) <= budget):
+            raw_chunks.append(remaining)
+            break
+
+        window = remaining[:budget]
+        split_at = max(window.rfind("\n\n"), window.rfind("\n"), window.rfind(" "))
+        if split_at < budget // 3:
+            split_at = budget
+
+        chunk = remaining[:split_at].rstrip()
+        if not chunk:
+            chunk = remaining[:budget]
+            split_at = len(chunk)
+        raw_chunks.append(chunk)
+        remaining = remaining[split_at:].lstrip()
+
+        if len(raw_chunks) >= max_chunks and remaining:
+            raise ValueError(
+                f"Message exceeds maximum allowed length ({len(raw_chunks)}+ chunks > max {max_chunks} chunks; "
+                f"~{max_chunks * budget} chars). Please summarize instead of dumping raw logs."
+            )
+
+    if len(raw_chunks) == 1:
+        return raw_chunks
+
+    total = len(raw_chunks)
+    return [
+        f"{chunk}\n[part {idx}/{total}]" if idx > 1 else f"{chunk}\n[part 1/{total}]"
+        for idx, chunk in enumerate(raw_chunks, start=1)
+    ]
+
+
+def _format_stamp(sender_role: str, caller: CallerContext) -> str:
+    clean_role = re.sub(r"[\r\n*`]+", " ", sender_role).strip() or "Agent"
+    return f"**[Agent: {clean_role} | conv:{caller.short_conversation_id}]**"
+
+
+def _truncate(text: str, limit: int) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _summarize_message(msg: Mapping[str, Any]) -> dict[str, Any]:
+    author = msg.get("author") or {}
+    attachments = [
+        {
+            "filename": att.get("filename"),
+            "url": att.get("url"),
+            "size": att.get("size"),
+        }
+        for att in (msg.get("attachments") or [])
+    ]
+    embeds = [
+        {
+            "title": emb.get("title"),
+            "description": emb.get("description"),
+        }
+        for emb in (msg.get("embeds") or [])
+    ]
+    ref = msg.get("message_reference") or {}
+    return {
+        "id": str(msg.get("id") or ""),
+        "timestamp": msg.get("timestamp"),
+        "edited_timestamp": msg.get("edited_timestamp"),
+        "author": {
+            "id": str(author.get("id") or ""),
+            "username": author.get("username"),
+            "global_name": author.get("global_name"),
+            "bot": bool(author.get("bot", False)),
+        },
+        "content": msg.get("content") or "",
+        "attachments": attachments,
+        "embeds": embeds,
+        "referenced_message_id": str(ref["message_id"]) if ref.get("message_id") else None,
+    }
+
+
+def _summarize_topic(thread: Mapping[str, Any], tag_map: Mapping[str, str]) -> dict[str, Any]:
+    meta = thread.get("thread_metadata") or {}
+    applied_ids = [str(tid) for tid in (thread.get("applied_tags") or [])]
+    return {
+        "id": str(thread.get("id") or ""),
+        "title": thread.get("name") or "",
+        "parent_id": str(thread.get("parent_id") or ""),
+        "tag_ids": applied_ids,
+        "tags": [tag_map.get(tid, tid) for tid in applied_ids],
+        "archived": bool(meta.get("archived", False)),
+        "locked": bool(meta.get("locked", False)),
+        "message_count": thread.get("message_count"),
+        "total_message_sent": thread.get("total_message_sent"),
+        "last_message_id": str(thread["last_message_id"]) if thread.get("last_message_id") else None,
+        "create_timestamp": meta.get("create_timestamp"),
+    }
+
+
+class DiscordService:
+    """High-level operations for Agudo Lab Discord channels and policy enforcement."""
+
+    def __init__(
+        self,
+        *,
+        config: DiscordConfig,
+        policy: DiscordAccessPolicy,
+        client: DiscordRestClient,
+        state: DiscordStateStore,
+    ) -> None:
+        self.config = config
+        self.policy = policy
+        self.client = client
+        self.state = state
+        self._alert_lock = anyio.Lock()
+
+    async def _fetch_forum_meta(self) -> tuple[str, str, list[dict[str, Any]]]:
+        forum_id = self.policy.assert_forum_channel_target(self.config.agents_forum_id)
+        forum = await self.client.get_channel(forum_id)
+        self.policy.assert_not_general(forum.get("id"), channel_name=forum.get("name"))
+        if forum.get("type") != FORUM_CHANNEL_TYPE:
+            raise ChannelAccessDeniedError(
+                f"Configured AGENTS_FORUM_ID ({forum_id}) has Discord channel type {forum.get('type')!r}, "
+                f"expected Forum channel ({FORUM_CHANNEL_TYPE})."
+            )
+        guild_id = self.config.guild_id or str(forum.get("guild_id") or "")
+        if not guild_id:
+            raise ChannelAccessDeniedError(f"Could not resolve guild_id for forum {forum_id}.")
+        if self.config.guild_id and str(forum.get("guild_id") or "") != self.config.guild_id:
+            raise ChannelAccessDeniedError("Configured AGENTS_FORUM_ID does not belong to DISCORD_GUILD_ID.")
+        tags = list(forum.get("available_tags") or [])
+        return forum_id, guild_id, tags
+
+    def _resolve_forum_tags(
+        self,
+        requested: list[str] | None,
+        available_tags: list[dict[str, Any]],
+    ) -> tuple[list[str], list[str]]:
+        if not requested:
+            return [], []
+        if len(requested) > DISCORD_MAX_APPLIED_TAGS:
+            raise ValueError(f"At most {DISCORD_MAX_APPLIED_TAGS} forum tags may be applied per topic.")
+
+        by_id = {str(t["id"]): str(t.get("name") or t["id"]) for t in available_tags if t.get("id")}
+        by_name = {
+            str(t["name"]).strip().lower(): (str(t["id"]), str(t["name"]))
+            for t in available_tags
+            if t.get("id") and t.get("name")
+        }
+
+        resolved_ids: list[str] = []
+        resolved_names: list[str] = []
+        unknown: list[str] = []
+
+        for raw in requested:
+            key = str(raw).strip()
+            if not key:
+                continue
+            if key in by_id:
+                tid, tname = key, by_id[key]
+            elif key.lower() in by_name:
+                tid, tname = by_name[key.lower()]
+            else:
+                unknown.append(key)
+                continue
+            if tid not in resolved_ids:
+                resolved_ids.append(tid)
+                resolved_names.append(tname)
+
+        if unknown:
+            valid = sorted(by_id.values())
+            raise ValueError(
+                f"Unknown forum tag(s): {', '.join(unknown)}. Available tags on agents forum: {valid}"
+            )
+        return resolved_ids, resolved_names
+
+    async def list_agent_topics(
+        self,
+        *,
+        include_archived: bool = True,
+        tag: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List topic-based threads in the shared `agents` Forum channel."""
+        if limit < 1 or limit > 100:
+            raise ValueError("limit must be between 1 and 100.")
+        forum_id, guild_id, available_tags = await self._fetch_forum_meta()
+        tag_map = {str(t["id"]): str(t.get("name") or t["id"]) for t in available_tags if t.get("id")}
+
+        filter_tag_ids: set[str] = set()
+        if tag and tag.strip():
+            ids, _ = self._resolve_forum_tags([tag.strip()], available_tags)
+            filter_tag_ids = set(ids)
+
+        active_resp = await self.client.get_active_guild_threads(guild_id)
+        merged: dict[str, dict[str, Any]] = {}
+        for thread in active_resp.get("threads") or []:
+            if str(thread.get("parent_id") or "") == forum_id:
+                merged[str(thread["id"])] = thread
+
+        if include_archived:
+            arch_resp = await self.client.get_archived_public_threads(forum_id, limit=min(100, max(limit, 50)))
+            for thread in arch_resp.get("threads") or []:
+                if str(thread.get("parent_id") or "") == forum_id:
+                    merged.setdefault(str(thread["id"]), thread)
+
+        topics = [_summarize_topic(t, tag_map) for t in merged.values()]
+        if filter_tag_ids:
+            topics = [t for t in topics if filter_tag_ids.intersection(t["tag_ids"])]
+
+        def _sort_key(item: dict[str, Any]) -> tuple[int, int]:
+            last_id = item.get("last_message_id") or item.get("id") or "0"
+            try:
+                return (0 if not item["archived"] else 1, -int(last_id))
+            except ValueError:
+                return (0 if not item["archived"] else 1, 0)
+
+        topics.sort(key=_sort_key)
+        topics = topics[:limit]
+        return {
+            "forum_id": forum_id,
+            "available_tags": [
+                {"id": str(t["id"]), "name": t.get("name", ""), "moderated": bool(t.get("moderated", False))}
+                for t in available_tags
+                if t.get("id")
+            ],
+            "count": len(topics),
+            "topics": topics,
+        }
+
+    async def _fetch_verified_topic(self, topic_id: str) -> dict[str, Any]:
+        candidate = self.policy.assert_topic_candidate_id(topic_id)
+        channel_obj = await self.client.get_channel(candidate)
+        self.policy.assert_verified_forum_topic(channel_obj)
+        return channel_obj
+
+    async def read_topic(
+        self,
+        *,
+        topic_id: str,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        """Read messages in an existing topic thread inside the `agents` Forum channel."""
+        if limit < 1 or limit > 100:
+            raise ValueError("limit must be between 1 and 100.")
+        forum_id, _, available_tags = await self._fetch_forum_meta()
+        tag_map = {str(t["id"]): str(t.get("name") or t["id"]) for t in available_tags if t.get("id")}
+        thread = await self._fetch_verified_topic(topic_id)
+        verified_topic_id = str(thread["id"])
+
+        norm_before = normalize_snowflake(before, field_name="before") if before else None
+        norm_after = normalize_snowflake(after, field_name="after") if after else None
+
+        raw_messages = await self.client.get_messages(
+            verified_topic_id,
+            limit=limit,
+            before=norm_before or None,
+            after=norm_after or None,
+            verified_parent_id=forum_id,
+        )
+        # Sort oldest -> newest so agents read chronologically.
+        raw_messages.sort(key=lambda m: int(m["id"]) if str(m.get("id", "")).isdigit() else 0)
+        return {
+            "topic": _summarize_topic(thread, tag_map),
+            "count": len(raw_messages),
+            "messages": [_summarize_message(m) for m in raw_messages],
+        }
+
+    async def create_agent_topic(
+        self,
+        *,
+        title: str,
+        message: str,
+        caller: CallerContext,
+        sender_role: str = "Agent",
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a new topic-based discussion thread in the `agents` Forum channel."""
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("Topic title cannot be empty.")
+        if len(clean_title) > DISCORD_MAX_TOPIC_TITLE:
+            raise ValueError(
+                f"Topic title exceeds Discord {DISCORD_MAX_TOPIC_TITLE}-character limit ({len(clean_title)})."
+            )
+        if not message.strip():
+            raise ValueError("Initial topic message cannot be empty.")
+
+        forum_id, _, available_tags = await self._fetch_forum_meta()
+        tag_ids, tag_names = self._resolve_forum_tags(tags, available_tags)
+
+        stamped = f"{_format_stamp(sender_role, caller)}\n{message.strip()}"
+        chunks = chunk_discord_message(stamped, max_chunks=self.config.max_chunks_per_message)
+
+        thread = await self.client.create_forum_thread(
+            forum_id,
+            name=clean_title,
+            content=chunks[0],
+            applied_tags=tag_ids or None,
+            allowed_mentions={"parse": []},
+        )
+        topic_id = str(thread["id"])
+        sent_ids: list[str] = []
+        if isinstance(thread.get("message"), dict) and thread["message"].get("id"):
+            sent_ids.append(str(thread["message"]["id"]))
+        elif thread.get("last_message_id"):
+            sent_ids.append(str(thread["last_message_id"]))
+
+        for extra in chunks[1:]:
+            posted = await self.client.send_message(
+                topic_id,
+                content=extra,
+                allowed_mentions={"parse": []},
+                verified_parent_id=forum_id,
+            )
+            if posted.get("id"):
+                sent_ids.append(str(posted["id"]))
+
+        return {
+            "topic_id": topic_id,
+            "forum_id": forum_id,
+            "title": clean_title,
+            "tags": tag_names,
+            "tag_ids": tag_ids,
+            "sender_role": sender_role.strip() or "Agent",
+            "conversation_id_short": caller.short_conversation_id,
+            "chunks_sent": len(chunks),
+            "message_ids": sent_ids,
+        }
+
+    async def post_to_topic(
+        self,
+        *,
+        topic_id: str,
+        message: str,
+        caller: CallerContext,
+        sender_role: str = "Agent",
+    ) -> dict[str, Any]:
+        """Post a stamped reply to an existing topic thread in the `agents` Forum channel."""
+        if not message.strip():
+            raise ValueError("Message content cannot be empty.")
+        forum_id, _, _ = await self._fetch_forum_meta()
+        thread = await self._fetch_verified_topic(topic_id)
+        verified_topic_id = str(thread["id"])
+
+        meta = thread.get("thread_metadata") or {}
+        if meta.get("locked"):
+            raise ChannelAccessDeniedError(f"Topic {verified_topic_id} is locked by moderators.")
+        if meta.get("archived"):
+            await self.client.patch_channel(
+                verified_topic_id,
+                {"archived": False},
+                verified_parent_id=forum_id,
+            )
+
+        stamped = f"{_format_stamp(sender_role, caller)}\n{message.strip()}"
+        chunks = chunk_discord_message(stamped, max_chunks=self.config.max_chunks_per_message)
+
+        message_ids: list[str] = []
+        for chunk in chunks:
+            posted = await self.client.send_message(
+                verified_topic_id,
+                content=chunk,
+                allowed_mentions={"parse": []},
+                verified_parent_id=forum_id,
+            )
+            if posted.get("id"):
+                message_ids.append(str(posted["id"]))
+
+        return {
+            "topic_id": verified_topic_id,
+            "title": thread.get("name") or "",
+            "sender_role": sender_role.strip() or "Agent",
+            "conversation_id_short": caller.short_conversation_id,
+            "chunks_sent": len(chunks),
+            "message_ids": message_ids,
+        }
+
+    async def raise_urgent_alert(
+        self,
+        *,
+        title: str,
+        summary: str,
+        action_needed: str,
+        severity: Literal["high", "critical"] | str,
+        caller: CallerContext,
+        sender_role: str = "Agent",
+    ) -> dict[str, Any]:
+        """Post a rate-limited urgent alert to `#alerts` when immediate human action is required."""
+        alerts_id = self.policy.assert_alerts_channel_target()
+
+        norm_severity = str(severity or "").strip().lower()
+        if norm_severity not in URGENT_SEVERITIES:
+            raise AlertPolicyError(
+                f"Invalid alert severity {severity!r}. #alerts only accepts urgent severities "
+                f"{sorted(URGENT_SEVERITIES)}; routine updates belong in the `agents` forum."
+            )
+
+        clean_title = title.strip()
+        clean_summary = summary.strip()
+        clean_action = action_needed.strip()
+        if not clean_title or not clean_summary or not clean_action:
+            raise AlertPolicyError(
+                "raise_urgent_alert requires non-empty title, summary, and action_needed."
+            )
+
+        normalized_title = re.sub(r"\s+", " ", clean_title.lower())
+        fingerprint_src = f"{norm_severity}|{normalized_title}"
+        fingerprint = hashlib.sha256(fingerprint_src.encode("utf-8")).hexdigest()[:16]
+
+        async with self._alert_lock:
+            allowed, reason, retry_after_s = self.state.check_alert_rate_limit(
+                fingerprint=fingerprint,
+                max_per_window=self.config.alerts_rate_limit_max,
+                window_s=self.config.alerts_rate_limit_window_s,
+                min_cooldown_s=self.config.alerts_min_cooldown_s,
+                dedupe_s=self.config.alerts_dedupe_seconds,
+            )
+            if not allowed:
+                raise AlertRateLimitError(f"{reason} (retry_after_s={retry_after_s:.0f})")
+
+            now_ts = self.state.now()
+            timestamp_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            clean_role = re.sub(r"[\r\n*`]+", " ", sender_role).strip() or "Agent"
+
+            embed: dict[str, Any] = {
+                "title": _truncate(f"[{norm_severity.upper()}] {clean_title}", 256),
+                "description": _truncate(clean_summary, 3500),
+                "color": _SEVERITY_COLORS[norm_severity],
+                "fields": [
+                    {
+                        "name": "Action Needed",
+                        "value": _truncate(clean_action, 1024),
+                        "inline": False,
+                    },
+                    {
+                        "name": "Reported By",
+                        "value": f"{clean_role} (conv:{caller.short_conversation_id})",
+                        "inline": True,
+                    },
+                    {
+                        "name": "Severity",
+                        "value": norm_severity.upper(),
+                        "inline": True,
+                    },
+                ],
+                "timestamp": timestamp_iso,
+            }
+
+            content = ""
+            allowed_mentions: dict[str, Any] = {"parse": []}
+            if (
+                norm_severity == "critical"
+                and self.config.alerts_ping_on_critical
+                and self.config.allowed_user_ids
+            ):
+                uid = self.config.allowed_user_ids[0]
+                content = f"<@{uid}> Urgent intervention required."
+                allowed_mentions = {"parse": [], "users": [uid]}
+
+            posted = await self.client.send_message(
+                alerts_id,
+                content=content or None,
+                embeds=[embed],
+                allowed_mentions=allowed_mentions,
+            )
+
+            self.state.record_alert(
+                fingerprint=fingerprint,
+                severity=norm_severity,
+                title=clean_title,
+                retention_s=max(
+                    self.config.alerts_rate_limit_window_s,
+                    self.config.alerts_min_cooldown_s,
+                    self.config.alerts_dedupe_seconds,
+                ),
+            )
+
+            return {
+                "channel_id": alerts_id,
+                "message_id": str(posted.get("id") or ""),
+                "severity": norm_severity,
+                "title": clean_title,
+                "fingerprint": fingerprint,
+                "timestamp": timestamp_iso,
+                "pinged_user": bool(content),
+            }
+
+    async def director_reply(
+        self,
+        *,
+        message: str,
+        caller: CallerContext,
+        reply_to_message_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an explicit Research Director reply to `#director` (strictly Director-only)."""
+        verified_director_id = self.policy.authorize_director(caller)
+        director_channel = self.policy.assert_director_channel_target()
+        if not message.strip():
+            raise ValueError("Reply message cannot be empty.")
+
+        ref: dict[str, Any] | None = None
+        if reply_to_message_id and reply_to_message_id.strip():
+            norm_ref = normalize_snowflake(reply_to_message_id, field_name="reply_to_message_id", required=True)
+            ref = {"message_id": norm_ref, "fail_if_not_exists": False}
+
+        chunks = chunk_discord_message(message.strip(), max_chunks=self.config.max_chunks_per_message)
+        message_ids: list[str] = []
+        for idx, chunk in enumerate(chunks):
+            posted = await self.client.send_message(
+                director_channel,
+                content=chunk,
+                allowed_mentions={"parse": []},
+                message_reference=ref if idx == 0 else None,
+            )
+            if posted.get("id"):
+                message_ids.append(str(posted["id"]))
+
+        return {
+            "channel_id": director_channel,
+            "director_conversation_id": verified_director_id,
+            "chunks_sent": len(chunks),
+            "message_ids": message_ids,
+        }
+
+    async def director_read_channel(
+        self,
+        *,
+        caller: CallerContext,
+        limit: int = 25,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        """Read recent `#director` messages chronologically (strictly Director-only)."""
+        verified_director_id = self.policy.authorize_director(caller)
+        director_channel = self.policy.assert_director_channel_target()
+        if limit < 1 or limit > 100:
+            raise ValueError("limit must be between 1 and 100.")
+
+        norm_before = normalize_snowflake(before, field_name="before") if before else None
+        norm_after = normalize_snowflake(after, field_name="after") if after else None
+
+        raw_messages = await self.client.get_messages(
+            director_channel,
+            limit=limit,
+            before=norm_before or None,
+            after=norm_after or None,
+        )
+        raw_messages.sort(key=lambda m: int(m["id"]) if str(m.get("id", "")).isdigit() else 0)
+        return {
+            "channel_id": director_channel,
+            "director_conversation_id": verified_director_id,
+            "count": len(raw_messages),
+            "messages": [_summarize_message(m) for m in raw_messages],
+        }

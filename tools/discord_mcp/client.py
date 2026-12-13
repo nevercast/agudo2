@@ -1,0 +1,242 @@
+"""Async Discord REST API v10 client with policy guardrails and secret redaction."""
+from __future__ import annotations
+
+from typing import Any, Protocol
+from urllib.parse import urlencode
+
+import anyio
+import httpx
+
+from tools.discord_mcp.config import DiscordConfig, redact_secret
+from tools.discord_mcp.policy import DiscordAccessPolicy
+
+
+class DiscordAPIError(RuntimeError):
+    """Raised when the Discord REST API returns an error or transport failure."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class AsyncHttpTransport(Protocol):
+    """Protocol for injectable HTTP transport in unit tests."""
+
+    async def request_json(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any] | None,
+        timeout_s: float,
+    ) -> tuple[int, dict[str, str], Any]:
+        ...
+
+
+class HttpxDiscordTransport:
+    """Production async transport backed by httpx.AsyncClient."""
+
+    async def request_json(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any] | None,
+        timeout_s: float,
+    ) -> tuple[int, dict[str, str], Any]:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            resp = await client.request(method, url, headers=headers, json=payload)
+            try:
+                body = resp.json() if resp.content else None
+            except Exception:
+                body = resp.text
+            return resp.status_code, dict(resp.headers), body
+
+
+class DiscordRestClient:
+    """Guarded Discord REST API v10 client enforcing channel allowlist on every request."""
+
+    def __init__(
+        self,
+        *,
+        config: DiscordConfig,
+        policy: DiscordAccessPolicy,
+        transport: AsyncHttpTransport | None = None,
+        max_rate_limit_retries: int = 2,
+    ) -> None:
+        self.config = config
+        self.policy = policy
+        self.transport: AsyncHttpTransport = transport or HttpxDiscordTransport()
+        self.max_rate_limit_retries = max_rate_limit_retries
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+        verified_parent_id: str | None = None,
+    ) -> Any:
+        self.policy.assert_rest_path_allowed(
+            method,
+            path,
+            verified_parent_id=verified_parent_id,
+        )
+        token = self.config.require_bot_token()
+        query = ""
+        if params:
+            filtered = {k: v for k, v in params.items() if v is not None}
+            if filtered:
+                query = "?" + urlencode(filtered)
+
+        url = f"{self.config.api_base_url}{path}{query}"
+        headers = {
+            "Authorization": f"Bot {token}",
+            "User-Agent": "AgudoLabDiscordMCP (https://github.com/nevercast/agudo2, 1.0)",
+        }
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+
+        attempts = 0
+        while True:
+            try:
+                status_code, resp_headers, body = await self.transport.request_json(
+                    method.upper(),
+                    url,
+                    headers,
+                    payload,
+                    self.config.request_timeout_s,
+                )
+            except Exception as exc:
+                safe_msg = redact_secret(
+                    f"Discord API {method.upper()} {path} failed: {exc}",
+                    token,
+                    self.config.director_auth_token,
+                )
+                raise DiscordAPIError(safe_msg) from exc
+
+            if status_code == 429 and attempts < self.max_rate_limit_retries:
+                retry_after = 1.0
+                if isinstance(body, dict) and body.get("retry_after") is not None:
+                    retry_after = float(body["retry_after"])
+                elif "Retry-After" in resp_headers:
+                    retry_after = float(resp_headers["Retry-After"])
+                attempts += 1
+                await anyio.sleep(min(max(retry_after, 0.05), 10.0))
+                continue
+
+            if status_code >= 400:
+                detail = body
+                if isinstance(body, dict):
+                    detail = body.get("message") or body
+                safe_detail = redact_secret(
+                    str(detail),
+                    token,
+                    self.config.director_auth_token,
+                )
+                raise DiscordAPIError(
+                    f"Discord API {method.upper()} {path} returned HTTP {status_code}: {safe_detail}",
+                    status_code=status_code,
+                )
+
+            return body
+
+    async def get_channel(self, channel_id: str) -> dict[str, Any]:
+        return await self.request("GET", f"/channels/{channel_id}")
+
+    async def get_active_guild_threads(self, guild_id: str) -> dict[str, Any]:
+        return await self.request("GET", f"/guilds/{guild_id}/threads/active")
+
+    async def get_archived_public_threads(
+        self,
+        forum_channel_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"/channels/{forum_channel_id}/threads/archived/public",
+            params={"limit": limit, "before": before},
+        )
+
+    async def create_forum_thread(
+        self,
+        forum_channel_id: str,
+        *,
+        name: str,
+        content: str,
+        applied_tags: list[str] | None = None,
+        auto_archive_duration: int = 10080,
+        allowed_mentions: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        message_obj: dict[str, Any] = {
+            "content": content,
+            "allowed_mentions": allowed_mentions if allowed_mentions is not None else {"parse": []},
+        }
+        payload: dict[str, Any] = {
+            "name": name,
+            "auto_archive_duration": auto_archive_duration,
+            "message": message_obj,
+        }
+        if applied_tags:
+            payload["applied_tags"] = applied_tags
+        return await self.request("POST", f"/channels/{forum_channel_id}/threads", payload=payload)
+
+    async def patch_channel(
+        self,
+        channel_id: str,
+        payload: dict[str, Any],
+        *,
+        verified_parent_id: str,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "PATCH",
+            f"/channels/{channel_id}",
+            payload=payload,
+            verified_parent_id=verified_parent_id,
+        )
+
+    async def get_messages(
+        self,
+        channel_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+        verified_parent_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        data = await self.request(
+            "GET",
+            f"/channels/{channel_id}/messages",
+            params={"limit": limit, "before": before, "after": after},
+            verified_parent_id=verified_parent_id,
+        )
+        return list(data or [])
+
+    async def send_message(
+        self,
+        channel_id: str,
+        *,
+        content: str | None = None,
+        embeds: list[dict[str, Any]] | None = None,
+        allowed_mentions: dict[str, Any] | None = None,
+        message_reference: dict[str, Any] | None = None,
+        verified_parent_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "allowed_mentions": allowed_mentions if allowed_mentions is not None else {"parse": []},
+        }
+        if content is not None:
+            payload["content"] = content
+        if embeds:
+            payload["embeds"] = embeds
+        if message_reference:
+            payload["message_reference"] = message_reference
+        return await self.request(
+            "POST",
+            f"/channels/{channel_id}/messages",
+            payload=payload,
+            verified_parent_id=verified_parent_id,
+        )
