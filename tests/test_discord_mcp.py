@@ -1252,6 +1252,181 @@ async def test_bridge_eyes_reaction_disabled_skips_eyes_but_delivers(
     assert fail_msg.reactions == ["\u26a0\ufe0f"]
 
 
+class FakeStatusTransport:
+    def __init__(self, states: list[tuple[int, dict[str, Any]]]) -> None:
+        self.states = list(states)
+        self.requests: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    async def post_json(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout_s: float = 5.0,
+    ) -> tuple[int, Any]:
+        self.requests.append((url, dict(headers), dict(payload)))
+        if not self.states:
+            return 200, {"state": {"runState": "RUN_STATE_IDLE"}}
+        return self.states.pop(0)
+
+
+class FakeTypingChannel:
+    def __init__(self, channel_id: int, name: str = "director") -> None:
+        self.id = channel_id
+        self.name = name
+        self.parent_id = None
+        self.typing_calls = 0
+
+    async def trigger_typing(self) -> None:
+        self.typing_calls += 1
+
+
+def test_typing_indicator_config_validation(tmp_path: Path) -> None:
+    cfg = DiscordConfig.from_env(
+        repo_root=tmp_path,
+        environ={
+            "DISCORD_BRIDGE_TYPING_INDICATOR": "true",
+            "DISCORD_BRIDGE_TYPING_MODE": "discord_only",
+            "DISCORD_BRIDGE_TYPING_POLL_S": "2.5",
+            "DISCORD_BRIDGE_TYPING_REFRESH_S": "8.0",
+        },
+    )
+    assert cfg.bridge_typing_indicator is True
+    assert cfg.bridge_typing_mode == "discord_only"
+    assert cfg.bridge_typing_poll_s == 2.5
+    assert cfg.bridge_typing_refresh_s == 8.0
+
+    with pytest.raises(ValueError, match="DISCORD_BRIDGE_TYPING_MODE"):
+        DiscordConfig(repo_root=tmp_path, bridge_typing_mode="invalid")
+    with pytest.raises(ValueError, match="DISCORD_BRIDGE_TYPING_POLL_S"):
+        DiscordConfig(repo_root=tmp_path, bridge_typing_poll_s=0.1)
+    with pytest.raises(ValueError, match="DISCORD_BRIDGE_TYPING_REFRESH_S"):
+        DiscordConfig(repo_root=tmp_path, bridge_typing_refresh_s=12.0)
+
+
+@pytest.mark.anyio
+async def test_bridge_get_director_run_state_and_typing_indicator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_exe = tmp_path / "language_server.exe"
+    fake_exe.write_bytes(b"")
+    cfg = _make_config(tmp_path)
+    cfg.agentapi_exe = str(fake_exe)
+    cfg.bridge_typing_indicator = True
+    cfg.bridge_typing_mode = "always"
+    cfg.bridge_typing_refresh_s = 7.5
+
+    # Missing LS env returns None gracefully.
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    status_tp = FakeStatusTransport(
+        [
+            (200, {"state": {"runState": "RUN_STATE_RUNNING"}}),
+            (200, {"state": {"runState": "RUN_STATE_RUNNING"}}),
+            (200, {"state": {"runState": "RUN_STATE_RUNNING"}}),
+            (200, {"state": {"runState": "RUN_STATE_IDLE"}}),
+            (200, {"state": {"runState": "RUN_STATE_RUNNING"}}),
+            (500, {}),
+        ]
+    )
+    bridge = AntigravityBridge(config=cfg, status_transport=status_tp)
+    assert await bridge.get_director_run_state() is None
+
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:1265")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-abc")
+
+    clock = VirtualClock(start=100.0)
+    bot = DiscordBridgeBot(config=cfg, bridge=bridge, clock=clock)
+    dir_ch = FakeTypingChannel(int(DIRECTOR_CH_ID), "director")
+
+    # 1. Transition to RUNNING triggers typing immediately + verifies exact RPC payload/headers.
+    assert await bot.sync_typing_once(dir_ch) is True
+    assert dir_ch.typing_calls == 1
+    req_url, req_headers, req_body = status_tp.requests[0]
+    assert req_url == "http://localhost:1265/product.v1.ConversationService/GetConversation"
+    assert req_headers["Connect-Protocol-Version"] == "1"
+    assert req_headers["x-antigravity-csrf-token"] == "csrf-abc"
+    assert req_body == {"conversationId": DEFAULT_DIRECTOR_CONVERSATION_ID}
+
+    # 2. Within refresh window (4s < 7.5s): does not spam typing.
+    clock.advance(4.0)
+    assert await bot.sync_typing_once(dir_ch) is False
+    assert dir_ch.typing_calls == 1
+
+    # 3. Past refresh window (8s >= 7.5s): refreshes typing pulse.
+    clock.advance(4.0)
+    assert await bot.sync_typing_once(dir_ch) is True
+    assert dir_ch.typing_calls == 2
+
+    # 4. IDLE clears timer; next RUNNING pulses immediately.
+    assert await bot.sync_typing_once(dir_ch) is False
+    assert await bot.sync_typing_once(dir_ch) is True
+    assert dir_ch.typing_calls == 3
+
+    # 5. HTTP 500 handled gracefully without raising.
+    assert await bot.sync_typing_once(dir_ch) is False
+
+    # 6. Security: typing check strictly refuses #general or #alerts.
+    with pytest.raises(GeneralChannelBlockedError):
+        await bot.sync_typing_once(FakeTypingChannel(int(GENERAL_ID), "general"))
+    with pytest.raises(ChannelAccessDeniedError):
+        await bot.sync_typing_once(FakeTypingChannel(int(ALERTS_CH_ID), "alerts"))
+
+    # 7. discord_only mode ignores non-Discord runs until an inbound #director message arrives.
+    cfg_only = _make_config(tmp_path)
+    cfg_only.agentapi_exe = str(fake_exe)
+    cfg_only.bridge_typing_indicator = True
+    cfg_only.bridge_typing_mode = "discord_only"
+    cfg_only.bridge_eyes_reaction = False
+    status_only = FakeStatusTransport(
+        [
+            (200, {"state": {"runState": "RUN_STATE_RUNNING"}}),
+            (200, {"state": {"runState": "RUN_STATE_RUNNING"}}),
+            (200, {"state": {"runState": "RUN_STATE_IDLE"}}),
+            (200, {"state": {"runState": "RUN_STATE_RUNNING"}}),
+        ]
+    )
+    runner_only = FakeSubprocessRunner([(0, "{}", "")])
+    bridge_only = AntigravityBridge(config=cfg_only, runner=runner_only, status_transport=status_only)
+    clock_only = VirtualClock(start=200.0)
+    bot_only = DiscordBridgeBot(config=cfg_only, bridge=bridge_only, clock=clock_only)
+    dir_ch2 = FakeTypingChannel(int(DIRECTOR_CH_ID), "director")
+
+    # Non-Discord run does not trigger typing in discord_only mode.
+    assert await bot_only.sync_typing_once(dir_ch2) is False
+    assert dir_ch2.typing_calls == 0
+
+    # Inbound #director message triggers immediate typing + enables refresh until IDLE.
+    inbound = FakeDiscordMessage(
+        msg_id="3001",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content="Ping Director",
+    )
+    inbound.channel = dir_ch2  # type: ignore[assignment]
+    assert await bot_only.handle_inbound_message(inbound) is True
+    assert dir_ch2.typing_calls == 1
+
+    clock_only.advance(8.0)
+    assert await bot_only.sync_typing_once(dir_ch2) is True
+    assert dir_ch2.typing_calls == 2
+
+    # Transition to IDLE resets _typing_active_for_discord -> subsequent non-Discord run is ignored.
+    assert await bot_only.sync_typing_once(dir_ch2) is False
+    assert await bot_only.sync_typing_once(dir_ch2) is False
+    assert dir_ch2.typing_calls == 2
+
+    # Disabled typing indicator never polls or triggers typing.
+    cfg_off = _make_config(tmp_path)
+    cfg_off.bridge_typing_indicator = False
+    bot_off = DiscordBridgeBot(config=cfg_off, bridge=bridge_only)
+    assert await bot_off.sync_typing_once(dir_ch2) is False
+
+
 @pytest.mark.anyio
 async def test_eyes_clearing_and_reactions_director_and_forum(tmp_path: Path) -> None:
     svc, transport, _ = _make_service(tmp_path)

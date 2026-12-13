@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -11,7 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+import httpx
+
 from tools.discord_mcp.config import DiscordConfig, load_env_file, redact_secret
+
+logger = logging.getLogger("discord_mcp.bridge")
 
 
 class BridgeDeliveryError(RuntimeError):
@@ -40,6 +45,40 @@ class SubprocessRunner(Protocol):
         timeout_s: float = 30.0,
     ) -> tuple[int, str, str]:
         ...
+
+
+class StatusHttpTransport(Protocol):
+    """Async JSON POST transport protocol for querying `ConversationService/GetConversation`."""
+
+    async def post_json(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout_s: float = 5.0,
+    ) -> tuple[int, Any]:
+        ...
+
+
+class HttpxStatusTransport:
+    """Default `httpx.AsyncClient` transport for local Antigravity `ConversationService` RPCs."""
+
+    async def post_json(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout_s: float = 5.0,
+    ) -> tuple[int, Any]:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            try:
+                body = resp.json() if resp.content else {}
+            except Exception:
+                body = {}
+            return resp.status_code, body
 
 
 class AsyncioSubprocessRunner:
@@ -217,11 +256,57 @@ class AntigravityBridge:
         *,
         config: DiscordConfig,
         runner: SubprocessRunner | None = None,
+        status_transport: StatusHttpTransport | None = None,
         timeout_s: float = 30.0,
     ) -> None:
         self.config = config
         self.runner: SubprocessRunner = runner or AsyncioSubprocessRunner()
+        self.status_transport: StatusHttpTransport = status_transport or HttpxStatusTransport()
         self.timeout_s = timeout_s
+
+    def _build_antigravity_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        if self.config.env_file is not None:
+            for key, val in load_env_file(self.config.env_file).items():
+                if key.startswith("ANTIGRAVITY_") and val and not env.get(key):
+                    env[key] = val
+        return env
+
+    async def get_director_run_state(self) -> str | None:
+        """Query `ConversationService/GetConversation` for Research Director's `state.runState`."""
+        env = self._build_antigravity_env()
+        addr = (env.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+        csrf = (env.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+        if not addr or not csrf:
+            return None
+
+        url = f"http://{addr}/product.v1.ConversationService/GetConversation"
+        headers = {
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        }
+        payload = {"conversationId": self.config.primary_director_conversation_id}
+        try:
+            status_code, body = await self.status_transport.post_json(
+                url,
+                headers=headers,
+                payload=payload,
+                timeout_s=5.0,
+            )
+        except Exception as exc:
+            logger.debug("GetConversation failed: %s", redact_secret(str(exc), csrf))
+            return None
+
+        if status_code >= 400 or not isinstance(body, dict):
+            logger.debug("GetConversation returned HTTP %s", status_code)
+            return None
+        state = body.get("state")
+        if isinstance(state, dict):
+            run_state = state.get("runState")
+            if isinstance(run_state, str) and run_state.strip():
+                return run_state.strip()
+        return None
 
     def _build_args(
         self,
@@ -247,11 +332,7 @@ class AntigravityBridge:
         mode_setting = self.config.bridge_as_user
         target_conv = self.config.primary_director_conversation_id
 
-        env = dict(os.environ)
-        if self.config.env_file is not None:
-            for key, val in load_env_file(self.config.env_file).items():
-                if key.startswith("ANTIGRAVITY_") and val and not env.get(key):
-                    env[key] = val
+        env = self._build_antigravity_env()
 
         if mode_setting in ("auto", "true"):
             argv = self._build_args(prefix, as_user=True, formatted_text=formatted, title=title)

@@ -5,6 +5,8 @@ import argparse
 import asyncio
 import logging
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,7 @@ class DiscordBridgeBot(discord.Client):
         bridge: AntigravityBridge | None = None,
         intents: discord.Intents | None = None,
         bot_user_id: int | str | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__(intents=intents or build_minimal_intents())
         self.config = config
@@ -51,7 +54,13 @@ class DiscordBridgeBot(discord.Client):
         self.state = state or DiscordStateStore(config.state_path)  # type: ignore[arg-type]
         self.bridge = bridge or AntigravityBridge(config=config)
         self._bot_user_id_override = str(bot_user_id) if bot_user_id is not None else None
+        self._clock = clock
         self._inflight_ids: set[str] = set()
+        self._typing_task: asyncio.Task[None] | None = None
+        self._last_typing_sent_at: float = 0.0
+        self._was_director_running: bool = False
+        self._typing_active_for_discord: bool = False
+        self._director_channel_cache: Any = None
 
     def _is_bot_mentioned(self, message: Any, content: str) -> bool:
         bot_id = self._bot_user_id_override or (
@@ -92,6 +101,76 @@ class DiscordBridgeBot(discord.Client):
                     )
                     await self.close()
                     return
+        if self.config.bridge_typing_indicator and (
+            self._typing_task is None or self._typing_task.done()
+        ):
+            self._typing_task = asyncio.create_task(self._typing_loop())
+
+    async def close(self) -> None:
+        if self._typing_task is not None and not self._typing_task.done():
+            self._typing_task.cancel()
+            try:
+                await self._typing_task
+            except asyncio.CancelledError:
+                pass
+        await super().close()
+
+    async def _resolve_director_channel(self) -> Any:
+        if self._director_channel_cache is not None:
+            return self._director_channel_cache
+        if not self.config.director_channel_id:
+            return None
+        director_id = self.policy.assert_director_channel_target()
+        ch_id_int = int(director_id)
+        channel = self.get_channel(ch_id_int)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(ch_id_int)
+            except Exception as exc:
+                logger.debug("Unable to fetch #director channel %s: %s", director_id, exc)
+                return None
+        self._director_channel_cache = channel
+        return channel
+
+    async def sync_typing_once(self, channel: Any, *, now: float | None = None) -> bool:
+        """Poll Director runState once and pulse Discord typing in `#director` when active."""
+        if not self.config.bridge_typing_indicator or channel is None:
+            return False
+        self.policy.assert_director_channel_target(getattr(channel, "id", None))
+
+        run_state = await self.bridge.get_director_run_state()
+        now_ts = self._clock() if now is None else now
+        if run_state == "RUN_STATE_RUNNING":
+            self._was_director_running = True
+            if self.config.bridge_typing_mode == "discord_only" and not self._typing_active_for_discord:
+                return False
+            if (
+                self._last_typing_sent_at <= 0.0
+                or (now_ts - self._last_typing_sent_at) >= self.config.bridge_typing_refresh_s
+            ):
+                if hasattr(channel, "trigger_typing"):
+                    await channel.trigger_typing()
+                self._last_typing_sent_at = now_ts
+                return True
+            return False
+
+        if self._was_director_running:
+            self._was_director_running = False
+            self._typing_active_for_discord = False
+        self._last_typing_sent_at = 0.0
+        return False
+
+    async def _typing_loop(self) -> None:
+        while not self.is_closed():
+            try:
+                channel = await self._resolve_director_channel()
+                if channel is not None:
+                    await self.sync_typing_once(channel)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Typing loop iteration failed: %s", exc)
+            await asyncio.sleep(self.config.bridge_typing_poll_s)
 
     async def handle_inbound_message(self, message: Any) -> bool:
         """Process one Discord message event; returns True iff injected into Antigravity."""
@@ -166,6 +245,13 @@ class DiscordBridgeBot(discord.Client):
                         msg_id,
                         mark_pending_eyes=add_eyes,
                     )
+                self._typing_active_for_discord = True
+                if self.config.bridge_typing_indicator and hasattr(channel, "trigger_typing"):
+                    try:
+                        await channel.trigger_typing()
+                        self._last_typing_sent_at = self._clock()
+                    except Exception:
+                        pass
             else:
                 result = await self.bridge.deliver_forum_mention(
                     topic_id=channel_id,

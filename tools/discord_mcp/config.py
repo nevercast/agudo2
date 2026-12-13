@@ -103,6 +103,13 @@ def _parse_as_user_mode(raw: str | None) -> str:
     return value
 
 
+def _parse_typing_mode(raw: str | None) -> str:
+    value = (raw or "always").strip().lower()
+    if value not in ("always", "discord_only"):
+        raise ValueError(f"DISCORD_BRIDGE_TYPING_MODE must be 'always' or 'discord_only'; got {raw!r}.")
+    return value
+
+
 def load_env_file(env_path: Path) -> dict[str, str]:
     """Read key=value pairs from `.env.discord` without mutating process env."""
     if not _safe_is_file(env_path):
@@ -162,6 +169,10 @@ class DiscordConfig:
     bridge_model: str = ""
     bridge_ack_reactions: bool = True
     bridge_eyes_reaction: bool = True
+    bridge_typing_indicator: bool = True
+    bridge_typing_mode: str = "always"
+    bridge_typing_poll_s: float = 3.0
+    bridge_typing_refresh_s: float = 7.5
     agentapi_exe: str = ""
 
     def __post_init__(self) -> None:
@@ -196,6 +207,11 @@ class DiscordConfig:
                 raise ValueError(f"Invalid DIRECTOR_CONVERSATION_ID UUID: {cid!r}")
 
         self.bridge_as_user = _parse_as_user_mode(self.bridge_as_user)
+        self.bridge_typing_mode = _parse_typing_mode(self.bridge_typing_mode)
+        if self.bridge_typing_poll_s < 0.5:
+            raise ValueError("DISCORD_BRIDGE_TYPING_POLL_S must be >= 0.5.")
+        if not (1.0 <= self.bridge_typing_refresh_s <= 9.5):
+            raise ValueError("DISCORD_BRIDGE_TYPING_REFRESH_S must be between 1.0 and 9.5.")
 
         if self.alerts_rate_limit_max < 1:
             raise ValueError("ALERTS_RATE_LIMIT_MAX must be >= 1.")
@@ -331,5 +347,9 @@ class DiscordConfig:
             bridge_model=get_val("DISCORD_BRIDGE_MODEL").strip(),
             bridge_ack_reactions=_parse_bool(get_val("DISCORD_BRIDGE_ACK_REACTIONS"), True),
             bridge_eyes_reaction=_parse_bool(get_val("DISCORD_BRIDGE_EYES_REACTION"), True),
+            bridge_typing_indicator=_parse_bool(get_val("DISCORD_BRIDGE_TYPING_INDICATOR"), True),
+            bridge_typing_mode=get_val("DISCORD_BRIDGE_TYPING_MODE", "always"),
+            bridge_typing_poll_s=float(get_val("DISCORD_BRIDGE_TYPING_POLL_S", "3.0")),
+            bridge_typing_refresh_s=float(get_val("DISCORD_BRIDGE_TYPING_REFRESH_S", "7.5")),
             agentapi_exe=get_val("ANTIGRAVITY_AGENTAPI_EXE").strip(),
         )
