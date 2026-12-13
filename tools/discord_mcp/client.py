@@ -112,7 +112,7 @@ class DiscordRestClient:
                 safe_msg = redact_secret(
                     f"Discord API {method.upper()} {path} failed: {exc}",
                     token,
-                    self.config.director_auth_token,
+                    self.config.resolve_director_auth_token(),
                 )
                 raise DiscordAPIError(safe_msg) from exc
 
@@ -133,7 +133,7 @@ class DiscordRestClient:
                 safe_detail = redact_secret(
                     str(detail),
                     token,
-                    self.config.director_auth_token,
+                    self.config.resolve_director_auth_token(),
                 )
                 raise DiscordAPIError(
                     f"Discord API {method.upper()} {path} returned HTTP {status_code}: {safe_detail}",

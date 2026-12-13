@@ -250,6 +250,14 @@ class DiscordConfig:
     def has_bot_token(self) -> bool:
         return bool(self.bot_token.strip())
 
+    def resolve_director_auth_token(self) -> str:
+        """Return active DIRECTOR_AUTH_TOKEN, hot-reloading from env_file if updated on disk."""
+        if self.env_file is not None and not os.environ.get("DIRECTOR_AUTH_TOKEN"):
+            fresh = (load_env_file(self.env_file).get("DIRECTOR_AUTH_TOKEN") or "").strip()
+            if fresh:
+                return fresh
+        return self.director_auth_token
+
     def require_bot_token(self) -> str:
         token = self.bot_token.strip()
         if not token:

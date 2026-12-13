@@ -414,6 +414,43 @@ def test_config_loads_env_file_without_overwriting_environ(tmp_path: Path) -> No
     assert redact_secret("fail token=override-token-999", cfg.bot_token) == "fail token=[REDACTED]"
 
 
+def test_director_auth_token_hot_reloads_from_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DIRECTOR_AUTH_TOKEN", raising=False)
+    env_file = tmp_path / ".env.discord"
+    env_file.write_text(
+        "\n".join(
+            [
+                "DISCORD_BOT_TOKEN=file-token-123",
+                f"DISCORD_USER_ID={USER_ID}",
+                f"DISCORD_GENERAL_CHANNEL_ID={GENERAL_ID}",
+                f"DISCORD_AGENTS_FORUM_ID={FORUM_ID}",
+                f"DISCORD_DIRECTOR_CHANNEL_ID={DIRECTOR_CH_ID}",
+                f"DISCORD_ALERTS_CHANNEL_ID={ALERTS_CH_ID}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cfg = DiscordConfig.from_env(repo_root=tmp_path, env_file=env_file, environ={})
+    policy = DiscordAccessPolicy(cfg)
+    assert cfg.resolve_director_auth_token() == ""
+
+    # Update DIRECTOR_AUTH_TOKEN on disk after startup -> hot-reloaded immediately!
+    env_file.write_text(
+        env_file.read_text(encoding="utf-8") + "\nDIRECTOR_AUTH_TOKEN=hot-rotated-secret\n",
+        encoding="utf-8",
+    )
+    assert cfg.resolve_director_auth_token() == "hot-rotated-secret"
+    authed = policy.authorize_director(
+        CallerContext(
+            declared_conversation_id=DEFAULT_DIRECTOR_CONVERSATION_ID,
+            director_token="hot-rotated-secret",
+        )
+    )
+    assert authed == DEFAULT_DIRECTOR_CONVERSATION_ID
+
+
 # ---------------------------------------------------------------------------
 # 2. #general Hard Block & Channel Allowlist Tests
 # ---------------------------------------------------------------------------

@@ -382,6 +382,7 @@ class DiscordAccessPolicy:
     def authorize_director(self, caller: CallerContext) -> str:
         """Enforce strict Research Director allowlist / auth guard for #director."""
         allowed = set(self.config.director_conversation_ids)
+        expected_token = self.config.resolve_director_auth_token()
         verified = caller.verified_conversation_id
         declared = caller.declared_conversation_id
 
@@ -395,21 +396,21 @@ class DiscordAccessPolicy:
                     "Access denied to #director: declared conversation_id does not match verified caller identity."
                 )
             if (
-                self.config.director_auth_token
+                expected_token
                 and caller.director_token is not None
-                and not hmac.compare_digest(caller.director_token, self.config.director_auth_token)
+                and not hmac.compare_digest(caller.director_token, expected_token)
             ):
                 raise DirectorAccessDeniedError("Access denied to #director: invalid director_token.")
             return verified
 
         # No host-verified identity on this MCP connection.
-        if self.config.director_auth_token:
+        if expected_token:
             if not declared or declared not in allowed:
                 raise DirectorAccessDeniedError(
                     "Access denied to #director: caller conversation_id is missing or not allowlisted."
                 )
             if not caller.director_token or not hmac.compare_digest(
-                caller.director_token, self.config.director_auth_token
+                caller.director_token, expected_token
             ):
                 raise DirectorAccessDeniedError(
                     "Access denied to #director: valid director_token is required."
