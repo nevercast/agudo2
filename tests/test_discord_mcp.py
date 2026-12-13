@@ -1278,7 +1278,7 @@ class FakeTypingChannel:
         self.parent_id = None
         self.typing_calls = 0
 
-    async def trigger_typing(self) -> None:
+    async def typing(self) -> None:
         self.typing_calls += 1
 
 
@@ -1339,6 +1339,9 @@ async def test_bridge_get_director_run_state_and_typing_indicator(
     clock = VirtualClock(start=100.0)
     bot = DiscordBridgeBot(config=cfg, bridge=bridge, clock=clock)
     dir_ch = FakeTypingChannel(int(DIRECTOR_CH_ID), "director")
+
+    # Verify real discord.TextChannel exposes `.typing()` (discord.py 2.x removed `trigger_typing`).
+    assert hasattr(discord.TextChannel, "typing")
 
     # 1. Transition to RUNNING triggers typing immediately + verifies exact RPC payload/headers.
     assert await bot.sync_typing_once(dir_ch) is True

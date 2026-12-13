@@ -132,6 +132,16 @@ class DiscordBridgeBot(discord.Client):
         self._director_channel_cache = channel
         return channel
 
+    async def _pulse_typing(self, channel: Any) -> bool:
+        """Send a single ~10s Discord typing pulse via discord.py 2.x `await channel.typing()`."""
+        if hasattr(channel, "typing"):
+            await channel.typing()
+            return True
+        if hasattr(channel, "trigger_typing"):
+            await channel.trigger_typing()
+            return True
+        return False
+
     async def sync_typing_once(self, channel: Any, *, now: float | None = None) -> bool:
         """Poll Director runState once and pulse Discord typing in `#director` when active."""
         if not self.config.bridge_typing_indicator or channel is None:
@@ -148,10 +158,11 @@ class DiscordBridgeBot(discord.Client):
                 self._last_typing_sent_at <= 0.0
                 or (now_ts - self._last_typing_sent_at) >= self.config.bridge_typing_refresh_s
             ):
-                if hasattr(channel, "trigger_typing"):
-                    await channel.trigger_typing()
-                self._last_typing_sent_at = now_ts
-                return True
+                pulsed = await self._pulse_typing(channel)
+                if pulsed:
+                    self._last_typing_sent_at = now_ts
+                    logger.info("Pulsed Discord typing indicator in #director (runState=RUN_STATE_RUNNING)")
+                return pulsed
             return False
 
         if self._was_director_running:
@@ -233,6 +244,13 @@ class DiscordBridgeBot(discord.Client):
             self._inflight_ids.add(msg_id)
         try:
             if route == "director":
+                self._typing_active_for_discord = True
+                if self.config.bridge_typing_indicator:
+                    try:
+                        if await self._pulse_typing(channel):
+                            self._last_typing_sent_at = self._clock()
+                    except Exception as exc:
+                        logger.warning("Failed pulsing #director typing indicator: %s", exc)
                 result = await self.bridge.deliver_director_message(
                     author_name=str(author_name),
                     author_id=author_id,
@@ -245,13 +263,6 @@ class DiscordBridgeBot(discord.Client):
                         msg_id,
                         mark_pending_eyes=add_eyes,
                     )
-                self._typing_active_for_discord = True
-                if self.config.bridge_typing_indicator and hasattr(channel, "trigger_typing"):
-                    try:
-                        await channel.trigger_typing()
-                        self._last_typing_sent_at = self._clock()
-                    except Exception:
-                        pass
             else:
                 result = await self.bridge.deliver_forum_mention(
                     topic_id=channel_id,
