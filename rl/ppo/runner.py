@@ -686,20 +686,37 @@ class AsyncPPORunner:
             cfg, self.group_team_sizes, self.group_num_arenas
         )
 
+        group_subgame_caps: list[float] | None = None
+        if cfg.curriculum.group_subgame_max_episode_seconds is not None:
+            if len(cfg.curriculum.group_subgame_max_episode_seconds) != self.num_groups:
+                raise ValueError(
+                    f"curriculum.group_subgame_max_episode_seconds has {len(cfg.curriculum.group_subgame_max_episode_seconds)} "
+                    f"entries, expected num_groups={self.num_groups}"
+                )
+            group_subgame_caps = [float(x) for x in cfg.curriculum.group_subgame_max_episode_seconds]
+            for g_i, cap_s in enumerate(group_subgame_caps):
+                if cap_s < 0.0:
+                    raise ValueError(
+                        f"curriculum.group_subgame_max_episode_seconds[{g_i}] must be >= 0.0, got {cap_s}"
+                    )
+
         self.groups = []
         self.cpu_buffers: list[GroupBuffers] = []
         self.group_slices: list[tuple[int, int]] = []
+        self.group_subgame_max_episode_seconds: list[float] = []
         p_cursor = 0
         t_cursor = 0
         for g in range(self.num_groups):
             g_weights, g_snaps, _ = group_curricula[g]
             w_kick, w_proc, w_snap = g_weights
             mixed_active = (w_proc > 0.0) or (w_snap > 0.0)
-            subgame_max_ep_s = (
-                float(cfg.curriculum.subgame_max_episode_seconds)
-                if (mixed_active and cfg.curriculum.subgame_max_episode_seconds is not None)
-                else 0.0
-            )
+            if mixed_active and group_subgame_caps is not None:
+                subgame_max_ep_s = group_subgame_caps[g]
+            elif mixed_active and cfg.curriculum.subgame_max_episode_seconds is not None:
+                subgame_max_ep_s = float(cfg.curriculum.subgame_max_episode_seconds)
+            else:
+                subgame_max_ep_s = 0.0
+            self.group_subgame_max_episode_seconds.append(subgame_max_ep_s)
             g_threads = self.group_num_threads[g]
             grp, buf = make_sim_group(
                 num_arenas=self.group_num_arenas[g],

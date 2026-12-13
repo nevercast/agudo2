@@ -696,3 +696,101 @@ def test_local_migrated_snapshot_banks_angvel_and_step0_obs() -> None:
             # Car/ball tokens < 5.0; full 42-token obs < 6.0 (zero ±100.0 spikes; tilted wall pads reach ~5.35)
             assert float(ent[:7].abs().max().item()) < 5.0
             assert float(ent.abs().max().item()) < 6.0
+
+
+def test_group_subgame_max_episode_seconds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Per-group subgame_max_episode_seconds must reach make_sim_group per group and reject bad shapes."""
+    import rl.ppo.runner as runner_mod
+
+    bank_1 = tmp_path / "b1.bin"
+    bank_2 = tmp_path / "b2.bin"
+    bank_3 = tmp_path / "b3.bin"
+    for p, ts in ((bank_1, 1), (bank_2, 2), (bank_3, 3)):
+        cars = []
+        for t in (0, 1):
+            for idx in range(ts):
+                y_sign = -1.0 if t == 0 else 1.0
+                cars.append(
+                    {
+                        "team": t,
+                        "pos": (-400.0 + idx * 350.0, y_sign * (1200.0 + idx * 200.0), 17.0),
+                        "vel": (0.0, -y_sign * 400.0, 0.0),
+                        "ang_vel": (0.0, 0.0, 0.1),
+                        "yaw": 1.1 if t == 0 else -1.1,
+                        "pitch": 0.0,
+                        "roll": 0.0,
+                        "boost": 50.0,
+                        "is_on_ground": True,
+                    }
+                )
+        snap = build_snapshot_from_state(
+            num_blue=ts,
+            num_orange=ts,
+            tick_count=16,
+            ball_pos=(200.0, 300.0, 220.0),
+            ball_vel=(100.0, 200.0, 50.0),
+            ball_ang_vel=(0.2, -0.1, 0.3),
+            cars=cars,
+        )
+        save_snapshot_bank(p, [snap], metadata={"ang_vel_fixed": True})
+
+    seen_caps: list[float] = []
+    orig_make = runner_mod.make_sim_group
+
+    def _spy_make_sim_group(*args, **kwargs):
+        seen_caps.append(float(kwargs.get("subgame_max_episode_seconds", -1.0)))
+        return orig_make(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "make_sim_group", _spy_make_sim_group)
+
+    cfg = TrainConfig(
+        run_name="test-group-subgame-caps",
+        output_dir=str(tmp_path / "out"),
+        total_timesteps=256,
+        sim=SimConfig(
+            num_groups=3,
+            group_team_sizes=[1, 2, 3],
+            group_num_arenas=[2, 2, 2],
+            num_threads_per_group=1,
+        ),
+        model=ModelConfig(d_model=32, n_heads=2, n_layers=1, ffn_dim=64, use_bf16=False),
+        ppo=PPOConfig(
+            steps_per_rollout=4,
+            minibatch_size=8,
+            microbatch_size=8,
+            use_bf16=False,
+            compile_learner=False,
+            use_learner_cuda_graph=False,
+            use_cuda_graph=False,
+            async_learner=False,
+        ),
+        curriculum=CurriculumConfig(
+            group_snapshot_banks=[str(bank_1), str(bank_2), str(bank_3)],
+            kickoff_weight=0.4,
+            snapshot_weight=0.6,
+            subgame_max_episode_seconds=25.0,
+            group_subgame_max_episode_seconds=[25.0, 40.0, 45.0],
+        ),
+    )
+
+    runner = AsyncPPORunner(cfg)
+    assert seen_caps == [25.0, 40.0, 45.0]
+    assert runner.group_subgame_max_episode_seconds == [25.0, 40.0, 45.0]
+
+    # Length mismatch must raise ValueError
+    cfg_bad = TrainConfig(
+        run_name="test-group-subgame-caps-bad",
+        output_dir=str(tmp_path / "out_bad"),
+        sim=SimConfig(num_groups=3, group_team_sizes=[1, 2, 3], group_num_arenas=[2, 2, 2], num_threads_per_group=1),
+        model=ModelConfig(d_model=32, n_heads=2, n_layers=1, ffn_dim=64, use_bf16=False),
+        ppo=PPOConfig(steps_per_rollout=4, minibatch_size=8, microbatch_size=8, use_bf16=False, compile_learner=False, use_learner_cuda_graph=False, use_cuda_graph=False, async_learner=False),
+        curriculum=CurriculumConfig(
+            group_snapshot_banks=[str(bank_1), str(bank_2), str(bank_3)],
+            kickoff_weight=0.4,
+            snapshot_weight=0.6,
+            group_subgame_max_episode_seconds=[25.0, 40.0],
+        ),
+    )
+    with pytest.raises(ValueError, match="group_subgame_max_episode_seconds"):
+        AsyncPPORunner(cfg_bad)
+

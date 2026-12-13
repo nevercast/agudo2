@@ -149,6 +149,7 @@ class CurriculumConfig:
     snapshot_weight: float = 0.0
     min_kickoff_floor: float = 0.20       # SACL Nash requirement: never drop kickoff weight below 20%
     subgame_max_episode_seconds: float | None = None  # E.g. 12.0s play-through cap (strictly TRUNCATED)
+    group_subgame_max_episode_seconds: list[float] | None = None  # Optional per-group subgame caps (e.g. [25.0, 40.0, 45.0])
     max_ball_z: float | None = None                   # Optional Stage-1 ground-only filter (e.g. 300.0 uu)
     phi_replay_pbrs_path: str | None = None           # Optional frozen Phi_replay(s) for learned GPU PBRS
     phi_replay_pbrs_weight: float = 0.0               # Weight on (gamma * Phi_replay(s') - Phi_replay(s))
