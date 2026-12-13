@@ -161,6 +161,7 @@ class DiscordConfig:
     bridge_as_user: str = "auto"
     bridge_model: str = ""
     bridge_ack_reactions: bool = True
+    bridge_eyes_reaction: bool = True
     agentapi_exe: str = ""
 
     def __post_init__(self) -> None:
@@ -329,5 +330,6 @@ class DiscordConfig:
             bridge_as_user=get_val("DISCORD_BRIDGE_AS_USER", "auto"),
             bridge_model=get_val("DISCORD_BRIDGE_MODEL").strip(),
             bridge_ack_reactions=_parse_bool(get_val("DISCORD_BRIDGE_ACK_REACTIONS"), True),
+            bridge_eyes_reaction=_parse_bool(get_val("DISCORD_BRIDGE_EYES_REACTION"), True),
             agentapi_exe=get_val("ANTIGRAVITY_AGENTAPI_EXE").strip(),
         )

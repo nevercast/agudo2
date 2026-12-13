@@ -1176,6 +1176,83 @@ async def test_discord_bridge_bot_strictly_filters_inbound_messages(tmp_path: Pa
 
 
 @pytest.mark.anyio
+async def test_bridge_eyes_reaction_disabled_skips_eyes_but_delivers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_exe = tmp_path / "language_server.exe"
+    fake_exe.write_bytes(b"")
+    monkeypatch.setenv("DISCORD_BRIDGE_EYES_REACTION", "false")
+    cfg = DiscordConfig.from_env(
+        repo_root=tmp_path,
+        environ={
+            "DISCORD_BOT_TOKEN": "tok",
+            "DISCORD_GUILD_ID": GUILD_ID,
+            "DISCORD_USER_ID": USER_ID,
+            "DISCORD_GENERAL_CHANNEL_ID": GENERAL_ID,
+            "DISCORD_AGENTS_FORUM_ID": FORUM_ID,
+            "DISCORD_DIRECTOR_CHANNEL_ID": DIRECTOR_CH_ID,
+            "DISCORD_ALERTS_CHANNEL_ID": ALERTS_CH_ID,
+            "DISCORD_MCP_STATE_PATH": str(tmp_path / "state.json"),
+            "DISCORD_BRIDGE_EYES_REACTION": "false",
+            "ANTIGRAVITY_AGENTAPI_EXE": str(fake_exe),
+        },
+    )
+    assert cfg.bridge_eyes_reaction is False
+    runner = FakeSubprocessRunner(
+        [
+            (0, "{}", ""),
+            (0, "{}", ""),
+            (1, '{"error":"delivery down"}', ""),
+        ]
+    )
+    bridge = AntigravityBridge(config=cfg, runner=runner)
+    state = DiscordStateStore(cfg.state_path)  # type: ignore[arg-type]
+    bot_uid = 999888777666555444
+    bot = DiscordBridgeBot(config=cfg, state=state, bridge=bridge, bot_user_id=bot_uid)
+
+    dir_msg = FakeDiscordMessage(
+        msg_id="2001",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content="No eyes please",
+    )
+    assert await bot.handle_inbound_message(dir_msg) is True
+    assert dir_msg.reactions == []
+    assert state.pending_eyes_message_ids == []
+
+    forum_msg = FakeDiscordMessage(
+        msg_id="2002",
+        channel_id=int(TOPIC_1_ID),
+        channel_name="Gen5 PPO hyperparams",
+        parent_id=int(FORUM_ID),
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content=f"<@{bot_uid}> ping without eyes",
+        mentions=[SimpleNamespace(id=bot_uid)],
+    )
+    assert await bot.handle_inbound_message(forum_msg) is True
+    assert forum_msg.reactions == []
+    assert state.pending_topic_eyes == {}
+
+    # Failures still surface ⚠️ when bridge_ack_reactions=True.
+    fail_msg = FakeDiscordMessage(
+        msg_id="2003",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content="Fail delivery",
+    )
+    assert await bot.handle_inbound_message(fail_msg) is False
+    assert fail_msg.reactions == ["\u26a0\ufe0f"]
+
+
+@pytest.mark.anyio
 async def test_eyes_clearing_and_reactions_director_and_forum(tmp_path: Path) -> None:
     svc, transport, _ = _make_service(tmp_path)
     dir_caller = CallerContext(verified_conversation_id=DEFAULT_DIRECTOR_CONVERSATION_ID, verification_source="meta")

@@ -149,6 +149,7 @@ class DiscordBridgeBot(discord.Client):
         channel_id = str(getattr(channel, "id", "") or "")
         channel_name = str(getattr(channel, "name", "") or "topic")
 
+        add_eyes = bool(self.config.bridge_ack_reactions and self.config.bridge_eyes_reaction)
         if msg_id:
             self._inflight_ids.add(msg_id)
         try:
@@ -163,7 +164,7 @@ class DiscordBridgeBot(discord.Client):
                 if msg_id:
                     self.state.mark_director_message_processed(
                         msg_id,
-                        mark_pending_eyes=self.config.bridge_ack_reactions,
+                        mark_pending_eyes=add_eyes,
                     )
             else:
                 result = await self.bridge.deliver_forum_mention(
@@ -179,7 +180,7 @@ class DiscordBridgeBot(discord.Client):
                     self.state.mark_forum_message_processed(
                         channel_id,
                         msg_id,
-                        mark_pending_eyes=self.config.bridge_ack_reactions,
+                        mark_pending_eyes=add_eyes,
                     )
             logger.info(
                 "Delivered %s message %s -> conv=%s (mode=%s)",
@@ -188,7 +189,7 @@ class DiscordBridgeBot(discord.Client):
                 result.conversation_id,
                 result.mode,
             )
-            if self.config.bridge_ack_reactions and hasattr(message, "add_reaction"):
+            if add_eyes and hasattr(message, "add_reaction"):
                 try:
                     await message.add_reaction("\U0001f440")
                 except Exception:
