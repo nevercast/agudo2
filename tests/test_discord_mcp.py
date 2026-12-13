@@ -203,6 +203,44 @@ class FakeDiscordTransport:
         self._msg_seq = 900000000000000100
         self._thread_seq = 777777777777777800
         self.raise_error_once_429 = False
+        self.multipart_calls: list[tuple[str, str, dict[str, Any], list[tuple[str, str, int, str]]]] = []
+
+    async def request_multipart(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        data: dict[str, str],
+        files: list[tuple[str, tuple[str, bytes, str]]],
+        timeout_s: float,
+    ) -> tuple[int, dict[str, str], Any]:
+        assert "Content-Type" not in headers
+        assert "payload_json" in data
+        payload = json.loads(data["payload_json"])
+        path, _, _ = url.split("/api/v10", 1)[-1].partition("?")
+        file_meta = [
+            (field, fname, len(raw), ctype) for field, (fname, raw, ctype) in files
+        ]
+        self.multipart_calls.append((method, path, copy.deepcopy(payload), file_meta))
+        status, resp_headers, body = await self.request_json(
+            method, url, headers, payload, timeout_s
+        )
+        if status < 400 and isinstance(body, dict):
+            body["attachments"] = [
+                {
+                    "id": str(idx),
+                    "filename": fname,
+                    "size": len(raw),
+                    "content_type": ctype,
+                    "url": f"https://cdn.discordapp.com/attachments/1/{fname}",
+                }
+                for idx, (_, (fname, raw, ctype)) in enumerate(files)
+            ]
+            if self.messages.get(path.strip("/").split("/")[1]):
+                self.messages[path.strip("/").split("/")[1]][-1]["attachments"] = copy.deepcopy(
+                    body["attachments"]
+                )
+        return status, resp_headers, body
 
     async def request_json(
         self,
@@ -1594,6 +1632,111 @@ async def test_eyes_clearing_and_reactions_director_and_forum(tmp_path: Path) ->
         )
 
 
+@pytest.mark.anyio
+async def test_director_reply_and_post_to_topic_png_attachments(tmp_path: Path) -> None:
+    svc, transport, _ = _make_service(tmp_path)
+    dir_caller = CallerContext(
+        verified_conversation_id=DEFAULT_DIRECTOR_CONVERSATION_ID,
+        verification_source="meta",
+    )
+    agent_caller = CallerContext(
+        verified_conversation_id="18a4db44-9e44-4e98-8997-3ec1fd3ca5b1",
+        verification_source="env_conv",
+    )
+
+    chart_png = tmp_path / "elo_curve.png"
+    chart_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 128)
+    notes_txt = tmp_path / "summary.txt"
+    notes_txt.write_text("Gauntlet summary", encoding="utf-8")
+
+    # 1. director_reply with PNG + text sends multipart upload.
+    res = await svc.director_reply(
+        message="Here is the latest Elo curve.",
+        caller=dir_caller,
+        attachment_paths=[str(chart_png)],
+    )
+    assert res["attachments"] == ["elo_curve.png"]
+    assert res["chunks_sent"] == 1
+    assert len(transport.multipart_calls) == 1
+    method, path, payload, file_meta = transport.multipart_calls[0]
+    assert method == "POST"
+    assert path == f"/channels/{DIRECTOR_CH_ID}/messages"
+    assert payload["content"] == "Here is the latest Elo curve."
+    assert payload["attachments"] == [{"id": 0, "filename": "elo_curve.png"}]
+    assert file_meta == [("files[0]", "elo_curve.png", 136, "image/png")]
+
+    # 2. Attachment-only director_reply (empty message) works cleanly.
+    res_only = await svc.director_reply(
+        message="",
+        caller=dir_caller,
+        attachment_paths=[str(chart_png), str(notes_txt)],
+    )
+    assert res_only["attachments"] == ["elo_curve.png", "summary.txt"]
+    assert res_only["chunks_sent"] == 1
+    assert transport.multipart_calls[1][2].get("content") is None
+    assert len(transport.multipart_calls[1][3]) == 2
+
+    # 3. post_to_topic with PNG attachment stamps sender and uploads multipart.
+    res_topic = await svc.post_to_topic(
+        topic_id=TOPIC_1_ID,
+        message="",
+        caller=agent_caller,
+        sender_role="Eval Lead",
+        attachment_paths=[str(chart_png)],
+    )
+    assert res_topic["attachments"] == ["elo_curve.png"]
+    assert transport.multipart_calls[2][1] == f"/channels/{TOPIC_1_ID}/messages"
+    assert transport.multipart_calls[2][2]["content"].startswith("**[Agent: Eval Lead | conv:18a4db44]**")
+
+    # 4. Validation errors: missing file, oversized >8 MiB, >10 files, sensitive .env file.
+    with pytest.raises(FileNotFoundError):
+        await svc.director_reply(
+            message="missing",
+            caller=dir_caller,
+            attachment_paths=[str(tmp_path / "does_not_exist.png")],
+        )
+
+    huge_png = tmp_path / "huge.png"
+    huge_png.write_bytes(b"x" * (8 * 1024 * 1024 + 1))
+    with pytest.raises(ValueError, match="8 MiB"):
+        await svc.director_reply(
+            message="too big",
+            caller=dir_caller,
+            attachment_paths=[str(huge_png)],
+        )
+
+    with pytest.raises(ValueError, match="at most 10"):
+        await svc.director_reply(
+            message="too many",
+            caller=dir_caller,
+            attachment_paths=[str(chart_png)] * 11,
+        )
+
+    secret_env = tmp_path / ".env.discord"
+    secret_env.write_text("DISCORD_BOT_TOKEN=secret\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="sensitive file"):
+        await svc.director_reply(
+            message="oops",
+            caller=dir_caller,
+            attachment_paths=[str(secret_env)],
+        )
+
+    # 5. Security: general agent blocked from director_reply BEFORE touching disk, and #general blocked on post_to_topic.
+    with pytest.raises(DirectorAccessDeniedError):
+        await svc.director_reply(
+            message="hijack",
+            caller=agent_caller,
+            attachment_paths=[str(tmp_path / "nonexistent_should_not_even_stat.png")],
+        )
+    with pytest.raises(GeneralChannelBlockedError):
+        await svc.post_to_topic(
+            topic_id=GENERAL_ID,
+            message="nope",
+            caller=agent_caller,
+            attachment_paths=[str(chart_png)],
+        )
+
+
 # ---------------------------------------------------------------------------
 # 7. Full MCP Protocol Round-Trip & Schema Tests
 # ---------------------------------------------------------------------------
@@ -1707,12 +1850,20 @@ async def test_mcp_server_tool_schemas_and_access_control_roundtrip(
 
                 # Director allowed when ANTIGRAVITY_CONVERSATION_ID matches allowlist.
                 monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", DEFAULT_DIRECTOR_CONVERSATION_ID)
+                assert "attachment_paths" in tools_by_name["director_reply"].input_schema["properties"]
+                assert "attachment_paths" in tools_by_name["post_to_topic"].input_schema["properties"]
+                mcp_png = tmp_path / "mcp_plot.png"
+                mcp_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"1" * 32)
                 res_dir_ok = await session.call_tool(
                     "director_reply",
-                    {"message": "Proceed with 8B->9B run."},
+                    {
+                        "message": "Proceed with 8B->9B run.",
+                        "attachment_paths": [str(mcp_png)],
+                    },
                 )
                 assert res_dir_ok.is_error is False
                 ok_payload = json.loads(res_dir_ok.content[0].text)
+                assert ok_payload["attachments"] == ["mcp_plot.png"]
                 assert ok_payload["channel_id"] == DIRECTOR_CH_ID
                 assert ok_payload["director_conversation_id"] == DEFAULT_DIRECTOR_CONVERSATION_ID
 

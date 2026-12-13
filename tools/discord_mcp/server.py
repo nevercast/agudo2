@@ -158,12 +158,13 @@ def build_mcp_server(
     async def post_to_topic(
         ctx: Context,
         topic_id: str,
-        message: str,
+        message: str = "",
         sender_role: str = "Agent",
         conversation_id: str | None = None,
         reply_to_message_id: str | None = None,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Post a message to an existing topic thread in the `agents` Forum, stamped with sender role and short conv ID."""
+        """Post a message (and optional local file/image attachments <=8 MiB, max 10) to an `agents` Forum topic, stamped with sender role and short conv ID."""
         caller = resolve_caller_context(
             ctx=ctx,
             declared_conversation_id=conversation_id,
@@ -176,8 +177,9 @@ def build_mcp_server(
                 caller=caller,
                 sender_role=sender_role,
                 reply_to_message_id=reply_to_message_id,
+                attachment_paths=attachment_paths,
             )
-        except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
+        except (DiscordPolicyError, DiscordAPIError, FileNotFoundError, ValueError, RuntimeError) as exc:
             raise _translate_errors(exc) from exc
 
     @mcp.tool(annotations=_rw)
@@ -247,12 +249,13 @@ def build_mcp_server(
         @mcp.tool(annotations=_rw)
         async def director_reply(
             ctx: Context,
-            message: str,
+            message: str = "",
             conversation_id: str | None = None,
             director_token: str | None = None,
             reply_to_message_id: str | None = None,
+            attachment_paths: list[str] | None = None,
         ) -> dict[str, Any]:
-            """Research Director ONLY: explicitly send a reply to `#director` on Discord. General agents are strictly blocked."""
+            """Research Director ONLY: explicitly send a reply (and optional local file/image attachments <=8 MiB, max 10) to `#director` on Discord. General agents are strictly blocked."""
             caller = resolve_caller_context(
                 ctx=ctx,
                 declared_conversation_id=conversation_id,
@@ -264,8 +267,9 @@ def build_mcp_server(
                     message=message,
                     caller=caller,
                     reply_to_message_id=reply_to_message_id,
+                    attachment_paths=attachment_paths,
                 )
-            except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
+            except (DiscordPolicyError, DiscordAPIError, FileNotFoundError, ValueError, RuntimeError) as exc:
                 raise _translate_errors(exc) from exc
 
         @mcp.tool(annotations=_ro)

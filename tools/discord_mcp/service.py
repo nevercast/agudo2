@@ -10,7 +10,13 @@ from typing import Any, Literal
 
 import anyio
 
-from tools.discord_mcp.client import DiscordAPIError, DiscordRestClient, normalize_reaction_emoji
+from tools.discord_mcp.client import (
+    AttachmentFile,
+    DiscordAPIError,
+    DiscordRestClient,
+    load_attachment_files,
+    normalize_reaction_emoji,
+)
 from tools.discord_mcp.config import DiscordConfig, normalize_snowflake
 from tools.discord_mcp.policy import (
     FORUM_CHANNEL_TYPE,
@@ -419,15 +425,31 @@ class DiscordService:
         chunks: list[str],
         *,
         message_reference: dict[str, Any] | None = None,
+        attachments: list[AttachmentFile] | None = None,
         verified_parent_id: str | None = None,
     ) -> list[str]:
+        if not chunks:
+            if not attachments:
+                return []
+            posted = await self.client.send_message(
+                channel_id,
+                content=None,
+                allowed_mentions={"parse": []},
+                message_reference=message_reference,
+                attachments=attachments,
+                verified_parent_id=verified_parent_id,
+            )
+            return [str(posted["id"])] if posted.get("id") else []
+
         message_ids: list[str] = []
+        last_idx = len(chunks) - 1
         for idx, chunk in enumerate(chunks):
             posted = await self.client.send_message(
                 channel_id,
                 content=chunk,
                 allowed_mentions={"parse": []},
                 message_reference=message_reference if idx == 0 else None,
+                attachments=attachments if (attachments and idx == last_idx) else None,
                 verified_parent_id=verified_parent_id,
             )
             if posted.get("id"):
@@ -438,14 +460,13 @@ class DiscordService:
         self,
         *,
         topic_id: str,
-        message: str,
+        message: str = "",
         caller: CallerContext,
         sender_role: str = "Agent",
         reply_to_message_id: str | None = None,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Post a stamped reply to an existing topic thread in the `agents` Forum channel."""
-        if not message.strip():
-            raise ValueError("Message content cannot be empty.")
+        """Post a stamped reply (with optional file attachments) to an `agents` Forum topic."""
         forum_id, _, _ = await self._fetch_forum_meta()
         thread = await self._fetch_verified_topic(topic_id)
         verified_topic_id = str(thread["id"])
@@ -453,6 +474,12 @@ class DiscordService:
         meta = thread.get("thread_metadata") or {}
         if meta.get("locked"):
             raise ChannelAccessDeniedError(f"Topic {verified_topic_id} is locked by moderators.")
+
+        attachments = load_attachment_files(attachment_paths)
+        body_text = message.strip()
+        if not body_text and not attachments:
+            raise ValueError("Message content or attachment_paths must be non-empty.")
+
         if meta.get("archived"):
             await self.client.patch_channel(
                 verified_topic_id,
@@ -466,13 +493,15 @@ class DiscordService:
             verified_parent_id=forum_id,
         )
 
-        stamped = f"{_format_stamp(sender_role, caller)}\n{message.strip()}"
+        stamp = _format_stamp(sender_role, caller)
+        stamped = f"{stamp}\n{body_text}" if body_text else stamp
         chunks = chunk_discord_message(stamped, max_chunks=self.config.max_chunks_per_message)
 
         message_ids = await self._send_chunked_messages(
             verified_topic_id,
             chunks,
             message_reference=ref,
+            attachments=attachments,
             verified_parent_id=forum_id,
         )
 
@@ -490,6 +519,7 @@ class DiscordService:
             "conversation_id_short": caller.short_conversation_id,
             "chunks_sent": len(chunks),
             "message_ids": message_ids,
+            "attachments": [att.filename for att in attachments],
             "reply_reference_used": ref is not None,
             "eyes_cleared_message_ids": eyes_cleared,
         }
@@ -769,26 +799,34 @@ class DiscordService:
     async def director_reply(
         self,
         *,
-        message: str,
+        message: str = "",
         caller: CallerContext,
         reply_to_message_id: str | None = None,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Send an explicit Research Director reply to `#director` (strictly Director-only)."""
+        """Send an explicit Research Director reply (with optional file attachments) to `#director`."""
         verified_director_id = self.policy.authorize_director(caller)
         director_channel = self.policy.assert_director_channel_target()
-        if not message.strip():
-            raise ValueError("Reply message cannot be empty.")
+        attachments = load_attachment_files(attachment_paths)
+        body_text = message.strip()
+        if not body_text and not attachments:
+            raise ValueError("Reply message or attachment_paths must be non-empty.")
 
         norm_ref, ref = await self._resolve_reply_reference(
             director_channel,
             reply_to_message_id,
         )
 
-        chunks = chunk_discord_message(message.strip(), max_chunks=self.config.max_chunks_per_message)
+        chunks = (
+            chunk_discord_message(body_text, max_chunks=self.config.max_chunks_per_message)
+            if body_text
+            else []
+        )
         message_ids = await self._send_chunked_messages(
             director_channel,
             chunks,
             message_reference=ref,
+            attachments=attachments,
         )
 
         eyes_cleared = await self._clear_pending_eyes(
@@ -799,8 +837,9 @@ class DiscordService:
         return {
             "channel_id": director_channel,
             "director_conversation_id": verified_director_id,
-            "chunks_sent": len(chunks),
+            "chunks_sent": len(chunks) if chunks else (1 if attachments else 0),
             "message_ids": message_ids,
+            "attachments": [att.filename for att in attachments],
             "reply_reference_used": ref is not None,
             "eyes_cleared_message_ids": eyes_cleared,
         }
