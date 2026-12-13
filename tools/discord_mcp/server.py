@@ -161,6 +161,7 @@ def build_mcp_server(
         message: str,
         sender_role: str = "Agent",
         conversation_id: str | None = None,
+        reply_to_message_id: str | None = None,
     ) -> dict[str, Any]:
         """Post a message to an existing topic thread in the `agents` Forum, stamped with sender role and short conv ID."""
         caller = resolve_caller_context(
@@ -174,6 +175,7 @@ def build_mcp_server(
                 message=message,
                 caller=caller,
                 sender_role=sender_role,
+                reply_to_message_id=reply_to_message_id,
             )
         except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
             raise _translate_errors(exc) from exc

@@ -213,7 +213,7 @@ class FakeDiscordTransport:
         timeout_s: float,
     ) -> tuple[int, dict[str, str], Any]:
         assert headers.get("Authorization", "").startswith("Bot ")
-        path = url.split("/api/v10", 1)[-1].split("?", 1)[0]
+        path, _, query = url.split("/api/v10", 1)[-1].partition("?")
         self.calls.append((method, path, copy.deepcopy(payload)))
 
         if self.raise_error_once_429:
@@ -286,7 +286,16 @@ class FakeDiscordTransport:
 
             if len(parts) == 3 and parts[2] == "messages":
                 if method == "GET":
-                    return 200, {}, copy.deepcopy(self.messages.get(cid, []))
+                    msgs = copy.deepcopy(self.messages.get(cid, []))
+                    msgs.sort(
+                        key=lambda m: int(m["id"]) if str(m.get("id", "")).isdigit() else 0,
+                        reverse=True,
+                    )
+                    if "limit=" in query:
+                        for part in query.split("&"):
+                            if part.startswith("limit="):
+                                msgs = msgs[: int(part.split("=", 1)[1])]
+                    return 200, {}, msgs
                 if method == "POST":
                     assert payload is not None
                     self._msg_seq += 1
@@ -793,16 +802,27 @@ async def test_director_tools_block_general_agents_and_spoofing(tmp_path: Path) 
         await svc.director_reply(message="nope", caller=bad_tok_caller)
 
     # 4. Verified Director conversation ID -> allowed!
+    # Replying to the latest message omits Discord message_reference to save UI space.
     dir_caller = CallerContext(
         verified_conversation_id=DEFAULT_DIRECTOR_CONVERSATION_ID,
         verification_source="meta",
     )
-    reply_res = await svc.director_reply(
+    reply_latest = await svc.director_reply(
         message="Ack, pausing 5090 sweep until Gauntlet finishes.",
         caller=dir_caller,
         reply_to_message_id="900000000000000010",
     )
-    assert reply_res["channel_id"] == DIRECTOR_CH_ID
+    assert reply_latest["channel_id"] == DIRECTOR_CH_ID
+    assert reply_latest["reply_reference_used"] is False
+    assert transport.messages[DIRECTOR_CH_ID][-1]["message_reference"] is None
+
+    # Replying to an older message after newer traffic keeps Discord message_reference.
+    reply_older = await svc.director_reply(
+        message="Following up on your earlier note.",
+        caller=dir_caller,
+        reply_to_message_id="900000000000000010",
+    )
+    assert reply_older["reply_reference_used"] is True
     assert transport.messages[DIRECTOR_CH_ID][-1]["message_reference"] == {
         "message_id": "900000000000000010",
         "fail_if_not_exists": False,
@@ -814,7 +834,7 @@ async def test_director_tools_block_general_agents_and_spoofing(tmp_path: Path) 
         director_token="dir-secret-token",
     )
     hist = await svc.director_read_channel(caller=tok_caller)
-    assert hist["count"] == 2
+    assert hist["count"] == 3
     assert hist["messages"][0]["content"] == "Hold the 5090 pod for Exp 2.3."
 
 
@@ -1528,19 +1548,39 @@ async def test_eyes_clearing_and_reactions_director_and_forum(tmp_path: Path) ->
     )
     assert f_unreact["removed"] is True
 
-    # Re-seed 👀 on topic message and verify post_to_topic clears it automatically.
+    # Re-seed 👀 on latest topic message and verify post_to_topic(reply_to_message_id=...)
+    # elides message_reference when it's latest, clears 👀, and keeps reference when older!
+    latest_topic_msg_id = transport.messages[TOPIC_1_ID][0]["id"]
+    older_topic_msg_id = transport.messages[TOPIC_1_ID][-1]["id"]
     transport.messages[TOPIC_1_ID][0]["reactions"] = [
         {"count": 1, "me": True, "emoji": {"id": None, "name": "\U0001f440"}}
     ]
-    svc.state.mark_forum_message_processed(TOPIC_1_ID, topic_msg_id, mark_pending_eyes=True)
+    svc.state.mark_forum_message_processed(TOPIC_1_ID, latest_topic_msg_id, mark_pending_eyes=True)
     post_res = await svc.post_to_topic(
         topic_id=TOPIC_1_ID,
         message="Tested both KL values.",
         caller=agent_caller,
         sender_role="PPO Researcher",
+        reply_to_message_id=latest_topic_msg_id,
     )
-    assert post_res["eyes_cleared_message_ids"] == [topic_msg_id]
+    assert post_res["reply_reference_used"] is False
+    assert transport.messages[TOPIC_1_ID][-1]["message_reference"] is None
+    assert post_res["eyes_cleared_message_ids"] == [latest_topic_msg_id]
     assert TOPIC_1_ID not in svc.state.pending_topic_eyes
+
+    # Replying to an older message in the same topic retains message_reference.
+    post_older = await svc.post_to_topic(
+        topic_id=TOPIC_1_ID,
+        message="Addressing older point.",
+        caller=agent_caller,
+        sender_role="PPO Researcher",
+        reply_to_message_id=older_topic_msg_id,
+    )
+    assert post_older["reply_reference_used"] is True
+    assert transport.messages[TOPIC_1_ID][-1]["message_reference"] == {
+        "message_id": older_topic_msg_id,
+        "fail_if_not_exists": False,
+    }
 
     # 7. Reaction REST policy blocks #general, #alerts, unknown channels, and non-@me deletion.
     with pytest.raises(GeneralChannelBlockedError):

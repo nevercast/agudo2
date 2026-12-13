@@ -381,6 +381,59 @@ class DiscordService:
             "message_ids": sent_ids,
         }
 
+    async def _resolve_reply_reference(
+        self,
+        channel_id: str,
+        reply_to_message_id: str | None,
+        *,
+        verified_parent_id: str | None = None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Return `(norm_ref, discord_message_reference)`, omitting Discord reply link if `norm_ref` is already latest."""
+        if not reply_to_message_id or not reply_to_message_id.strip():
+            return None, None
+        norm_ref = normalize_snowflake(
+            reply_to_message_id,
+            field_name="reply_to_message_id",
+            required=True,
+        )
+        try:
+            recent = await self.client.get_messages(
+                channel_id,
+                limit=1,
+                verified_parent_id=verified_parent_id,
+            )
+            if recent:
+                latest = max(
+                    recent,
+                    key=lambda m: int(m["id"]) if str(m.get("id", "")).isdigit() else 0,
+                )
+                if str(latest.get("id") or "") == norm_ref:
+                    return norm_ref, None
+        except DiscordAPIError as exc:
+            logger.debug("Unable to inspect latest message in %s before reply: %s", channel_id, exc)
+        return norm_ref, {"message_id": norm_ref, "fail_if_not_exists": False}
+
+    async def _send_chunked_messages(
+        self,
+        channel_id: str,
+        chunks: list[str],
+        *,
+        message_reference: dict[str, Any] | None = None,
+        verified_parent_id: str | None = None,
+    ) -> list[str]:
+        message_ids: list[str] = []
+        for idx, chunk in enumerate(chunks):
+            posted = await self.client.send_message(
+                channel_id,
+                content=chunk,
+                allowed_mentions={"parse": []},
+                message_reference=message_reference if idx == 0 else None,
+                verified_parent_id=verified_parent_id,
+            )
+            if posted.get("id"):
+                message_ids.append(str(posted["id"]))
+        return message_ids
+
     async def post_to_topic(
         self,
         *,
@@ -388,6 +441,7 @@ class DiscordService:
         message: str,
         caller: CallerContext,
         sender_role: str = "Agent",
+        reply_to_message_id: str | None = None,
     ) -> dict[str, Any]:
         """Post a stamped reply to an existing topic thread in the `agents` Forum channel."""
         if not message.strip():
@@ -406,22 +460,25 @@ class DiscordService:
                 verified_parent_id=forum_id,
             )
 
+        norm_ref, ref = await self._resolve_reply_reference(
+            verified_topic_id,
+            reply_to_message_id,
+            verified_parent_id=forum_id,
+        )
+
         stamped = f"{_format_stamp(sender_role, caller)}\n{message.strip()}"
         chunks = chunk_discord_message(stamped, max_chunks=self.config.max_chunks_per_message)
 
-        message_ids: list[str] = []
-        for chunk in chunks:
-            posted = await self.client.send_message(
-                verified_topic_id,
-                content=chunk,
-                allowed_mentions={"parse": []},
-                verified_parent_id=forum_id,
-            )
-            if posted.get("id"):
-                message_ids.append(str(posted["id"]))
+        message_ids = await self._send_chunked_messages(
+            verified_topic_id,
+            chunks,
+            message_reference=ref,
+            verified_parent_id=forum_id,
+        )
 
         eyes_cleared = await self._clear_pending_eyes(
             verified_topic_id,
+            target_message_id=norm_ref,
             verified_parent_id=forum_id,
             topic_id=verified_topic_id,
         )
@@ -433,6 +490,7 @@ class DiscordService:
             "conversation_id_short": caller.short_conversation_id,
             "chunks_sent": len(chunks),
             "message_ids": message_ids,
+            "reply_reference_used": ref is not None,
             "eyes_cleared_message_ids": eyes_cleared,
         }
 
@@ -721,23 +779,17 @@ class DiscordService:
         if not message.strip():
             raise ValueError("Reply message cannot be empty.")
 
-        norm_ref: str | None = None
-        ref: dict[str, Any] | None = None
-        if reply_to_message_id and reply_to_message_id.strip():
-            norm_ref = normalize_snowflake(reply_to_message_id, field_name="reply_to_message_id", required=True)
-            ref = {"message_id": norm_ref, "fail_if_not_exists": False}
+        norm_ref, ref = await self._resolve_reply_reference(
+            director_channel,
+            reply_to_message_id,
+        )
 
         chunks = chunk_discord_message(message.strip(), max_chunks=self.config.max_chunks_per_message)
-        message_ids: list[str] = []
-        for idx, chunk in enumerate(chunks):
-            posted = await self.client.send_message(
-                director_channel,
-                content=chunk,
-                allowed_mentions={"parse": []},
-                message_reference=ref if idx == 0 else None,
-            )
-            if posted.get("id"):
-                message_ids.append(str(posted["id"]))
+        message_ids = await self._send_chunked_messages(
+            director_channel,
+            chunks,
+            message_reference=ref,
+        )
 
         eyes_cleared = await self._clear_pending_eyes(
             director_channel,
@@ -749,6 +801,7 @@ class DiscordService:
             "director_conversation_id": verified_director_id,
             "chunks_sent": len(chunks),
             "message_ids": message_ids,
+            "reply_reference_used": ref is not None,
             "eyes_cleared_message_ids": eyes_cleared,
         }
 
