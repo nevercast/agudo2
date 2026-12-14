@@ -832,7 +832,6 @@ class RSVRenderer:
                     if bm.any():
                         t = self._grass_tiles[idx[bm]]
                         buf, vao = self._grass_bucket(bi)
-                        buf.orphan()
                         buf.write(t.tobytes())
                         self._grass_draws.append((vao, int(math.ceil(lo)) * 3, len(t)))
                         bi += 1
@@ -1899,7 +1898,6 @@ class RSVRenderer:
         """Draw a pre-stitched interleaved strip from _hud_stitch (one write + one draw)."""
         if inter is None or len(inter) == 0 or self._hud_ortho is None:
             return
-        self.hud_c_vbo.orphan()
         self.hud_c_vbo.write(inter.tobytes(), 0)
         self._hud_c_prog['m_vp'].write(self._hud_ortho.astype('f4'))
         self.render_target.use()
@@ -1932,7 +1930,6 @@ class RSVRenderer:
         """Per-vertex-colour triangles (interleaved (N,7) pos+rgba) in one draw."""
         if inter is None or len(inter) == 0 or self._hud_ortho is None:
             return
-        self.hud_c_vbo.orphan()
         self.hud_c_vbo.write(inter.tobytes(), 0)
         self._hud_c_prog['m_vp'].write(self._hud_ortho.astype('f4'))
         self.render_target.use()
@@ -3599,7 +3596,6 @@ class RSVRenderer:
             for k_, rows in enumerate(inst):
                 if rows:
                     name = self._pad_vaos[k_]
-                    self._pad_inst_buf[name].orphan()
                     self._pad_inst_buf[name].write(np.asarray(rows, "f4").tobytes())
                     self._pad_inst_vao[name].render(moderngl.TRIANGLES, instances=len(rows))
             pp["instanced"].value = 0
@@ -4168,7 +4164,6 @@ class RSVRenderer:
                          (cx - px * w, cy - py * w, 0.0, 0.35, 0.75, 1.0, 0.85 * k),
                          (ex, ey, 0.0, 0.8, 0.95, 1.0, 0.0)]
         arr = np.asarray(tris, "f4")
-        self.hud_c_vbo.orphan()
         self.hud_c_vbo.write(arr.tobytes(), 0)
         self._hud_c_prog['m_vp'].write(ortho.astype('f4'))
         self.render_target.use()

@@ -282,6 +282,7 @@ def simulate_match(
     buffer_ahead_seconds: float = 1.5,
     cancel_check: Callable[[], bool] | None = None,
     repo_root: str | Path | None = None,
+    keep_frames: bool = True,
 ) -> MatchReplay:
     """Simulate a full regulation RocketSim v3 match on CPU, streaming frames into MatchReplay.
 
@@ -496,7 +497,8 @@ def simulate_match(
             touched_flags=list(touched_accum),
             player_stats=[dict(s) for s in player_stats],
         )
-        replay.append_frame(frame)
+        if keep_frames:
+            replay.append_frame(frame)
         if on_chunk is not None:
             chunk_frames.append(frame)
         video_time += dt_frame

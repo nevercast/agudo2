@@ -608,7 +608,6 @@ class AgudoBroadcastHUD:
             verts[b + 3] = (x0, y0, u0, v0)
             verts[b + 4] = (x1, y1, u1, v1)
             verts[b + 5] = (x0, y1, u0, v1)
-        self.vbo.orphan()
         self.vbo.write(verts.tobytes())
         self.prog["m_vp"].write(self._get_ortho_bytes(width, height))
         self.prog["u_tex"].value = 0
@@ -1317,7 +1316,6 @@ class AgudoBroadcastHUD:
             ],
             dtype="f4",
         )
-        self.vbo.orphan()
         self.vbo.write(verts.tobytes())
         self._boost_prog["m_vp"].write(self._get_ortho_bytes(width, height))
         self._boost_prog["u_fill"].value = boost_clamped / 100.0

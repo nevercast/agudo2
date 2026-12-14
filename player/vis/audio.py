@@ -40,8 +40,8 @@ SAMPLE_RATE = 44100
 CHANNELS = 2
 SAMPLE_WIDTH = 2
 FRAME_BYTES = CHANNELS * SAMPLE_WIDTH
-BUFFER_FRAMES = 8192  # ~185.8 ms ring buffer at 44.1 kHz (immune to OpenGL/GC hiccups)
-CHUNK_FRAMES = 512    # ~11.6 ms push quantum
+BUFFER_FRAMES = 16384  # ~371.5 ms ring buffer at 44.1 kHz (immune to GPU/OS/paging hiccups)
+CHUNK_FRAMES = 1024    # ~23.2 ms push quantum (halves Python/NumPy DSP overhead)
 MAX_VOICES = 48
 INV_SQRT2 = 0.7071067811865476
 
@@ -369,23 +369,19 @@ if QtCore is not None and QtMultimedia is not None:
                     if out.error() == QtMultimedia.QAudio.UnderrunError:
                         self.underrun_count += 1
                     free_frames = out.bytesFree() // FRAME_BYTES
-                    # When >50 ms (~2205 frames) is already buffered, push at most 1 chunk per tick so the
-                    # audio thread never steals long back-to-back GIL bursts from the OpenGL frame thread.
-                    buffered = max(0, BUFFER_FRAMES - free_frames)
-                    max_chunks = 1 if buffered > 2205 else 4
-                    chunks_written = 0
-                    while free_frames >= CHUNK_FRAMES and chunks_written < max_chunks and not self._stop_ev.is_set():
-                        take = min(free_frames, 1024 if buffered > 2205 else 2048)
+                    # Top the 371 ms waveOut ring buffer back up in 2048-frame (~46.4 ms) blocks to
+                    # keep Python/biquad dispatch overhead minimal while staying immune to CPU spikes.
+                    while free_frames >= CHUNK_FRAMES and not self._stop_ev.is_set():
+                        take = min(free_frames, 2048)
                         pcm = self._engine._mix_pcm16(take)
                         written = io.write(pcm)
                         if written <= 0:
                             break
-                        chunks_written += 1
                         free_frames = out.bytesFree() // FRAME_BYTES
 
                 timer = QtCore.QTimer()
                 timer.setTimerType(QtCore.Qt.PreciseTimer)
-                timer.setInterval(8)
+                timer.setInterval(15)
                 timer.timeout.connect(_pump)
                 timer.start()
                 self.exec_()
@@ -558,7 +554,9 @@ class Audio:
 
         try:
             th = _AudioPumpThread(self)
-            th.start(QtCore.QThread.NormalPriority)
+            # HighPriority keeps audio buffer topped up even under heavy GPU/OS/paging load;
+            # because mix_block() runs DSP lock-free, it never blocks the GUI thread.
+            th.start(QtCore.QThread.HighPriority)
             if not th._ready_ev.wait(timeout=2.0) or not th.started_ok:
                 th.request_stop()
                 th.wait(1000)

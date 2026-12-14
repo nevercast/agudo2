@@ -359,7 +359,8 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         self._last_status_sync_wall = 0.0
         self._last_audio_active: bool | None = None
         self._paint_scheduled = False
-        self._gc_frozen = False
+        self._frame_period = 1.0 / 60.0
+        self._next_frame_deadline = 0.0
         self._export_worker: _ExportWorker | None = None
 
         lay = QtWidgets.QVBoxLayout(self)
@@ -428,19 +429,6 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         self._hud_overlay_label.move(12, 12)
         self._hud_overlay_label.setVisible(self._hud_visible)
 
-    def _freeze_gc_if_complete(self) -> None:
-        """Move immutable completed replay frames into permanent GC generation to prevent 20-80 ms Gen-2 pauses."""
-        rep = self.driver.replay
-        if rep is not None and rep.is_complete and not self._gc_frozen:
-            gc.collect()
-            gc.freeze()
-            self._gc_frozen = True
-
-    def _unfreeze_gc(self) -> None:
-        if self._gc_frozen:
-            gc.unfreeze()
-            self._gc_frozen = False
-
     def _set_audio_active(self, active: bool) -> None:
         if self.gl_widget is None:
             return
@@ -461,10 +449,17 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         if not self.driver.playing or self.driver.replay is None:
             return
         self._paint_scheduled = True
-        # When hardware VSync is enabled (default), wglSwapBuffers(swapInterval=1) paces frames cleanly at
-        # display VBlank with zero QTimer(17ms) beat-frequency judder; when VSync is disabled, cap to ~60 Hz.
-        vsync_on = int(getattr(self.gl_widget.config, "gfx_vsync", 1)) != 0
-        QTimer.singleShot(0 if vsync_on else 16, self._trigger_vsync_paint)
+        # Deadline-locked 60 Hz pacing: averages exact 16.667 ms (no 17 ms beat-frequency judder)
+        # while ALWAYS sleeping >= 2 ms between frames so the main thread yields the GIL cleanly to
+        # the audio pump thread and avoids 0 ms Intel GL/kernel spin loops.
+        now = time.perf_counter()
+        period = self._frame_period
+        if self._next_frame_deadline <= 0.0 or now > self._next_frame_deadline + period:
+            self._next_frame_deadline = now + period
+        else:
+            self._next_frame_deadline += period
+        wait_ms = max(2, int(round((self._next_frame_deadline - now) * 1000.0)))
+        QTimer.singleShot(wait_ms, self._trigger_vsync_paint)
 
     def _trigger_vsync_paint(self) -> None:
         self._paint_scheduled = False
@@ -474,24 +469,29 @@ class _VideoPlayerPage(QtWidgets.QWidget):
                 self.gl_widget.update()
 
     def load_replay(self, replay: MatchReplay) -> None:
-        self._unfreeze_gc()
         self.ensure_gl_initialized()
         assert self.gl_widget is not None
 
         self._pending_map = replay.map_name
         self._last_audio_active = None
         self._paint_scheduled = False
+        self._next_frame_deadline = 0.0
+        try:
+            app = QtWidgets.QApplication.instance()
+            hz = max(float(sc.refreshRate()) for sc in app.screens()) if app is not None else 60.0
+            if hz < 30.0:
+                hz = 60.0
+        except Exception:
+            hz = 60.0
+        self._frame_period = 1.0 / min(hz, 60.0)
         self.top_bar.load_replay(replay)
         self.transport.load_replay(replay)
         self.driver.load(replay, renderer=self.gl_widget.renderer, autoplay=True)
         self.top_bar.sync_camera(self.gl_widget.renderer.current_camera_ui_key())
         self._last_tick_wall = time.perf_counter()
 
-        # Freeze completed replays immediately (e.g. loaded from disk)
-        self._freeze_gc_if_complete()
-
         # Lightweight 100 ms housekeeping/fallback timer (handles buffering/minimized/paused recovery;
-        # active smooth playback is driven directly by VSync-locked paintGL() via _on_after_paint).
+        # active smooth playback is driven by deadline-locked 60 Hz paintGL() via _on_after_paint).
         self.render_timer.start(100)
         self.transport.update_state(self.driver.play_time, self.driver.playing)
         self.gl_widget.update()
@@ -500,6 +500,7 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         self.driver.set_playing(False)
         self.render_timer.stop()
         self._paint_scheduled = False
+        self._next_frame_deadline = 0.0
         self._last_audio_active = None
         if self.gl_widget is not None:
             audio = getattr(self.gl_widget.renderer, "audio", None)
@@ -508,7 +509,6 @@ class _VideoPlayerPage(QtWidgets.QWidget):
                 audio.stop_all()
 
     def close_audio(self) -> None:
-        self._unfreeze_gc()
         if self.gl_widget is not None:
             audio = getattr(self.gl_widget.renderer, "audio", None)
             if audio is not None and hasattr(audio, "close"):
@@ -629,11 +629,9 @@ class _VideoPlayerPage(QtWidgets.QWidget):
                 playing=self.driver.playing,
                 buffering=self.driver.buffering,
             )
-            self._freeze_gc_if_complete()
 
     def _on_back(self) -> None:
         self.pause_and_stop_timer()
-        self._unfreeze_gc()
         if self.settings_dialog is not None and self.settings_dialog.isVisible():
             self.settings_dialog.hide()
         self.back_to_setup.emit()
@@ -1049,6 +1047,10 @@ class AgudoMatchPlayerWindow(QtWidgets.QMainWindow):
 
     def _on_sim_finished(self, replay: MatchReplay) -> None:
         self._sim_worker = None
+        # Release PyTorch + bot model weights (~500-750 MB) immediately once full replay is buffered
+        # so playback never triggers Windows Memory Compression / paging on 8 GB laptops.
+        self._sim_proc.shutdown()
+        gc.collect()
         if not getattr(self, "_player_opened_for_sim", False):
             self._player_opened_for_sim = True
             self._open_player(replay)

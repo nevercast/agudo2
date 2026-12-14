@@ -1,14 +1,38 @@
 """Isolated persistent child-process worker for CPU match simulation (zero GIL contention with OpenGL)."""
 from __future__ import annotations
 
+import gc
 import multiprocessing
 import os
+import sys
 import traceback
 from typing import Any
 
 
+def _lower_process_priority() -> None:
+    """Drop background simulation worker priority so live OpenGL & Audio never starve on 4-core CPUs."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            handle = k32.GetCurrentProcess()
+            k32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS)
+        except Exception:
+            pass
+    else:
+        try:
+            os.nice(5)
+        except Exception:
+            pass
+
+
 def sim_worker_server_loop(cmd_conn: Any, out_conn: Any, cancel_ev: Any) -> None:
     """Long-lived child process: pre-imports torch/sim_core once, then serves matches on demand."""
+    _lower_process_priority()
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
@@ -90,6 +114,7 @@ def sim_worker_server_loop(cmd_conn: Any, out_conn: Any, cancel_ev: Any) -> None
                 buffer_ahead_seconds=float(buffer_ahead_seconds),
                 cancel_check=cancel_ev.is_set,
                 repo_root=repo_root_str,
+                keep_frames=False,
             )
             if cancel_ev.is_set():
                 out_conn.send(("cancelled", job_id))
@@ -104,6 +129,8 @@ def sim_worker_server_loop(cmd_conn: Any, out_conn: Any, cancel_ev: Any) -> None
                         replay.sim_elapsed_seconds,
                     )
                 )
+            del replay
+            gc.collect()
         except InterruptedError:
             try:
                 out_conn.send(("cancelled", job_id))

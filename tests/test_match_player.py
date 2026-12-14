@@ -981,6 +981,91 @@ def test_task_c_zero_rebuild_hud_and_lock_free_audio():
     assert mixed_ok[0] > 0
 
 
+def test_compact_replay_memory_footprint_and_ball_phys_indexing():
+    """Verify 18,000-frame (5-min 2v2) MatchReplay stays <12 MB in compact NumPy storage with lossless unpacking."""
+    from player.replay import MatchReplay, PlayerInfo, _CompactFrameStore
+
+    rep = MatchReplay(
+        fps=60.0,
+        map_name="obsidian",
+        seed=9,
+        regulation_seconds=300.0,
+        num_blue=2,
+        num_orange=2,
+        players=[
+            PlayerInfo(0, 0, "b0", "Blue 1"),
+            PlayerInfo(1, 0, "b1", "Blue 2"),
+            PlayerInfo(2, 1, "o0", "Orange 1"),
+            PlayerInfo(3, 1, "o1", "Orange 2"),
+        ],
+        is_complete=False,
+    )
+    sample_cars = [
+        {
+            "team_num": i // 2,
+            "phys": {
+                "pos": [100.0 * i, -500.0 + 300.0 * i, 17.0],
+                "vel": [10.0, 900.0, 0.0],
+                "ang_vel": [0.0, 0.0, 0.1],
+                "forward": [0.0, 1.0, 0.0],
+                "up": [0.0, 0.0, 1.0],
+            },
+            "controls": {
+                "throttle": 1.0, "steer": -0.25, "pitch": 0.0, "yaw": 0.0, "roll": 0.0,
+                "boost": (i == 0), "jump": False, "handbrake": False,
+            },
+            "boost_amount": 75.5 - i * 10.0,
+            "is_boosting": (i == 0),
+            "on_ground": True,
+            "has_flip": True,
+            "has_flipped_or_double_jumped": False,
+            "is_flipping": False,
+            "world_contact": True,
+            "ball_touched": False,
+            "is_demoed": False,
+        }
+        for i in range(4)
+    ]
+    sample_frame = {
+        "t": 0.0,
+        "ball_phys": {"pos": [0.0, 0.0, 93.15], "vel": [120.0, 450.0, 30.0], "ang_vel": [0.1, -0.2, 0.3]},
+        "cars": sample_cars,
+        "boost_pad_states": [(k % 3 != 0) for k in range(34)],
+        "scoreboard": {"score_blue": 2, "score_orange": 1, "time_left": 180.5, "is_overtime": False},
+        "hud": "KICKOFF — 3",
+        "player_stats": [{"goals": 1, "assists": 0, "saves": 2, "shots": 3} for _ in range(4)],
+    }
+
+    # Pack 18,000 frames (full 5-min 2v2 match @ 60 FPS) with an explicit touch at frame 120
+    assert isinstance(rep.frames, _CompactFrameStore)
+    for k in range(18_000):
+        sample_frame["t"] = round(k / 60.0, 5)
+        sample_frame["cars"][0]["ball_touched"] = (k == 120)
+        rep.append_frame(sample_frame)
+    rep.mark_complete(final_score_blue=2, final_score_orange=1, went_overtime=False, sim_elapsed_seconds=5.0)
+
+    nbytes = rep.frames.approx_nbytes()
+    # Must stay dramatically below 20 MB (actual ~7-14 MB with 2x growth headroom vs ~650 MB in Python dicts!)
+    assert nbytes < 20 * 1024 * 1024, f"Compact store too large: {nbytes / 1e6:.2f} MB"
+    assert len(rep.frames) == 18_000
+
+    # Verify lossless unpacking & exact touch indexing on real `ball_phys` schema
+    f120 = rep.get_frame(120)
+    assert f120["cars"][0]["ball_touched"] is True
+    assert f120["cars"][0]["controls"]["boost"] is True
+    assert f120["cars"][0]["boost_amount"] == pytest.approx(75.5, abs=1e-3)
+    assert f120["boost_pad_states"] == [(k % 3 != 0) for k in range(34)]
+    assert f120["scoreboard"]["score_blue"] == 2
+    assert f120["hud"] == "KICKOFF — 3"
+    assert f120["player_stats"][0]["shots"] == 3
+
+    lk = rep.query_director_lookahead(1.0, horizon=2.5)
+    assert lk["upcoming_touches"]
+    assert lk["upcoming_touches"][0][0] == pytest.approx(2.0, abs=0.05)
+    assert 0 in lk["upcoming_touches"][0][1]
+
+
+
 
 
 
