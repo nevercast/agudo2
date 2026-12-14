@@ -346,6 +346,12 @@ def main() -> None:
         action="store_true",
         help="Also run the 6 saturated 100%%-beaten legacy anchors (atba/tensorbot/element/necto/nexto/london).",
     )
+    ap.add_argument(
+        "--anchors",
+        nargs="+",
+        default=None,
+        help="Optional explicit subset of anchor names to run (e.g. --anchors external_galactus).",
+    )
     ap.add_argument("--push-telemetry", action="store_true")
     args = ap.parse_args()
 
@@ -389,8 +395,18 @@ def main() -> None:
         )
         del pol_ref
 
-    active_cpu_anchors = CPU_8_ANCHORS if args.include_legacy_anchors else ACTIVE_CPU_ANCHORS
-    active_all_anchors = ALL_9_ANCHORS if args.include_legacy_anchors else ACTIVE_FRONTIER_ANCHORS
+    if args.anchors:
+        anchor_lookup = dict(ALL_9_ANCHORS)
+        unknown = [a for a in args.anchors if a not in anchor_lookup]
+        if unknown:
+            raise ValueError(f"Unknown anchor(s): {unknown}; valid: {sorted(anchor_lookup)}")
+        active_all_anchors = [(a, anchor_lookup[a]) for a in args.anchors]
+        active_cpu_anchors = [(a, k) for a, k in active_all_anchors if a != "external_chronos"]
+        run_chronos_gpu = any(a == "external_chronos" for a, _ in active_all_anchors)
+    else:
+        active_cpu_anchors = CPU_8_ANCHORS if args.include_legacy_anchors else ACTIVE_CPU_ANCHORS
+        active_all_anchors = ALL_9_ANCHORS if args.include_legacy_anchors else ACTIVE_FRONTIER_ANCHORS
+        run_chronos_gpu = True
 
     anchor_cands: dict[str, Candidate] = {}
     spec_by_hash: dict[str, str] = {cand_new.policy_hash: "candidate_new"}
@@ -405,14 +421,18 @@ def main() -> None:
         spec_by_hash[h] = name
 
     h2h_hdr = f" + {args.h2h_pairs*2}g H2H vs {cand_ref.name}" if cand_ref is not None else ""
-    tier_label = "Full 9-Anchor" if args.include_legacy_anchors else "Active Frontier (Ripple/Galactus/Chronos)"
+    tier_label = (
+        f"Custom ({','.join(a for a, _ in active_all_anchors)})"
+        if args.anchors
+        else ("Full 9-Anchor" if args.include_legacy_anchors else "Active Frontier (Ripple/Galactus/Chronos)")
+    )
     print(f"=== {tier_label} 1v1 Gauntlet{h2h_hdr} ===", flush=True)
     print(f"Candidate: {cand_new.name} (cumul_step={display_step:,}, hash={cand_new.policy_hash[:12]})", flush=True)
 
     cpu_matchups = [(cand_new, anchor_cands[name], args.seed_pairs) for name, _ in active_cpu_anchors]
     if cand_ref is not None:
         cpu_matchups.append((cand_new, cand_ref, args.h2h_pairs))
-    total_matchups = len(cpu_matchups) + 1
+    total_matchups = len(cpu_matchups) + (1 if run_chronos_gpu else 0)
 
     all_records: list[dict[str, Any]] = []
     matchup_summaries: dict[str, dict[str, Any]] = {}
@@ -455,27 +475,28 @@ def main() -> None:
             if beh_line:
                 print(f"      beh(Ag/Opp): {beh_line}", flush=True)
 
-    # 9th matchup: GPU-batched Chronos (16 side-swapped 180s games in ~18s!)
-    pm_t0 = time.perf_counter()
-    c_anchor = anchor_cands["external_chronos"]
-    fxs_c = paired_games(cand_new, c_anchor, tournament_seed=TOURNAMENT_SEED, seed_pairs=args.seed_pairs)
-    recs_c = _run_chronos_gpu_fixtures(bundle_new, fxs_c, cand_new.policy_hash, REGULATION_SECONDS)
-    all_records.extend(recs_c)
-    summ_c = _summarize(recs_c)
-    matchup_summaries[f"{cand_new.name} vs {c_anchor.name}"] = summ_c
-    print(
-        f"  [{total_matchups:2d}/{total_matchups}] {cand_new.name} vs {c_anchor.name:36s}: "
-        f"{summ_c['winrate']*100:5.1f}% +- {summ_c['se']*100:4.1f}% "
-        f"({summ_c['wins']}-{summ_c['draws']}-{summ_c['losses']}) "
-        f"g {summ_c['goals_for']:3d}-{summ_c['goals_against']:3d} "
-        f"(KO {summ_c['kickoff_goals_for']}-{summ_c['kickoff_goals_against']}, "
-        f"OP {summ_c['open_play_goals_for']}-{summ_c['open_play_goals_against']}) "
-        f"[{time.perf_counter()-pm_t0:5.1f}s GPU]",
-        flush=True,
-    )
-    beh_line_c = format_behavioral_line(summ_c.get("behavioral") or {})
-    if beh_line_c:
-        print(f"      beh(Ag/Opp): {beh_line_c}", flush=True)
+    # Optional GPU-batched Chronos matchup (16 side-swapped 180s games in ~18s!)
+    if run_chronos_gpu:
+        pm_t0 = time.perf_counter()
+        c_anchor = anchor_cands["external_chronos"]
+        fxs_c = paired_games(cand_new, c_anchor, tournament_seed=TOURNAMENT_SEED, seed_pairs=args.seed_pairs)
+        recs_c = _run_chronos_gpu_fixtures(bundle_new, fxs_c, cand_new.policy_hash, REGULATION_SECONDS)
+        all_records.extend(recs_c)
+        summ_c = _summarize(recs_c)
+        matchup_summaries[f"{cand_new.name} vs {c_anchor.name}"] = summ_c
+        print(
+            f"  [{total_matchups:2d}/{total_matchups}] {cand_new.name} vs {c_anchor.name:36s}: "
+            f"{summ_c['winrate']*100:5.1f}% +- {summ_c['se']*100:4.1f}% "
+            f"({summ_c['wins']}-{summ_c['draws']}-{summ_c['losses']}) "
+            f"g {summ_c['goals_for']:3d}-{summ_c['goals_against']:3d} "
+            f"(KO {summ_c['kickoff_goals_for']}-{summ_c['kickoff_goals_against']}, "
+            f"OP {summ_c['open_play_goals_for']}-{summ_c['open_play_goals_against']}) "
+            f"[{time.perf_counter()-pm_t0:5.1f}s GPU]",
+            flush=True,
+        )
+        beh_line_c = format_behavioral_line(summ_c.get("behavioral") or {})
+        if beh_line_c:
+            print(f"      beh(Ag/Opp): {beh_line_c}", flush=True)
 
     wall_s = time.perf_counter() - t0
     nexto_hash = anchor_policy_hash(RLGYM_ANCHOR_NAME)
