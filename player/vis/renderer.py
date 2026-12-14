@@ -665,7 +665,10 @@ class RSVRenderer:
         """Render centered match banner (kickoff countdown, 0:00 keep-up, final result) in Agudo Broadcast HUD."""
         if not text:
             return
-        if self._goal_banner is not None and "SCORED" in text.upper():
+        # Never rasterize a redundant status banner for "SCORED" (render_goal_banner handles it cleanly!)
+        if "SCORED" in text.upper() and (
+            self._goal_banner is not None or getattr(state_manager, "goal_info", None) is not None
+        ):
             return
         bh = getattr(self, "_broadcast_hud", None)
         if bh is not None:
@@ -2726,8 +2729,25 @@ class RSVRenderer:
             else:
                 ty = min(5120.0 - min_out, float(target[1]))
             target = Vector3((float(target[0]), ty, max(85.0, float(target[2]))))
-            # Fixed wide prime lens (no zoom inside the goal recess — avoids dolly-zoom illusion on close goal posts!)
-            return pos, target, base_vfov, up_vec, kind
+            # Prime wide lens (64 deg) during normal play (zero dolly-zoom illusion!);
+            # smoothly widen +10 deg (74 deg) starting 0.80s before a confirmed goal so the cameraman
+            # captures the full goalmouth, shooter, keeper, and trailing defenders without missing anything!
+            des_vfov = base_vfov
+            look = getattr(state_manager, "director_lookahead", None)
+            in_goal_cel = (
+                getattr(state, "ball_hidden", False)
+                or getattr(state, "celebration_pos", None) is not None
+                or isinstance(getattr(state_manager, "goal_info", None), dict)
+            )
+            if in_goal_cel:
+                des_vfov = base_vfov + 10.0
+            elif isinstance(look, dict):
+                ug = look.get("upcoming_goal")
+                if ug is not None:
+                    dt_goal = float(ug[0]) - float(look.get("t", 0.0))
+                    if -0.10 <= dt_goal <= 0.80:
+                        des_vfov = base_vfov + 10.0
+            return pos, target, des_vfov, up_vec, kind
 
         # Overview / high_goal / boost_mid / boost_corner: ball + subtle lead + nearby battling cars
         aim_ball = ball_pos + lead
@@ -2814,15 +2834,16 @@ class RSVRenderer:
         cam_dir = safe_normalize(new_dir)
         self._op_dir = cam_dir
 
-        # Critically-damped cinema barrel optical zoom (slow, smooth, <= 8 deg/sec slew, never feels like dollying!)
-        omega_z = 2.0
+        # Critically-damped cinema barrel optical zoom (slow <= 8 deg/s on sideline cams;
+        # smooth <= 22 deg/s on goal_post so the +10 deg pre-goal widen completes cleanly by goal crossing!)
+        omega_z = 5.2 if kind == "goal_post" else 2.0
         f_z = 1.0 + 2.0 * dt * omega_z
         oo_z = omega_z * omega_z
         hoo_z = dt * oo_z
         hhoo_z = dt * hoo_z
         det_inv_z = 1.0 / (f_z + hhoo_z)
         cand_vfov = (self._op_vfov * f_z + self._op_vfov_vel * dt + des_vfov * hhoo_z) * det_inv_z
-        max_step = 8.0 * dt
+        max_step = (22.0 if kind == "goal_post" else 8.0) * dt
         delta_z = max(-max_step, min(max_step, cand_vfov - self._op_vfov))
         self._op_vfov += delta_z
         self._op_vfov_vel = (self._op_vfov_vel + (des_vfov - self._op_vfov) * hoo_z) * det_inv_z
@@ -4455,6 +4476,15 @@ class RSVRenderer:
                 from phys_hud import PhysHud
                 self._phys_hud = PhysHud(self.ctx)
             self._phys_hud.render(self.render_target, state, interp_ratio, spectated, width, height)
+        if bh is not None and self._goal_banner is None:
+            look = getattr(state_manager, "director_lookahead", None)
+            if isinstance(look, dict):
+                ug = look.get("upcoming_goal")
+                ugm = look.get("upcoming_goal_meta")
+                if ug is not None and ugm is not None:
+                    dt_g = float(ug[0]) - float(look.get("t", 0.0))
+                    if 0.35 <= dt_g <= 1.80:
+                        bh.prewarm_goal_banner(height, ugm[0], ugm[1], ugm[2], hud_scale=hud_scale)
         self.render_goal_banner(width, height, state)
         self.render_status_banner(width, height, getattr(state_manager, "hud_text", ""))
 

@@ -438,6 +438,7 @@ class MatchReplay:
     _segment_end_times: list[float] = field(default_factory=list, init=False, repr=False, compare=False)
     _goal_times: list[float] = field(default_factory=list, init=False, repr=False, compare=False)
     _goal_records: list[tuple[float, int | None, int]] = field(default_factory=list, init=False, repr=False, compare=False)
+    _goal_banner_meta: list[tuple[int, str, float]] = field(default_factory=list, init=False, repr=False, compare=False)
     _last_ball_state: tuple[float, float, float, float, float, float, bool, bool] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -482,8 +483,11 @@ class MatchReplay:
                             s_idx = p.slot_index
                             break
                 s_team = int(goal_cel.get("team", 0))
+                s_name = str(goal_cel.get("scorer") or "")
+                s_kph = float(goal_cel.get("speed_kph", 0.0) or 0.0)
                 self._goal_times.append(ft)
                 self._goal_records.append((ft, s_idx, s_team))
+                self._goal_banner_meta.append((s_team, s_name, s_kph))
             elif ball_hidden and not prev_hidden:
                 self._segment_end_times.append(ft)
             elif (not ball_hidden) and (not prev_hidden):
@@ -612,11 +616,14 @@ class MatchReplay:
 
             # Upcoming goal right at the end of this segment (within horizon)
             upcoming_goal: tuple[float, int | None, int] | None = None
+            upcoming_goal_meta: tuple[int, str, float] | None = None
             gi = bisect.bisect_right(self._goal_times, t - 1e-4)
             if gi < len(self._goal_records):
                 gt, gs_idx, gs_team = self._goal_records[gi]
                 if gt <= min(seg_end_t + 0.05, t + max(0.2, float(horizon))):
                     upcoming_goal = (gt, gs_idx, gs_team)
+                    if gi < len(self._goal_banner_meta):
+                        upcoming_goal_meta = self._goal_banner_meta[gi]
 
             return {
                 "t": t,
@@ -627,6 +634,7 @@ class MatchReplay:
                 "prev_touchers": prev_touchers,
                 "upcoming_touches": upcoming,
                 "upcoming_goal": upcoming_goal,
+                "upcoming_goal_meta": upcoming_goal_meta,
                 "seed": self.seed,
             }
 

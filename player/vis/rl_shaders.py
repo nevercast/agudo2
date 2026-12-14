@@ -1307,7 +1307,8 @@ out float v_seed;           // >= 0: flame puff (noisy, ragged edge) with this s
 void main() {
     vec4 cp = m_vp * vec4(in_pos, 1.0);
     gl_Position = cp;
-    gl_PointSize = clamp(abs(in_size) * pxScale / max(cp.w, 1.0), 1.0, 1024.0);
+    // Cap point-sprite diameter at 320 px (prevents 1024x1024x96 MSAA fill-rate bombs on close goal explosions!)
+    gl_PointSize = clamp(abs(in_size) * pxScale / max(cp.w, 1.0), 1.0, 320.0);
     v_col = in_col;
     v_seed = in_size < 0.0 ? fract(sin(dot(in_pos.xy, vec2(12.9898, 78.233)) + in_pos.z) * 43758.5453) * 97.0 : -1.0;
 }

@@ -1200,6 +1200,17 @@ def test_optical_dof_and_engine_block_continuity():
     gp_p2, _, gp_vf2, _ = r._compute_field_camera(st, 1.0, "goal_post_orange_r", 1.0 / 60.0)
     assert (gp_p2 - gp_p1).length < 1e-5 and abs(gp_vf2 - gp_vf1) < 1e-5
 
+    # Active in-goal camera smoothly widens +10 deg when an upcoming goal is 0.6-0.8s away
+    import state_manager as _sm
+    prev_lk = getattr(_sm, "director_lookahead", None)
+    try:
+        _sm.director_lookahead = {"t": 10.0, "upcoming_goal": (10.65, 0, 0)}
+        for _ in range(42):
+            _, _, gp_vf_wide, _ = r._compute_field_camera(st, 1.0, "goal_post_orange_r", 1.0 / 60.0)
+        assert gp_vf_wide >= gp_vf1 + 8.5, f"Expected +10 deg pre-goal widen, got {gp_vf1:.1f} -> {gp_vf_wide:.1f}"
+    finally:
+        _sm.director_lookahead = prev_lk
+
     # Config gfx_dof=0 disables DoF cleanly
     r.config.gfx_dof = 0
     r.camera_preset = "goal_post_orange_r"

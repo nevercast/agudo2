@@ -985,22 +985,22 @@ class FX:
         self.shells.append([pos.copy(), -0.10 / v, 0.85 / v, 60.0, 1150.0, col.copy(), 0.7])
         # the plasma cloud: big soft glowing billows in the team colour thrown out of the core, braking hard and
         # swelling, so the burst has a body that lingers and slowly fades after the shock has passed
-        nb = 70
+        nb = 24
         d = self._rand_dirs(nb)
         d[:, 1] -= 1.1 * np.sign(pos[1])                      # out of the goal mouth, into the field
         d[:, 2] = np.abs(d[:, 2]) * 0.8 + 0.25
         d /= np.linalg.norm(d, axis=1, keepdims=True)
         self.add.spawn(np.repeat(pos[None, :], nb, 0) + d * 60.0, d * rng.uniform(900 * v, 2400 * v, (nb, 1)),
-                       rng.uniform(1.2 / v, 2.0 / v, nb), rng.uniform(220, 380, nb), rng.uniform(650, 950, nb),
-                       np.array([*(0.25 * hot + 0.75 * col), 0.20], "f4"), np.array([*col, 0.0], "f4"), drag=1.7 * v)
+                       rng.uniform(1.2 / v, 2.0 / v, nb), rng.uniform(220, 360, nb), rng.uniform(560, 820, nb),
+                       np.array([*(0.25 * hot + 0.75 * col), 0.30], "f4"), np.array([*col, 0.0], "f4"), drag=1.7 * v)
         # a second, hotter, inner billow layer (white-hot heart of the cloud)
-        ni = 24
+        ni = 10
         d = self._rand_dirs(ni)
         self.add.spawn(np.repeat(pos[None, :], ni, 0), d * rng.uniform(150 * v, 500 * v, (ni, 1)),
-                       rng.uniform(0.5 / v, 0.9 / v, ni), rng.uniform(120, 200, ni), rng.uniform(300, 420, ni),
-                       np.array([*hot, 0.35], "f4"), np.array([*col, 0.0], "f4"), drag=3.0 * v)
+                       rng.uniform(0.5 / v, 0.9 / v, ni), rng.uniform(120, 190, ni), rng.uniform(280, 380, ni),
+                       np.array([*hot, 0.42], "f4"), np.array([*col, 0.0], "f4"), drag=3.0 * v)
         # glittering embers left hanging in the cloud, drifting down and twinkling out after the burst
-        ne = 140
+        ne = 64
         d = self._rand_dirs(ne)
         d[:, 1] -= 0.9 * np.sign(pos[1])
         d /= np.linalg.norm(d, axis=1, keepdims=True)
@@ -1011,7 +1011,7 @@ class FX:
         self.ring(gp, (0, 0, 1), 80.0, 1700.0, 0.8 / v, 0.05, (*col, 0.9), core=tuple(hot))
         # light rays out of the core
         # energy sparks riding the shock front: one speed band so they stay on the sphere, white-hot -> team colour
-        n = 260
+        n = 120
         d = self._rand_dirs(n)
         self.add.spawn(np.repeat(pos[None, :], n, 0) + d * 60.0, d * rng.uniform(2300 * v, 2700 * v, (n, 1)),
                        rng.uniform(0.60 / v, 0.80 / v, n), rng.uniform(26, 38, n), 8.0,

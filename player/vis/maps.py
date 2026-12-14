@@ -25,7 +25,7 @@ TITLE = {
     "space": "Orbit",
     "obsidian": "Agudo Obsidian",
 }
-SCENE_VERSION = 25
+SCENE_VERSION = 26
 
 
 def _n(v):
@@ -650,8 +650,8 @@ def _curved_stand(g, eggs, s, rng, team_col, team_dark, amax=0.235, Lc=30000.0, 
         g.quads((*p[0], z_walk), (*p[1], z_walk), (*p[2], z_walk), (*p[3], z_walk), (0.30, 0.30, 0.32))
         f0, f1 = _arc_pt(C, s, rf, a0), _arc_pt(C, s, rf, a1)
         g.quads((*f0, z_walk), (*f1, z_walk), (*f1, z_walk + 520), (*f0, z_walk + 520), white)
-        g.quads((*_arc_pt(C, s, rf - 4, a0), z_walk + 300), (*_arc_pt(C, s, rf - 4, a1), z_walk + 300),
-                (*_arc_pt(C, s, rf - 4, a1), z_walk + 380), (*_arc_pt(C, s, rf - 4, a0), z_walk + 380), team_col, 1.8, 7)
+        g.quads((*_arc_pt(C, s, rf - 22, a0), z_walk + 300), (*_arc_pt(C, s, rf - 22, a1), z_walk + 300),
+                (*_arc_pt(C, s, rf - 22, a1), z_walk + 380), (*_arc_pt(C, s, rf - 22, a0), z_walk + 380), team_col, 1.8, 7)
     prof.append((r1, rf, z_walk + 520.0))
     r2, z2 = tier(rf, z_walk + 520.0, 18, 125.0, 100.0, z_walk)
     # back wall
@@ -1420,12 +1420,14 @@ def _obsidian_stand(g, eggs, side, rng, accent_col, fans=0):
             g.quads((*b0, z_floor), (*b1, z_floor), (*b1, z_start + rows * rise), (*b0, z_start + rows * rise), obsidian)
         return r_end, z_start + rows * rise
 
-    # Lower pitchside luminous molten/cobalt wall ribbon (reflected in the wet pitch puddles!)
+    # Lower pitchside luminous molten/cobalt wall ribbon (non-coplanar + proud of backing wall to prevent Z-fighting!)
     for i in range(NS):
         a0, a1 = A[i], A[i + 1]
         p0, p1 = _arc_pt(C, s, R0 - 25.0, a0), _arc_pt(C, s, R0 - 25.0, a1)
-        g.quads((*p0, -60.0), (*p1, -60.0), (*p1, 210.0), (*p0, 210.0), obsidian)
-        g.quads((*p0, 88.0), (*p1, 88.0), (*p1, 142.0), (*p0, 142.0), accent_col, 2.5, 7)
+        r0_, r1_ = _arc_pt(C, s, R0 - 38.0, a0), _arc_pt(C, s, R0 - 38.0, a1)
+        g.quads((*p0, -60.0), (*p1, -60.0), (*p1, 88.0), (*p0, 88.0), obsidian)
+        g.quads((*p0, 142.0), (*p1, 142.0), (*p1, 210.0), (*p0, 210.0), obsidian)
+        g.quads((*r0_, 88.0), (*r1_, 88.0), (*r1_, 142.0), (*r0_, 142.0), accent_col, 2.5, 7)
 
     r1, z1 = tier(R0, 0.0, 15, 120.0, 78.0, -60.0)
     z_walk = z1 + 120.0
@@ -1436,13 +1438,13 @@ def _obsidian_stand(g, eggs, side, rng, accent_col, fans=0):
         g.quads((*p[0], z_walk), (*p[1], z_walk), (*p[2], z_walk), (*p[3], z_walk), carbon)
         f0, f1 = _arc_pt(C, s, rf, a0), _arc_pt(C, s, rf, a1)
         g.quads((*f0, z_walk), (*f1, z_walk), (*f1, z_walk + 540), (*f0, z_walk + 540), obsidian)
-        # Dual glowing cyber stadium fascia bands + brushed-silver trim rail
-        g.quads((*_arc_pt(C, s, rf - 4, a0), z_walk + 435), (*_arc_pt(C, s, rf - 4, a1), z_walk + 435),
-                (*_arc_pt(C, s, rf - 4, a1), z_walk + 480), (*_arc_pt(C, s, rf - 4, a0), z_walk + 480), silver, 0.0, 5)
-        g.quads((*_arc_pt(C, s, rf - 6, a0), z_walk + 315), (*_arc_pt(C, s, rf - 6, a1), z_walk + 315),
-                (*_arc_pt(C, s, rf - 6, a1), z_walk + 390), (*_arc_pt(C, s, rf - 6, a0), z_walk + 390), accent_col, 2.6, 7)
-        g.quads((*_arc_pt(C, s, rf - 6, a0), z_walk + 215), (*_arc_pt(C, s, rf - 6, a1), z_walk + 215),
-                (*_arc_pt(C, s, rf - 6, a1), z_walk + 252), (*_arc_pt(C, s, rf - 6, a0), z_walk + 252), accent_col, 1.9, 7)
+        # Dual glowing cyber stadium fascia bands + brushed-silver trim rail (22-26 uu proud for clean 24-bit Z!)
+        g.quads((*_arc_pt(C, s, rf - 22, a0), z_walk + 435), (*_arc_pt(C, s, rf - 22, a1), z_walk + 435),
+                (*_arc_pt(C, s, rf - 22, a1), z_walk + 480), (*_arc_pt(C, s, rf - 22, a0), z_walk + 480), silver, 0.0, 5)
+        g.quads((*_arc_pt(C, s, rf - 26, a0), z_walk + 315), (*_arc_pt(C, s, rf - 26, a1), z_walk + 315),
+                (*_arc_pt(C, s, rf - 26, a1), z_walk + 390), (*_arc_pt(C, s, rf - 26, a0), z_walk + 390), accent_col, 2.6, 7)
+        g.quads((*_arc_pt(C, s, rf - 26, a0), z_walk + 215), (*_arc_pt(C, s, rf - 26, a1), z_walk + 215),
+                (*_arc_pt(C, s, rf - 26, a1), z_walk + 252), (*_arc_pt(C, s, rf - 26, a0), z_walk + 252), accent_col, 1.9, 7)
     prof.append((r1, rf, z_walk + 540.0))
     r2, z2 = tier(rf, z_walk + 540.0, 17, 125.0, 100.0, z_walk)
 
