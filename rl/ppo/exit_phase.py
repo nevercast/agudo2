@@ -1428,8 +1428,18 @@ class ExItPhaseOrchestrator:
         for anc in anchors:
             if "ripple" in str(anc).strip().lower():
                 raise ValueError(f"Held-out Ripple ({anc!r}) is strictly forbidden in ExIt gating!")
-        from rl.eval.external import load_external_bot
-        from rl.eval.runner import eval_head_to_head
+        from rl.eval.bots import ChronosBot, EntityTxPolicy, LondonBot, NextoBot
+        from rl.eval.runner import run_match_1v1_native_cadence
+
+        def _wrap_in_memory(model: ActorCriticEntityTx, name: str, temp: float) -> EntityTxPolicy:
+            pol = EntityTxPolicy.__new__(EntityTxPolicy)
+            pol.device = self.device
+            pol.model = model
+            pol.is_factored = bool(getattr(model, "is_factored", False))
+            pol.temperature = max(0.0, float(temp))
+            pol.deterministic = bool(pol.temperature <= 0.0)
+            pol.name = name
+            return pol
 
         pre_model = ActorCriticEntityTx(post_model.cfg).to(self.device)
         pre_model.load_state_dict(post_model.state_dict())
@@ -1437,6 +1447,12 @@ class ExItPhaseOrchestrator:
         pre_model.eval()
         post_model.eval()
 
+        eval_temp = max(0.0, float(getattr(self.exit_cfg, "eval_temp", 0.0)))
+        post_pol = _wrap_in_memory(post_model, "exit_post", eval_temp)
+        pre_pol = _wrap_in_memory(pre_model, "exit_pre", eval_temp)
+
+        tp = self.repo_root / "third_party_bots"
+        meshes_dir = self._resolve_collision_meshes_dir()
         seed_pairs = max(1, int(getattr(self.exit_cfg, "eval_external_seed_pairs", 4)))
         reg_s = float(self.exit_cfg.eval_regulation_seconds)
         base_seed = int(self._np_rng.integers(1, 2**30))
@@ -1445,29 +1461,42 @@ class ExItPhaseOrchestrator:
         n_anc = 0
 
         for anc_name in anchors:
-            bot = load_external_bot(str(anc_name).strip().lower(), device="cpu")
-            r_post = eval_head_to_head(
-                post_model,
-                bot,
-                team_size=1,
-                seed_pairs=seed_pairs,
-                regulation_seconds=reg_s,
-                base_seed=base_seed,
-                device=self.device,
-                temp=0.0,
-            )
-            r_pre = eval_head_to_head(
-                pre_model,
-                bot,
-                team_size=1,
-                seed_pairs=seed_pairs,
-                regulation_seconds=reg_s,
-                base_seed=base_seed,
-                device=self.device,
-                temp=0.0,
-            )
-            post_op_gd += float(r_post.open_play_goals_for - r_post.open_play_goals_against) / float(max(r_post.games, 1))
-            pre_op_gd += float(r_pre.open_play_goals_for - r_pre.open_play_goals_against) / float(max(r_pre.games, 1))
+            key = str(anc_name).strip().lower()
+            if key == "nexto":
+                bot = NextoBot(tp / "nexto" / "nexto-model.pt", device="cpu")
+            elif key == "london":
+                bot = LondonBot(tp / "redd", device="cpu")
+            elif key == "chronos":
+                bot = ChronosBot(tp / "chronos", device="cpu")
+            else:
+                raise ValueError(f"Unsupported external ExIt gate anchor: {anc_name!r} (allowed: nexto, london, chronos)")
+
+            p_diff = 0
+            q_diff = 0
+            n_games = 2 * seed_pairs
+            for sp in range(seed_pairs):
+                sd = base_seed + sp * 997
+                # Side 1: Agudo blue vs External orange
+                m_post_b = run_match_1v1_native_cadence(
+                    post_pol, bot, seed=sd, regulation_seconds=reg_s, collision_meshes_dir=meshes_dir
+                )
+                m_pre_b = run_match_1v1_native_cadence(
+                    pre_pol, bot, seed=sd, regulation_seconds=reg_s, collision_meshes_dir=meshes_dir
+                )
+                p_diff += int(m_post_b["blue_open_play_goals"]) - int(m_post_b["orange_open_play_goals"])
+                q_diff += int(m_pre_b["blue_open_play_goals"]) - int(m_pre_b["orange_open_play_goals"])
+                # Side 2: External blue vs Agudo orange
+                m_post_o = run_match_1v1_native_cadence(
+                    bot, post_pol, seed=sd, regulation_seconds=reg_s, collision_meshes_dir=meshes_dir
+                )
+                m_pre_o = run_match_1v1_native_cadence(
+                    bot, pre_pol, seed=sd, regulation_seconds=reg_s, collision_meshes_dir=meshes_dir
+                )
+                p_diff += int(m_post_o["orange_open_play_goals"]) - int(m_post_o["blue_open_play_goals"])
+                q_diff += int(m_pre_o["orange_open_play_goals"]) - int(m_pre_o["blue_open_play_goals"])
+
+            post_op_gd += float(p_diff) / float(max(n_games, 1))
+            pre_op_gd += float(q_diff) / float(max(n_games, 1))
             n_anc += 1
 
         del pre_model
