@@ -1126,6 +1126,17 @@ def test_broadcast_camera_operator_rules_and_telephoto_zoom():
     vis_ok, n_cars_vis, _ = r._dir_field_cam_visibility(st, 1.0, "boost_mid_l", focus_car_idx=0)
     assert vis_ok and n_cars_vis == 0
 
+    # 5) Strict high_goal_* eligibility: middle half of X (|x| <= 2048), off walls/corners, moving TOWARD that goal only
+    assert r._dir_high_goal_eligible(Vector3((400.0, 2600.0, 320.0)), Vector3((120.0, 950.0, 0.0))) == "high_goal_orange"
+    assert r._dir_high_goal_eligible(Vector3((-600.0, -2400.0, 220.0)), Vector3((-100.0, -800.0, 0.0))) == "high_goal_blue"
+    # Reject: moving AWAY from goal
+    assert r._dir_high_goal_eligible(Vector3((400.0, 2600.0, 320.0)), Vector3((0.0, -600.0, 0.0))) is None
+    # Reject: outside middle half of X (near side walls / corners)
+    assert r._dir_high_goal_eligible(Vector3((2400.0, 2600.0, 320.0)), Vector3((0.0, 900.0, 0.0))) is None
+    assert r._dir_high_goal_eligible(Vector3((2000.0, 4950.0, 320.0)), Vector3((0.0, 900.0, 0.0))) is None
+    # Reject: purely sideways motion (not heading toward goal)
+    assert r._dir_high_goal_eligible(Vector3((200.0, 2600.0, 320.0)), Vector3((1200.0, 200.0, 0.0))) is None
+
 
 def test_optical_dof_and_engine_block_continuity():
     """Verify optical focal-length DoF scaling/gating/render + continuous 2048-frame engine synthesis."""

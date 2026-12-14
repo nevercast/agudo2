@@ -3199,6 +3199,30 @@ class RSVRenderer:
             return "boost_blue_l" if bx <= 0.0 else "boost_blue_r"
         return "boost_orange_l" if bx <= 0.0 else "boost_orange_r"
 
+    @staticmethod
+    def _dir_high_goal_eligible(ball_pos: Vector3, ball_vel: Vector3) -> str | None:
+        """Return 'high_goal_blue' / 'high_goal_orange' ONLY when the ball is in the middle half of X,
+        off walls/corners, in the defending half, and actively heading TOWARD that goal (never moving away!)."""
+        bx, by, bz = float(ball_pos[0]), float(ball_pos[1]), float(ball_pos[2])
+        bvx, bvy = float(ball_vel[0]), float(ball_vel[1])
+        # Strictly inside middle half of field width (|x| <= 2048), clear of side walls, corners, and ceiling
+        if abs(bx) > 2048.0:
+            return None
+        if abs(bx) + abs(by) > 6800.0:
+            return None
+        if not (1200.0 <= abs(by) <= 4650.0):
+            return None
+        if bz > 1150.0:
+            return None
+        # Ball must be actively moving TOWARD that goal (not sideways, not stationary, NEVER moving away!)
+        if by < 0.0:
+            if bvy <= -260.0 and abs(bvy) >= 0.45 * abs(bvx):
+                return "high_goal_blue"
+        else:
+            if bvy >= 260.0 and abs(bvy) >= 0.45 * abs(bvx):
+                return "high_goal_orange"
+        return None
+
     def _dir_shot_danger_team(self, ball_pos: Vector3, ball_vel: Vector3) -> int:
         """Return defending team (0=Blue, 1=Orange) if ball is fast and heading into their goal mouth, else -1."""
         bvx, bvy = float(ball_vel[0]), float(ball_vel[1])
@@ -3440,13 +3464,22 @@ class RSVRenderer:
                 self._dir_switch_to(now, preset=gp_cam)
                 return
 
-        # Enforce dwell hysteresis: hold field cams smoothly for >= MIN_FIELD_DWELL (unless ball leaves view)
+        # Enforce dwell hysteresis: hold field cams smoothly for >= MIN_FIELD_DWELL (unless ball leaves view,
+        # or on fixed high_goal_* if the ball clears away from the goal or out to the walls/corners!)
         if on_field_cam:
             cur_vis_ok, cur_vis_cars, _ = self._dir_field_cam_visibility(state, interp_ratio, self.camera_preset)
-            if not field_expired and field_elapsed < MIN_FIELD_DWELL and cur_vis_ok and cur_vis_cars >= 1:
-                return
-            if not field_expired and cur_vis_ok and cur_vis_cars >= 1 and dwell < MIN_FIELD_DWELL:
-                return
+            high_goal_lost = False
+            if self.camera_preset in ("high_goal_blue", "high_goal_orange") and field_elapsed >= 0.90:
+                sgn = -1.0 if self.camera_preset == "high_goal_blue" else 1.0
+                bx_, by_ = float(ball_pos[0]), float(ball_pos[1])
+                bvy_ = float(ball_vel[1])
+                if (sgn * bvy_ < -320.0) or (abs(bx_) > 2450.0) or (sgn * by_ < 800.0):
+                    high_goal_lost = True
+            if not high_goal_lost:
+                if not field_expired and field_elapsed < MIN_FIELD_DWELL and cur_vis_ok and cur_vis_cars >= 1:
+                    return
+                if not field_expired and cur_vis_ok and cur_vis_cars >= 1 and dwell < MIN_FIELD_DWELL:
+                    return
         elif (not cur_car_demoed) and dwell < MIN_CAR_DWELL:
             return
 
@@ -3495,9 +3528,10 @@ class RSVRenderer:
         ball_spd = ball_vel.length
         if (not on_field_cam) and field_cooldown_ok and (not cur_car_demoed):
             cand_field: str | None = None
-            # High aerial / backboard play near either box -> High Mid Above Goal
-            if float(ball_pos[2]) > 700.0 and abs(float(ball_pos[1])) > 1750.0:
-                cand_field = "high_goal_blue" if float(ball_pos[1]) < 0.0 else "high_goal_orange"
+            # Central attacking play heading directly toward a goal (middle half of X, off walls/corners, never away!)
+            hg_cand = self._dir_high_goal_eligible(ball_pos, ball_vel)
+            if hg_cand is not None:
+                cand_field = hg_cand
             # 50/50 contest -> occasionally frame from nearest big boost pad (~35% deterministic)
             elif is_50_50 and next_touch_dt is not None and next_touch_dt <= 0.90:
                 h_val = (match_seed * 31 + int(round(vid_t * 2.0)) * 17) % 10
