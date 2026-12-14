@@ -216,7 +216,7 @@ class TelemetryDB:
         *,
         max_read_conns: int = 3,
         cache_kb: int = 12000,
-        counts_ttl_s: float = 30.0,
+        counts_ttl_s: float = 120.0,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -229,6 +229,7 @@ class TelemetryDB:
         self._write_conn: sqlite3.Connection | None = None
         self._counts_ttl_s = max(0.0, float(counts_ttl_s))
         self._counts_cache: tuple[float, dict[str, int]] | None = None
+        self._counts_refreshing = False
         self._counts_lock = threading.Lock()
         self._init_schema()
 
@@ -462,14 +463,7 @@ class TelemetryDB:
                 src_conn.close()
         return dst
 
-    def table_counts(self, *, force_refresh: bool = False) -> dict[str, int]:
-        now = time.monotonic()
-        if not force_refresh and self._counts_ttl_s > 0.0:
-            with self._counts_lock:
-                if self._counts_cache is not None:
-                    cached_at, cached_vals = self._counts_cache
-                    if (now - cached_at) < self._counts_ttl_s:
-                        return dict(cached_vals)
+    def _compute_table_counts_sync(self) -> dict[str, int]:
         tables = (
             "runs",
             "checkpoints",
@@ -489,3 +483,41 @@ class TelemetryDB:
             with self._counts_lock:
                 self._counts_cache = (time.monotonic(), dict(out))
         return out
+
+    def warm_counts_async(self) -> None:
+        """Kick off a single non-blocking background refresh of table_counts()."""
+        if self._closed:
+            return
+        with self._counts_lock:
+            if self._counts_refreshing:
+                return
+            self._counts_refreshing = True
+
+        def _worker() -> None:
+            try:
+                if not self._closed:
+                    self._compute_table_counts_sync()
+            except Exception:
+                pass
+            finally:
+                with self._counts_lock:
+                    self._counts_refreshing = False
+
+        threading.Thread(target=_worker, daemon=True, name="agudo-counts-refresh").start()
+
+    def table_counts(self, *, force_refresh: bool = False) -> dict[str, int]:
+        """Return table counts using stale-while-revalidate so HTTP routes never stall on huge COUNT(*)."""
+        now = time.monotonic()
+        if not force_refresh and self._counts_ttl_s > 0.0:
+            cached_vals: dict[str, int] | None = None
+            is_stale = False
+            with self._counts_lock:
+                if self._counts_cache is not None:
+                    cached_at, vals = self._counts_cache
+                    cached_vals = dict(vals)
+                    is_stale = (now - cached_at) >= self._counts_ttl_s
+            if cached_vals is not None:
+                if is_stale:
+                    self.warm_counts_async()
+                return cached_vals
+        return self._compute_table_counts_sync()

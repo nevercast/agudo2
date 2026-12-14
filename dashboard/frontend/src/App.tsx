@@ -65,36 +65,67 @@ export const App: React.FC = () => {
     checkAuth();
   }, [checkAuth]);
 
-  const loadRunsAndAlerts = useCallback(async () => {
+  const loadSettings = useCallback(async () => {
     if (!auth?.authenticated) return;
     try {
-      const [runsRes, evRes, rulesRes, cfgRes] = await Promise.all([
-        api.listRuns(includeScratch),
-        api.listAlertEvents(false),
-        api.listAlertRules(),
-        api.getSettings(),
-      ]);
-      setRuns(runsRes.runs);
-      setScratchHiddenCount(runsRes.scratch_hidden_count);
-      setAlertEvents(evRes.events);
-      setUnreadAlerts(evRes.unread_count);
-      setAlertRules(rulesRes.rules);
+      const cfgRes = await api.getSettings();
       setSettings(cfgRes);
-      setLastSyncedAt(runsRes.synced_at);
+    } catch {
+      // Non-blocking: settings drawer will retry when opened
+    }
+  }, [auth?.authenticated]);
+
+  useEffect(() => {
+    if (auth?.authenticated) {
+      loadSettings();
+    }
+  }, [auth?.authenticated, loadSettings]);
+
+  useEffect(() => {
+    if (settingsOpen && auth?.authenticated) {
+      loadSettings();
+    }
+  }, [settingsOpen, auth?.authenticated, loadSettings]);
+
+  const loadRunsAndAlerts = useCallback(async () => {
+    if (!auth?.authenticated) return;
+    const [runsRes, evRes, rulesRes] = await Promise.allSettled([
+      api.listRuns(includeScratch),
+      api.listAlertEvents(false),
+      api.listAlertRules(),
+    ]);
+
+    const unauthorized = [runsRes, evRes, rulesRes].some(
+      (r) => r.status === 'rejected' && (r.reason as Error & { status?: number })?.status === 401
+    );
+    if (unauthorized) {
+      setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+      return;
+    }
+
+    if (runsRes.status === 'fulfilled') {
+      const data = runsRes.value;
+      setRuns(data.runs);
+      setScratchHiddenCount(data.scratch_hidden_count);
+      setLastSyncedAt(data.synced_at);
       setErrorBanner(null);
 
       setSelectedRunIds((prev) => {
-        const valid = prev.filter((id) => runsRes.runs.some((r) => r.run_id === id));
+        const valid = prev.filter((id) => data.runs.some((r) => r.run_id === id));
         if (valid.length > 0) return valid;
-        return runsRes.runs.length > 0 ? [runsRes.runs[0].run_id] : [];
+        return data.runs.length > 0 ? [data.runs[0].run_id] : [];
       });
-    } catch (err) {
-      const e = err as Error & { status?: number };
-      if (e.status === 401) {
-        setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
-      } else {
-        setErrorBanner(e.message);
-      }
+    } else {
+      const msg = runsRes.reason instanceof Error ? runsRes.reason.message : String(runsRes.reason);
+      setErrorBanner(msg);
+    }
+
+    if (evRes.status === 'fulfilled') {
+      setAlertEvents(evRes.value.events);
+      setUnreadAlerts(evRes.value.unread_count);
+    }
+    if (rulesRes.status === 'fulfilled') {
+      setAlertRules(rulesRes.value.rules);
     }
   }, [auth?.authenticated, includeScratch]);
 
