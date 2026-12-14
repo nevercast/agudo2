@@ -85,6 +85,7 @@ def test_critic_refine_preserves_pointers_and_actor_frozen(tmp_path: Path) -> No
 
     # Populate .grad buffers via 1 PPO update (mimics Policy-Phase CUDA graph state)
     slot = RolloutSlot(steps=4, num_players=4, device=torch.device("cpu"), compact_obs=False)
+    slot.reset()
     assert slot.entities is not None and slot.horizon_entities is not None
     slot.entities.normal_(0.0, 0.2)
     slot.horizon_entities.normal_(0.0, 0.2)
@@ -93,6 +94,8 @@ def test_critic_refine_preserves_pointers_and_actor_frozen(tmp_path: Path) -> No
     slot.action_mask.fill_(1)
     slot.actions.zero_()
     slot.log_probs.fill_(-4.5)
+    slot.rewards.zero_()
+    slot.terminals.zero_()
     slot.rewards[-1, :, 0] = 1.0
     slot.terminals[-1, :] = 1
     slot.active_players = 4
