@@ -147,9 +147,21 @@ RLGYM_ANCHOR_ELO_BY_MODE: dict[str, float] = {
     "3v3": 1512.0,
 }
 
+# Calibrated RLGym-scale fallback anchor when saturated external_nexto is omitted
+RLGYM_RIPPLE_ANCHOR_NAME = "external_ripple"
+RLGYM_RIPPLE_ANCHOR_ELO_BY_MODE: dict[str, float] = {
+    "1v1": 1398.7,
+    "2v2": 2243.1,
+    "3v3": 2085.0,
+}
+
 
 def anchor_elo_for_mode(mode: str = "1v1", default: float = 1102.0) -> float:
     return RLGYM_ANCHOR_ELO_BY_MODE.get(mode.strip().lower(), default)
+
+
+def ripple_anchor_elo_for_mode(mode: str = "1v1", default: float = 1398.7) -> float:
+    return RLGYM_RIPPLE_ANCHOR_ELO_BY_MODE.get(mode.strip().lower(), default)
 
 
 def fit_bradley_terry(

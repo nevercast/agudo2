@@ -36,7 +36,14 @@ from rl.eval.behavioral_metrics import (
     format_behavioral_line,
 )
 from rl.eval.bots import ChronosBot, EntityTxPolicy, GalactusBot, NextoBot, policy_act_controls
-from rl.eval.domain import Candidate, anchor_elo_for_mode, fit_bradley_terry
+from rl.eval.domain import (
+    RLGYM_ANCHOR_NAME,
+    RLGYM_RIPPLE_ANCHOR_NAME,
+    Candidate,
+    anchor_elo_for_mode,
+    fit_bradley_terry,
+    ripple_anchor_elo_for_mode,
+)
 from rl.eval.ripple import RIPPLE_TICK_SKIP, RippleActionMode, RippleBot
 from rl.eval.runner import policy_cadence
 from sim_core import TERMINAL_NORMAL, make_sim_group
@@ -448,7 +455,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--opponents",
         nargs="+",
-        default=["nexto", "ripple"],
+        default=["ripple", "galactus", "chronos"],
         choices=["nexto", "ripple", "galactus", "chronos"],
     )
     ap.add_argument("--modes", nargs="+", type=int, default=[1, 2, 3], choices=[1, 2, 3])
@@ -591,8 +598,16 @@ def main(argv: list[str] | None = None) -> None:
             matchup_summaries[key] = _summarize_matchup(sub)
 
         bt_elos: dict[str, dict[str, float]] = {}
-        if "external_nexto" in players_set and len(players_set) >= 2:
-            anchor_elo = anchor_elo_for_mode(mk)
+        bt_anchor_name = None
+        bt_anchor_elo = 0.0
+        if RLGYM_ANCHOR_NAME in players_set and len(players_set) >= 2:
+            bt_anchor_name = RLGYM_ANCHOR_NAME
+            bt_anchor_elo = anchor_elo_for_mode(mk)
+        elif RLGYM_RIPPLE_ANCHOR_NAME in players_set and len(players_set) >= 2:
+            bt_anchor_name = RLGYM_RIPPLE_ANCHOR_NAME
+            bt_anchor_elo = ripple_anchor_elo_for_mode(mk)
+
+        if bt_anchor_name is not None:
             bt_cands = [
                 Candidate(
                     policy_hash=pname,
@@ -600,15 +615,15 @@ def main(argv: list[str] | None = None) -> None:
                     step=0,
                     source_run_id=pname,
                     kind="external" if pname.startswith("external_") else "checkpoint",
-                    anchor=(pname == "external_nexto"),
+                    anchor=(pname == bt_anchor_name),
                 )
                 for pname in sorted(players_set)
             ]
             bt = fit_bradley_terry(
                 bt_cands,
                 bt_games,
-                anchor_hash="external_nexto",
-                anchor_elo=anchor_elo,
+                anchor_hash=bt_anchor_name,
+                anchor_elo=bt_anchor_elo,
             )
             for pname, info in bt.items():
                 bt_elos[pname] = {
@@ -618,12 +633,19 @@ def main(argv: list[str] | None = None) -> None:
                 }
 
         by_mode[mk] = {
+            "anchor_name": bt_anchor_name or RLGYM_ANCHOR_NAME,
+            "anchor_elo": bt_anchor_elo if bt_anchor_name else anchor_elo_for_mode(mk),
             "anchor_nexto_elo": anchor_elo_for_mode(mk),
             "bt_elos": bt_elos,
             "matchups": matchup_summaries,
         }
 
-        print(f"\n=== {mk} SUMMARY (anchored Nexto={anchor_elo_for_mode(mk):.0f}) ===", flush=True)
+        hdr_anchor = (
+            f"Nexto={bt_anchor_elo:.0f}"
+            if bt_anchor_name == RLGYM_ANCHOR_NAME
+            else f"Ripple={bt_anchor_elo:.1f}"
+        )
+        print(f"\n=== {mk} SUMMARY (anchored {hdr_anchor}) ===", flush=True)
         for key, s in matchup_summaries.items():
             print(
                 f"  {key:38s} | WR={s['winrate']*100:5.1f}%±{s['se']*100:4.1f}% "

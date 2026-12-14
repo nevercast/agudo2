@@ -47,6 +47,7 @@ from rl.eval.bots import (
     ElementBot,
     EntityTxPolicy,
     EvalPolicy,
+    GalactusBot,
     LondonBot,
     NectoBot,
     NextoBot,
@@ -54,11 +55,13 @@ from rl.eval.bots import (
 )
 from rl.eval.domain import (
     RLGYM_ANCHOR_NAME,
+    RLGYM_RIPPLE_ANCHOR_NAME,
     Candidate,
     anchor_elo_for_mode,
     anchor_policy_hash,
     fit_bradley_terry,
     paired_games,
+    ripple_anchor_elo_for_mode,
     tournament_id,
 )
 from rl.eval.ledger import GauntletLedger
@@ -73,16 +76,25 @@ POOL_ID = "gen4-8anchor-full-1v1"
 REGULATION_SECONDS = 180.0
 TOURNAMENT_SEED = 20260905
 
-CPU_7_ANCHORS = [
+LEGACY_SATURATED_ANCHORS = [
     ("cheese_atba_shooter", "cheese"),
     ("external_tensorbot", "external"),
     ("external_element", "external"),
     ("external_necto", "external"),
     ("external_nexto", "external"),
     ("external_london", "external"),
-    ("external_ripple", "external"),
 ]
+ACTIVE_CPU_ANCHORS = [
+    ("external_ripple", "external"),
+    ("external_galactus", "external"),
+]
+ACTIVE_FRONTIER_ANCHORS = [*ACTIVE_CPU_ANCHORS, ("external_chronos", "external")]
+
+# Full legacy + frontier anchor roster (used when --include-legacy-anchors is set)
+CPU_7_ANCHORS = [*LEGACY_SATURATED_ANCHORS, ("external_ripple", "external")]
+CPU_8_ANCHORS = [*LEGACY_SATURATED_ANCHORS, *ACTIVE_CPU_ANCHORS]
 ALL_8_ANCHORS = [*CPU_7_ANCHORS, ("external_chronos", "external")]
+ALL_9_ANCHORS = [*CPU_8_ANCHORS, ("external_chronos", "external")]
 
 _WORKER_BOTS: dict[str, EvalPolicy] = {}
 _WORKER_REPO_ROOT: Path = REPO_ROOT
@@ -123,6 +135,13 @@ def _get_worker_bot(spec: str) -> EvalPolicy:
             seed=0,
             collision_meshes_dir=assets,
             name="external_ripple",
+        )
+    elif spec == "external_galactus":
+        bot = GalactusBot(
+            tp / "galactus",
+            device="cpu",
+            collision_meshes_dir=assets,
+            seed=0,
         )
     elif spec in _WORKER_BUNDLE_PATHS:
         bot = EntityTxPolicy(_WORKER_BUNDLE_PATHS[spec], device="cpu", deterministic=True)
@@ -322,6 +341,11 @@ def main() -> None:
     ap.add_argument("--seed-pairs", type=int, default=8)
     ap.add_argument("--h2h-pairs", type=int, default=15)
     ap.add_argument("--workers", type=int, default=24)
+    ap.add_argument(
+        "--include-legacy-anchors",
+        action="store_true",
+        help="Also run the 6 saturated 100%%-beaten legacy anchors (atba/tensorbot/element/necto/nexto/london).",
+    )
     ap.add_argument("--push-telemetry", action="store_true")
     args = ap.parse_args()
 
@@ -365,11 +389,14 @@ def main() -> None:
         )
         del pol_ref
 
+    active_cpu_anchors = CPU_8_ANCHORS if args.include_legacy_anchors else ACTIVE_CPU_ANCHORS
+    active_all_anchors = ALL_9_ANCHORS if args.include_legacy_anchors else ACTIVE_FRONTIER_ANCHORS
+
     anchor_cands: dict[str, Candidate] = {}
     spec_by_hash: dict[str, str] = {cand_new.policy_hash: "candidate_new"}
     if cand_ref is not None:
         spec_by_hash[cand_ref.policy_hash] = "candidate_ref"
-    for name, kind in ALL_8_ANCHORS:
+    for name, kind in active_all_anchors:
         h = anchor_policy_hash(name)
         anchor_cands[name] = Candidate(
             policy_hash=h, name=name, step=0,
@@ -378,10 +405,11 @@ def main() -> None:
         spec_by_hash[h] = name
 
     h2h_hdr = f" + {args.h2h_pairs*2}g H2H vs {cand_ref.name}" if cand_ref is not None else ""
-    print(f"=== 8-Anchor 1v1 Gauntlet{h2h_hdr} ===", flush=True)
+    tier_label = "Full 9-Anchor" if args.include_legacy_anchors else "Active Frontier (Ripple/Galactus/Chronos)"
+    print(f"=== {tier_label} 1v1 Gauntlet{h2h_hdr} ===", flush=True)
     print(f"Candidate: {cand_new.name} (cumul_step={display_step:,}, hash={cand_new.policy_hash[:12]})", flush=True)
 
-    cpu_matchups = [(cand_new, anchor_cands[name], args.seed_pairs) for name, _ in CPU_7_ANCHORS]
+    cpu_matchups = [(cand_new, anchor_cands[name], args.seed_pairs) for name, _ in active_cpu_anchors]
     if cand_ref is not None:
         cpu_matchups.append((cand_new, cand_ref, args.h2h_pairs))
     total_matchups = len(cpu_matchups) + 1
@@ -450,7 +478,7 @@ def main() -> None:
         print(f"      beh(Ag/Opp): {beh_line_c}", flush=True)
 
     wall_s = time.perf_counter() - t0
-    nexto_hash = anchor_cands[RLGYM_ANCHOR_NAME].policy_hash
+    nexto_hash = anchor_policy_hash(RLGYM_ANCHOR_NAME)
     nexto_elo = anchor_elo_for_mode("1v1")
 
     with GauntletLedger(Path(args.ledger_dir), pool_id=POOL_ID) as ledger:
@@ -465,28 +493,43 @@ def main() -> None:
             cand_map.setdefault(c.policy_hash, c)
         all_cands = list(cand_map.values())
 
+        # Pin external_nexto=1102.0 whenever present in ledger history; fall back to calibrated external_ripple on fresh ledgers
+        if nexto_hash in cand_map:
+            bt_anchor_hash = nexto_hash
+            bt_anchor_elo = nexto_elo
+            bt_anchor_label = f"RLGym 1v1 Nexto = {bt_anchor_elo:.1f}"
+        else:
+            bt_anchor_hash = anchor_policy_hash(RLGYM_RIPPLE_ANCHOR_NAME)
+            bt_anchor_elo = ripple_anchor_elo_for_mode("1v1")
+            bt_anchor_label = f"Calibrated 1v1 Ripple = {bt_anchor_elo:.1f}"
+
         t_cands = [cand_new, *anchor_cands.values()] + ([cand_ref] if cand_ref is not None else [])
         t_id = tournament_id(POOL_ID, ord_next, t_cands)
         ratings = fit_bradley_terry(
             all_cands, [*prior_games, *all_records],
-            anchor_hash=nexto_hash, anchor_elo=nexto_elo,
+            anchor_hash=bt_anchor_hash, anchor_elo=bt_anchor_elo,
         )
         ledger.record_tournament(
             tournament_id=t_id, ordinal=ord_next, candidates=all_cands,
             spec={
                 "pool_id": POOL_ID, "tournament_id": t_id,
-                "kind": "candidate_8anchor_plus_h2h" if cand_ref is not None else "candidate_8anchor",
+                "kind": (
+                    ("candidate_9anchor_plus_h2h" if cand_ref is not None else "candidate_9anchor")
+                    if args.include_legacy_anchors
+                    else ("candidate_frontier_plus_h2h" if cand_ref is not None else "candidate_frontier")
+                ),
                 "candidate": cand_new.name, "step": cand_new.step,
                 "cumulative_step": display_step,
                 "regulation_seconds": REGULATION_SECONDS,
                 "seed_pairs": args.seed_pairs, "h2h_pairs": args.h2h_pairs if cand_ref is not None else 0,
-                "tournament_seed": TOURNAMENT_SEED, "anchor_elo": nexto_elo,
+                "tournament_seed": TOURNAMENT_SEED, "anchor_elo": bt_anchor_elo,
+                "include_legacy_anchors": bool(args.include_legacy_anchors),
             },
-            games=[{k: v for k, v in r.items() if k != "behavioral_raw"} for r in all_records], ratings=ratings, anchor_hash=nexto_hash, wall_seconds=wall_s,
+            games=[{k: v for k, v in r.items() if k != "behavioral_raw"} for r in all_records], ratings=ratings, anchor_hash=bt_anchor_hash, wall_seconds=wall_s,
         )
 
     name_by_hash = {c.policy_hash: c.name for c in all_cands}
-    print(f"\n=== Joint Bradley-Terry Elo (RLGym 1v1 Nexto = 1102.0) | wall={wall_s:.1f}s ===", flush=True)
+    print(f"\n=== Joint Bradley-Terry Elo ({bt_anchor_label}) | wall={wall_s:.1f}s ===", flush=True)
     elo_table = []
     for h, info in sorted(ratings.items(), key=lambda kv: -kv[1]["elo"]):
         row = {
