@@ -936,3 +936,69 @@ class DiscordService:
             "count": len(raw_messages),
             "messages": [_summarize_message(m) for m in raw_messages],
         }
+
+    async def _fetch_read_only_channel_meta(self, channel_id: str) -> dict[str, Any]:
+        """Validate a configured read-only channel and verify guild and #general isolation."""
+        target_id = self.policy.assert_read_only_channel_target(channel_id)
+        channel = await self.client.get_channel(target_id)
+        self.policy.assert_not_general(channel.get("id"), channel_name=channel.get("name"))
+        if self.config.guild_id and str(channel.get("guild_id") or "") != self.config.guild_id:
+            raise ChannelAccessDeniedError(
+                f"Read-only channel {target_id} does not belong to DISCORD_GUILD_ID."
+            )
+        return channel
+
+    async def list_read_only_channels(self) -> dict[str, Any]:
+        """List configured read-only Discord channels (for example announcement feeds)."""
+        channels: list[dict[str, Any]] = []
+        for cid in self.config.read_only_channel_ids:
+            channel = await self._fetch_read_only_channel_meta(cid)
+            channels.append(
+                {
+                    "id": str(channel.get("id") or cid),
+                    "name": channel.get("name") or "",
+                    "type": channel.get("type"),
+                    "topic": channel.get("topic") or "",
+                    "guild_id": str(channel.get("guild_id") or ""),
+                    "last_message_id": (
+                        str(channel["last_message_id"]) if channel.get("last_message_id") else None
+                    ),
+                }
+            )
+        return {
+            "count": len(channels),
+            "channels": channels,
+        }
+
+    async def read_read_only_channel(
+        self,
+        *,
+        channel_id: str,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        """Read messages chronologically from a configured read-only channel."""
+        if limit < 1 or limit > 100:
+            raise ValueError("limit must be between 1 and 100.")
+
+        channel = await self._fetch_read_only_channel_meta(channel_id)
+        target_id = str(channel.get("id") or normalize_snowflake(channel_id, field_name="channel_id", required=True))
+        norm_before = normalize_snowflake(before, field_name="before") if before else None
+        norm_after = normalize_snowflake(after, field_name="after") if after else None
+
+        raw_messages = await self.client.get_messages(
+            target_id,
+            limit=limit,
+            before=norm_before or None,
+            after=norm_after or None,
+        )
+        raw_messages.sort(key=lambda m: int(m["id"]) if str(m.get("id", "")).isdigit() else 0)
+        return {
+            "channel_id": target_id,
+            "channel_name": channel.get("name") or "",
+            "channel_type": channel.get("type"),
+            "read_only": True,
+            "count": len(raw_messages),
+            "messages": [_summarize_message(m) for m in raw_messages],
+        }

@@ -262,6 +262,10 @@ class DiscordAccessPolicy:
             raise ChannelAccessDeniedError(
                 f"Target {target} is #alerts; forum tools cannot read or write #alerts."
             )
+        if target in self.config.read_only_channel_ids:
+            raise ChannelAccessDeniedError(
+                f"Target {target} is a read-only channel; forum tools cannot read or write read-only channels."
+            )
         return target
 
     def assert_verified_forum_topic(self, channel_obj: Mapping[str, Any]) -> str:
@@ -324,6 +328,19 @@ class DiscordAccessPolicy:
                 )
         return alerts_id
 
+    def assert_read_only_channel_target(self, channel_id: str | int) -> str:
+        """Ensure target channel is configured in DISCORD_READ_ONLY_CHANNEL_IDS and not blocked."""
+        target = self.assert_not_general(channel_id)
+        if not self.config.read_only_channel_ids:
+            raise ChannelAccessDeniedError(
+                "No read-only channels are configured (set DISCORD_READ_ONLY_CHANNEL_IDS)."
+            )
+        if target not in self.config.read_only_channel_ids:
+            raise ChannelAccessDeniedError(
+                f"Channel {target} is not in configured DISCORD_READ_ONLY_CHANNEL_IDS."
+            )
+        return target
+
     def assert_rest_path_allowed(
         self,
         method: str,
@@ -373,6 +390,16 @@ class DiscordAccessPolicy:
                 if channel_id == self.config.alerts_channel_id and norm_method != "POST":
                     raise ChannelAccessDeniedError(
                         "Reading #alerts history is prohibited; only raise_urgent_alert writes are allowed."
+                    )
+                return
+            if channel_id in self.config.read_only_channel_ids:
+                if norm_method == "PATCH":
+                    raise ChannelAccessDeniedError(
+                        f"Cannot modify read-only channel {channel_id} metadata."
+                    )
+                if norm_method != "GET":
+                    raise ChannelAccessDeniedError(
+                        f"Channel {channel_id} is strictly read-only; {norm_method} {clean_path} is prohibited."
                     )
                 return
             if self.config.agents_forum_id and verified_parent_id == self.config.agents_forum_id:
@@ -514,6 +541,10 @@ class DiscordAccessPolicy:
         route: Literal["director", "forum"] | None = None
         if self.config.director_channel_id and norm_channel == self.config.director_channel_id:
             route = "director"
+        elif norm_channel in self.config.read_only_channel_ids or (
+            norm_parent and norm_parent in self.config.read_only_channel_ids
+        ):
+            return None, "ignored_non_bridged_channel"
         elif self.config.agents_forum_id and norm_parent == self.config.agents_forum_id:
             if not bot_mentioned:
                 return None, "ignored_forum_no_mention"

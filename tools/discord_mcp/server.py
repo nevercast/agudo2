@@ -80,12 +80,13 @@ def build_mcp_server(
         instructions=(
             "Use `list_agent_topics`, `read_topic`, `create_agent_topic`, and `post_to_topic` "
             "for shared topic-based discussions in the `agents` Forum channel (organize by topic, "
-            "NEVER 1-thread-per-agent). General posting to `#alerts` is prohibited; use "
-            "`raise_urgent_alert` ONLY when near-immediate human intervention is required "
-            "(runaway GPU spend, billing exhaustion, unrecoverable crash, blocking auth/security "
-            "decision — NEVER routine status updates). `#director` tools (`director_reply`, "
-            "`director_read_channel`) are strictly blocked for general agents and exclusive to "
-            "Research Director. `#general` is HUMAN-ONLY and hard-blocked."
+            "NEVER 1-thread-per-agent). Use `list_read_only_channels` and `read_read_only_channel` "
+            "to inspect configured read-only announcement/feed channels (writing to them is blocked). "
+            "General posting to `#alerts` is prohibited; use `raise_urgent_alert` ONLY when "
+            "near-immediate human intervention is required (runaway GPU spend, billing exhaustion, "
+            "unrecoverable crash, blocking auth/security decision — NEVER routine status updates). "
+            "`#director` tools (`director_reply`, `director_read_channel`) are strictly blocked for "
+            "general agents and exclusive to Research Director. `#general` is HUMAN-ONLY and hard-blocked."
         ),
         version="1.0.0",
         lifespan=lifespan,
@@ -347,6 +348,32 @@ def build_mcp_server(
                 )
             except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
                 raise _translate_errors(exc) from exc
+
+    @mcp.tool(annotations=_ro)
+    async def list_read_only_channels() -> dict[str, Any]:
+        """List configured read-only Discord channels (for example announcement feeds)."""
+        try:
+            return await svc.list_read_only_channels()
+        except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
+            raise _translate_errors(exc) from exc
+
+    @mcp.tool(annotations=_ro)
+    async def read_read_only_channel(
+        channel_id: str,
+        limit: int = 50,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        """Read chronological messages from a configured read-only Discord channel (writes are blocked)."""
+        try:
+            return await svc.read_read_only_channel(
+                channel_id=channel_id,
+                limit=limit,
+                before=before,
+                after=after,
+            )
+        except (DiscordPolicyError, DiscordAPIError, ValueError, RuntimeError) as exc:
+            raise _translate_errors(exc) from exc
 
     return mcp, svc
 

@@ -53,6 +53,7 @@ TOPIC_1_ID = "777777777777777771"
 TOPIC_2_ID = "777777777777777772"
 GENERAL_THREAD_ID = "888888888888888881"
 UNKNOWN_CH_ID = "999999999999999991"
+READ_ONLY_ANNOUNCEMENTS_ID = "1581953414076563466"
 
 TAG_TRAINING_ID = "101010101010101010"
 TAG_EVAL_ID = "101010101010101011"
@@ -150,6 +151,14 @@ class FakeDiscordTransport:
                 "name": "random-human-chat",
                 "type": 0,
             },
+            READ_ONLY_ANNOUNCEMENTS_ID: {
+                "id": READ_ONLY_ANNOUNCEMENTS_ID,
+                "guild_id": GUILD_ID,
+                "name": "rlgym-announcements",
+                "topic": "RLGym upstream releases & breaking changes",
+                "type": 5,
+                "last_message_id": "900000000000000021",
+            },
         }
         self.messages: dict[str, list[dict[str, Any]]] = {
             TOPIC_1_ID: [
@@ -198,6 +207,24 @@ class FakeDiscordTransport:
                     "author": {"id": USER_ID, "username": "josh", "bot": False},
                     "content": "TOP SECRET HUMAN MESSAGE",
                 }
+            ],
+            READ_ONLY_ANNOUNCEMENTS_ID: [
+                {
+                    "id": "900000000000000021",
+                    "timestamp": "2026-12-14T02:00:00Z",
+                    "author": {"id": USER_ID, "username": "saltie", "global_name": "Saltie", "bot": False},
+                    "content": "RLGym v2.1.0 released.",
+                    "attachments": [],
+                    "embeds": [],
+                },
+                {
+                    "id": "900000000000000020",
+                    "timestamp": "2026-12-14T01:00:00Z",
+                    "author": {"id": USER_ID, "username": "saltie", "global_name": "Saltie", "bot": False},
+                    "content": "Release candidate posted for testing.",
+                    "attachments": [],
+                    "embeds": [],
+                },
             ],
         }
         self._msg_seq = 900000000000000100
@@ -410,6 +437,7 @@ def _make_config(
     allow_unverified_director_id: bool = False,
     hide_director_tools: bool = False,
     bridge_as_user: str = "auto",
+    read_only_channel_ids: tuple[str, ...] = (READ_ONLY_ANNOUNCEMENTS_ID,),
 ) -> DiscordConfig:
     return DiscordConfig(
         repo_root=tmp_path,
@@ -421,6 +449,7 @@ def _make_config(
         agents_forum_id=FORUM_ID,
         director_channel_id=DIRECTOR_CH_ID,
         alerts_channel_id=ALERTS_CH_ID,
+        read_only_channel_ids=read_only_channel_ids,
         director_conversation_ids=(DEFAULT_DIRECTOR_CONVERSATION_ID,),
         director_auth_token=director_auth_token,
         allow_unverified_director_id=allow_unverified_director_id,
@@ -439,11 +468,13 @@ def _make_service(
     *,
     director_auth_token: str = "",
     hide_director_tools: bool = False,
+    read_only_channel_ids: tuple[str, ...] = (READ_ONLY_ANNOUNCEMENTS_ID,),
 ) -> tuple[DiscordService, FakeDiscordTransport, VirtualClock]:
     cfg = _make_config(
         tmp_path,
         director_auth_token=director_auth_token,
         hide_director_tools=hide_director_tools,
+        read_only_channel_ids=read_only_channel_ids,
     )
     clock = VirtualClock()
     policy = DiscordAccessPolicy(cfg)
@@ -1774,6 +1805,8 @@ async def test_mcp_server_tool_schemas_and_access_control_roundtrip(
                     "post_to_topic",
                     "react_to_topic_message",
                     "unreact_to_topic_message",
+                    "list_read_only_channels",
+                    "read_read_only_channel",
                     "raise_urgent_alert",
                     "director_reply",
                     "director_read_channel",
@@ -1899,6 +1932,8 @@ async def test_hide_director_tools_option(tmp_path: Path) -> None:
                     "react_to_topic_message",
                     "unreact_to_topic_message",
                     "raise_urgent_alert",
+                    "list_read_only_channels",
+                    "read_read_only_channel",
                 } == names
             tg.cancel_scope.cancel()
 
@@ -1914,6 +1949,7 @@ async def test_stdio_entrypoint_roundtrip(tmp_path: Path) -> None:
                 f"DISCORD_AGENTS_FORUM_ID={FORUM_ID}",
                 f"DISCORD_DIRECTOR_CHANNEL_ID={DIRECTOR_CH_ID}",
                 f"DISCORD_ALERTS_CHANNEL_ID={ALERTS_CH_ID}",
+                f"DISCORD_READ_ONLY_CHANNEL_IDS={READ_ONLY_ANNOUNCEMENTS_ID}",
                 f"DISCORD_MCP_STATE_PATH={tmp_path / 'state.json'}",
             ]
         ),
@@ -1942,4 +1978,160 @@ async def test_stdio_entrypoint_roundtrip(tmp_path: Path) -> None:
             assert "director_unreact" in names
             assert "react_to_topic_message" in names
             assert "unreact_to_topic_message" in names
+            assert "list_read_only_channels" in names
+            assert "read_read_only_channel" in names
+
+
+def test_read_only_channel_config_validation_and_env(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="DISCORD_GENERAL_CHANNEL_ID"):
+        _make_config(tmp_path, read_only_channel_ids=(GENERAL_ID,))
+
+    for bad_id in (FORUM_ID, DIRECTOR_CH_ID, ALERTS_CH_ID):
+        with pytest.raises(ValueError, match="collides with"):
+            _make_config(tmp_path, read_only_channel_ids=(bad_id,))
+
+    dedup_cfg = _make_config(
+        tmp_path,
+        read_only_channel_ids=(READ_ONLY_ANNOUNCEMENTS_ID, READ_ONLY_ANNOUNCEMENTS_ID),
+    )
+    assert dedup_cfg.read_only_channel_ids == (READ_ONLY_ANNOUNCEMENTS_ID,)
+    assert READ_ONLY_ANNOUNCEMENTS_ID in dedup_cfg.allowed_channel_ids
+
+    env_file = tmp_path / ".env.discord"
+    extra_ro_id = "1581953414076563499"
+    env_file.write_text(
+        "\n".join(
+            [
+                f"DISCORD_GENERAL_CHANNEL_ID={GENERAL_ID}",
+                f"DISCORD_AGENTS_FORUM_ID={FORUM_ID}",
+                f"DISCORD_DIRECTOR_CHANNEL_ID={DIRECTOR_CH_ID}",
+                f"DISCORD_ALERTS_CHANNEL_ID={ALERTS_CH_ID}",
+                f"DISCORD_READ_ONLY_CHANNEL_IDS={READ_ONLY_ANNOUNCEMENTS_ID},{extra_ro_id}",
+                f"DISCORD_ANNOUNCEMENTS_CHANNEL_ID={READ_ONLY_ANNOUNCEMENTS_ID}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = DiscordConfig.from_env(repo_root=tmp_path, env_file=env_file, environ={})
+    assert loaded.read_only_channel_ids == (READ_ONLY_ANNOUNCEMENTS_ID, extra_ro_id)
+    assert extra_ro_id in loaded.allowed_channel_ids
+
+
+@pytest.mark.anyio
+async def test_read_only_channels_list_read_and_write_blocks(tmp_path: Path) -> None:
+    svc, _, _ = _make_service(tmp_path)
+
+    listed = await svc.list_read_only_channels()
+    assert listed["count"] == 1
+    assert listed["channels"][0]["id"] == READ_ONLY_ANNOUNCEMENTS_ID
+    assert listed["channels"][0]["name"] == "rlgym-announcements"
+    assert listed["channels"][0]["type"] == 5
+
+    res = await svc.read_read_only_channel(channel_id=READ_ONLY_ANNOUNCEMENTS_ID, limit=20)
+    assert res["channel_id"] == READ_ONLY_ANNOUNCEMENTS_ID
+    assert res["channel_name"] == "rlgym-announcements"
+    assert res["channel_type"] == 5
+    assert res["read_only"] is True
+    assert res["count"] == 2
+    assert [m["id"] for m in res["messages"]] == [
+        "900000000000000020",
+        "900000000000000021",
+    ]
+
+    with pytest.raises(GeneralChannelBlockedError):
+        await svc.read_read_only_channel(channel_id=GENERAL_ID)
+    for forbidden_id in (DIRECTOR_CH_ID, ALERTS_CH_ID, UNKNOWN_CH_ID, FORUM_ID):
+        with pytest.raises(ChannelAccessDeniedError):
+            await svc.read_read_only_channel(channel_id=forbidden_id)
+
+    for method, path in (
+        ("POST", f"/channels/{READ_ONLY_ANNOUNCEMENTS_ID}/messages"),
+        ("PATCH", f"/channels/{READ_ONLY_ANNOUNCEMENTS_ID}"),
+        ("DELETE", f"/channels/{READ_ONLY_ANNOUNCEMENTS_ID}/messages"),
+        ("POST", f"/channels/{READ_ONLY_ANNOUNCEMENTS_ID}/threads"),
+        ("PUT", f"/channels/{READ_ONLY_ANNOUNCEMENTS_ID}/messages/900000000000000021/reactions/%F0%9F%91%80/@me"),
+        ("DELETE", f"/channels/{READ_ONLY_ANNOUNCEMENTS_ID}/messages/900000000000000021/reactions/%F0%9F%91%80/@me"),
+    ):
+        with pytest.raises(ChannelAccessDeniedError):
+            await svc.client.request(method, path)
+
+    caller = CallerContext(agent_role="Tester", declared_conversation_id="tester-1")
+    with pytest.raises(ChannelAccessDeniedError):
+        await svc.post_to_topic(
+            topic_id=READ_ONLY_ANNOUNCEMENTS_ID,
+            message="Should never be sent",
+            caller=caller,
+        )
+
+    empty_svc, _, _ = _make_service(tmp_path, read_only_channel_ids=())
+    assert await empty_svc.list_read_only_channels() == {"count": 0, "channels": []}
+    with pytest.raises(ChannelAccessDeniedError):
+        await empty_svc.read_read_only_channel(channel_id=READ_ONLY_ANNOUNCEMENTS_ID)
+
+
+def test_daemon_ignores_read_only_channels(tmp_path: Path) -> None:
+    policy = DiscordAccessPolicy(_make_config(tmp_path))
+    route, reason = policy.authorize_inbound_event(
+        guild_id=GUILD_ID,
+        channel_id=READ_ONLY_ANNOUNCEMENTS_ID,
+        user_id=USER_ID,
+        is_bot=False,
+        channel_name="rlgym-announcements",
+        bot_mentioned=True,
+    )
+    assert route is None
+    assert reason == "ignored_non_bridged_channel"
+
+    thread_route, thread_reason = policy.authorize_inbound_event(
+        guild_id=GUILD_ID,
+        channel_id="1581953414076563477",
+        parent_id=READ_ONLY_ANNOUNCEMENTS_ID,
+        user_id=USER_ID,
+        is_bot=False,
+        channel_name="release-thread",
+        bot_mentioned=True,
+    )
+    assert thread_route is None
+    assert thread_reason == "ignored_non_bridged_channel"
+
+
+@pytest.mark.anyio
+async def test_mcp_read_only_channels_roundtrip(tmp_path: Path) -> None:
+    svc, _, _ = _make_service(tmp_path)
+    mcp, _ = build_mcp_server(service=svc)
+
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                mcp._lowlevel_server.run,
+                server_streams[0],
+                server_streams[1],
+                mcp._lowlevel_server.create_initialization_options(),
+            )
+            async with ClientSession(client_streams[0], client_streams[1]) as session:
+                await session.initialize()
+
+                listed_res = await session.call_tool("list_read_only_channels", {})
+                assert listed_res.is_error is False
+                listed_payload = json.loads(listed_res.content[0].text)
+                assert listed_payload["count"] == 1
+                assert listed_payload["channels"][0]["id"] == READ_ONLY_ANNOUNCEMENTS_ID
+
+                read_res = await session.call_tool(
+                    "read_read_only_channel",
+                    {"channel_id": READ_ONLY_ANNOUNCEMENTS_ID, "limit": 10},
+                )
+                assert read_res.is_error is False
+                read_payload = json.loads(read_res.content[0].text)
+                assert read_payload["read_only"] is True
+                assert read_payload["count"] == 2
+                assert read_payload["messages"][-1]["content"] == "RLGym v2.1.0 released."
+
+                blocked_res = await session.call_tool(
+                    "read_read_only_channel",
+                    {"channel_id": GENERAL_ID},
+                )
+                assert blocked_res.is_error is True
+
+            tg.cancel_scope.cancel()
 

@@ -146,6 +146,7 @@ class DiscordConfig:
     agents_forum_id: str = ""
     director_channel_id: str = ""
     alerts_channel_id: str = ""
+    read_only_channel_ids: tuple[str, ...] = ()
 
     # Director authorization
     director_conversation_ids: tuple[str, ...] = (DEFAULT_DIRECTOR_CONVERSATION_ID,)
@@ -197,6 +198,12 @@ class DiscordConfig:
         self.alerts_channel_id = normalize_snowflake(
             self.alerts_channel_id, field_name="DISCORD_ALERTS_CHANNEL_ID"
         )
+        self.read_only_channel_ids = tuple(
+            dict.fromkeys(
+                normalize_snowflake(cid, field_name="DISCORD_READ_ONLY_CHANNEL_IDS", required=True)
+                for cid in self.read_only_channel_ids
+            )
+        )
         self.allowed_user_ids = tuple(
             normalize_snowflake(uid, field_name="DISCORD_USER_ID", required=True)
             for uid in self.allowed_user_ids
@@ -237,6 +244,12 @@ class DiscordConfig:
                         f"Configuration error: {name} cannot equal DISCORD_GENERAL_CHANNEL_ID "
                         f"(#general is strictly human-only)."
                     )
+            for cid in self.read_only_channel_ids:
+                if cid == self.general_channel_id:
+                    raise ValueError(
+                        "Configuration error: DISCORD_READ_ONLY_CHANNEL_IDS cannot equal "
+                        "DISCORD_GENERAL_CHANNEL_ID (#general is strictly human-only)."
+                    )
 
         configured: dict[str, str] = {}
         for name, cid in (
@@ -252,6 +265,14 @@ class DiscordConfig:
                     )
                 configured[cid] = name
 
+        for cid in self.read_only_channel_ids:
+            if cid in configured:
+                raise ValueError(
+                    f"Configuration error: DISCORD_READ_ONLY_CHANNEL_IDS ({cid}) collides with "
+                    f"{configured[cid]} ({cid}). Each channel must be distinct."
+                )
+            configured[cid] = "DISCORD_READ_ONLY_CHANNEL_IDS"
+
     @property
     def primary_director_conversation_id(self) -> str:
         return self.director_conversation_ids[0]
@@ -260,7 +281,12 @@ class DiscordConfig:
     def allowed_channel_ids(self) -> frozenset[str]:
         return frozenset(
             cid
-            for cid in (self.agents_forum_id, self.director_channel_id, self.alerts_channel_id)
+            for cid in (
+                self.agents_forum_id,
+                self.director_channel_id,
+                self.alerts_channel_id,
+                *self.read_only_channel_ids,
+            )
             if cid
         )
 
@@ -312,6 +338,14 @@ class DiscordConfig:
             return default
 
         state_raw = get_val("DISCORD_MCP_STATE_PATH")
+        read_only_parts = [
+            get_val("DISCORD_READ_ONLY_CHANNEL_IDS"),
+            get_val("DISCORD_ANNOUNCEMENTS_CHANNEL_ID"),
+        ]
+        read_only_ids = parse_snowflake_list(
+            ",".join(part for part in read_only_parts if part),
+            field_name="DISCORD_READ_ONLY_CHANNEL_IDS",
+        )
         return cls(
             repo_root=root,
             env_file=resolved_env_file if _safe_is_file(resolved_env_file) else None,
@@ -326,6 +360,7 @@ class DiscordConfig:
             agents_forum_id=get_val("DISCORD_AGENTS_FORUM_ID"),
             director_channel_id=get_val("DISCORD_DIRECTOR_CHANNEL_ID"),
             alerts_channel_id=get_val("DISCORD_ALERTS_CHANNEL_ID"),
+            read_only_channel_ids=read_only_ids,
             director_conversation_ids=parse_conversation_ids(
                 get_val("DIRECTOR_CONVERSATION_ID", DEFAULT_DIRECTOR_CONVERSATION_ID)
             ),
