@@ -692,6 +692,77 @@ def test_temperature_sampling_default_and_setup_ui():
     assert w.build_config().effective_temperature() == 0.0
 
 
+def test_arrow_keys_scrub_without_changing_map():
+    """Verify Left/Right arrow keys scrub playback and Up/Down/Left/Right NEVER accidentally swap stadium maps."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5 import QtCore, QtGui, QtWidgets
+    from PyQt5.QtCore import Qt
+    from player.app import _VideoPlayerPage
+    from player.replay import MatchReplay, PlayerInfo
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    view = _VideoPlayerPage()
+
+    class _DummyRenderer:
+        def __init__(self):
+            self.map_name = "obsidian"
+            self.cam_manual = None
+            self.handle_calls = 0
+
+        def handle_key_press(self, _ev):
+            self.handle_calls += 1
+            self.map_name = "temple"
+
+        def current_camera_ui_key(self):
+            return "auto"
+
+        def reset_transient_fx(self):
+            pass
+
+        def reset_director_state(self):
+            pass
+
+    class _DummyGL:
+        def __init__(self):
+            self.renderer = _DummyRenderer()
+            self.updated = 0
+
+        def update(self):
+            self.updated += 1
+
+    view.gl_widget = _DummyGL()
+    rep = MatchReplay(
+        fps=60.0, map_name="obsidian", seed=1, regulation_seconds=10.0,
+        num_blue=1, num_orange=1,
+        players=[PlayerInfo(0, 0, "b0", "Blue"), PlayerInfo(1, 1, "o0", "Orange")],
+        is_complete=True,
+    )
+    for k in range(360):
+        rep.append_frame({
+            "t": k / 60.0,
+            "ball_phys": {"pos": [0.0, 0.0, 93.0], "vel": [0.0, 0.0, 0.0], "ang_vel": [0.0, 0.0, 0.0]},
+            "cars": [],
+            "boost_pad_states": [True] * 34,
+            "scoreboard": {"score_blue": 0, "score_orange": 0, "time_left": 10.0 - k / 60.0, "is_overtime": False},
+        })
+    view.driver.load(rep, renderer=view.gl_widget.renderer, autoplay=True)
+    view.driver.seek(3.0, renderer=view.gl_widget.renderer)
+
+    for k_arrow in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
+        ev = QtGui.QKeyEvent(QtCore.QEvent.KeyPress, k_arrow, Qt.NoModifier)
+        assert view.handle_shortcut_key(ev) is True
+    assert view.gl_widget.renderer.map_name == "obsidian"
+    assert view.gl_widget.renderer.handle_calls == 0
+
+    # Left arrow while playing skips back 2.0s; Shift+Right steps 1 frame
+    ev_l = QtGui.QKeyEvent(QtCore.QEvent.KeyPress, Qt.Key_Left, Qt.NoModifier)
+    view.handle_shortcut_key(ev_l)
+    assert view.driver.play_time == pytest.approx(1.0, abs=0.05)
+    ev_sr = QtGui.QKeyEvent(QtCore.QEvent.KeyPress, Qt.Key_Right, Qt.ShiftModifier)
+    view.handle_shortcut_key(ev_sr)
+    assert view.driver.play_time == pytest.approx(1.0 + 1.0 / 60.0, abs=0.01)
+
+
 def test_model_library_display_name_overrides(tmp_path: Path):
     """Verify player-only Model Library display name overrides, persistence, reset, and UI menu."""
     from player.bot_registry import (

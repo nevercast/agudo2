@@ -888,6 +888,21 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         if key == Qt.Key_L:
             self._on_skip(5.0)
             return True
+        # Arrow Left/Right scrub playback instead of falling through to BeautifulVis's legacy arrow-key map switcher!
+        if key in (Qt.Key_Left, Qt.Key_Right):
+            sgn = -1.0 if key == Qt.Key_Left else 1.0
+            mods = event.modifiers()
+            if mods & Qt.ShiftModifier:
+                step = self.driver.frame_interval
+            elif not self.driver.playing:
+                step = 0.25
+            else:
+                step = 2.0
+            self._on_skip(sgn * step)
+            return True
+        if key in (Qt.Key_Up, Qt.Key_Down):
+            # Swallow Up/Down in Match Player so arrow keys never accidentally swap stadium maps mid-replay
+            return True
         if key == Qt.Key_BracketLeft and not event.isAutoRepeat():
             self._on_prev_goal()
             return True
