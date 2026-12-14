@@ -1108,14 +1108,17 @@ def test_broadcast_camera_operator_rules_and_telephoto_zoom():
     r._dir_switch_to(t0 + 5.0, preset="high_goal_blue")
     assert r.camera_preset == "goal_post_orange_r"  # refused goal->high_goal cut!
 
-    # 3) Optical barrel zoom narrows cleanly for far-side play and obeys cinema slew rate clamp
+    # 3) Story-subject screen-space framing + physical <1s crash zoom on far-side play
     r.set_camera_mode("boost_mid_l")
+    r._compute_field_camera(st, 1.0, "boost_mid_l", 1.0 / 60.0)
+    r._op_vfov = 38.0
+    r._op_vfov_vel = 0.0
     vfovs = []
-    for _ in range(40):
+    for _ in range(50):  # 0.83s physical crash zoom
         _, _, vf, _ = r._compute_field_camera(st, 1.0, "boost_mid_l", 1.0 / 60.0)
         vfovs.append(vf)
-    assert vfovs[-1] < 42.0, f"Expected telephoto zoom on far ball, got {vfovs[-1]:.1f}"
-    assert max(abs(vfovs[i + 1] - vfovs[i]) for i in range(len(vfovs) - 1)) <= 0.25
+    assert vfovs[-1] < 24.0, f"Expected tight story telephoto on far duel, got {vfovs[-1]:.1f}"
+    assert max(abs(vfovs[i + 1] - vfovs[i]) for i in range(len(vfovs) - 1)) <= 0.85
 
     # 4) In-frame car+ball visibility rejects empty ball-only angles (when all cars are behind camera/out of cone)
     c0.phys.prev_pos = c0.phys.next_pos = Vector3((-3600.0, -4000.0, 17.0), dtype="f4")

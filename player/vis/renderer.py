@@ -501,6 +501,7 @@ class RSVRenderer:
         self._op_dir_vel = Vector3((0.0, 0.0, 0.0))
         self._op_vfov = 58.0
         self._op_vfov_vel = 0.0
+        self._op_crash_zoom = False
         self._op_ball_vel = Vector3((0.0, 0.0, 0.0))
         self._car_cam_offset_smooth = None   # exponential-smoothed car-cam offset/dir (None = snap next frame)
         self._car_cam_dir_smooth = None
@@ -2749,7 +2750,9 @@ class RSVRenderer:
                         des_vfov = base_vfov + 10.0
             return pos, target, des_vfov, up_vec, kind
 
-        # Overview / high_goal / boost_mid / boost_corner: ball + subtle lead + nearby battling cars
+        # Overview / boost_mid / boost_corner: story-subject screen-space framing solver!
+        # Identify the 2-3 story subjects (ball + closest attacker + defender/contestant + goalmouth anchor on attacks)
+        # and solve the real broadcast telephoto FOV (~13-60 deg) so the story fills ~45-60% of the frame!
         aim_ball = ball_pos + lead
         near_cars = []
         for cs in state.car_states:
@@ -2757,27 +2760,72 @@ class RSVRenderer:
                 continue
             cp = cs.phys.get_pos(interp_ratio)
             dc = (cp - ball_pos).length
-            if dc < 1350.0:
-                near_cars.append((dc, cp))
+            if dc < 2600.0:
+                near_cars.append((dc, int(cs.team_num), cp))
         near_cars.sort(key=lambda item: item[0])
-        if near_cars:
-            # Gently pull look point toward closest 1-2 battling cars so cars stay comfortably framed
-            car_avg = near_cars[0][1] if len(near_cars) == 1 else (near_cars[0][1] * 0.6 + near_cars[1][1] * 0.4)
-            target = aim_ball * 0.82 + car_avg * 0.18
-        else:
-            target = aim_ball
 
-        # Cinema sports-TV barrel optical zoom: telephoto when ball is far, smooth widen when close/spread
-        d_b = max(500.0, (target - pos).length)
-        act_r = 460.0
-        for _dc, cp in near_cars[:2]:
-            act_r = max(act_r, min(1150.0, (cp - target).length * 0.85 + 220.0))
-        # Optical barrel zoom targets ~28-36 deg on far-side play and opens up to ~58-62 deg up close
-        need_vfov = math.degrees(2.0 * math.atan((act_r * 1.65) / d_b))
-        if kind == "overview":
-            des_vfov = max(28.0, min(base_vfov, need_vfov + 8.0))
+        # Select up to 2 key contesting cars (prefer 1 from each team -> duel/kickoff/save story!)
+        story_cars: list[Vector3] = []
+        if near_cars and near_cars[0][0] < 2200.0:
+            story_cars.append(near_cars[0][2])
+            t0 = near_cars[0][1]
+            opp_car = next((c[2] for c in near_cars[1:] if c[1] != t0 and c[0] < 2500.0), None)
+            if opp_car is not None:
+                story_cars.append(opp_car)
+            elif len(near_cars) > 1 and near_cars[1][0] < 1350.0:
+                story_cars.append(near_cars[1][2])
+
+        # Goalmouth emotional anchor ONLY when play is genuinely threatening the goalmouth (never on wide aerials!)
+        goal_anchor: Vector3 | None = None
+        if abs(float(ball_pos[1])) > 4000.0 and abs(float(ball_pos[0])) < 1800.0:
+            gy_a = -5120.0 if float(ball_pos[1]) < 0.0 else 5120.0
+            gx_a = max(-580.0, min(580.0, float(ball_pos[0]) * 0.50))
+            goal_anchor = Vector3((gx_a, gy_a, 220.0))
+
+        # Weighted aim centroid across the 2-3 story subjects
+        if len(story_cars) == 2:
+            car_avg = story_cars[0] * 0.55 + story_cars[1] * 0.45
+            if goal_anchor is not None:
+                target = aim_ball * 0.62 + car_avg * 0.26 + goal_anchor * 0.12
+            else:
+                target = aim_ball * 0.70 + car_avg * 0.30
+        elif len(story_cars) == 1:
+            if goal_anchor is not None:
+                target = aim_ball * 0.66 + story_cars[0] * 0.22 + goal_anchor * 0.12
+            else:
+                target = aim_ball * 0.76 + story_cars[0] * 0.24
         else:
-            des_vfov = max(28.0, min(62.0, need_vfov + 6.0))
+            target = (aim_ball * 0.85 + goal_anchor * 0.15) if goal_anchor is not None else aim_ball
+
+        # Project all 2-3 story subjects onto camera (right, up, fwd) basis to solve tight broadcast screen-space bbox
+        fwd = safe_normalize(target - pos)
+        up_v = Vector3(up_vec)
+        right = safe_normalize(fastvec.cross(fwd, up_v))
+        if right.length < 1e-4:
+            right = Vector3((1.0, 0.0, 0.0))
+        cam_u = safe_normalize(fastvec.cross(right, fwd))
+        aspect = max(getattr(self, "_aspect", 16.0 / 9.0), 1.0)
+
+        d_center = max(500.0, (target - pos).length)
+        # Minimum stage half-height (~340 uu) keeps solo clears legible without microscope over-zooming
+        req_tan_y = 340.0 / d_center
+        story_pts: list[tuple[Vector3, float]] = [(ball_pos, 180.0), (aim_ball, 170.0)]
+        for cp in story_cars:
+            story_pts.append((cp, 200.0))
+        if goal_anchor is not None:
+            story_pts.append((goal_anchor, 190.0))
+
+        for pt, pad in story_pts:
+            rel = pt - pos
+            zc = max(400.0, float(rel[0] * fwd[0] + rel[1] * fwd[1] + rel[2] * fwd[2]))
+            xc = abs(float(rel[0] * right[0] + rel[1] * right[1] + rel[2] * right[2])) + pad
+            yc = abs(float(rel[0] * cam_u[0] + rel[1] * cam_u[1] + rel[2] * cam_u[2])) + pad
+            req_tan_y = max(req_tan_y, yc / zc, (xc / zc) / aspect)
+
+        # Padded story bbox fills ~76% of frame -> raw subjects fill a dramatic ~50-65% with clean breathing room!
+        need_vfov = math.degrees(2.0 * math.atan(req_tan_y / 0.76))
+        max_vfov = base_vfov if kind == "overview" else 60.0
+        des_vfov = max(13.0, min(max_vfov, need_vfov))
         return pos, target, des_vfov, up_vec, kind
 
     def _compute_field_camera(self, state, interp_ratio, preset_key, delta_time=1.0 / 60.0):
@@ -2803,15 +2851,25 @@ class RSVRenderer:
         if is_fresh:
             self._op_preset = preset_key
             self._op_ball_vel = Vector3(ball_vel)
-            pos, raw_target, des_vfov, up_vec, _kind = self._field_cam_raw_aim(
+            pos, raw_target, des_vfov, up_vec, kind = self._field_cam_raw_aim(
                 state, interp_ratio, preset_key, lead_vel=self._op_ball_vel
             )
             cam_dir = safe_normalize(raw_target - pos)
             self._op_dir = cam_dir
             self._op_dir_vel = Vector3((0.0, 0.0, 0.0))
-            self._op_vfov = des_vfov
+            # Most cuts start right near the ideal focal length; on far-side tight battles (des_vfov <= 19 deg),
+            # occasionally (~35% deterministic) start wider for a brief beat and execute a physical <1s crash zoom!
+            start_vfov = des_vfov
+            if kind in ("overview", "boost_mid", "boost_corner") and des_vfov <= 19.0:
+                look = getattr(state_manager, "director_lookahead", None)
+                seed_k = int(look.get("seed", 42)) if isinstance(look, dict) else 42
+                t_bucket = int(round(state_manager.sim_now() * 0.5))
+                if ((seed_k * 17 + t_bucket * 31 + len(preset_key)) % 10) < 4:
+                    start_vfov = min(44.0, des_vfov + 18.0)
+            self._op_vfov = start_vfov
             self._op_vfov_vel = 0.0
-            return pos, cam_dir, des_vfov, up_vec
+            self._op_crash_zoom = (start_vfov - des_vfov) >= 10.0
+            return pos, cam_dir, start_vfov, up_vec
 
         # Subtle human reaction lag (~220 ms) on ball velocity changes so sudden bounces/shots feel organic
         a_vel = 1.0 - math.exp(-dt / 0.22)
@@ -2834,20 +2892,38 @@ class RSVRenderer:
         cam_dir = safe_normalize(new_dir)
         self._op_dir = cam_dir
 
-        # Critically-damped cinema barrel optical zoom (slow <= 8 deg/s on sideline cams;
-        # smooth <= 22 deg/s on goal_post so the +10 deg pre-goal widen completes cleanly by goal crossing!)
-        omega_z = 5.2 if kind == "goal_post" else 2.0
+        # Physical broadcast servo barrel zoom with crash-zoom latch hysteresis:
+        #   - Normal tracking: calm, gentle barrel adjustment (<= 9.5 deg/s)
+        #   - Physical crash zoom: latches when far-side subjects shrink tiny (vfov - des_vfov >= 10 deg)
+        #     and completes the full athletic eased pull in < 0.85s (up to 48 deg/s) until locked within 1.5 deg!
+        #   - In-goal pre-goal widen: smooth <= 22 deg/s widen (+10 deg right into the goal)
+        zoom_in_gap = self._op_vfov - des_vfov
+        if kind != "goal_post":
+            if zoom_in_gap >= 10.0:
+                self._op_crash_zoom = True
+            elif zoom_in_gap <= 1.5:
+                self._op_crash_zoom = False
+        else:
+            self._op_crash_zoom = False
+        if kind == "goal_post":
+            omega_z = 5.2
+            max_step = 22.0 * dt
+        elif self._op_crash_zoom:
+            omega_z = 6.2
+            max_step = 48.0 * dt
+        else:
+            omega_z = 2.2
+            max_step = 9.5 * dt
         f_z = 1.0 + 2.0 * dt * omega_z
         oo_z = omega_z * omega_z
         hoo_z = dt * oo_z
         hhoo_z = dt * hoo_z
         det_inv_z = 1.0 / (f_z + hhoo_z)
         cand_vfov = (self._op_vfov * f_z + self._op_vfov_vel * dt + des_vfov * hhoo_z) * det_inv_z
-        max_step = (22.0 if kind == "goal_post" else 8.0) * dt
         delta_z = max(-max_step, min(max_step, cand_vfov - self._op_vfov))
         self._op_vfov += delta_z
         self._op_vfov_vel = (self._op_vfov_vel + (des_vfov - self._op_vfov) * hoo_z) * det_inv_z
-        vfov = max(24.0, min(102.0, self._op_vfov))
+        vfov = max(12.5, min(102.0, self._op_vfov))
         return pos, cam_dir, vfov, up_vec
 
     def _dir_field_cam_visibility(self, state, interp_ratio, preset_key: str, focus_car_idx: int = -1) -> tuple[bool, int, bool]:
