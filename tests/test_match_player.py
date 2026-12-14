@@ -663,13 +663,13 @@ def test_procedural_sound_stems_and_audio_mixer():
 
 
 def test_temperature_sampling_default_and_setup_ui():
-    """Verify default temperature=0.3 in MatchConfig & Setup UI, plus _sample_logits temperature behavior."""
+    """Verify default temperature=0.1 in MatchConfig & Setup UI, plus _sample_logits temperature behavior."""
     import torch
     from rl.eval.bots import _sample_logits
 
     cfg_def = MatchConfig(blue_bots=["script:atba"], orange_bots=["script:atba"])
-    assert cfg_def.temperature == pytest.approx(0.3)
-    assert cfg_def.effective_temperature() == pytest.approx(0.3)
+    assert cfg_def.temperature == pytest.approx(0.1)
+    assert cfg_def.effective_temperature() == pytest.approx(0.1)
     assert MatchConfig(blue_bots=["script:atba"], orange_bots=["script:atba"], deterministic=True).effective_temperature() == 0.0
     assert MatchConfig(blue_bots=["script:atba"], orange_bots=["script:atba"], temperature=0.0).effective_temperature() == 0.0
 
@@ -686,8 +686,8 @@ def test_temperature_sampling_default_and_setup_ui():
 
     _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     w = MatchSetupWidget()
-    assert w.temp_spin.value() == pytest.approx(0.3)
-    assert w.build_config().temperature == pytest.approx(0.3)
+    assert w.temp_spin.value() == pytest.approx(0.1)
+    assert w.build_config().temperature == pytest.approx(0.1)
     w.temp_spin.setValue(0.0)
     assert w.build_config().effective_temperature() == 0.0
 
@@ -1122,6 +1122,111 @@ def test_broadcast_camera_operator_rules_and_telephoto_zoom():
     c1.phys.prev_pos = c1.phys.next_pos = Vector3((-3500.0, -4100.0, 17.0), dtype="f4")
     vis_ok, n_cars_vis, _ = r._dir_field_cam_visibility(st, 1.0, "boost_mid_l", focus_car_idx=0)
     assert vis_ok and n_cars_vis == 0
+
+
+def test_optical_dof_and_engine_block_continuity():
+    """Verify optical focal-length DoF scaling/gating/render + continuous 2048-frame engine synthesis."""
+    import moderngl
+    import numpy as np
+    from pyrr import Vector3
+    import player.vis  # noqa: F401
+    from config import Config
+    from engine_synth import PhysicalEngineSynth
+    from post_fx import CinematicPostFX
+    from renderer import RSVRenderer
+    from states import GameState, CarState
+
+    # 1) Config toggle exists and defaults to On (1)
+    assert "gfx_dof" in Config.GRAPHICS
+    assert int(Config().gfx_dof) == 1
+
+    # 2) Focal-length DoF gating & smooth subject tracking (car cam & topdown = 0.0; telephoto & goal_post > 0)
+    r = RSVRenderer(offline_audio=True)
+    r.config.gfx_dof = 1
+    st = GameState()
+    st.ball_state.prev_pos = st.ball_state.next_pos = Vector3((0.0, 0.0, 120.0), dtype="f4")
+    c0 = CarState()
+    c0.phys.prev_pos = c0.phys.next_pos = Vector3((200.0, -100.0, 17.0), dtype="f4")
+    st.car_states = [c0]
+
+    # Car cam & topdown skip DoF completely
+    r.camera_preset = None
+    r.spectate_idx = 0
+    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((0.0, -400.0, 120.0)), Vector3((0.0, -399.0, 120.0)), 77.0)
+    assert r._dof_strength == 0.0 and r._dof_near_strength == 0.0
+
+    r.camera_preset = "center_topdown"
+    r.spectate_idx = -1
+    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((0.0, 0.0, 3600.0)), Vector3((0.0, 0.0, 3599.0)), 52.0)
+    assert r._dof_strength == 0.0
+
+    # Telephoto scales focal_mm & dof_strength cleanly as vfov narrows (64 deg -> 28 deg)
+    r.camera_preset = "boost_mid_l"
+    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((-3720.0, 0.0, 290.0)), Vector3((-3719.0, 0.0, 290.0)), 64.0)
+    wide_mm, wide_str = r._dof_focal_mm, r._dof_strength
+    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((-3720.0, 0.0, 290.0)), Vector3((-3719.0, 0.0, 290.0)), 28.0)
+    tele_mm, tele_str = r._dof_focal_mm, r._dof_strength
+    assert tele_mm > wide_mm * 2.0 and tele_str > wide_str + 0.35
+    assert 3400.0 < r._dof_focus_dist < 4000.0  # snaps cleanly onto subject on camera cut
+
+    # Smooth tracking without hunting when ball moves on same cam
+    st.ball_state.prev_pos = st.ball_state.next_pos = Vector3((2000.0, 0.0, 120.0), dtype="f4")
+    f_before = r._dof_focus_dist
+    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((-3720.0, 0.0, 290.0)), Vector3((-3719.0, 0.0, 290.0)), 28.0)
+    assert f_before < r._dof_focus_dist < f_before + 300.0  # smooth exponential pull, zero snap
+
+    # Inside-goal cam enables bidirectional near + far DoF
+    r.camera_preset = "goal_post_orange_r"
+    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((760.0, 5360.0, 240.0)), Vector3((760.0, 5359.0, 240.0)), 58.0)
+    assert r._dof_strength >= 0.78 and r._dof_near_strength >= 0.80
+
+    # Config gfx_dof=0 disables DoF cleanly
+    r.config.gfx_dof = 0
+    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((760.0, 5360.0, 240.0)), Vector3((760.0, 5359.0, 240.0)), 58.0)
+    assert r._dof_strength == 0.0
+
+    # 3) Headless ModernGL CinematicPostFX.apply() with depth texture renders finite non-zero output
+    ctx = moderngl.create_standalone_context(require=330)
+    try:
+        scene_tex = ctx.texture((160, 90), 4, data=np.full((90, 160, 4), 0.45, dtype=np.float16).tobytes(), dtype="f2")
+        depth_tex = ctx.depth_texture((160, 90))
+        dst = ctx.simple_framebuffer((160, 90))
+        fx = CinematicPostFX(ctx)
+        fx.apply(
+            scene_tex,
+            depth_tex,
+            dst,
+            160,
+            90,
+            focus_dist=1800.0,
+            focal_mm=45.0,
+            dof_strength=0.95,
+            near_strength=0.75,
+        )
+        raw = np.frombuffer(dst.read(components=3, alignment=1), dtype=np.uint8)
+        assert raw.size == 160 * 90 * 3 and float(raw.mean()) > 10.0
+        fx.release()
+        dst.release()
+        depth_tex.release()
+        scene_tex.release()
+    finally:
+        ctx.release()
+
+    # 4) Engine synth 2048-frame continuity (no 21.5 Hz block-boundary jumps & clean Q quantization)
+    eng = PhysicalEngineSynth(sr=44100)
+    eng.reset_silent()
+    jumps = []
+    prev = None
+    for i in range(45):
+        eng.update({"dt": 1.0 / 60.0, "speed": 0.0, "v_fwd": 0.0, "on_ground": True, "throttle": 0.0, "boosting": False})
+        if i % 3 == 0:
+            buf = np.zeros((2048, 2), dtype=np.float32)
+            eng.render(buf, 2048, 1.0)
+            if prev is not None:
+                jumps.append(abs(float(buf[0, 0] - prev)))
+            prev = float(buf[-1, 0])
+    assert float(np.percentile(jumps[3:], 95)) < 0.015, f"Block-boundary chop regression: p95={np.percentile(jumps[3:], 95):.4f}"
+
 
 
 

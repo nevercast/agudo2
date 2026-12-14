@@ -41,8 +41,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--temperature",
         type=float,
-        default=0.3,
-        help="Bot action sampling temperature (0.0 = deterministic greedy, default 0.3)",
+        default=0.1,
+        help="Bot action sampling temperature (0.0 = deterministic greedy, default 0.1)",
     )
     parser.add_argument("--deterministic", action="store_true", help="Force deterministic greedy actions (temperature=0.0)")
     parser.add_argument("--stochastic", action="store_true", help="Alias for full stochastic sampling (temperature=1.0)")

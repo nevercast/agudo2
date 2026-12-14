@@ -72,6 +72,7 @@ class Config:
         "gfx_resolution": ("Resolution", [("auto", "Balanced (max 2.1 MP, upscaled)"), ("native", "Native"),
                                           ("150", "Supersampled 1.5x"), ("200", "Supersampled 2x")], "auto"),
         "gfx_shadows": ("Shadows", [(1, "On"), (0, "Off")], 1),
+        "gfx_dof": ("Depth of field", [(1, "On"), (0, "Off")], 1),
         "gfx_ball_trail": ("Ball trail", [(1, "On"), (0, "Off")], 1),
         "gfx_ball_marker": ("Ball circles", [(1, "On"), (0, "Off")], 1),
         "gfx_detail": ("Distant detail", [("smooth", "Smooth"), ("sharp", "Sharp (may shimmer)")], "smooth"),

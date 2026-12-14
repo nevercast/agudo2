@@ -780,12 +780,12 @@ class MatchSetupWidget(QtWidgets.QWidget):
         self.temp_spin.setRange(0.0, 2.0)
         self.temp_spin.setSingleStep(0.05)
         self.temp_spin.setDecimals(2)
-        self.temp_spin.setValue(0.30)
+        self.temp_spin.setValue(0.10)
         self.temp_spin.setMinimumHeight(28)
         self.temp_spin.setFixedWidth(82)
         self.temp_spin.setToolTip(
             "Bot action sampling temperature: 0.00 = deterministic greedy, "
-            "0.30 = natural varied play (default), 1.00 = full policy sampling"
+            "0.10 = sharp varied play (default), 1.00 = full policy sampling"
         )
         opts_row.addWidget(self.overtime_chk)
         opts_row.addSpacing(8)

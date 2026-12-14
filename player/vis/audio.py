@@ -986,6 +986,9 @@ class Audio:
                 if self._engine_synth is not None:
                     self._engine_synth.env_gain = 0.0
                     self._engine_synth._comp_env = 0.0
+                    self._engine_synth._prev_comp_gain = 1.0
+                    self._engine_synth._prev_cut_scale = 1.0
+                    self._engine_synth._prev_rpm = self._engine_synth.rpm
                     self._engine_synth._reset_filters()
                 if self._engine_idle is not None:
                     self._engine_idle.reset_silent()

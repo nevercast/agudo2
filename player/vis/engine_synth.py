@@ -147,7 +147,7 @@ class _Biquad:
         # Quantize fc to ~3% steps (at least 8 Hz) and Q to 0.05 for fast shared LRU reuse with zero audible stepping
         step = max(8.0, fc * 0.03)
         q_fc = max(12, int(round(fc / step) * step))
-        q_q = max(35, int(round(q * 20.0)))
+        q_q = max(7, int(round(q * 20.0)))
         key = (q_fc, q_q, int(sr))
         if self._cache_key == key and self._HT is not None:
             return
@@ -254,11 +254,14 @@ class PhysicalEngineSynth:
         self.env_gain: float = 0.0
         self.target_gain: float = 0.0
 
-        # Continuous phase & bus-compressor envelope state
+        # Continuous phase & bus-compressor envelope state (smoothly ramped across every block!)
         self.cycle_phase: float = 0.0    # 720-degree 4-stroke cycle phase [0, 1)
         self._lope_phase: float = 0.0    # ~3.7 Hz organic cam-hunt LFO phase [0, 1)
         self._prev_thr: float = 0.0
         self._comp_env: float = 0.0      # smooth RMS bus compressor detector
+        self._prev_rpm: float = 860.0
+        self._prev_comp_gain: float = 1.0
+        self._prev_cut_scale: float = 1.0
 
         # Stroke-rate band-limited combustion irregularity filters (organic IMEP jitter, ZERO fizz!)
         self._lp_imep_a = _Biquad("lpf")
@@ -319,6 +322,9 @@ class PhysicalEngineSynth:
         self.tire_gain = 0.0
         self._prev_thr = 0.0
         self._comp_env = 0.0
+        self._prev_rpm = 860.0
+        self._prev_comp_gain = 1.0
+        self._prev_cut_scale = 1.0
         self._reset_filters()
 
     def silence(self) -> None:
@@ -485,7 +491,9 @@ class PhysicalEngineSynth:
         rpm_norm = max(0.0, min(1.0, (rpm - 820.0) / 4380.0))
         idle_w_render = max(0.0, 1.0 - rpm_norm * 3.0)
         idle_lope = max(0.0, min(1.0, (1850.0 - rpm) / 1000.0)) * (1.0 - 0.65 * load)
-        cut_scale = np.float32(0.16 if shift_cut > 0.0 else 1.0)
+        cut_target = 0.16 if shift_cut > 0.0 else 1.0
+        cut_env = np.linspace(self._prev_cut_scale, cut_target, n_frames, endpoint=False, dtype=np.float32)
+        self._prev_cut_scale = cut_target
 
         # 1. Slow 3.7 Hz organic cam-hunt LFO (matches the exact 3.7 Hz idle lope cadence in reference!)
         t_arr = np.arange(n_frames, dtype=np.float64) / float(sr)
@@ -493,10 +501,12 @@ class PhysicalEngineSynth:
         self._lope_phase = float((self._lope_phase + block_dt * 3.7) % 1.0)
         lope_wave = np.sin(2.0 * math.pi * lope_ph) + 0.35 * np.sin(4.0 * math.pi * lope_ph + 0.9)
 
-        # Subtle cam-hunt RPM wander at idle (±36 RPM) + smooth continuous 720-deg crank phase
-        eff_rpm = rpm + idle_lope * 36.0 * float(lope_wave[0])
-        f_cyc = max(5.5, eff_rpm / 120.0)   # ~7..43 Hz
-        f_fire = f_cyc * 8.0                # ~56..347 Hz primary V8 firing rate
+        # Continuous per-sample RPM ramp + smooth 3.7 Hz cam-hunt wander (ZERO 46 ms frequency stair-stepping!)
+        rpm_arr = np.linspace(self._prev_rpm, rpm, n_frames, endpoint=False, dtype=np.float64)
+        self._prev_rpm = float(rpm)
+        eff_rpm_arr = rpm_arr + (idle_lope * 36.0) * lope_wave
+        f_cyc_arr = np.maximum(5.5, eff_rpm_arr / 120.0)   # ~7..43 Hz
+        f_fire = float(f_cyc_arr[-1]) * 8.0                # ~56..347 Hz primary V8 firing rate
 
         # Stroke-rate organic combustion pressure irregularity (band-limited strictly below 1.2*f_fire ->
         # gives authentic fuzzy cycle-to-cycle roughness & lumpy idle chug with ZERO chip-bag fizz!)
@@ -510,10 +520,11 @@ class PhysicalEngineSynth:
         imep_a = np.clip(imep_a * norm_j, -1.8, 1.8)
         imep_b = np.clip(imep_b * norm_j, -1.8, 1.8)
 
-        # Tiny ignition-timing phase jitter (makes harmonic lines organically broad instead of robotic!)
+        # Continuous phase integral (sample-exact continuity across 512/1024/2048-frame block boundaries!)
         jitter_depth = 0.0055 * idle_lope + 0.0018 * (0.3 + 0.7 * load)
-        ph = (self.cycle_phase + t_arr * f_cyc + imep_a.astype(np.float64) * jitter_depth) % 1.0
-        self.cycle_phase = float((self.cycle_phase + block_dt * f_cyc) % 1.0)
+        dph = np.cumsum(f_cyc_arr) / float(sr)
+        ph = (self.cycle_phase + dph - f_cyc_arr[0] / float(sr) + imep_a.astype(np.float64) * jitter_depth) % 1.0
+        self.cycle_phase = float((self.cycle_phase + dph[-1]) % 1.0)
 
         # 2. Layer 1: Dense asymmetric exhaust-valve blowdown pulses across all 8 uneven cylinders
         #    Crisper blowdown edge + cycle-to-cycle IMEP variance populates dense half-order harmonics!
@@ -538,8 +549,8 @@ class PhysicalEngineSynth:
         # Apply stroke-rate IMEP amplitude variance + 3.7 Hz cam-hunt surge + heavy launch-bog lugging!
         var_depth = np.float32(0.36 * idle_lope + 0.24 * bog + 0.15 * (0.4 + 0.6 * load))
         lope_amp = (1.0 + 0.28 * idle_lope * lope_wave).astype(np.float32)
-        bank_a = pulse_a * np.maximum(np.float32(0.25), np.float32(1.0) + var_depth * imep_a) * lope_amp * cut_scale
-        bank_b = pulse_b * np.maximum(np.float32(0.25), np.float32(1.0) + var_depth * imep_b) * lope_amp * cut_scale
+        bank_a = pulse_a * np.maximum(np.float32(0.25), np.float32(1.0) + var_depth * imep_a) * lope_amp * cut_env
+        bank_b = pulse_b * np.maximum(np.float32(0.25), np.float32(1.0) + var_depth * imep_b) * lope_amp * cut_env
 
         # Firing pressure envelope (0..~2) drives the pulse-synchronous exhaust roar!
         fire_env = bank_a + bank_b
@@ -599,9 +610,9 @@ class PhysicalEngineSynth:
         )
 
         # 4. Layer 3: Asymmetric manifold saturation glues combustion harmonics & exhaust flow into one engine!
-        drive = np.float32(1.45 + 0.95 * load + 0.22 * rpm_norm)
+        drive = np.float32(1.25 + 0.75 * load + 0.18 * rpm_norm)
         d = pre_sat * drive
-        core = np.tanh(d + np.float32(0.18 * (0.30 + load)) * d * d).astype(np.float32, copy=False)
+        core = np.tanh(d + np.float32(0.14 * (0.30 + load)) * d * d).astype(np.float32, copy=False)
 
         # Clean smooth upper ceiling (keeps >3.5 kHz smooth & non-fatiguing) + 20 Hz post-sat DC blocker
         ceil_hz = 1450.0 + 1650.0 * load + 750.0 * rpm_norm
@@ -614,24 +625,26 @@ class PhysicalEngineSynth:
             tire = self._lp_tire.process(tire_raw, 110.0 + 70.0 * speed_norm, 0.70, sr)
             core = core + tire * np.float32(0.12 * tire_gain)
 
-        # Smooth RMS bus compressor / peak limiter so loudest WOT/blips never overwhelm idle!
+        # Smooth per-sample-ramped RMS bus compressor (ZERO block-boundary gain stepping & no extra clipping!)
         blk_rms = float(np.sqrt(np.mean(core * core))) + 1e-6
-        tau_c = 0.015 if blk_rms > self._comp_env else 0.140
+        tau_c = 0.025 if blk_rms > self._comp_env else 0.160
         self._comp_env += (blk_rms - self._comp_env) * (1.0 - math.exp(-block_dt / tau_c))
-        comp_thresh = 0.28
+        comp_thresh = 0.30
         if self._comp_env > comp_thresh:
-            # 4:1 soft-knee compression above threshold
-            comp_gain = (comp_thresh / self._comp_env) ** 0.75
+            # 3:1 smooth compression above threshold without flat-top waveform squashing
+            comp_gain = (comp_thresh / self._comp_env) ** 0.67
         else:
             comp_gain = 1.0
-        core = np.tanh(core * np.float32(comp_gain * 1.15)).astype(np.float32, copy=False)
+        comp_env = np.linspace(self._prev_comp_gain, comp_gain, n_frames, endpoint=False, dtype=np.float32)
+        self._prev_comp_gain = float(comp_gain)
+        core = core * (comp_env * np.float32(0.92))
 
-        # Natural subtle stereo header width (left vs right bank firing rhythm)
-        bank_diff = np.float32(0.06 * (0.35 + 0.65 * load)) * (bank_a - bank_b)
+        # Natural subtle stereo header width (left vs right bank firing rhythm, gently scaled)
+        bank_diff = np.float32(0.04 * (0.35 + 0.65 * load)) * (bank_a - bank_b) * comp_env
 
-        # Smooth block gain envelope + category volume (balanced makeup gain so idle & WOT sit comfortably!)
+        # Smooth block gain envelope + category volume (generous headroom so close-up engine + boost never clip!)
         g_env = np.linspace(self.env_gain, next_gain, n_frames, endpoint=False, dtype=np.float32) * np.float32(
-            0.86 * cat_gain
+            0.76 * cat_gain
         )
         mix[:, 0] += (core + bank_diff) * g_env
         mix[:, 1] += (core - bank_diff) * g_env

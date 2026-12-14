@@ -543,7 +543,17 @@ class RSVRenderer:
         self.screen_fb = None           # the window (or headless) framebuffer handed to paint()
         self.cap_fbo = None
         self.cap_resolve_fbo = None
+        self._cap_resolve_depth_fbo = None
+        self._cap_color_rb = None
+        self._cap_depth_rb = None
+        self._cap_color_tex = None
+        self._cap_depth_tex = None
         self._cap_size = None
+        self._dof_focus_dist = 1200.0
+        self._dof_focal_mm = 20.0
+        self._dof_strength = 0.0
+        self._dof_near_strength = 0.0
+        self._dof_last_cam_key = None
         self._quad_prog = None
         self._quad_vao = None
 
@@ -3465,35 +3475,110 @@ class RSVRenderer:
             scale *= math.sqrt(cap / mp)
         scale *= (0.7, 0.85, 1.0)[max(0, min(2, int(getattr(self.config, "q_res", 2))))]   # Render resolution slider
         render_w, render_h = max(1, round(width * scale)), max(1, round(height * scale))
-        want_depth = bool(getattr(self, "hq_post_fx", False))
-        if self._cap_size != (render_w, render_h, samples, want_depth):
-            if self.cap_fbo is not None:
-                self.cap_fbo.release(); self.cap_resolve_fbo.release()
+        if self._cap_size != (render_w, render_h, samples):
+            for obj in (
+                self.cap_fbo,
+                self.cap_resolve_fbo,
+                self._cap_resolve_depth_fbo,
+                self._cap_color_rb,
+                self._cap_depth_rb,
+                self._cap_color_tex,
+                self._cap_depth_tex,
+            ):
+                if obj is not None:
+                    try:
+                        obj.release()
+                    except Exception:
+                        pass
             s = samples if samples > 1 else 0
             self.ctx.multisample = s > 1
-            # Half-float HDR color resolve always (fast Bloom + Filmic Grade);
-            # attach hardware depth resolve only in offline HQ mode (saves ~14 ms/frame on Intel Iris Xe).
-            self.cap_fbo = self.ctx.framebuffer(
-                color_attachments=[self.ctx.renderbuffer((render_w, render_h), components=4, samples=s, dtype="f2")],
-                depth_attachment=self.ctx.depth_renderbuffer((render_w, render_h), samples=s),
-            )
+            # Dual persistent resolve FBOs sharing one RGBA16F color texture (zero per-frame allocations):
+            #   - cap_resolve_fbo (color-only, ~0.24 ms on Iris Xe) for wide car cams / top-down / DoF Off
+            #   - _cap_resolve_depth_fbo (color + depth, ~1.19 ms) ONLY when optical DoF is active
+            color_rb = self.ctx.renderbuffer((render_w, render_h), components=4, samples=s, dtype="f2")
+            depth_rb = self.ctx.depth_renderbuffer((render_w, render_h), samples=s)
+            self.cap_fbo = self.ctx.framebuffer(color_attachments=[color_rb], depth_attachment=depth_rb)
             tex = self.ctx.texture((render_w, render_h), 4, dtype="f2")
             tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
             tex.repeat_x = False
             tex.repeat_y = False
-            if want_depth:
-                dtex = self.ctx.depth_texture((render_w, render_h))
-                dtex.filter = (moderngl.NEAREST, moderngl.NEAREST)
-                dtex.repeat_x = False
-                dtex.repeat_y = False
-                self.cap_resolve_fbo = self.ctx.framebuffer(color_attachments=[tex], depth_attachment=dtex)
-                self._cap_depth_tex = dtex
-            else:
-                self.cap_resolve_fbo = self.ctx.framebuffer(color_attachments=[tex])
-                self._cap_depth_tex = None
-            self._cap_size = (render_w, render_h, samples, want_depth)
+            dtex = self.ctx.depth_texture((render_w, render_h))
+            dtex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+            dtex.repeat_x = False
+            dtex.repeat_y = False
+            self.cap_resolve_fbo = self.ctx.framebuffer(color_attachments=[tex])
+            self._cap_resolve_depth_fbo = self.ctx.framebuffer(color_attachments=[tex], depth_attachment=dtex)
+            self._cap_color_rb = color_rb
+            self._cap_depth_rb = depth_rb
+            self._cap_color_tex = tex
+            self._cap_depth_tex = dtex
+            self._cap_size = (render_w, render_h, samples)
         self.render_target = self.cap_fbo
         return render_w, render_h
+
+    def _update_dof_state(self, state, interp_ratio, delta_time, camera_pos, camera_target_pos, camera_fov):
+        """Compute optical 35mm focal length, smooth subject focal plane, and bidirectional DoF strength."""
+        half_vfov = math.radians(max(5.0, min(140.0, float(camera_fov)))) * 0.5
+        focal_mm = float(max(12.0, min(85.0, 12.0 / max(1e-3, math.tan(half_vfov)))))
+        self._dof_focal_mm = focal_mm
+
+        dof_enabled = bool(int(getattr(self.config, "gfx_dof", 1)))
+        preset = getattr(self, "camera_preset", None)
+        is_car_cam = (preset is None and int(getattr(self, "spectate_idx", -1)) >= 0)
+        if (not dof_enabled) or is_car_cam or preset == "center_topdown":
+            self._dof_strength = 0.0
+            self._dof_near_strength = 0.0
+            self._dof_last_cam_key = (preset, int(getattr(self, "spectate_idx", -1)))
+            return
+
+        # Compute real world subject position: blend ball + closest active contesting car (or scorer on celebration)
+        ball_pos = state.ball_state.get_pos(interp_ratio)
+        subject = ball_pos
+        cel_w = float(getattr(self, "_cel_w", 0.0))
+        if cel_w > 0.25:
+            si = int(getattr(self, "_dir_goal_scorer_idx", -1))
+            if 0 <= si < len(state.car_states) and not state.car_states[si].is_demoed:
+                subject = state.car_states[si].phys.get_pos(interp_ratio)
+            elif getattr(self, "_cel_last", None) is not None:
+                subject = Vector3(self._cel_last)
+        elif state.car_states:
+            best_d = 1800.0
+            best_cp = None
+            for cs in state.car_states:
+                if cs.is_demoed:
+                    continue
+                cp = cs.phys.get_pos(interp_ratio)
+                d = (cp - ball_pos).length
+                if d < best_d:
+                    best_d = d
+                    best_cp = cp
+            if best_cp is not None:
+                subject = ball_pos * 0.78 + best_cp * 0.22
+
+        cam_pos_v = Vector3(camera_pos)
+        cam_fwd = safe_normalize(Vector3(camera_target_pos) - cam_pos_v)
+        rel = subject - cam_pos_v
+        view_z = float(rel[0] * cam_fwd[0] + rel[1] * cam_fwd[1] + rel[2] * cam_fwd[2])
+        raw_focus = float(max(250.0, min(11500.0, view_z)))
+
+        cam_key = (preset, int(getattr(self, "spectate_idx", -1)))
+        if self._dof_last_cam_key != cam_key or delta_time <= 0.0:
+            # Snap immediately on camera cuts so there is zero focus-hunting after a cut
+            self._dof_focus_dist = raw_focus
+            self._dof_last_cam_key = cam_key
+        else:
+            alpha = 1.0 - math.exp(-float(delta_time) / 0.22)
+            self._dof_focus_dist = float(self._dof_focus_dist + (raw_focus - self._dof_focus_dist) * alpha)
+
+        tele = max(0.0, min(1.0, (focal_mm - 18.0) / 28.0))
+        if isinstance(preset, str) and preset.startswith("goal_post"):
+            # Inside-goal framing: tack-sharp incoming ball/keeper/shooter, softly blurred closest post & far stands
+            self._dof_strength = float(0.78 + 0.22 * tele)
+            self._dof_near_strength = 0.85
+        else:
+            # Broadcast stadium / telephoto angles: natural optical scaling with focal length
+            self._dof_strength = float(0.36 + 0.64 * tele)
+            self._dof_near_strength = float(0.28 + 0.34 * tele)
 
     def paint(self, width, height, screen_fb, clip_capture=True):
         """Render one frame into screen_fb (the window's framebuffer, or an offscreen one headless)."""
@@ -3510,25 +3595,34 @@ class RSVRenderer:
             self._gpu_query.__enter__()
         state, interp_ratio, spectated = self.render(cur_time, delta_time, render_w, render_h)
 
-        # MSAA resolve (HDR RGBA16F color, plus hardware depth in offline HQ mode), then apply GPU Post-FX.
-        self.ctx.copy_framebuffer(self.cap_resolve_fbo, self.cap_fbo)
+        # MSAA resolve: color-only (~0.24 ms) when DoF is off / car cam; color+depth (~1.19 ms) ONLY when DoF active.
         post_fx = getattr(self, "_post_fx", None)
         dtex = getattr(self, "_cap_depth_tex", None)
+        eff_dof = float(getattr(self, "_dof_strength", 0.0)) if (post_fx is not None and dtex is not None) else 0.0
+        eff_near = float(getattr(self, "_dof_near_strength", 0.0)) if eff_dof > 0.01 else 0.0
+        resolve_dst = (
+            self._cap_resolve_depth_fbo
+            if (eff_dof > 0.01 and self._cap_resolve_depth_fbo is not None)
+            else self.cap_resolve_fbo
+        )
+        self.ctx.copy_framebuffer(resolve_dst, self.cap_fbo)
         if post_fx is not None:
             th = rl_maps.THEMES.get(self.map_name, {})
             dark_mood = float(th.get("dark_mood", 0.45))
             hq = bool(getattr(self, "hq_post_fx", False))
             post_fx.apply(
-                self.cap_resolve_fbo.color_attachments[0],
-                dtex,
+                self._cap_color_tex,
+                dtex if eff_dof > 0.01 else None,
                 screen_fb,
                 width,
                 height,
                 focus_dist=float(getattr(self, "_dof_focus_dist", 1200.0)),
+                focal_mm=float(getattr(self, "_dof_focal_mm", 20.0)),
                 z_near=10.0,
                 z_far=120000.0,
                 bloom_strength=0.32 if dark_mood > 0.5 else 0.22,
-                dof_strength=1.0 if (hq and dtex is not None) else 0.0,
+                dof_strength=eff_dof,
+                near_strength=eff_near,
                 vignette=0.18 if dark_mood > 0.5 else 0.12,
                 dark_mood=dark_mood,
                 hq_dof=hq,
@@ -3540,7 +3634,7 @@ class RSVRenderer:
             self.ctx.disable(moderngl.DEPTH_TEST)
             self.ctx.disable(moderngl.CULL_FACE)
             self.ctx.disable(moderngl.BLEND)
-            self.cap_resolve_fbo.color_attachments[0].use(location=0)
+            self._cap_color_tex.use(location=0)
             self._quad_prog['Tex'].value = 0
             self._quad_vao.render(moderngl.TRIANGLES, vertices=3)
             self.ctx.enable(moderngl.BLEND)
@@ -3741,8 +3835,8 @@ class RSVRenderer:
         proj = Matrix44.perspective_projection(camera_fov, -width/height, 10.0, 120 * 1000.0)
         lookat = Matrix44(fastvec.look_at(camera_pos, camera_target_pos, cam_up))
         vp = (proj * lookat).astype('f4')
-        # Dynamic DoF focus distance: focus smoothly on the ball/action so cars & ball stay 100% sharp
-        self._dof_focus_dist = float(max(250.0, min(5500.0, (Vector3(camera_target_pos) - Vector3(camera_pos)).length)))
+        # Optical DoF focus plane + focal length scaling (tracks ball/active car smoothly, skips car-cam/topdown)
+        self._update_dof_state(state, interp_ratio, delta_time, camera_pos, camera_target_pos, camera_fov)
         vp_bytes = vp.tobytes()
         self._frame_vp, self._frame_cam = vp, camera_pos
         self.fx.cam_pos = (float(camera_pos[0]), float(camera_pos[1]), float(camera_pos[2]))

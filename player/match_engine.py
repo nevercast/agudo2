@@ -48,7 +48,7 @@ class MatchConfig:
     post_match_seconds: float = 2.5
     replay_fps: float = 60.0
     seed: int = 42
-    temperature: float = 0.3
+    temperature: float = 0.1
     deterministic: bool | None = None
     map_name: str = "obsidian"
     collision_meshes_dir: str = str(REPO_ROOT / "assets")

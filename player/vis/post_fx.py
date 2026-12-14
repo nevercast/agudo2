@@ -1,9 +1,10 @@
-"""GPU-accelerated cinematic post-processing pipeline for BeautifulVis (Bloom, subtle DoF, Filmic Grading).
+"""GPU-accelerated cinematic post-processing pipeline for BeautifulVis (Bloom, Optical DoF, Filmic Grading).
 
-Designed to be modest, crisp, and fast (~1.5 ms on Intel Iris Xe at 720p):
+Designed to stay razor-sharp, leak-free, and fast (~1.5-2.0 ms on Intel Iris Xe at 720p):
   1. Soft-knee bright-pass + 2-level Dual-Kawase Bloom (half-res -> quarter-res -> half-res)
-  2. Hardware-depth subtle Depth of Field focused dynamically on the action (cars & ball stay 100% sharp;
-     only far stadium stands & horizon softly feather with depth-bleed protection)
+  2. Half-res bidirectional optical Depth of Field (near foreground post/bar blur + far stadium bokeh,
+     scaled physically by focal length / telephoto zoom, with depth-guarded foreground protection so
+     active cars and the ball stay 100% tack-sharp with zero haloing; skipped completely when DoF is 0)
   3. ACES-filmic tone rolloff + subtle Obsidian / Silver / Molten-Amber color grade + gentle vignette + dither
 """
 from __future__ import annotations
@@ -35,7 +36,6 @@ vec3 to_lin(vec3 c) {
 }
 
 void main() {
-    // 4-tap box downsample for clean anti-aliased bloom seed
     vec3 c0 = to_lin(texture(uScene, v_uv + vec2(-0.5, -0.5) * uTexel).rgb);
     vec3 c1 = to_lin(texture(uScene, v_uv + vec2( 0.5, -0.5) * uTexel).rgb);
     vec3 c2 = to_lin(texture(uScene, v_uv + vec2(-0.5,  0.5) * uTexel).rgb);
@@ -46,7 +46,6 @@ void main() {
     float soft = clamp(br - uThreshold + uKnee, 0.0, 2.0 * uKnee);
     soft = (soft * soft) / max(4.0 * uKnee, 1e-4);
     float contrib = max(soft, br - uThreshold) / max(br, 1e-4);
-    // Clamp fireflies so single-pixel specular spikes don't flash
     vec3 outc = min(c * contrib, vec3(3.5));
     f_color = vec4(outc, 1.0);
 }
@@ -93,42 +92,177 @@ void main() {
 }
 """
 
-# Final composite: Depth-guarded subtle DoF + Modest Bloom + Filmic Obsidian/Silver/Molten-Amber Grade
-_COMPOSITE_FRAG = """
-#version 330
-uniform sampler2D uScene;
-uniform sampler2D uDepth;
-uniform sampler2D uBloom;
-uniform vec2 uTexel;
-uniform float uFocusDist;
-uniform float uZNear;
-uniform float uZFar;
-uniform float uBloomStrength;
-uniform float uDofStrength;
-uniform float uVignette;
-uniform float uDarkMood;      // 1.0 on dark/overcast Obsidian theme, 0.45 on brighter daylight maps
-uniform int uHqDof;           // 1 = 16-tap dual-ring cinema bokeh (offline High 1080p MP4 export)
-in vec2 v_uv;
-out vec4 f_color;
-
-const vec2 DOF_TAPS[8] = vec2[8](
-    vec2( 0.9239,  0.3827), vec2( 0.3827,  0.9239),
-    vec2(-0.3827,  0.9239), vec2(-0.9239,  0.3827),
-    vec2(-0.9239, -0.3827), vec2(-0.3827, -0.9239),
-    vec2( 0.3827, -0.9239), vec2( 0.9239, -0.3827)
-);
-const vec2 DOF_INNER[8] = vec2[8](
-    vec2( 0.5000,  0.0000), vec2( 0.3536,  0.3536),
-    vec2( 0.0000,  0.5000), vec2(-0.3536,  0.3536),
-    vec2(-0.5000,  0.0000), vec2(-0.3536, -0.3536),
-    vec2( 0.0000, -0.5000), vec2( 0.3536, -0.3536)
-);
-
+# Shared thin-lens Circle-of-Confusion helper (used identically in half-res CoC pass & full-res composite)
+_COC_HELPER = """
 float linearize_depth(float d) {
     float z = d * 2.0 - 1.0;
     return (2.0 * uZNear * uZFar) / max(uZFar + uZNear - z * (uZFar - uZNear), 1e-3);
 }
 
+// Signed CoC in [-1, +1]: negative = near foreground blur (posts/bars), 0 = sharp focus zone, positive = far stadium blur
+float compute_signed_coc(float z) {
+    float tele = clamp((uFocalMm - 18.0) / 28.0, 0.0, 1.0);
+    // Keep cars + ball around the focal plane 100% sharp; tighten focal plane cleanly as telephoto zooms in
+    float far_band = mix(1500.0, 720.0, tele);
+    float far_start = max(uFocusDist + far_band, 1200.0);
+    float far_range = mix(8500.0, 3200.0, tele);
+
+    float coc_far = 0.0;
+    if (z > far_start) {
+        // Physical thin-lens asymptotic ramp scaled by focal length
+        float raw = clamp((z - far_start) / far_range, 0.0, 1.0);
+        coc_far = pow(raw, 0.85) * uDofStrength;
+    }
+
+    float coc_near = 0.0;
+    if (uNearStrength > 0.01) {
+        float near_start = min(uFocusDist * 0.48, mix(1150.0, 1650.0, tele));
+        if (z < near_start && near_start > 120.0) {
+            float raw_n = clamp((near_start - z) / max(near_start - 80.0, 100.0), 0.0, 1.0);
+            coc_near = pow(raw_n, 0.90) * uNearStrength * uDofStrength;
+        }
+    }
+    return clamp(coc_far - coc_near, -1.0, 1.0);
+}
+"""
+
+# DoF Pass A: Half-res color + signed CoC downsample (4-tap anti-aliased color, depth-preserving CoC)
+_DOF_COC_FRAG = """
+#version 330
+uniform sampler2D uScene;
+uniform sampler2D uDepth;
+uniform vec2 uTexel;
+uniform float uFocusDist;
+uniform float uFocalMm;
+uniform float uDofStrength;
+uniform float uNearStrength;
+uniform float uZNear;
+uniform float uZFar;
+in vec2 v_uv;
+out vec4 f_color;
+""" + _COC_HELPER + """
+void main() {
+    vec2 o0 = vec2(-0.5, -0.5) * uTexel;
+    vec2 o1 = vec2( 0.5, -0.5) * uTexel;
+    vec2 o2 = vec2(-0.5,  0.5) * uTexel;
+    vec2 o3 = vec2( 0.5,  0.5) * uTexel;
+
+    vec3 c0 = texture(uScene, v_uv + o0).rgb;
+    vec3 c1 = texture(uScene, v_uv + o1).rgb;
+    vec3 c2 = texture(uScene, v_uv + o2).rgb;
+    vec3 c3 = texture(uScene, v_uv + o3).rgb;
+
+    float k0 = compute_signed_coc(linearize_depth(texture(uDepth, v_uv + o0).r));
+    float k1 = compute_signed_coc(linearize_depth(texture(uDepth, v_uv + o1).r));
+    float k2 = compute_signed_coc(linearize_depth(texture(uDepth, v_uv + o2).r));
+    float k3 = compute_signed_coc(linearize_depth(texture(uDepth, v_uv + o3).r));
+
+    // Weight colors by |CoC| slightly so sharp car edges don't contaminate out-of-focus background texels
+    float w0 = 0.25 + abs(k0);
+    float w1 = 0.25 + abs(k1);
+    float w2 = 0.25 + abs(k2);
+    float w3 = 0.25 + abs(k3);
+    vec3 avg_c = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / (w0 + w1 + w2 + w3);
+
+    // Preserve near blur (min) when foreground post enters pixel; otherwise average far CoC cleanly
+    float k_min = min(min(k0, k1), min(k2, k3));
+    float k_avg = 0.25 * (k0 + k1 + k2 + k3);
+    float signed_coc = (k_min < -0.05) ? k_min : k_avg;
+    f_color = vec4(avg_c, signed_coc);
+}
+"""
+
+# DoF Pass B: Half-res 12-tap Golden-Angle Vogel Disc Bidirectional Bokeh (near bleeds over; far depth-guarded)
+_DOF_BOKEH_FRAG = """
+#version 330
+uniform sampler2D uCocTex;
+uniform vec2 uHalfTexel;
+uniform float uMaxRadius;
+in vec2 v_uv;
+out vec4 f_color;
+
+// 12-tap golden-angle Vogel spiral disc (even area coverage, creamy circular cinema bokeh)
+const vec2 DISC[12] = vec2[12](
+    vec2( 0.2887,  0.0000),
+    vec2(-0.3690,  0.3375),
+    vec2( 0.0528, -0.6433),
+    vec2( 0.5621,  0.5483),
+    vec2(-0.8400, -0.1056),
+    vec2( 0.6595, -0.6512),
+    vec2(-0.1112,  0.9600),
+    vec2(-0.5618, -0.8229),
+    vec2( 0.9969,  0.2007),
+    vec2(-0.8588,  0.5944),
+    vec2( 0.2712, -1.0315),
+    vec2( 0.4408,  0.9852)
+);
+
+void main() {
+    vec4 center = texture(uCocTex, v_uv);
+    float c_coc = center.a;
+
+    // Early out when pixel & immediate neighborhood are completely in focus (common on midfield!)
+    float abs_c = abs(c_coc);
+    vec3 far_acc = center.rgb * max(c_coc, 0.0);
+    float far_w = max(c_coc, 0.0);
+
+    vec3 near_acc = center.rgb * max(-c_coc, 0.0);
+    float near_w = max(-c_coc, 0.0);
+
+    // Search radius scales with max expected CoC (allows near foreground posts to feather softly over midground)
+    float search_r = uMaxRadius * max(abs_c, 0.42);
+    for (int i = 0; i < 12; i++) {
+        vec2 suv = clamp(v_uv + DISC[i] * uHalfTexel * search_r, vec2(0.002), vec2(0.998));
+        vec4 s = texture(uCocTex, suv);
+        float sc = s.a;
+        if (sc > 0.03 && c_coc > 0.02) {
+            // Strict far-field depth guard: NEVER pull in-focus foreground car/ball into blurred stadium!
+            float tap_r = length(DISC[i]) * search_r;
+            float reach = smoothstep(tap_r - 0.8, tap_r + 0.8, sc * uMaxRadius);
+            float fw = reach * sc;
+            far_acc += s.rgb * fw;
+            far_w += fw;
+        } else if (sc < -0.03) {
+            // Near-field foreground defocus bleeds softly OVER midground (real optical post/bar blur!)
+            float nc = -sc;
+            float tap_r = length(DISC[i]) * search_r;
+            float reach = smoothstep(tap_r - 1.1, tap_r + 0.6, nc * uMaxRadius);
+            float nw = reach * nc;
+            near_acc += s.rgb * nw;
+            near_w += nw;
+        }
+    }
+
+    vec3 far_col = (far_w > 1e-4) ? (far_acc / far_w) : center.rgb;
+    float near_alpha = clamp(near_w / 3.4, 0.0, 0.92);
+    vec3 near_col = (near_w > 1e-4) ? (near_acc / near_w) : center.rgb;
+
+    // Combine far bokeh + near foreground feather; store effective near bleed in alpha channel
+    vec3 out_rgb = mix(far_col, near_col, near_alpha);
+    float out_blend = max(clamp(c_coc, 0.0, 1.0), near_alpha);
+    f_color = vec4(out_rgb, out_blend);
+}
+"""
+
+# Final composite: Full-res DoF merge (1 bilinear fetch!) + Modest Bloom + Filmic Obsidian/Silver/Molten-Amber Grade
+_COMPOSITE_FRAG = """
+#version 330
+uniform sampler2D uScene;
+uniform sampler2D uDepth;
+uniform sampler2D uBloom;
+uniform sampler2D uDof;
+uniform float uFocusDist;
+uniform float uFocalMm;
+uniform float uZNear;
+uniform float uZFar;
+uniform float uBloomStrength;
+uniform float uDofStrength;
+uniform float uNearStrength;
+uniform float uVignette;
+uniform float uDarkMood;      // 1.0 on dark/overcast Obsidian theme, 0.45 on brighter daylight maps
+in vec2 v_uv;
+out vec4 f_color;
+""" + _COC_HELPER + """
 vec3 to_lin(vec3 c) {
     return pow(max(c, vec3(0.0)), vec3(2.2));
 }
@@ -152,56 +286,32 @@ float hash12(vec2 p) {
 void main() {
     vec3 center_srgb = texture(uScene, v_uv).rgb;
 
-    // ---- 1. Subtle Depth-of-Field (far background only; foreground action stays 100% tack-sharp) ----
+    // ---- 1. Optical Focal-Length Bidirectional DoF (full-res sharp subject + creamy half-res bokeh) ----
     vec3 scene_srgb = center_srgb;
     if (uDofStrength > 0.01) {
-        float center_d = texture(uDepth, v_uv).r;
-        float center_z = linearize_depth(center_d);
-        // Keep everything within focus + 3400 uu completely sharp; gently blur far stands/horizon
-        float far_start = max(uFocusDist + 3400.0, 4200.0);
-        float far_end = far_start + 13500.0;
-        float coc = smoothstep(far_start, far_end, center_z) * uDofStrength;
-        if (coc > 0.03) {
-            float rad = coc * (uHqDof == 1 ? 3.1 : 2.15);   // modest cinema-lens feather (richer in offline HQ)
-            vec3 acc = center_srgb;
-            float wsum = 1.0;
-            for (int i = 0; i < 8; i++) {
-                vec2 suv = clamp(v_uv + DOF_TAPS[i] * uTexel * rad, vec2(0.001), vec2(0.999));
-                float td = texture(uDepth, suv).r;
-                float tz = linearize_depth(td);
-                // Guard foreground edges: never pull sharp foreground car/ball pixels into blurred background
-                float bg_w = smoothstep(far_start - 900.0, far_start + 500.0, tz);
-                acc += texture(uScene, suv).rgb * bg_w;
-                wsum += bg_w;
-            }
-            if (uHqDof == 1) {
-                for (int i = 0; i < 8; i++) {
-                    vec2 suv = clamp(v_uv + DOF_INNER[i] * uTexel * rad, vec2(0.001), vec2(0.999));
-                    float td = texture(uDepth, suv).r;
-                    float tz = linearize_depth(td);
-                    float bg_w = smoothstep(far_start - 900.0, far_start + 500.0, tz) * 1.15;
-                    acc += texture(uScene, suv).rgb * bg_w;
-                    wsum += bg_w;
-                }
-            }
-            scene_srgb = acc / wsum;
-        }
+        float center_z = linearize_depth(texture(uDepth, v_uv).r);
+        float c_coc = compute_signed_coc(center_z);
+        vec4 dof_tap = texture(uDof, v_uv);
+
+        // Far blur strictly gated by full-res pixel depth -> razor-sharp MSAA car/ball edges, ZERO haloing!
+        float far_blend = smoothstep(0.03, 0.30, c_coc);
+        // Near foreground blur allows soft out-of-focus post/bar edge to feather cleanly over midground
+        float near_blend = max(smoothstep(0.03, 0.28, -c_coc), smoothstep(0.18, 0.72, dof_tap.a) * step(c_coc, 0.05) * uNearStrength);
+        float blend = clamp(max(far_blend, near_blend), 0.0, 0.96);
+        scene_srgb = mix(center_srgb, dof_tap.rgb, blend);
     }
 
     // ---- 2. Linear HDR combine + Modest Bloom ----
     vec3 lin = to_lin(scene_srgb);
     if (uBloomStrength > 0.001) {
         vec3 bloom = texture(uBloom, v_uv).rgb;
-        // Subtle warm-silver bloom balance so highlights feel natural & cinematic
         lin += bloom * (uBloomStrength * vec3(1.04, 0.99, 0.95));
     }
 
     // ---- 3. Modest Cinematic Color Grading (Obsidian · Silver · Molten Amber) ----
-    // Exposure lift slight so ACES preserves midtone brightness while rolling off bright emissives cleanly
     float exp_k = mix(1.06, 1.04, uDarkMood);
     vec3 graded = mix(lin / (1.0 + 0.12 * lin), aces_modest(lin * exp_k), 0.72);
 
-    // Subtle split-toning: cool obsidian-silver shadows, clean neutral-silver mids, warm molten highlights
     float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
     float shadow_w = 1.0 - smoothstep(0.0, 0.34, luma);
     float high_w = smoothstep(0.45, 0.95, luma);
@@ -210,12 +320,10 @@ void main() {
     graded *= mix(vec3(1.0), shadow_tint, shadow_w * 0.65);
     graded *= mix(vec3(1.0), high_tint, high_w * 0.55);
 
-    // Modest contrast & saturation polish (keeps Cobalt Blue & Burnt Orange crisp, tames garish greens)
     float sat_k = mix(0.97, 0.93, uDarkMood);
     float g_luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
     graded = mix(vec3(g_luma), graded, sat_k);
 
-    // Gentle S-curve in linear for crisp matte-obsidian black floor without muddiness
     vec3 srgb = pow(clamp(graded, 0.0, 1.0), vec3(1.0 / 2.2));
     vec3 scurve = srgb * srgb * (3.0 - 2.0 * srgb);
     srgb = mix(srgb, scurve, mix(0.10, 0.16, uDarkMood));
@@ -233,18 +341,22 @@ void main() {
 
 
 class CinematicPostFX:
-    """Multi-pass GPU post-processor (Kawase Bloom + Depth-of-Field + Cinematic Color Grading)."""
+    """Multi-pass GPU post-processor (Kawase Bloom + Half-Res Optical DoF + Cinematic Color Grading)."""
 
     def __init__(self, ctx: moderngl.Context) -> None:
         self.ctx = ctx
         self._bright_prog = ctx.program(vertex_shader=_FULLSCREEN_VERT, fragment_shader=_BRIGHT_FRAG)
         self._down_prog = ctx.program(vertex_shader=_FULLSCREEN_VERT, fragment_shader=_KAWASE_DOWN_FRAG)
         self._up_prog = ctx.program(vertex_shader=_FULLSCREEN_VERT, fragment_shader=_KAWASE_UP_FRAG)
+        self._dof_coc_prog = ctx.program(vertex_shader=_FULLSCREEN_VERT, fragment_shader=_DOF_COC_FRAG)
+        self._dof_bokeh_prog = ctx.program(vertex_shader=_FULLSCREEN_VERT, fragment_shader=_DOF_BOKEH_FRAG)
         self._comp_prog = ctx.program(vertex_shader=_FULLSCREEN_VERT, fragment_shader=_COMPOSITE_FRAG)
 
         self._bright_vao = ctx.vertex_array(self._bright_prog, [])
         self._down_vao = ctx.vertex_array(self._down_prog, [])
         self._up_vao = ctx.vertex_array(self._up_prog, [])
+        self._dof_coc_vao = ctx.vertex_array(self._dof_coc_prog, [])
+        self._dof_bokeh_vao = ctx.vertex_array(self._dof_bokeh_prog, [])
         self._comp_vao = ctx.vertex_array(self._comp_prog, [])
 
         self._size: tuple[int, int] = (0, 0)
@@ -254,9 +366,20 @@ class CinematicPostFX:
         self._qtr_fbo: moderngl.Framebuffer | None = None
         self._half2_tex: moderngl.Texture | None = None
         self._half2_fbo: moderngl.Framebuffer | None = None
+        # Persistent pre-allocated half-res DoF ping-pong buffers (zero per-frame allocations!)
+        self._dof_a_tex: moderngl.Texture | None = None
+        self._dof_a_fbo: moderngl.Framebuffer | None = None
+        self._dof_b_tex: moderngl.Texture | None = None
+        self._dof_b_fbo: moderngl.Framebuffer | None = None
 
     def _release_targets(self) -> None:
-        for obj in (self._half_fbo, self._half_tex, self._qtr_fbo, self._qtr_tex, self._half2_fbo, self._half2_tex):
+        for obj in (
+            self._half_fbo, self._half_tex,
+            self._qtr_fbo, self._qtr_tex,
+            self._half2_fbo, self._half2_tex,
+            self._dof_a_fbo, self._dof_a_tex,
+            self._dof_b_fbo, self._dof_b_tex,
+        ):
             if obj is not None:
                 try:
                     obj.release()
@@ -265,6 +388,8 @@ class CinematicPostFX:
         self._half_fbo = self._half_tex = None
         self._qtr_fbo = self._qtr_tex = None
         self._half2_fbo = self._half2_tex = None
+        self._dof_a_fbo = self._dof_a_tex = None
+        self._dof_b_fbo = self._dof_b_tex = None
         self._size = (0, 0)
 
     def release(self) -> None:
@@ -273,10 +398,14 @@ class CinematicPostFX:
             self._bright_vao,
             self._down_vao,
             self._up_vao,
+            self._dof_coc_vao,
+            self._dof_bokeh_vao,
             self._comp_vao,
             self._bright_prog,
             self._down_prog,
             self._up_prog,
+            self._dof_coc_prog,
+            self._dof_bokeh_prog,
             self._comp_prog,
         ):
             try:
@@ -301,6 +430,8 @@ class CinematicPostFX:
         self._half_tex, self._half_fbo = _mk(hw, hh)
         self._qtr_tex, self._qtr_fbo = _mk(qw, qh)
         self._half2_tex, self._half2_fbo = _mk(hw, hh)
+        self._dof_a_tex, self._dof_a_fbo = _mk(hw, hh)
+        self._dof_b_tex, self._dof_b_fbo = _mk(hw, hh)
         self._size = (render_w, render_h)
 
     def apply(
@@ -312,10 +443,12 @@ class CinematicPostFX:
         dst_h: int,
         *,
         focus_dist: float = 1200.0,
+        focal_mm: float = 28.0,
         z_near: float = 10.0,
         z_far: float = 120000.0,
         bloom_strength: float = 0.28,
-        dof_strength: float = 0.85,
+        dof_strength: float = 0.0,
+        near_strength: float = 0.0,
         vignette: float = 0.16,
         dark_mood: float = 1.0,
         hq_dof: bool = False,
@@ -324,6 +457,8 @@ class CinematicPostFX:
         self._ensure_targets(rw, rh)
         assert self._half_fbo is not None and self._qtr_fbo is not None and self._half2_fbo is not None
         assert self._half_tex is not None and self._qtr_tex is not None and self._half2_tex is not None
+        assert self._dof_a_fbo is not None and self._dof_b_fbo is not None
+        assert self._dof_a_tex is not None and self._dof_b_tex is not None
 
         self.ctx.disable(moderngl.DEPTH_TEST)
         self.ctx.disable(moderngl.CULL_FACE)
@@ -331,6 +466,10 @@ class CinematicPostFX:
 
         hw, hh = self._half_tex.size
         qw, qh = self._qtr_tex.size
+        eff_dof = float(dof_strength) if (depth_tex is not None and dof_strength > 0.01) else 0.0
+        eff_near = float(near_strength) if eff_dof > 0.01 else 0.0
+        f_dist = float(max(200.0, focus_dist))
+        f_mm = float(max(12.0, min(85.0, focal_mm)))
 
         # 1) Bright-pass -> half_fbo
         self._half_fbo.use()
@@ -358,27 +497,56 @@ class CinematicPostFX:
         self._up_prog["uTexel"].value = (1.0 / max(qw, 1), 1.0 / max(qh, 1))
         self._up_vao.render(moderngl.TRIANGLES, vertices=3)
 
-        # 4) Final composite -> dst_fbo (DoF + Bloom + Filmic Color Grading)
+        # 4) Optional Half-Res Bidirectional Optical DoF (runs ONLY on telephoto / inside-goal stadium angles!)
+        if eff_dof > 0.01 and depth_tex is not None:
+            self._dof_a_fbo.use()
+            self.ctx.viewport = (0, 0, hw, hh)
+            scene_tex.use(location=0)
+            depth_tex.use(location=1)
+            self._dof_coc_prog["uScene"].value = 0
+            self._dof_coc_prog["uDepth"].value = 1
+            self._dof_coc_prog["uTexel"].value = (1.0 / max(rw, 1), 1.0 / max(rh, 1))
+            self._dof_coc_prog["uFocusDist"].value = f_dist
+            self._dof_coc_prog["uFocalMm"].value = f_mm
+            self._dof_coc_prog["uDofStrength"].value = eff_dof
+            self._dof_coc_prog["uNearStrength"].value = eff_near
+            self._dof_coc_prog["uZNear"].value = float(z_near)
+            self._dof_coc_prog["uZFar"].value = float(z_far)
+            self._dof_coc_vao.render(moderngl.TRIANGLES, vertices=3)
+
+            # Bokeh disc radius scales naturally with focal length (richer creamy bokeh on telephoto!)
+            tele = max(0.0, min(1.0, (f_mm - 18.0) / 28.0))
+            max_rad = (3.4 + 2.2 * tele) * (1.18 if hq_dof else 1.0)
+            self._dof_b_fbo.use()
+            self.ctx.viewport = (0, 0, hw, hh)
+            self._dof_a_tex.use(location=0)
+            self._dof_bokeh_prog["uCocTex"].value = 0
+            self._dof_bokeh_prog["uHalfTexel"].value = (1.0 / max(hw, 1), 1.0 / max(hh, 1))
+            self._dof_bokeh_prog["uMaxRadius"].value = float(max_rad)
+            self._dof_bokeh_vao.render(moderngl.TRIANGLES, vertices=3)
+
+        # 5) Final composite -> dst_fbo (DoF merge + Bloom + Filmic Color Grading)
         dst_fbo.use()
         self.ctx.viewport = (0, 0, dst_w, dst_h)
         scene_tex.use(location=0)
-        if depth_tex is not None:
+        if depth_tex is not None and eff_dof > 0.01:
             depth_tex.use(location=1)
-            eff_dof = float(dof_strength)
+            self._dof_b_tex.use(location=3)
         else:
             scene_tex.use(location=1)
-            eff_dof = 0.0
+            scene_tex.use(location=3)
         self._half2_tex.use(location=2)
         self._comp_prog["uScene"].value = 0
         self._comp_prog["uDepth"].value = 1
         self._comp_prog["uBloom"].value = 2
-        self._comp_prog["uTexel"].value = (1.0 / max(rw, 1), 1.0 / max(rh, 1))
-        self._comp_prog["uFocusDist"].value = float(max(200.0, focus_dist))
+        self._comp_prog["uDof"].value = 3
+        self._comp_prog["uFocusDist"].value = f_dist
+        self._comp_prog["uFocalMm"].value = f_mm
         self._comp_prog["uZNear"].value = float(z_near)
         self._comp_prog["uZFar"].value = float(z_far)
         self._comp_prog["uBloomStrength"].value = float(bloom_strength)
         self._comp_prog["uDofStrength"].value = eff_dof
+        self._comp_prog["uNearStrength"].value = eff_near
         self._comp_prog["uVignette"].value = float(vignette)
         self._comp_prog["uDarkMood"].value = float(dark_mood)
-        self._comp_prog["uHqDof"].value = 1 if hq_dof else 0
         self._comp_vao.render(moderngl.TRIANGLES, vertices=3)
