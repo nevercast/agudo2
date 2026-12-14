@@ -259,7 +259,21 @@ void main() {
     bool ramp = !grid && n.z > -0.5 && p.z < 250.0;
     bool wall = !grid && !ramp && n.z >= -0.12;
     bool ceil = !grid && n.z < -0.12;
-    bool translucent = wall || ceil || (ramp && inGoal);          // goal nets see-through like RL
+    // Solid goal frame (posts + crossbar) and goal-net wire cores write real hardware depth in the opaque pass
+    // so optical DoF reads the post/net's true distance rather than the far stadium/sky behind them!
+    float goalFrame = 0.0;
+    if (wall && !inGoal && abs(abs(p.y) - 5120.0) < 40.0 && abs(n.y) > 0.6) {
+        float d_gf = sdRoundBox(vec2(p.x, p.z - 325.8), vec2(898.6, 325.8), 72.0);
+        goalFrame = aline(d_gf - 24.0, 24.0) * step(0.0, d_gf);
+    }
+    bool isGoalFrame = goalFrame > 0.45;
+    float goalNetG = 0.0;
+    if (inGoal && !grid) {
+        vec2 nq0 = abs(n.y) > 0.5 ? vec2(p.x, p.z) : (abs(n.x) > 0.5 ? vec2(p.y, p.z) : p.xy);
+        goalNetG = max(aline(fract(nq0.x / 70.0) - 0.5, 0.045), aline(fract(nq0.y / 70.0) - 0.5, 0.045));
+    }
+    bool isGoalWire = inGoal && !grid && (goalNetG > 0.55);
+    bool translucent = (wall || ceil || (ramp && inGoal)) && !isGoalFrame && !isGoalWire;
     if ((passMode == 0) == translucent) discard;
 
     vec3 col; vec3 emis = vec3(0.0); float alpha = 1.0; float spec = 0.0;
@@ -418,12 +432,18 @@ void main() {
             }
         }
     } else if (inGoal) {
-        // goal net: see-through like the walls, team-coloured net grid
-        vec2 nq = abs(n.y) > 0.5 ? vec2(p.x, p.z) : (abs(n.x) > 0.5 ? vec2(p.y, p.z) : p.xy);
-        float g = max(aline(fract(nq.x / 70.0) - 0.5, 0.045), aline(fract(nq.y / 70.0) - 0.5, 0.045));
-        col = mix(vec3(0.05, 0.055, 0.07), teamCol, 0.25);
-        alpha = 0.10 + 0.55 * g;
+        // goal net: solid wire cores write opaque depth (pass 0); open mesh stays see-through (pass 1)
+        float g = goalNetG;
+        col = mix(vec3(0.05, 0.055, 0.07), teamCol, 0.28);
+        alpha = isGoalWire ? 1.0 : (0.10 + 0.55 * g);
         emis += teamCol * 0.45 * g;
+    } else if (isGoalFrame) {
+        // Solid metal goal frame (posts + crossbar): rendered in opaque pass so hardware depth matches its real position
+        vec3 frameCol = mapId == 4 ? mix(vec3(0.10, 0.42, 1.0), vec3(1.0, 0.22, 0.02), team) : mix(teamCol, vec3(1.0), 0.35);
+        col = frameCol;
+        emis += frameCol * (mapId == 4 ? 1.55 : 2.2) * goalFrame;
+        alpha = 1.0;
+        spec = 0.25;
     } else if (ramp) {
         // floor->wall curve in the colour of the team whose half it is (switches at the halfway line),
         // brighter toward its top edge, with a glowing rim like RL's arena boards
@@ -483,15 +503,12 @@ void main() {
             emis += teamCol * hl * (0.6 + 0.3 * endness);
         }
         if (ceil) alpha *= (mapId == 4 ? 0.55 : 0.85);
-        // glowing rounded goal frame around the goal mouth on the back walls
-        if (abs(abs(p.y) - 5120.0) < 40.0 && abs(n.y) > 0.6) {
-            float d = sdRoundBox(vec2(p.x, p.z - 325.8), vec2(898.6, 325.8), 72.0);
-            float frame = aline(d - 24.0, 24.0) * step(0.0, d);
-            // Deep saturated fiery molten-orange / cyber-cobalt goal frame (stays vivid orange under ACES+Bloom)
+        // soft outer AA rim of the rounded goal frame (solid core already wrote opaque depth in passMode == 0)
+        if (goalFrame > 0.0) {
             vec3 frameCol = mapId == 4 ? mix(vec3(0.10, 0.42, 1.0), vec3(1.0, 0.22, 0.02), team) : mix(teamCol, vec3(1.0), 0.35);
-            emis += frameCol * (mapId == 4 ? 1.55 : 2.2) * frame;
-            col = mix(col, frameCol, frame * 0.88);
-            alpha = max(alpha, frame * 0.95);
+            emis += frameCol * (mapId == 4 ? 1.55 : 2.2) * goalFrame;
+            col = mix(col, frameCol, goalFrame * 0.88);
+            alpha = max(alpha, goalFrame * 0.95);
         }
     }
 

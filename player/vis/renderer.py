@@ -370,17 +370,19 @@ FIELD_CAMERA_SPECS: dict[str, dict] = {
         "team": 1,
     },
     "high_goal_blue": {
-        "label": "High Mid — Above Blue Goal",
-        "pos": (0.0, -4580.0, 1260.0),
-        "vfov": 58.0,
+        "label": "High Wall — Above Blue Goal (120° Fixed)",
+        "pos": (0.0, -4985.0, 1320.0),
+        "target": (0.0, -3520.0, 0.0),
+        "vfov": 88.5,
         "up": (0.0, 0.0, 1.0),
         "kind": "high_goal",
         "team": 0,
     },
     "high_goal_orange": {
-        "label": "High Mid — Above Orange Goal",
-        "pos": (0.0, 4580.0, 1260.0),
-        "vfov": 58.0,
+        "label": "High Wall — Above Orange Goal (120° Fixed)",
+        "pos": (0.0, 4985.0, 1320.0),
+        "target": (0.0, 3520.0, 0.0),
+        "vfov": 88.5,
         "up": (0.0, 0.0, 1.0),
         "kind": "high_goal",
         "team": 1,
@@ -1702,8 +1704,9 @@ class RSVRenderer:
         z, nz, ay = tp[:, :, 2], tn[:, :, 2], np.abs(tp[:, :, 1])
         grid = ((z > -7.2) & (z < -7.0)).all(1)
         goal = (ay > 5130.0).any(1)
+        goal_frame = (np.abs(ay - 5120.0) < 60.0).any(1)
         glass = ~grid & ((nz < -0.12).any(1) | (z >= 235.0).any(1) | goal)
-        opaque = grid | goal | ((nz > -0.5) & (z < 265.0)).any(1)
+        opaque = grid | goal | goal_frame | ((nz > -0.5) & (z < 265.0)).any(1)
         self._arena_parts = []
         for m, prog in ((opaque, self._prog_arena_opq), (glass, self._prog_arena_glass)):
             data = np.concatenate([tp[m], tn[m]], 2).reshape(-1, 6).astype("f4")
@@ -2658,13 +2661,18 @@ class RSVRenderer:
             base_vfov = float(self.config.camera_bird_fov.val)
 
         if kind == "topdown":
-            tx = max(-550.0, min(550.0, float(ball_pos[0]) * 0.22))
-            ty = max(-550.0, min(550.0, float(ball_pos[1]) * 0.22))
-            target = Vector3((tx, ty, max(40.0, float(ball_pos[2]))))
-            # Stay wide (98 deg) during kickoff charge; gently tighten toward 86 deg only on prolonged midfield play
-            b_rad = math.hypot(float(ball_pos[0]), float(ball_pos[1]))
-            des_vfov = 98.0 if b_rad < 90.0 else min(98.0, max(84.0, 84.0 + b_rad / 240.0))
-            return pos, target, des_vfov, up_vec, kind
+            # Strictly fixed roof/ceiling camera looking straight down at center pitch (used for kickoff %)
+            # ZERO pan, ZERO tilt, ZERO zoom, ZERO translation — never follows the ball!
+            return pos, Vector3((0.0, 0.0, 0.0)), float(spec.get("vfov", 98.0)), up_vec, kind
+
+        if kind == "high_goal":
+            # Strictly fixed 120-deg HFOV wall-mounted camera above the goal framing the goal line + defending third!
+            # ZERO pan, ZERO tilt, ZERO zoom, ZERO pull-away!
+            fixed_tgt = Vector3(spec.get("target", (0.0, 0.0, 0.0)))
+            aspect = max(getattr(self, "_aspect", 16.0 / 9.0), 1.0)
+            # Compute vertical FOV corresponding to a true 120-degree horizontal lens (~88.5 deg at 16:9)
+            fixed_vfov = math.degrees(2.0 * math.atan(math.tan(math.radians(120.0) * 0.5) / aspect))
+            return pos, fixed_tgt, fixed_vfov, up_vec, kind
 
         # Optional subtle velocity lead (sports-TV camera operator anticipating ball motion)
         lead = Vector3((0.0, 0.0, 0.0))
@@ -2718,15 +2726,8 @@ class RSVRenderer:
             else:
                 ty = min(5120.0 - min_out, float(target[1]))
             target = Vector3((float(target[0]), ty, max(85.0, float(target[2]))))
-            d_b = max(450.0, (ball_pos - pos).length)
-            # Keep wide enough (46-68 deg) to preserve the framing goal post + keeper + attacker
-            act_r = 560.0
-            for p_car in (shooter_p, defender_p):
-                if p_car is not None:
-                    act_r = max(act_r, min(1200.0, (p_car - target).length * 0.72))
-            need_vfov = math.degrees(2.0 * math.atan((act_r * 1.35) / d_b))
-            des_vfov = max(46.0, min(68.0, 0.55 * base_vfov + 0.45 * need_vfov))
-            return pos, target, des_vfov, up_vec, kind
+            # Fixed wide prime lens (no zoom inside the goal recess — avoids dolly-zoom illusion on close goal posts!)
+            return pos, target, base_vfov, up_vec, kind
 
         # Overview / high_goal / boost_mid / boost_corner: ball + subtle lead + nearby battling cars
         aim_ball = ball_pos + lead
@@ -2765,6 +2766,18 @@ class RSVRenderer:
         dt = max(1e-4, min(0.08, float(delta_time)))
         ball_vel = state.ball_state.get_vel(interp_ratio)
 
+        # Stationary fixed-mount cameras (roof cam + 120-deg wall-mounted above-goal cams):
+        # Bypass all pan/tilt springs & zoom — strictly locked in position, direction, and FOV!
+        if preset_key in ("center_topdown", "high_goal_blue", "high_goal_orange"):
+            pos, raw_target, vfov, up_vec, _kind = self._field_cam_raw_aim(state, interp_ratio, preset_key)
+            cam_dir = safe_normalize(raw_target - pos)
+            self._op_preset = preset_key
+            self._op_dir = cam_dir
+            self._op_dir_vel = Vector3((0.0, 0.0, 0.0))
+            self._op_vfov = vfov
+            self._op_vfov_vel = 0.0
+            return pos, cam_dir, vfov, up_vec
+
         # Fresh cut to a DIFFERENT field camera -> snap cleanly onto the action with zero stale momentum
         is_fresh = (self._op_preset != preset_key) or (self._op_dir is None)
         if is_fresh:
@@ -2801,15 +2814,15 @@ class RSVRenderer:
         cam_dir = safe_normalize(new_dir)
         self._op_dir = cam_dir
 
-        # Critically-damped cinema barrel optical zoom (slow, smooth, <= 12 deg/sec slew, never jumpy!)
-        omega_z = 2.2
+        # Critically-damped cinema barrel optical zoom (slow, smooth, <= 8 deg/sec slew, never feels like dollying!)
+        omega_z = 2.0
         f_z = 1.0 + 2.0 * dt * omega_z
         oo_z = omega_z * omega_z
         hoo_z = dt * oo_z
         hhoo_z = dt * hoo_z
         det_inv_z = 1.0 / (f_z + hhoo_z)
         cand_vfov = (self._op_vfov * f_z + self._op_vfov_vel * dt + des_vfov * hhoo_z) * det_inv_z
-        max_step = 12.0 * dt
+        max_step = 8.0 * dt
         delta_z = max(-max_step, min(max_step, cand_vfov - self._op_vfov))
         self._op_vfov += delta_z
         self._op_vfov_vel = (self._op_vfov_vel + (des_vfov - self._op_vfov) * hoo_z) * det_inv_z
@@ -3052,7 +3065,7 @@ class RSVRenderer:
             if self._cel_w <= 0.0:
                 self._dir_goal_scorer_idx = -1
 
-        if self._cel_w > 0.0:
+        if self._cel_w > 0.0 and preset_key not in ("center_topdown", "high_goal_blue", "high_goal_orange"):
             pan_target = None
             si = getattr(self, "_dir_goal_scorer_idx", -1)
             # Smoothly pan to the scorer when the camera is on a field cam or another car;
@@ -3525,7 +3538,7 @@ class RSVRenderer:
         dof_enabled = bool(int(getattr(self.config, "gfx_dof", 1)))
         preset = getattr(self, "camera_preset", None)
         is_car_cam = (preset is None and int(getattr(self, "spectate_idx", -1)) >= 0)
-        if (not dof_enabled) or is_car_cam or preset == "center_topdown":
+        if (not dof_enabled) or is_car_cam or preset in ("center_topdown", "high_goal_blue", "high_goal_orange"):
             self._dof_strength = 0.0
             self._dof_near_strength = 0.0
             self._dof_last_cam_key = (preset, int(getattr(self, "spectate_idx", -1)))
@@ -3572,9 +3585,9 @@ class RSVRenderer:
 
         tele = max(0.0, min(1.0, (focal_mm - 18.0) / 28.0))
         if isinstance(preset, str) and preset.startswith("goal_post"):
-            # Inside-goal framing: tack-sharp incoming ball/keeper/shooter, softly blurred closest post & far stands
+            # Inside-goal framing: tack-sharp incoming ball/keeper/shooter, gentle near-lens post softening & far bokeh
             self._dof_strength = float(0.78 + 0.22 * tele)
-            self._dof_near_strength = 0.85
+            self._dof_near_strength = 0.55
         else:
             # Broadcast stadium / telephoto angles: natural optical scaling with focal length
             self._dof_strength = float(0.36 + 0.64 * tele)

@@ -99,30 +99,32 @@ float linearize_depth(float d) {
     return (2.0 * uZNear * uZFar) / max(uZFar + uZNear - z * (uZFar - uZNear), 1e-3);
 }
 
-// Signed CoC in [-1, +1]: negative = near foreground blur (posts/bars), 0 = sharp focus zone, positive = far stadium blur
+// Physically accurate thin-lens Circle of Confusion:
+//   CoC(z) ~ (f^2 / N) * (1/z_focus - 1/z)
+// Signed CoC in [-1, +1]: negative = near foreground blur, 0 = sharp focus zone, positive = far stadium blur.
+// Automatically obeys hyperfocal optics: focusing far across the pitch keeps distant stands naturally sharper,
+// while close/mid telephoto shots give genuine depth separation and near foreground bokeh.
 float compute_signed_coc(float z) {
-    float tele = clamp((uFocalMm - 18.0) / 28.0, 0.0, 1.0);
-    // Keep cars + ball around the focal plane 100% sharp; tighten focal plane cleanly as telephoto zooms in
-    float far_band = mix(1500.0, 720.0, tele);
-    float far_start = max(uFocusDist + far_band, 1200.0);
-    float far_range = mix(8500.0, 3200.0, tele);
+    float F = max(uFocusDist, 250.0) * 0.001;
+    float Z = max(z, 25.0) * 0.001;
+    float diopter = (1.0 / F) - (1.0 / Z);
 
-    float coc_far = 0.0;
-    if (z > far_start) {
-        // Physical thin-lens asymptotic ramp scaled by focal length
-        float raw = clamp((z - far_start) / far_range, 0.0, 1.0);
-        coc_far = pow(raw, 0.85) * uDofStrength;
-    }
+    // Optical aperture/lens power scales with focal_mm^2 (referenced around a 36mm broadcast lens)
+    float f_rel = clamp(uFocalMm / 36.0, 0.38, 1.55);
+    float lens_power = f_rel * f_rel;
+    float raw_coc = diopter * lens_power * 3.6;
 
-    float coc_near = 0.0;
-    if (uNearStrength > 0.01) {
-        float near_start = min(uFocusDist * 0.48, mix(1150.0, 1650.0, tele));
-        if (z < near_start && near_start > 120.0) {
-            float raw_n = clamp((near_start - z) / max(near_start - 80.0, 100.0), 0.0, 1.0);
-            coc_near = pow(raw_n, 0.90) * uNearStrength * uDofStrength;
-        }
+    // Sharp focus tolerance around focal plane so contesting cars, keeper, ball, and adjacent posts stay tack-sharp
+    const float FAR_DEADZONE = 0.14;
+    const float NEAR_DEADZONE = 0.62;
+    if (raw_coc > FAR_DEADZONE) {
+        float cf = (raw_coc - FAR_DEADZONE) / 0.85;
+        return clamp(cf, 0.0, 1.0) * uDofStrength;
+    } else if (raw_coc < -NEAR_DEADZONE && uNearStrength > 0.01) {
+        float cn = (-raw_coc - NEAR_DEADZONE) / 2.20;
+        return -clamp(cn, 0.0, 1.0) * uNearStrength * uDofStrength;
     }
-    return clamp(coc_far - coc_near, -1.0, 1.0);
+    return 0.0;
 }
 """
 

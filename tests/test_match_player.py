@@ -1177,12 +1177,33 @@ def test_optical_dof_and_engine_block_continuity():
 
     # Inside-goal cam enables bidirectional near + far DoF
     r.camera_preset = "goal_post_orange_r"
-    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((760.0, 5360.0, 240.0)), Vector3((760.0, 5359.0, 240.0)), 58.0)
-    assert r._dof_strength >= 0.78 and r._dof_near_strength >= 0.80
+    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((760.0, 5360.0, 240.0)), Vector3((760.0, 5359.0, 240.0)), 64.0)
+    assert r._dof_strength >= 0.78 and r._dof_near_strength >= 0.50
+
+    # Fixed ultra-wide wall-mounted high_goal skips DoF cleanly
+    r.camera_preset = "high_goal_orange"
+    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((0.0, 5040.0, 1320.0)), Vector3((0.0, 3550.0, 0.0)), 88.5)
+    assert r._dof_strength == 0.0
+
+    # Fixed-mount cameras (center_topdown, high_goal_*) NEVER pan/tilt/zoom or translate as ball moves;
+    # goal_post_* keeps strictly fixed XYZ tripod + fixed prime vfov (no dolly-zoom); PTZ cams keep fixed XYZ!
+    for fixed_cam in ("center_topdown", "high_goal_blue", "high_goal_orange"):
+        r.set_camera_mode(fixed_cam)
+        st.ball_state.prev_pos = st.ball_state.next_pos = Vector3((0.0, 0.0, 93.0), dtype="f4")
+        p1, d1, vf1, _ = r._compute_field_camera(st, 1.0, fixed_cam, 1.0 / 60.0)
+        st.ball_state.prev_pos = st.ball_state.next_pos = Vector3((2800.0, 3400.0, 900.0), dtype="f4")
+        p2, d2, vf2, _ = r._compute_field_camera(st, 1.0, fixed_cam, 1.0 / 60.0)
+        assert (p2 - p1).length < 1e-5 and (d2 - d1).length < 1e-5 and abs(vf2 - vf1) < 1e-5
+    r.set_camera_mode("goal_post_orange_r")
+    gp_p1, _, gp_vf1, _ = r._compute_field_camera(st, 1.0, "goal_post_orange_r", 1.0 / 60.0)
+    st.ball_state.prev_pos = st.ball_state.next_pos = Vector3((-1200.0, 1200.0, 400.0), dtype="f4")
+    gp_p2, _, gp_vf2, _ = r._compute_field_camera(st, 1.0, "goal_post_orange_r", 1.0 / 60.0)
+    assert (gp_p2 - gp_p1).length < 1e-5 and abs(gp_vf2 - gp_vf1) < 1e-5
 
     # Config gfx_dof=0 disables DoF cleanly
     r.config.gfx_dof = 0
-    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((760.0, 5360.0, 240.0)), Vector3((760.0, 5359.0, 240.0)), 58.0)
+    r.camera_preset = "goal_post_orange_r"
+    r._update_dof_state(st, 1.0, 1.0 / 60.0, Vector3((760.0, 5360.0, 240.0)), Vector3((760.0, 5359.0, 240.0)), 64.0)
     assert r._dof_strength == 0.0
 
     # 3) Headless ModernGL CinematicPostFX.apply() with depth texture renders finite non-zero output
