@@ -207,7 +207,13 @@ class DiscordStateStore:
             self.pending_eyes_message_ids.append(mid)
             if len(self.pending_eyes_message_ids) > 50:
                 self.pending_eyes_message_ids = self.pending_eyes_message_ids[-50:]
-        self.last_director_message_id = mid
+        if self.last_director_message_id is None:
+            self.last_director_message_id = mid
+        elif mid.isdigit() and self.last_director_message_id.isdigit():
+            if int(mid) > int(self.last_director_message_id):
+                self.last_director_message_id = mid
+        else:
+            self.last_director_message_id = mid
         self.save()
 
     def pop_pending_eyes_message_ids(self, target_message_id: str | None = None) -> list[str]:

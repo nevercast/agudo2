@@ -6,7 +6,7 @@ import asyncio
 import logging
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,22 @@ from tools.discord_mcp.policy import DiscordAccessPolicy
 from tools.discord_mcp.state import DiscordStateStore
 
 logger = logging.getLogger("discord_mcp.daemon")
+_DISCORD_EPOCH_MS = 1420070400000
+
+
+def _message_timestamp_s(message: Any, msg_id: str) -> float | None:
+    """Return UTC epoch seconds for a Discord message via `created_at` or snowflake ID."""
+    created_at = getattr(message, "created_at", None)
+    if created_at is not None and hasattr(created_at, "timestamp"):
+        try:
+            return float(created_at.timestamp())
+        except Exception:
+            pass
+    if msg_id and msg_id.isdigit():
+        val = int(msg_id)
+        if val >= (1 << 22):
+            return ((val >> 22) + _DISCORD_EPOCH_MS) / 1000.0
+    return None
 
 
 def build_minimal_intents() -> discord.Intents:
@@ -47,6 +63,8 @@ class DiscordBridgeBot(discord.Client):
         intents: discord.Intents | None = None,
         bot_user_id: int | str | None = None,
         clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         super().__init__(intents=intents or build_minimal_intents())
         self.config = config
@@ -55,12 +73,18 @@ class DiscordBridgeBot(discord.Client):
         self.bridge = bridge or AntigravityBridge(config=config)
         self._bot_user_id_override = str(bot_user_id) if bot_user_id is not None else None
         self._clock = clock
+        self._sleep = sleep
+        self._wall_clock = wall_clock
         self._inflight_ids: set[str] = set()
         self._typing_task: asyncio.Task[None] | None = None
         self._last_typing_sent_at: float = 0.0
         self._was_director_running: bool = False
         self._typing_active_for_discord: bool = False
         self._director_channel_cache: Any = None
+        self._gateway_connected: bool = False
+        self._pending_director_catchup: bool = False
+        self._catchup_lock = asyncio.Lock()
+        self._catchup_task: asyncio.Task[None] | None = None
 
     def _is_bot_mentioned(self, message: Any, content: str) -> bool:
         bot_id = self._bot_user_id_override or (
@@ -74,6 +98,7 @@ class DiscordBridgeBot(discord.Client):
         return f"<@{bot_id}>" in content or f"<@!{bot_id}>" in content
 
     async def on_ready(self) -> None:
+        self._gateway_connected = True
         bot_tag = str(self.user) if self.user else "unknown"
         logger.info(
             "Connected to Discord Gateway as %s (director_channel=%s, target_conv=%s)",
@@ -105,14 +130,24 @@ class DiscordBridgeBot(discord.Client):
             self._typing_task is None or self._typing_task.done()
         ):
             self._typing_task = asyncio.create_task(self._typing_loop())
+        if self.config.bridge_catchup_limit > 0:
+            self._schedule_director_catchup(delay_s=0.0, reason="ready")
+
+    async def on_resumed(self) -> None:
+        self._gateway_connected = True
+        logger.info("Resumed Discord Gateway session; scheduling #director catch-up check.")
+        if self.config.bridge_catchup_limit > 0:
+            self._schedule_director_catchup(delay_s=0.0, reason="resumed")
 
     async def close(self) -> None:
-        if self._typing_task is not None and not self._typing_task.done():
-            self._typing_task.cancel()
-            try:
-                await self._typing_task
-            except asyncio.CancelledError:
-                pass
+        self._gateway_connected = False
+        for task in (self._typing_task, self._catchup_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         await super().close()
 
     async def _resolve_director_channel(self) -> Any:
@@ -183,7 +218,120 @@ class DiscordBridgeBot(discord.Client):
                 logger.debug("Typing loop iteration failed: %s", exc)
             await asyncio.sleep(self.config.bridge_typing_poll_s)
 
-    async def handle_inbound_message(self, message: Any) -> bool:
+    def _schedule_director_catchup(self, *, delay_s: float = 0.0, reason: str = "scheduled") -> None:
+        """Schedule a single deduplicated `#director` catch-up pass."""
+        if self._catchup_task is not None and not self._catchup_task.done():
+            return
+
+        async def _runner() -> None:
+            try:
+                if delay_s > 0:
+                    await self._sleep(delay_s)
+                await self.catch_up_director_messages(reason=reason)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Scheduled #director catch-up (%s) failed: %s", reason, exc)
+
+        self._catchup_task = asyncio.create_task(_runner())
+
+    async def catch_up_director_messages(
+        self,
+        *,
+        channel: Any | None = None,
+        reason: str = "manual",
+    ) -> int:
+        """Recover recent uncheckpointed `#director` messages without double-delivery."""
+        limit = int(self.config.bridge_catchup_limit)
+        if limit <= 0:
+            return 0
+
+        async with self._catchup_lock:
+            target_ch = channel if channel is not None else await self._resolve_director_channel()
+            if target_ch is None:
+                return 0
+            self.policy.assert_director_channel_target(getattr(target_ch, "id", None))
+            if not hasattr(target_ch, "history"):
+                return 0
+
+            self.state.load()
+            if (
+                reason == "ready"
+                and self.state.last_director_message_id is None
+                and not self.state.processed_director_message_ids
+                and not self._pending_director_catchup
+            ):
+                return 0
+
+            recent = [msg async for msg in target_ch.history(limit=limit)]
+            recent.sort(
+                key=lambda m: int(getattr(m, "id", 0)) if str(getattr(m, "id", "")).isdigit() else 0
+            )
+
+            processed = set(self.state.processed_director_message_ids)
+            ring_floor_id = (
+                min((int(x) for x in processed if x.isdigit()), default=None)
+                if len(self.state.processed_director_message_ids) >= 200
+                else None
+            )
+            now_wall = float(self._wall_clock())
+            max_age_s = float(self.config.bridge_catchup_max_age_s)
+
+            delivered = 0
+            had_failure = False
+            for msg in recent:
+                msg_id = str(getattr(msg, "id", "") or "")
+                if not msg_id or msg_id in processed or msg_id in self._inflight_ids:
+                    continue
+                if ring_floor_id is not None and msg_id.isdigit() and int(msg_id) < ring_floor_id:
+                    continue
+                msg_ts = _message_timestamp_s(msg, msg_id)
+                if max_age_s > 0 and msg_ts is not None and (now_wall - msg_ts) > max_age_s:
+                    continue
+
+                author = getattr(msg, "author", None)
+                msg_ch = getattr(msg, "channel", None) or target_ch
+                guild = getattr(msg, "guild", None) or getattr(target_ch, "guild", None)
+                route, _ = self.policy.authorize_inbound_event(
+                    guild_id=getattr(guild, "id", None),
+                    channel_id=getattr(msg_ch, "id", None),
+                    user_id=getattr(author, "id", None),
+                    is_bot=bool(getattr(author, "bot", False)),
+                    channel_name=getattr(msg_ch, "name", None),
+                    parent_id=getattr(msg_ch, "parent_id", None),
+                    bot_mentioned=False,
+                )
+                if route != "director":
+                    continue
+
+                ok = await self.handle_inbound_message(
+                    msg,
+                    allow_catchup_trigger=False,
+                    from_catchup=True,
+                )
+                if ok:
+                    delivered += 1
+                    processed.add(msg_id)
+                else:
+                    had_failure = True
+
+            if not had_failure:
+                self._pending_director_catchup = False
+            if delivered:
+                logger.info(
+                    "Recovered %d uncheckpointed #director message(s) during catch-up (%s).",
+                    delivered,
+                    reason,
+                )
+            return delivered
+
+    async def handle_inbound_message(
+        self,
+        message: Any,
+        *,
+        allow_catchup_trigger: bool = True,
+        from_catchup: bool = False,
+    ) -> bool:
         """Process one Discord message event; returns True iff injected into Antigravity."""
         author = getattr(message, "author", None)
         channel = getattr(message, "channel", None)
@@ -240,6 +388,8 @@ class DiscordBridgeBot(discord.Client):
         channel_name = str(getattr(channel, "name", "") or "topic")
 
         add_eyes = bool(self.config.bridge_ack_reactions and self.config.bridge_eyes_reaction)
+        max_attempts = max(1, int(self.config.bridge_delivery_max_attempts))
+        base_backoff_s = float(self.config.bridge_delivery_retry_backoff_s)
         if msg_id:
             self._inflight_ids.add(msg_id)
         try:
@@ -251,63 +401,116 @@ class DiscordBridgeBot(discord.Client):
                             self._last_typing_sent_at = self._clock()
                     except Exception as exc:
                         logger.warning("Failed pulsing #director typing indicator: %s", exc)
-                result = await self.bridge.deliver_director_message(
-                    author_name=str(author_name),
-                    author_id=author_id,
-                    content=content,
-                    attachments=attachments,
-                    message_id=msg_id or None,
-                )
-                if msg_id:
-                    self.state.mark_director_message_processed(
-                        msg_id,
-                        mark_pending_eyes=add_eyes,
-                    )
-            else:
-                result = await self.bridge.deliver_forum_mention(
-                    topic_id=channel_id,
-                    topic_title=channel_name,
-                    author_name=str(author_name),
-                    author_id=author_id,
-                    content=content,
-                    attachments=attachments,
-                    message_id=msg_id or None,
-                )
-                if msg_id:
-                    self.state.mark_forum_message_processed(
-                        channel_id,
-                        msg_id,
-                        mark_pending_eyes=add_eyes,
-                    )
-            logger.info(
-                "Delivered %s message %s -> conv=%s (mode=%s)",
-                route,
-                msg_id or "<unknown>",
-                result.conversation_id,
-                result.mode,
-            )
-            if add_eyes and hasattr(message, "add_reaction"):
+
+            for attempt in range(1, max_attempts + 1):
                 try:
-                    await message.add_reaction("\U0001f440")
-                except Exception:
-                    pass
-            return True
-        except BridgeDeliveryError as exc:
-            logger.error(
-                "Failed delivering %s message %s: %s",
-                route,
-                msg_id or "<unknown>",
-                redact_secret(
-                    str(exc),
-                    self.config.bot_token,
-                    self.config.resolve_director_auth_token(),
-                ),
-            )
-            if self.config.bridge_ack_reactions and hasattr(message, "add_reaction"):
-                try:
-                    await message.add_reaction("\u26a0\ufe0f")
-                except Exception:
-                    pass
+                    if route == "director":
+                        result = await self.bridge.deliver_director_message(
+                            author_name=str(author_name),
+                            author_id=author_id,
+                            content=content,
+                            attachments=attachments,
+                            message_id=msg_id or None,
+                        )
+                    else:
+                        result = await self.bridge.deliver_forum_mention(
+                            topic_id=channel_id,
+                            topic_title=channel_name,
+                            author_name=str(author_name),
+                            author_id=author_id,
+                            content=content,
+                            attachments=attachments,
+                            message_id=msg_id or None,
+                        )
+                    if msg_id:
+                        if route == "director":
+                            self.state.mark_director_message_processed(
+                                msg_id,
+                                mark_pending_eyes=add_eyes,
+                            )
+                        else:
+                            self.state.mark_forum_message_processed(
+                                channel_id,
+                                msg_id,
+                                mark_pending_eyes=add_eyes,
+                            )
+                    logger.info(
+                        "Delivered %s message %s -> conv=%s (mode=%s, attempt=%d/%d)",
+                        route,
+                        msg_id or "<unknown>",
+                        result.conversation_id,
+                        result.mode,
+                        attempt,
+                        max_attempts,
+                    )
+                    if add_eyes and hasattr(message, "add_reaction"):
+                        try:
+                            await message.add_reaction("\U0001f440")
+                        except Exception:
+                            pass
+                    actor = self.user
+                    if (
+                        actor is None
+                        and self._bot_user_id_override
+                        and str(self._bot_user_id_override).isdigit()
+                    ):
+                        actor = discord.Object(id=int(self._bot_user_id_override))
+                    if (
+                        from_catchup
+                        and self.config.bridge_ack_reactions
+                        and actor is not None
+                        and hasattr(message, "remove_reaction")
+                    ):
+                        try:
+                            await message.remove_reaction("\u26a0\ufe0f", actor)
+                        except Exception:
+                            pass
+                    return True
+                except BridgeDeliveryError as exc:
+                    redacted = redact_secret(
+                        str(exc),
+                        self.config.bot_token,
+                        self.config.resolve_director_auth_token(),
+                    )
+                    retryable = "unable to locate antigravity" not in str(exc).lower()
+                    if retryable and attempt < max_attempts:
+                        delay_s = base_backoff_s * (2 ** (attempt - 1))
+                        logger.warning(
+                            "Delivery attempt %d/%d failed for %s message %s: %s (retrying in %.1fs)",
+                            attempt,
+                            max_attempts,
+                            route,
+                            msg_id or "<unknown>",
+                            redacted,
+                            delay_s,
+                        )
+                        if delay_s > 0:
+                            await self._sleep(delay_s)
+                        continue
+                    logger.error(
+                        "Failed delivering %s message %s after %d attempt(s): %s",
+                        route,
+                        msg_id or "<unknown>",
+                        attempt,
+                        redacted,
+                    )
+                    if self.config.bridge_ack_reactions and hasattr(message, "add_reaction"):
+                        try:
+                            await message.add_reaction("\u26a0\ufe0f")
+                        except Exception:
+                            pass
+                    if route == "director":
+                        self._pending_director_catchup = True
+                        if (
+                            allow_catchup_trigger
+                            and self._gateway_connected
+                            and self.config.bridge_catchup_limit > 0
+                        ):
+                            self._schedule_director_catchup(
+                                delay_s=self.config.bridge_catchup_delay_s,
+                                reason="delivery_failure",
+                            )
+                    return False
             return False
         finally:
             if msg_id:

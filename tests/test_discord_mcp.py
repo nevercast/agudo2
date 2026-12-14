@@ -1,9 +1,11 @@
 """Unit and MCP integration tests for tools/discord_mcp."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -937,9 +939,10 @@ def test_resolve_caller_context_precedence() -> None:
 
 
 class FakeSubprocessRunner:
-    def __init__(self, plan: list[tuple[int, str, str]]) -> None:
+    def __init__(self, plan: list[tuple[int, str, str] | BaseException]) -> None:
         self.plan = list(plan)
         self.invocations: list[list[str]] = []
+        self.timeouts: list[float] = []
 
     async def run(
         self,
@@ -949,9 +952,13 @@ class FakeSubprocessRunner:
         timeout_s: float = 30.0,
     ) -> tuple[int, str, str]:
         self.invocations.append(list(argv))
+        self.timeouts.append(timeout_s)
         if not self.plan:
             return 0, "{}", ""
-        return self.plan.pop(0)
+        step = self.plan.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return step
 
 
 @pytest.mark.anyio
@@ -1043,6 +1050,8 @@ class FakeDiscordMessage:
         content: str,
         parent_id: int | None = None,
         mentions: list[Any] | None = None,
+        created_at: datetime | None = None,
+        reactions: list[str] | None = None,
     ) -> None:
         self.id = int(msg_id)
         self.channel = (
@@ -1061,10 +1070,15 @@ class FakeDiscordMessage:
         self.content = content
         self.mentions = list(mentions or [])
         self.attachments = []
-        self.reactions: list[str] = []
+        self.created_at = created_at
+        self.reactions: list[str] = list(reactions or [])
 
     async def add_reaction(self, emoji: str) -> None:
         self.reactions.append(emoji)
+
+    async def remove_reaction(self, emoji: str, member: Any) -> None:
+        if emoji in self.reactions:
+            self.reactions.remove(emoji)
 
 
 @pytest.mark.anyio
@@ -1283,6 +1297,7 @@ async def test_bridge_eyes_reaction_disabled_skips_eyes_but_delivers(
             "DISCORD_ALERTS_CHANNEL_ID": ALERTS_CH_ID,
             "DISCORD_MCP_STATE_PATH": str(tmp_path / "state.json"),
             "DISCORD_BRIDGE_EYES_REACTION": "false",
+            "DISCORD_BRIDGE_DELIVERY_MAX_ATTEMPTS": "1",
             "ANTIGRAVITY_AGENTAPI_EXE": str(fake_exe),
         },
     )
@@ -2134,4 +2149,335 @@ async def test_mcp_read_only_channels_roundtrip(tmp_path: Path) -> None:
                 assert blocked_res.is_error is True
 
             tg.cancel_scope.cancel()
+
+
+class FakeHistoryChannel:
+    def __init__(
+        self,
+        channel_id: int,
+        messages: list[FakeDiscordMessage],
+        *,
+        name: str = "director",
+        guild_id: int | None = None,
+    ) -> None:
+        self.id = channel_id
+        self.name = name
+        self.parent_id = None
+        self.guild = SimpleNamespace(id=guild_id or int(GUILD_ID))
+        self._messages = list(messages)
+        self.history_limits: list[int] = []
+
+    async def history(self, *, limit: int = 20):
+        self.history_limits.append(limit)
+        # Discord history() defaults to newest-first.
+        ordered = sorted(self._messages, key=lambda m: m.id, reverse=True)[:limit]
+        for msg in ordered:
+            yield msg
+
+
+@pytest.mark.anyio
+async def test_bridge_timeout_retry_and_catchup_config_validation(tmp_path: Path) -> None:
+    default_cfg = _make_config(tmp_path)
+    assert default_cfg.bridge_timeout_s == 60.0
+    assert default_cfg.bridge_delivery_max_attempts == 3
+    assert default_cfg.bridge_delivery_retry_backoff_s == 2.0
+    assert default_cfg.bridge_catchup_limit == 20
+    assert default_cfg.bridge_catchup_max_age_s == 600.0
+    assert default_cfg.bridge_catchup_delay_s == 15.0
+
+    cfg = DiscordConfig.from_env(
+        repo_root=tmp_path,
+        environ={
+            "DISCORD_BRIDGE_TIMEOUT_S": "75.5",
+            "DISCORD_BRIDGE_DELIVERY_MAX_ATTEMPTS": "4",
+            "DISCORD_BRIDGE_DELIVERY_RETRY_BACKOFF_S": "1.5",
+            "DISCORD_BRIDGE_CATCHUP_LIMIT": "35",
+            "DISCORD_BRIDGE_CATCHUP_MAX_AGE_S": "900",
+            "DISCORD_BRIDGE_CATCHUP_DELAY_S": "10",
+        },
+    )
+    assert cfg.bridge_timeout_s == 75.5
+    assert cfg.bridge_delivery_max_attempts == 4
+    assert cfg.bridge_delivery_retry_backoff_s == 1.5
+    assert cfg.bridge_catchup_limit == 35
+    assert cfg.bridge_catchup_max_age_s == 900.0
+    assert cfg.bridge_catchup_delay_s == 10.0
+
+    with pytest.raises(ValueError, match="DISCORD_BRIDGE_TIMEOUT_S"):
+        DiscordConfig(repo_root=tmp_path, bridge_timeout_s=0.5)
+    with pytest.raises(ValueError, match="DISCORD_BRIDGE_DELIVERY_MAX_ATTEMPTS"):
+        DiscordConfig(repo_root=tmp_path, bridge_delivery_max_attempts=0)
+    with pytest.raises(ValueError, match="DISCORD_BRIDGE_DELIVERY_MAX_ATTEMPTS"):
+        DiscordConfig(repo_root=tmp_path, bridge_delivery_max_attempts=6)
+    with pytest.raises(ValueError, match="DISCORD_BRIDGE_DELIVERY_RETRY_BACKOFF_S"):
+        DiscordConfig(repo_root=tmp_path, bridge_delivery_retry_backoff_s=-1.0)
+    with pytest.raises(ValueError, match="DISCORD_BRIDGE_CATCHUP_LIMIT"):
+        DiscordConfig(repo_root=tmp_path, bridge_catchup_limit=101)
+    with pytest.raises(ValueError, match="DISCORD_BRIDGE_CATCHUP_MAX_AGE_S"):
+        DiscordConfig(repo_root=tmp_path, bridge_catchup_max_age_s=-1.0)
+    with pytest.raises(ValueError, match="DISCORD_BRIDGE_CATCHUP_DELAY_S"):
+        DiscordConfig(repo_root=tmp_path, bridge_catchup_delay_s=-1.0)
+
+    fake_exe = tmp_path / "language_server.exe"
+    fake_exe.write_bytes(b"")
+    cfg.agentapi_exe = str(fake_exe)
+    runner = FakeSubprocessRunner([(0, "{}", "")])
+    bridge = AntigravityBridge(config=cfg, runner=runner)
+    await bridge.deliver_director_message(
+        author_name="Josh",
+        author_id=USER_ID,
+        content="Check timeout propagation",
+    )
+    assert runner.timeouts == [75.5]
+
+
+@pytest.mark.anyio
+async def test_daemon_retries_transient_timeout_with_backoff_and_preserves_state(
+    tmp_path: Path,
+) -> None:
+    fake_exe = tmp_path / "language_server.exe"
+    fake_exe.write_bytes(b"")
+    cfg = _make_config(tmp_path, bridge_as_user="auto")
+    cfg.agentapi_exe = str(fake_exe)
+    cfg.bridge_timeout_s = 60.0
+    cfg.bridge_delivery_max_attempts = 3
+    cfg.bridge_delivery_retry_backoff_s = 2.0
+    cfg.bridge_eyes_reaction = False
+    cfg.bridge_ack_reactions = True
+
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    bot_uid = 999888777666555444
+
+    # 1. Two timeouts then success on attempt 3 for #director.
+    runner = FakeSubprocessRunner(
+        [
+            BridgeDeliveryError("Timed out after 60.0s waiting for agentapi send-message."),
+            BridgeDeliveryError("Timed out after 60.0s waiting for agentapi send-message."),
+            (0, "{}", ""),
+            # Forum mention: 1 transient timeout then success on attempt 2.
+            BridgeDeliveryError("Timed out after 60.0s waiting for agentapi send-message."),
+            (0, "{}", ""),
+            # Exhausted #director failure: 3 consecutive timeouts.
+            BridgeDeliveryError("Timed out after 60.0s waiting for agentapi send-message."),
+            BridgeDeliveryError("Timed out after 60.0s waiting for agentapi send-message."),
+            BridgeDeliveryError("Timed out after 60.0s waiting for agentapi send-message."),
+        ]
+    )
+    bridge = AntigravityBridge(config=cfg, runner=runner)
+    state = DiscordStateStore(cfg.state_path)  # type: ignore[arg-type]
+    bot = DiscordBridgeBot(
+        config=cfg,
+        state=state,
+        bridge=bridge,
+        bot_user_id=bot_uid,
+        sleep=fake_sleep,
+    )
+
+    dir_ok = FakeDiscordMessage(
+        msg_id="5001",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content="2400 RLGym would be how many Elo in our scale?",
+    )
+    assert await bot.handle_inbound_message(dir_ok) is True
+    assert sleep_calls == [2.0, 4.0]
+    assert len(runner.invocations) == 3
+    assert runner.timeouts == [60.0, 60.0, 60.0]
+    assert dir_ok.reactions == []
+    assert state.is_director_message_processed("5001") is True
+    assert state.last_director_message_id == "5001"
+
+    sleep_calls.clear()
+    forum_ok = FakeDiscordMessage(
+        msg_id="5002",
+        channel_id=int(TOPIC_1_ID),
+        channel_name="Gen5 PPO hyperparams",
+        parent_id=int(FORUM_ID),
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content=f"<@{bot_uid}> retry check",
+        mentions=[SimpleNamespace(id=bot_uid)],
+    )
+    assert await bot.handle_inbound_message(forum_ok) is True
+    assert sleep_calls == [2.0]
+    assert state.is_forum_message_processed("5002") is True
+
+    # 3. Exhausted failure leaves state.json unrecorded, marks ⚠️, and flags pending catch-up.
+    sleep_calls.clear()
+    dir_fail = FakeDiscordMessage(
+        msg_id="5003",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content="Should remain uncheckpointed on exhaustion",
+    )
+    assert await bot.handle_inbound_message(dir_fail) is False
+    assert sleep_calls == [2.0, 4.0]
+    assert dir_fail.reactions == ["\u26a0\ufe0f"]
+    assert state.is_director_message_processed("5003") is False
+    assert state.last_director_message_id == "5001"
+    assert bot._pending_director_catchup is True
+
+
+@pytest.mark.anyio
+async def test_daemon_catchup_recovers_missed_message_without_double_delivery_or_cursor_regression(
+    tmp_path: Path,
+) -> None:
+    fake_exe = tmp_path / "language_server.exe"
+    fake_exe.write_bytes(b"")
+    cfg = _make_config(tmp_path, bridge_as_user="auto")
+    cfg.agentapi_exe = str(fake_exe)
+    cfg.bridge_delivery_max_attempts = 1
+    cfg.bridge_catchup_limit = 20
+    cfg.bridge_catchup_max_age_s = 600.0
+    cfg.bridge_eyes_reaction = False
+    cfg.bridge_ack_reactions = True
+
+    now_dt = datetime(2026, 12, 14, 13, 0, 0, tzinfo=UTC)
+    now_ts = now_dt.timestamp()
+    bot_uid = 999888777666555444
+
+    # 1. Cold-start guard: empty state with reason="ready" skips pre-existing backlog.
+    runner_empty = FakeSubprocessRunner([(0, "{}", "")])
+    state_empty = DiscordStateStore(tmp_path / "empty_state.json")
+    bot_empty = DiscordBridgeBot(
+        config=cfg,
+        state=state_empty,
+        bridge=AntigravityBridge(config=cfg, runner=runner_empty),
+        bot_user_id=bot_uid,
+        wall_clock=lambda: now_ts,
+    )
+    recent_msg = FakeDiscordMessage(
+        msg_id="1582017287752388701",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content="Missed before fresh startup",
+        created_at=now_dt - timedelta(seconds=30),
+    )
+    empty_hist_ch = FakeHistoryChannel(int(DIRECTOR_CH_ID), [recent_msg])
+    assert await bot_empty.catch_up_director_messages(channel=empty_hist_ch, reason="ready") == 0
+    assert len(runner_empty.invocations) == 0
+    # On Gateway resume, recent unprocessed messages ARE recovered.
+    assert await bot_empty.catch_up_director_messages(channel=empty_hist_ch, reason="resumed") == 1
+    assert len(runner_empty.invocations) == 1
+
+    # 2. Realistic outage/timeout scenario: M_old stale, M0 checkpointed, M1 missed (⚠️), M2 newer checkpointed.
+    state = DiscordStateStore(cfg.state_path)  # type: ignore[arg-type]
+    state.mark_director_message_processed("1582015777702412350")
+    state.mark_director_message_processed("1582017567835291731")
+    assert state.last_director_message_id == "1582017567835291731"
+
+    m_stale = FakeDiscordMessage(
+        msg_id="1582000000000000001",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content="Too old to replay",
+        created_at=now_dt - timedelta(seconds=1200),
+    )
+    m0 = FakeDiscordMessage(
+        msg_id="1582015777702412350",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content="Already delivered earlier",
+        created_at=now_dt - timedelta(seconds=300),
+    )
+    m1_missed = FakeDiscordMessage(
+        msg_id="1582017287752388701",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content="2400 RLGym would be how many Elo in our scale?",
+        created_at=now_dt - timedelta(seconds=90),
+        reactions=["\u26a0\ufe0f"],
+    )
+    m2_followup = FakeDiscordMessage(
+        msg_id="1582017567835291731",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=int(USER_ID),
+        is_bot=False,
+        content="Huh - did that message fail to deliver?",
+        created_at=now_dt - timedelta(seconds=30),
+    )
+    m_bot = FakeDiscordMessage(
+        msg_id="1582017567835291799",
+        channel_id=int(DIRECTOR_CH_ID),
+        channel_name="director",
+        guild_id=int(GUILD_ID),
+        author_id=bot_uid,
+        is_bot=True,
+        content="Bot reply",
+        created_at=now_dt - timedelta(seconds=20),
+    )
+    hist_ch = FakeHistoryChannel(
+        int(DIRECTOR_CH_ID),
+        [m_stale, m0, m1_missed, m2_followup, m_bot],
+    )
+
+    async def slow_ok_run(*args: Any, **kwargs: Any) -> tuple[int, str, str]:
+        await asyncio.sleep(0.01)
+        return 0, "{}", ""
+
+    runner = FakeSubprocessRunner([])
+    runner.run = slow_ok_run  # type: ignore[method-assign]
+    delivered_texts: list[str] = []
+    bridge = AntigravityBridge(config=cfg, runner=runner)
+    orig_deliver = bridge.deliver_director_message
+
+    async def spying_deliver(**kwargs: Any):
+        delivered_texts.append(str(kwargs.get("message_id")))
+        return await orig_deliver(**kwargs)
+
+    bridge.deliver_director_message = spying_deliver  # type: ignore[method-assign]
+    bot = DiscordBridgeBot(
+        config=cfg,
+        state=state,
+        bridge=bridge,
+        bot_user_id=bot_uid,
+        wall_clock=lambda: now_ts,
+    )
+    bot._pending_director_catchup = True
+
+    c1, c2 = await asyncio.gather(
+        bot.catch_up_director_messages(channel=hist_ch, reason="resumed"),
+        bot.catch_up_director_messages(channel=hist_ch, reason="delivery_failure"),
+    )
+    assert c1 + c2 == 1
+    assert delivered_texts == ["1582017287752388701"]
+    assert m1_missed.reactions == []
+    assert state.is_director_message_processed("1582017287752388701") is True
+    # Monotonic cursor preserved: catching up older M1 does NOT regress last_director_message_id below M2!
+    assert state.last_director_message_id == "1582017567835291731"
+    assert bot._pending_director_catchup is False
+
+    # Subsequent catch-up delivers zero duplicates.
+    assert await bot.catch_up_director_messages(channel=hist_ch, reason="resumed") == 0
+
+    # Policy isolation: #general and #alerts remain strictly rejected.
+    with pytest.raises(GeneralChannelBlockedError):
+        await bot.catch_up_director_messages(channel=FakeHistoryChannel(int(GENERAL_ID), []))
+    with pytest.raises(ChannelAccessDeniedError):
+        await bot.catch_up_director_messages(channel=FakeHistoryChannel(int(ALERTS_CH_ID), []))
 

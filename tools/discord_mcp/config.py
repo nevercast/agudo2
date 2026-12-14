@@ -174,6 +174,12 @@ class DiscordConfig:
     bridge_typing_mode: str = "always"
     bridge_typing_poll_s: float = 3.0
     bridge_typing_refresh_s: float = 7.5
+    bridge_timeout_s: float = 60.0
+    bridge_delivery_max_attempts: int = 3
+    bridge_delivery_retry_backoff_s: float = 2.0
+    bridge_catchup_limit: int = 20
+    bridge_catchup_max_age_s: float = 600.0
+    bridge_catchup_delay_s: float = 15.0
     agentapi_exe: str = ""
 
     def __post_init__(self) -> None:
@@ -219,6 +225,18 @@ class DiscordConfig:
             raise ValueError("DISCORD_BRIDGE_TYPING_POLL_S must be >= 0.5.")
         if not (1.0 <= self.bridge_typing_refresh_s <= 9.5):
             raise ValueError("DISCORD_BRIDGE_TYPING_REFRESH_S must be between 1.0 and 9.5.")
+        if self.bridge_timeout_s < 1.0:
+            raise ValueError("DISCORD_BRIDGE_TIMEOUT_S must be >= 1.0.")
+        if not (1 <= self.bridge_delivery_max_attempts <= 5):
+            raise ValueError("DISCORD_BRIDGE_DELIVERY_MAX_ATTEMPTS must be between 1 and 5.")
+        if self.bridge_delivery_retry_backoff_s < 0.0:
+            raise ValueError("DISCORD_BRIDGE_DELIVERY_RETRY_BACKOFF_S must be >= 0.")
+        if not (0 <= self.bridge_catchup_limit <= 100):
+            raise ValueError("DISCORD_BRIDGE_CATCHUP_LIMIT must be between 0 and 100.")
+        if self.bridge_catchup_max_age_s < 0.0:
+            raise ValueError("DISCORD_BRIDGE_CATCHUP_MAX_AGE_S must be >= 0.")
+        if self.bridge_catchup_delay_s < 0.0:
+            raise ValueError("DISCORD_BRIDGE_CATCHUP_DELAY_S must be >= 0.")
 
         if self.alerts_rate_limit_max < 1:
             raise ValueError("ALERTS_RATE_LIMIT_MAX must be >= 1.")
@@ -386,5 +404,13 @@ class DiscordConfig:
             bridge_typing_mode=get_val("DISCORD_BRIDGE_TYPING_MODE", "always"),
             bridge_typing_poll_s=float(get_val("DISCORD_BRIDGE_TYPING_POLL_S", "3.0")),
             bridge_typing_refresh_s=float(get_val("DISCORD_BRIDGE_TYPING_REFRESH_S", "7.5")),
+            bridge_timeout_s=float(get_val("DISCORD_BRIDGE_TIMEOUT_S", "60.0")),
+            bridge_delivery_max_attempts=int(get_val("DISCORD_BRIDGE_DELIVERY_MAX_ATTEMPTS", "3")),
+            bridge_delivery_retry_backoff_s=float(
+                get_val("DISCORD_BRIDGE_DELIVERY_RETRY_BACKOFF_S", "2.0")
+            ),
+            bridge_catchup_limit=int(get_val("DISCORD_BRIDGE_CATCHUP_LIMIT", "20")),
+            bridge_catchup_max_age_s=float(get_val("DISCORD_BRIDGE_CATCHUP_MAX_AGE_S", "600.0")),
+            bridge_catchup_delay_s=float(get_val("DISCORD_BRIDGE_CATCHUP_DELAY_S", "15.0")),
             agentapi_exe=get_val("ANTIGRAVITY_AGENTAPI_EXE").strip(),
         )

@@ -257,12 +257,12 @@ class AntigravityBridge:
         config: DiscordConfig,
         runner: SubprocessRunner | None = None,
         status_transport: StatusHttpTransport | None = None,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
     ) -> None:
         self.config = config
         self.runner: SubprocessRunner = runner or AsyncioSubprocessRunner()
         self.status_transport: StatusHttpTransport = status_transport or HttpxStatusTransport()
-        self.timeout_s = timeout_s
+        self.timeout_s = float(config.bridge_timeout_s if timeout_s is None else timeout_s)
 
     def _build_antigravity_env(self) -> dict[str, str]:
         env = dict(os.environ)
