@@ -131,3 +131,42 @@ def test_exp25_stage2_single_variable_ablation_parity() -> None:
         assert arm.curriculum.group_subgame_max_episode_seconds == [25.0, 40.0, 45.0]
         assert "runs/tier2_ablations/checkpoints/t2_24b_ctrl@1,2,3" in arm.league.historical_bundles
         assert "runs/tier2_ablations/checkpoints/t2_24b_exit@1,2,3" in arm.league.historical_bundles
+
+
+def test_exp25_demo_23v_runner_1iter_cpu_smoke(tmp_path: Path) -> None:
+    """1-iter CPU AsyncPPORunner smoke on gen5_t2_25_exploiter_demo_23v_14b.yaml (num_groups=2, [2, 3]).
+
+    Catches any hidden num_groups==3 or team_size==1 assumptions in runner.py, router.py, or curriculum.
+    """
+    import torch
+    from rl.ppo.runner import AsyncPPORunner
+
+    cfg = load_train_config(str(REPO_ROOT / "configs/gen5_t2_25_exploiter_demo_23v_14b.yaml"))
+    cfg.output_dir = str(tmp_path / "demo_23v_smoke")
+    cfg.run_name = "test-demo-23v-smoke"
+    cfg.sim.group_num_arenas = [2, 2]
+    cfg.sim.num_threads_per_group = 1
+    cfg.model.use_bf16 = False
+    cfg.ppo.steps_per_rollout = 4
+    cfg.ppo.minibatch_size = 40
+    cfg.ppo.microbatch_size = 40
+    cfg.ppo.use_bf16 = False
+    cfg.ppo.compile_learner = False
+    cfg.ppo.use_learner_cuda_graph = False
+    cfg.ppo.use_cuda_graph = False
+    cfg.ppo.async_learner = False
+    cfg.ppo.min_steady_sps = 0.0
+    cfg.ppo.init_load_train_state = False  # CPU smoke: avoid loading CUDA Adam state
+    cfg.checkpoint_interval_iters = 9999
+    cfg.log_interval_iters = 1
+
+    # Skip if local 14B bundle not mirrored in this environment
+    bundle_dir = REPO_ROOT / "runs/tier2_ablations/checkpoints/t2_24b_ctrl"
+    if not (bundle_dir / "weights.pt").is_file():
+        pytest.skip("t2_24b_ctrl bundle not present locally")
+
+    runner = AsyncPPORunner(cfg, device_override="cpu")
+    history = runner.run(max_iterations=1)
+    assert len(history) == 1
+    assert history[0]["timesteps"] == 4 * (2 * 4 + 2 * 6)
+
