@@ -3325,9 +3325,19 @@ class RSVRenderer:
         return "boost_orange_l" if bx <= 0.0 else "boost_orange_r"
 
     @staticmethod
-    def _dir_high_goal_eligible(ball_pos: Vector3, ball_vel: Vector3) -> str | None:
-        """Return 'high_goal_blue' / 'high_goal_orange' ONLY when the ball is in the middle half of X,
-        off walls/corners, in the defending half, and actively heading TOWARD that goal (never moving away!)."""
+    def _dir_high_goal_eligible(
+        ball_pos: Vector3,
+        ball_vel: Vector3,
+        *,
+        upcoming_goal_dt: float | None = None,
+        goal_exclusion_s: float = 3.5,
+    ) -> str | None:
+        """Return 'high_goal_blue' / 'high_goal_orange' ONLY for non-goal attacking plays
+        (backboard shots, saves/clears, central dribbling upfield): ball in middle half of X,
+        off walls/corners, in the defending half, actively heading TOWARD that goal, and NO
+        confirmed goal within `goal_exclusion_s`."""
+        if upcoming_goal_dt is not None and upcoming_goal_dt <= goal_exclusion_s:
+            return None
         bx, by, bz = float(ball_pos[0]), float(ball_pos[1]), float(ball_pos[2])
         bvx, bvy = float(ball_vel[0]), float(ball_vel[1])
         # Strictly inside middle half of field width (|x| <= 2048), clear of side walls, corners, and ceiling
@@ -3451,10 +3461,20 @@ class RSVRenderer:
         match_seed = int(look.get("seed", 42)) if isinstance(look, dict) else 42
 
         # 0. Goal Celebration: hold current camera (e.g. goal post cam) while calc_camera_state smoothly pans to scorer!
+        # Never keep fixed wall-mounted high_goal_* on a goal celebration (reserved strictly for non-goal plays).
         g_info = getattr(state_manager, "goal_info", None)
         if getattr(state, "ball_hidden", False) or getattr(state, "celebration_pos", None) is not None or isinstance(g_info, dict):
             self._dir_in_kickoff = False
             self._dir_kickoff_touch_cut_done = False
+            if self.camera_preset in ("high_goal_blue", "high_goal_orange"):
+                scorer_idx = -1
+                if isinstance(g_info, dict) and g_info.get("scorer_idx") is not None:
+                    si = int(g_info["scorer_idx"])
+                    if 0 <= si < n_cars and not state.car_states[si].is_demoed:
+                        scorer_idx = si
+                if scorer_idx < 0:
+                    scorer_idx = active_idx[0]
+                self._dir_switch_to(now, preset=None, car_idx=scorer_idx, car_mode="standard")
             return
 
         ball_pos = state.ball_state.get_pos(interp_ratio)
@@ -3561,26 +3581,50 @@ class RSVRenderer:
             return best_x
 
         # Priority A: Imminent confirmed goal (lookahead) OR dangerous on-target shot -> Back-Post Goal Cam!
-        # Strictly NEVER cut goal-cam -> goal-cam, and require ball + active cars visible in frame!
+        # Strictly NEVER use high_goal_* for goals (reserve it for backboard shots, saves, and dribbling upfield),
+        # strictly NEVER cut goal-cam -> goal-cam, and require ball + active cars visible in frame!
+        HIGH_GOAL_GOAL_EXCLUSION_S = 3.50
         upcoming_goal = look.get("upcoming_goal") if isinstance(look, dict) else None
+        upcoming_goal_dt: float | None = None
+        upcoming_goal_scorer: int = -1
+        upcoming_goal_team: int = -1
         if upcoming_goal is not None:
             gt, gs_idx, gs_team = upcoming_goal
-            dt_goal = float(gt) - vid_t
-            if 0.05 <= dt_goal <= 1.85:
-                if _is_goal_cam(self.camera_preset):
-                    # Already on a goal cam: hold it smoothly through the score (never jump to another goal cam!)
-                    return
-                def_team = 1 - int(gs_team)
-                att_x = _attacker_x_for(def_team)
-                gp_cam = self._dir_pick_goal_post_cam(def_team, float(ball_pos[0]), attacker_x=att_x)
-                vis_ok, vis_cars, _ = self._dir_field_cam_visibility(
-                    state, interp_ratio, gp_cam, focus_car_idx=(int(gs_idx) if gs_idx is not None else -1)
-                )
-                if vis_ok and vis_cars >= 1 and (dwell >= 0.70 or not on_field_cam):
-                    self._dir_switch_to(now, preset=gp_cam)
-                    return
+            upcoming_goal_dt = float(gt) - vid_t
+            upcoming_goal_scorer = int(gs_idx) if gs_idx is not None else -1
+            upcoming_goal_team = int(gs_team)
 
+        buf_headroom = float(look.get("buffered_headroom", 0.0)) if isinstance(look, dict) else 0.0
         danger_team = self._dir_shot_danger_team(ball_pos, ball_vel)
+
+        # Force early exit out of high_goal_* whenever a goal is developing within the exclusion window
+        # (or on an unbuffered on-target shot when lookahead doesn't yet know the outcome).
+        if self.camera_preset in ("high_goal_blue", "high_goal_orange"):
+            goal_developing = (
+                (upcoming_goal_dt is not None and upcoming_goal_dt <= HIGH_GOAL_GOAL_EXCLUSION_S)
+                or (buf_headroom < 1.5 and danger_team >= 0)
+            )
+            if goal_developing:
+                exit_car = upcoming_goal_scorer if (
+                    0 <= upcoming_goal_scorer < n_cars and not state.car_states[upcoming_goal_scorer].is_demoed
+                ) else min(active, key=lambda it: (it[1].phys.get_pos(interp_ratio) - ball_pos).length)[0]
+                self._dir_switch_to(now, preset=None, car_idx=exit_car, car_mode="standard")
+                return
+
+        if upcoming_goal_dt is not None and 0.05 <= upcoming_goal_dt <= 1.85:
+            if self.camera_preset is not None and self.camera_preset.startswith("goal_post_"):
+                # Already on an inside-goal back-post cam: hold it smoothly through the score!
+                return
+            def_team = 1 - upcoming_goal_team
+            att_x = _attacker_x_for(def_team)
+            gp_cam = self._dir_pick_goal_post_cam(def_team, float(ball_pos[0]), attacker_x=att_x)
+            vis_ok, vis_cars, _ = self._dir_field_cam_visibility(
+                state, interp_ratio, gp_cam, focus_car_idx=upcoming_goal_scorer
+            )
+            if vis_ok and vis_cars >= 1 and (dwell >= 0.70 if on_field_cam else dwell >= 0.50):
+                self._dir_switch_to(now, preset=gp_cam)
+                return
+
         if danger_team >= 0 and (not on_field_cam) and field_cooldown_ok and (dwell >= 0.90 or cur_car_demoed):
             att_x = _attacker_x_for(danger_team)
             gp_cam = self._dir_pick_goal_post_cam(danger_team, float(ball_pos[0]), attacker_x=att_x)
@@ -3653,8 +3697,15 @@ class RSVRenderer:
         ball_spd = ball_vel.length
         if (not on_field_cam) and field_cooldown_ok and (not cur_car_demoed):
             cand_field: str | None = None
-            # Central attacking play heading directly toward a goal (middle half of X, off walls/corners, never away!)
-            hg_cand = self._dir_high_goal_eligible(ball_pos, ball_vel)
+            # Central non-goal attacking play heading toward goal (backboard shots, saves, central dribbles; NEVER goals!)
+            hg_cand = None
+            if not (buf_headroom < 1.5 and danger_team >= 0):
+                hg_cand = self._dir_high_goal_eligible(
+                    ball_pos,
+                    ball_vel,
+                    upcoming_goal_dt=upcoming_goal_dt,
+                    goal_exclusion_s=HIGH_GOAL_GOAL_EXCLUSION_S,
+                )
             if hg_cand is not None:
                 cand_field = hg_cand
             # 50/50 contest -> occasionally frame from nearest big boost pad (~35% deterministic)

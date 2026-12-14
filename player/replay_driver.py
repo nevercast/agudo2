@@ -12,7 +12,7 @@ class ReplayDriver:
     SPEED_OPTIONS: tuple[float, ...] = (0.25, 0.5, 1.0, 1.5, 2.0, 4.0)
     REBUFFER_RESUME_SECONDS: float = 0.95
 
-    def __init__(self, *, lookahead_horizon: float = 2.5) -> None:
+    def __init__(self, *, lookahead_horizon: float = 3.5) -> None:
         self.replay: MatchReplay | None = None
         self.play_time: float = 0.0
         self.playing: bool = False

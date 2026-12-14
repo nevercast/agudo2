@@ -1207,6 +1207,38 @@ def test_broadcast_camera_operator_rules_and_telephoto_zoom():
     assert r._dir_high_goal_eligible(Vector3((2000.0, 4950.0, 320.0)), Vector3((0.0, 900.0, 0.0))) is None
     # Reject: purely sideways motion (not heading toward goal)
     assert r._dir_high_goal_eligible(Vector3((200.0, 2600.0, 320.0)), Vector3((1200.0, 200.0, 0.0))) is None
+    # Reject: confirmed goal within exclusion window (reserved for backboard shots, saves, and central dribbles)
+    assert r._dir_high_goal_eligible(
+        Vector3((400.0, 2600.0, 320.0)), Vector3((120.0, 950.0, 0.0)), upcoming_goal_dt=2.8
+    ) is None
+    assert r._dir_high_goal_eligible(
+        Vector3((400.0, 2600.0, 320.0)), Vector3((120.0, 950.0, 0.0)), upcoming_goal_dt=5.0
+    ) == "high_goal_orange"
+
+    # 6) Forced early exit from active high_goal_* whenever lookahead sees a developing goal (never hold for goal!)
+    prev_lk = getattr(state_manager, "director_lookahead", None)
+    try:
+        r.set_camera_mode("auto")
+        t_hg = state_manager.sim_now()
+        r._dir_switch_to(t_hg, preset="high_goal_orange")
+        assert r.camera_preset == "high_goal_orange"
+        st.ball_state.prev_pos = st.ball_state.next_pos = Vector3((250.0, 2800.0, 220.0), dtype="f4")
+        st.ball_state.prev_vel = st.ball_state.next_vel = Vector3((80.0, 1250.0, 60.0), dtype="f4")
+        c0.phys.prev_pos = c0.phys.next_pos = Vector3((180.0, 2400.0, 17.0), dtype="f4")
+        c1.phys.prev_pos = c1.phys.next_pos = Vector3((0.0, 4800.0, 17.0), dtype="f4")
+        state_manager.director_lookahead = {
+            "t": 20.0,
+            "buffered_headroom": 10.0,
+            "upcoming_goal": (22.4, 0, 0),  # 2.4s until Blue scores on Orange
+            "upcoming_touches": [(20.5, (0,))],
+            "seed": 42,
+        }
+        r._update_auto_spectate(st, 1.0)
+        assert r.camera_preset is None and r.spectate_idx == 0, (
+            f"Expected early exit from high_goal_orange onto scorer car 0, got preset={r.camera_preset!r}, car={r.spectate_idx}"
+        )
+    finally:
+        state_manager.director_lookahead = prev_lk
 
 
 def test_optical_dof_and_engine_block_continuity():
