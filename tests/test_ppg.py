@@ -123,13 +123,15 @@ def test_ppg_aux_phase_updates_actor_only_critic_untouched_and_in_place_pointers
     assert learner.ppg_aux_optimizer.param_groups[0]["lr"] == pytest.approx(3e-5)
     assert learner.ppg_aux_optimizer.param_groups[1]["lr"] == pytest.approx(3e-4)
 
-    # Record tensor data pointers (must stay identical for CUDA-graph safety)
+    # Record tensor data pointers AND grad data pointers (must stay identical for CUDA-graph safety!)
     actor_ptrs_before = [p.data_ptr() for p in learner.actor_params]
 
-    # Iter 1: buffers states, does NOT run Aux Phase yet (N_pi=2)
+    # Iter 1: buffers states, populates p.grad, does NOT run Aux Phase yet (N_pi=2)
     m1 = learner.update(_make_tiny_slot(seed=1), timesteps=32)
     assert "ppg/phases_completed" not in m1
     assert len(learner._ppg_buffer) == 1
+    grad_ptrs_before = [p.grad.data_ptr() for p in learner.actor_params if p.grad is not None]
+    assert len(grad_ptrs_before) == len(learner.actor_params)
 
     # Snapshot critic weights right before Aux Phase triggers inside iter 2
     # Also test _run_ppg_aux_phase directly to prove critic is 100% untouched during Aux Phase
@@ -155,9 +157,11 @@ def test_ppg_aux_phase_updates_actor_only_critic_untouched_and_in_place_pointers
     for k, v0 in critic_before.items():
         assert torch.equal(model.state_dict()[k], v0), f"Critic param {k} mutated during PPG Aux Phase!"
 
-    # Actor tensor data pointers MUST be identical (CUDA-graph safety)
+    # Actor tensor data pointers AND grad tensor data pointers MUST be identical (CUDA-graph safety)
     actor_ptrs_after = [p.data_ptr() for p in learner.actor_params]
     assert actor_ptrs_after == actor_ptrs_before
+    grad_ptrs_after = [p.grad.data_ptr() for p in learner.actor_params if p.grad is not None]
+    assert grad_ptrs_after == grad_ptrs_before
 
 
 def test_ppg_demoed_alive_mask_and_action_mask_zero_distortion() -> None:

@@ -2810,7 +2810,9 @@ class PPOLearner:
                 mb_amask = all_amask[start:end].to(self.device, non_blocking=True)
                 with self._autocast():
                     logits_old = self.model.actor_logits(mb_ent, mb_emask, mb_amask, pads=mb_pads)
-                log_p_old = F.log_softmax(logits_old.float(), dim=-1)
+                legal_old = mb_amask > 0
+                logits_old_f = logits_old.float().masked_fill(~legal_old, -1e9)
+                log_p_old = F.log_softmax(logits_old_f, dim=-1).clamp_min(-100.0)
                 all_log_p_old[start:end].copy_(log_p_old.cpu())
 
         # 2) Auxiliary-phase epochs over CPU buffer streamed to GPU
@@ -2852,20 +2854,18 @@ class PPOLearner:
                     aux_v_loss = (v_ce_per * alive).sum() / alive_denom
 
                     # FP32 action_mask + actor_alive_mask masked forward KL(pi_old || pi_theta)
-                    log_p_new = F.log_softmax(logits_new.float(), dim=-1)
-                    p_old = mb_log_p_old.exp()
+                    # Strictly finite (-1e9 / clamp_min(-100)) so bf16 -inf never leaks NaN in backward!
                     legal_f = mb_amask > 0
-                    kl_terms = torch.where(
-                        legal_f,
-                        p_old * (mb_log_p_old - log_p_new),
-                        torch.zeros_like(p_old),
-                    )
-                    kl_per = kl_terms.sum(dim=-1).clamp_min(0.0)
+                    logits_new_f = logits_new.float().masked_fill(~legal_f, -1e9)
+                    log_p_new = F.log_softmax(logits_new_f, dim=-1).clamp_min(-100.0)
+                    p_old = torch.where(legal_f, mb_log_p_old.exp(), torch.zeros_like(mb_log_p_old))
+                    kl_per = (p_old * (mb_log_p_old - log_p_new)).sum(dim=-1).clamp_min(0.0)
                     clone_kl = (kl_per * alive).sum() / alive_denom
 
                     loss = aux_v_loss + beta_clone * clone_kl
 
-                self.ppg_aux_optimizer.zero_grad(set_to_none=True)
+                # CRITICAL: set_to_none=False preserves p.grad tensor addresses captured by Policy-Phase CUDA graphs!
+                self.ppg_aux_optimizer.zero_grad(set_to_none=False)
                 loss.backward()
                 if self._ppg_aux_max_grad_norm > 0.0:
                     torch.nn.utils.clip_grad_norm_(
@@ -2876,6 +2876,9 @@ class PPOLearner:
                 sum_v_loss += float(aux_v_loss.detach().item())
                 sum_clone_kl += float(clone_kl.detach().item())
                 n_steps += 1
+
+        # Zero grads in-place (set_to_none=False) so Policy-Phase CUDA graph starts clean with intact pointers
+        self.ppg_aux_optimizer.zero_grad(set_to_none=False)
 
         # 3) Post-phase explained variance on alive buffered states (sample up to 8192 for speed)
         ev_n = min(8192, n_buf)
