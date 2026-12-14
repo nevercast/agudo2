@@ -742,3 +742,60 @@ class HLGaussTwoHeadCritic(nn.Module):
             cdf = 0.5 * (1.0 + torch.erf(z))
             probs = (cdf[..., 1:] - cdf[..., :-1]).clamp_min(0.0)
             return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+
+
+class HLGaussAuxValueHead(nn.Module):
+    """FP32 HL-Gauss auxiliary value head attached to `actor_trunk` for Dual-Network PPG (Cobbe et al., ICML 2021).
+
+    Strictly unused during rollout/eval/RLBot inference (zero test-time cost).
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        num_bins: int = 51,
+        v_min: float = -1.0,
+        v_max: float = 1.0,
+        sigma_ratio: float = 0.75,
+    ) -> None:
+        super().__init__()
+        if int(num_bins) < 2:
+            raise ValueError(f"HLGaussAuxValueHead requires num_bins >= 2, got {num_bins}")
+        if float(v_max) <= float(v_min):
+            raise ValueError(f"HLGaussAuxValueHead requires v_max ({v_max}) > v_min ({v_min})")
+        self.num_bins = int(num_bins)
+        self.v_min = float(v_min)
+        self.v_max = float(v_max)
+        self.sigma_ratio = float(sigma_ratio)
+        self.bin_width = (self.v_max - self.v_min) / float(self.num_bins)
+        self.sigma = max(1e-4, self.sigma_ratio * self.bin_width)
+        self._inv_sqrt2_sigma = 1.0 / (math.sqrt(2.0) * self.sigma)
+
+        self.v_aux = nn.Linear(d_model, self.num_bins)
+        nn.init.orthogonal_(self.v_aux.weight, gain=0.01)
+        nn.init.zeros_(self.v_aux.bias)
+
+        edges = torch.linspace(self.v_min, self.v_max, self.num_bins + 1, dtype=torch.float32)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        self.register_buffer("bin_edges", edges, persistent=False)
+        self.register_buffer("bin_centers", centers, persistent=False)
+
+    def forward_logits_and_value(self, features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute `(logits [B, K], expected_value [B])` strictly in FP32 outside autocast."""
+        with torch.amp.autocast(device_type=features.device.type, enabled=False):
+            f32 = features.float()
+            logits = self.v_aux(f32).float()
+            probs = F.softmax(logits, dim=-1)
+            centers = self.bin_centers.to(device=probs.device, dtype=torch.float32)
+            value = (probs * centers).sum(dim=-1)
+            return logits, value
+
+    def target_probs(self, y: torch.Tensor) -> torch.Tensor:
+        """Project scalar targets `y` into FP32 HL-Gauss bin probabilities `[..., num_bins]`."""
+        with torch.amp.autocast(device_type=y.device.type, enabled=False):
+            y_f = y.float().clamp(self.v_min, self.v_max)
+            edges = self.bin_edges.to(device=y_f.device, dtype=torch.float32)
+            z = (edges - y_f.unsqueeze(-1)) * self._inv_sqrt2_sigma
+            cdf = 0.5 * (1.0 + torch.erf(z))
+            probs = (cdf[..., 1:] - cdf[..., :-1]).clamp_min(0.0)
+            return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)

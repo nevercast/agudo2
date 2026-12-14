@@ -1,0 +1,241 @@
+# Exp 2.4a Treatment (12.0B -> 13.0B): identical to t2_24a_ctrl EXCEPT True Dual-Network Cobbe PPG ON (ppg_aux_enabled: true)
+run_name: gen5-t2-24a-ppg
+output_dir: /workspace/runs/t2_24a_ppg
+experiment_group: gen5-tier2
+tags:
+- gen5
+- tier2
+- exp24a
+- cobbe_ppg
+- katago_aux
+- curriculum_horizon
+- sfl_v2
+- zpd_clean
+- lr_3e5
+- mmd_003
+seed: 20261281
+total_timesteps: 1000000000
+log_interval_iters: 50
+checkpoint_interval_iters: 1000
+keep_last_checkpoints: 2
+resume: false
+sim:
+  num_arenas_per_group: 256
+  num_groups: 3
+  team_size: 1
+  group_team_sizes:
+  - 1
+  - 2
+  - 3
+  group_num_arenas:
+  - 192
+  - 96
+  - 64
+  num_threads_per_group: 0
+  tick_skip: 8
+  action_delay: 7
+  no_touch_seconds: 10.0
+  max_episode_seconds: 60.0
+  collision_meshes_dir: assets
+  pin_threads: false
+  light_mem_weight: true
+  reward:
+    goal_weight: 1.0
+    first_touch_weight: 0.0
+    touch_weight: 0.0
+    target_distance_weight: 0.0
+    ball_progress_weight: 0.0
+    vel_to_ball_weight: 0.0
+    vel_ball_to_goal_weight: 0.0
+    face_ball_weight: 0.0
+    touch_accel_weight: 0.0
+    aerial_touch_weight: 0.0
+    boost_pickup_weight: 0.0
+    normalization_distance: 12000.0
+    potential_gamma: 0.99
+model:
+  entity_count: 42
+  entity_dim: 26
+  num_actions: 90
+  action_space: discrete90
+  d_model: 256
+  n_heads: 4
+  n_layers: 3
+  ffn_dim: 768
+  activation: silu
+  use_bf16: true
+  equivariant_x_mirror: true
+  critic_type: hl_gauss
+  critic_hl_bins: 51
+  critic_hl_vmin: -1.0
+  critic_hl_vmax: 1.0
+  critic_hl_sigma_ratio: 0.75
+  aux_critic_enabled: true
+  ppg_aux_enabled: true
+ppo:
+  steps_per_rollout: 100
+  minibatch_size: 8640
+  microbatch_size: 4320
+  epochs: 1
+  critic_epochs: 1
+  gamma_sparse: 0.9965
+  gamma_sparse_start: 0.9965
+  gamma_sparse_end: 0.9965
+  gamma_sparse_anneal_steps: 0
+  gamma_shape: 0.99
+  gae_lambda: 0.95
+  shape_lambda_start: 0.0
+  shape_lambda_end: 0.0
+  shape_lambda_anneal_steps: 0
+  clip_range: 0.2
+  ent_coef: 0.002
+  ent_coef_start: 0.002
+  ent_coef_end: 0.002
+  ent_coef_anneal_steps: 0
+  v_sparse_coef: 1.0
+  v_shape_coef: 0.0
+  actor_lr: 3.0e-05
+  critic_lr: 0.0003
+  adam_eps: 1.0e-08
+  weight_decay: 0.0
+  critic_weight_decay: 0.0
+  max_grad_norm: 0.5
+  critic_max_grad_norm: 5.0
+  target_kl: 0.025
+  normalize_advantages: true
+  normalize_advantages_per_mode: false
+  redo_enabled: false
+  redo_interval_iters: 500
+  redo_tau: 0.025
+  use_bf16: true
+  compile_learner: true
+  compile_learner_mode: max-autotune-no-cudagraphs
+  use_learner_cuda_graph: true
+  compile_actor_infer: false
+  use_cuda_graph: true
+  async_learner: true
+  appo_rho_clip: 1.0
+  plasticity_log_interval: 100
+  min_steady_sps: 120000.0
+  init_from_bundle: runs/tier2_ablations/checkpoints/t2_23d_ctrl
+  init_load_train_state: true
+  critic_warmup_steps: 0
+  actor_lr_warmup_steps: 0
+  kl_prior_bundle: null
+  kl_prior_coef_start: 0.03
+  kl_prior_coef_end: 0.03
+  kl_prior_anneal_steps: 0
+  kl_prior_direction: reverse
+  kl_prior_init_from_self: true
+  kl_prior_ema_tau: 0.001
+  kl_prior_ema_interval_iters: 1
+  aux_gamma_short: 0.985
+  aux_gamma_long: 0.999
+  aux_lookahead_steps: 15
+  aux_gamma_coef: 0.25
+  aux_ball_coef: 0.5
+  aux_boost_coef: 0.25
+  ppg_aux_enabled: true
+  ppg_n_pi: 32
+  ppg_e_aux: 4
+  ppg_beta_clone: 1.0
+  ppg_samples_per_iter: 4096
+  ppg_aux_minibatch_size: 4096
+  ppg_aux_head_lr: 0.0003
+  ppg_aux_max_grad_norm: 0.5
+curriculum:
+  snapshot_bank_path: null
+  group_snapshot_banks: null
+  group_snapshot_buckets:
+  - - data/kaggle_replays_v2/bucket_aerial_backboard.bin
+    - data/kaggle_replays_v2/bucket_close_inflection.bin
+    - data/kaggle_replays_v2/bucket_reverse_ladder.bin
+    - data/kaggle_replays_v2/bucket_supersonic_transition.bin
+    - data/kaggle_replays_v2/bucket_wall_play.bin
+    - data/kaggle_replays_v2/bucket_low_boost_defense_1v1.bin
+    - data/kaggle_replays_v2/drill_goal_line_slow_roller_1v1.bin
+    - data/kaggle_replays_v2/drill_demo_pressure_1v1.bin
+    - data/kaggle_replays_v2/drill_dribble_bump_defense_1v1.bin
+  - - data/kaggle_replays/subgames_2v2.bin
+    - data/kaggle_replays_v2/bucket_high_aerial_2v2.bin
+    - data/kaggle_replays_v2/bucket_low_boost_defense_2v2.bin
+    - data/kaggle_replays_v2/drill_goal_line_slow_roller_2v2.bin
+    - data/kaggle_replays_v2/drill_demo_pressure_2v2.bin
+    - data/kaggle_replays_v2/drill_dribble_bump_defense_2v2.bin
+  - - data/kaggle_replays/subgames_3v3.bin
+    - data/kaggle_replays_v2/bucket_high_aerial_3v3.bin
+    - data/kaggle_replays_v2/bucket_low_boost_defense_3v3.bin
+    - data/kaggle_replays_v2/drill_goal_line_slow_roller_3v3.bin
+    - data/kaggle_replays_v2/drill_demo_pressure_3v3.bin
+    - data/kaggle_replays_v2/drill_dribble_bump_defense_3v3.bin
+  group_kickoff_weights:
+  - 0.4
+  - 0.35
+  - 0.35
+  kickoff_weight: 0.4
+  procedural_weight: 0.0
+  snapshot_weight: 0.6
+  min_kickoff_floor: 0.1
+  subgame_max_episode_seconds: 25.0
+  group_subgame_max_episode_seconds:
+  - 25.0
+  - 40.0
+  - 45.0
+  max_ball_z: null
+  phi_replay_pbrs_path: null
+  phi_replay_pbrs_weight: 0.0
+  sfl_enabled: true
+  sfl_interval_iters: 800
+  sfl_candidates_per_mode: 512
+  sfl_rollouts_per_candidate: 4
+  sfl_top_k_per_mode: 256
+  sfl_explore_floor: 0.2
+  sfl_active_pool_size: 2000
+  sfl_eval_max_seconds: 25.0
+  sfl_eval_temperature: 1.0
+  sfl_opponent_temperature: 0.15
+  sfl_max_drill_fraction: 0.18
+league:
+  enabled: true
+  zoo_dir: null
+  mirror_fraction: 0.5
+  pfsp_mode: matchmaking
+  pfsp_power: 2.0
+  pfsp_target_winrate: 0.4
+  pfsp_sigma: 0.22
+  pfsp_floor: 0.05
+  max_active_opponents: 6
+  min_seed_fraction: 0.5
+  min_exploiter_fraction: 0.0
+  snapshot_add_interval_iters: 500
+  opponent_refresh_iters: 100
+  seed_temperature: 0.15
+  historical_temperature: 0.25
+  vram_cache_max_entries: 48
+  cache_device: auto
+  seed_bundles:
+  - runs/zoo_seeds/distil_chronos_d90_m123@1,2,3
+  - runs/zoo_seeds/distil_galactus_d90_m123@1,2,3
+  - runs/zoo_seeds/distil_nexto_d90@1
+  - runs/zoo_seeds/distil_nexto_team_d90@2,3
+  - runs/zoo_seeds/distil_necto_d90@1,2,3
+  - runs/zoo_seeds/distil_element_d90@1
+  - runs/zoo_seeds/distil_london_d90_v2_r1@1
+  - runs/zoo_seeds/challenger_chronos_d90_stage2_109m@1
+  historical_bundles:
+  - runs/tier2_ablations/checkpoints/t2_23d_ctrl@1,2,3
+  - runs/tier2_ablations/checkpoints/t2_23d_zpd@1,2,3
+  - runs/tier2_ablations/checkpoints/t2_22b_cur@1,2,3
+  - runs/tier2_ablations/checkpoints/t2_22b_ctrl@1,2,3
+  exploiter_bundles: []
+  external_opponents:
+  - london@t0.0[1]
+  - chronos@t0.70[2,3]
+  - chronos@t0.58[2,3]
+  - chronos@t0.45[2,3]
+  - chronos@t0.15[2,3]
+  external_arena_fraction: 0.125
+  max_active_external: 2
+  max_zoo_size: 24
+exit:
+  enabled: false

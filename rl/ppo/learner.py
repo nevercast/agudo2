@@ -250,6 +250,37 @@ class PPOLearner:
         self.actor_optimizer = torch.optim.AdamW(self.actor_params, lr=actor_lr_init, **opt_kwargs)
         self.critic_optimizer = torch.optim.AdamW(self.critic_params, lr=critic_lr_init, **critic_opt_kwargs)
 
+        # Optional Dual-Network PPG Auxiliary Phase (Cobbe et al., ICML 2021; 100% inert when False)
+        self._ppg_aux_enabled = bool(getattr(cfg, "ppg_aux_enabled", False))
+        self._ppg_n_pi = max(1, int(getattr(cfg, "ppg_n_pi", 32)))
+        self._ppg_e_aux = max(1, int(getattr(cfg, "ppg_e_aux", 4)))
+        self._ppg_beta_clone = float(getattr(cfg, "ppg_beta_clone", 1.0))
+        self._ppg_samples_per_iter = max(1, int(getattr(cfg, "ppg_samples_per_iter", 4096)))
+        self._ppg_aux_minibatch_size = max(1, int(getattr(cfg, "ppg_aux_minibatch_size", 4096)))
+        self._ppg_aux_head_lr = float(getattr(cfg, "ppg_aux_head_lr", 3.0e-4))
+        self._ppg_aux_max_grad_norm = float(getattr(cfg, "ppg_aux_max_grad_norm", 0.5))
+        self._ppg_buffer: list[dict[str, torch.Tensor | None]] = []
+        self._ppg_phases_completed = 0
+        self.ppg_aux_optimizer: torch.optim.Optimizer | None = None
+        if self._ppg_aux_enabled:
+            if self.is_factored:
+                raise NotImplementedError("Dual-Network PPG currently supports discrete90 action space only")
+            if self.model.actor_aux_value_head is None:
+                raise ValueError(
+                    "PPOConfig.ppg_aux_enabled=True requires ModelConfig.ppg_aux_enabled=True "
+                    "(model.actor_aux_value_head is None)"
+                )
+            ppg_head_params = list(self.model.actor_aux_value_head.parameters())
+            self._ppg_all_params = list(self.actor_params) + ppg_head_params
+            self.ppg_aux_optimizer = torch.optim.AdamW(
+                [
+                    {"params": list(self.actor_params), "lr": float(cfg.actor_lr)},
+                    {"params": ppg_head_params, "lr": self._ppg_aux_head_lr},
+                ],
+                eps=cfg.adam_eps,
+                weight_decay=cfg.weight_decay,
+            )
+
         self._actor_loss_fn = self._raw_actor_loss
         self._actor_loss_prior_fn = self._raw_actor_loss_with_prior
         self._actor_loss_magnet_fn = self._raw_actor_loss_with_magnet
@@ -2686,4 +2717,193 @@ class PPOLearner:
         ):
             self.update_kl_prior_ema_inplace(self._kl_prior_ema_tau)
 
+        # Optional Dual-Network PPG Auxiliary Phase (Cobbe et al., ICML 2021):
+        # Strictly outside Policy-Phase CUDA graphs; critic_trunk/critic_head untouched (E_V=1).
+        if self._ppg_aux_enabled and not actor_frozen:
+            self._ppg_record_rollout_sample(
+                train_entities=train_entities,
+                train_pads=train_pads,
+                train_emask=train_emask,
+                train_amask=train_amask,
+                flat_tgt_sparse=flat_tgt_sparse,
+            )
+            if len(self._ppg_buffer) >= self._ppg_n_pi:
+                ppg_metrics = self._run_ppg_aux_phase(cur_actor_lr=cur_actor_lr)
+                metrics.update(ppg_metrics)
+
         return metrics
+
+    @torch.no_grad()
+    def _ppg_record_rollout_sample(
+        self,
+        *,
+        train_entities: torch.Tensor,
+        train_pads: torch.Tensor | None,
+        train_emask: torch.Tensor,
+        train_amask: torch.Tensor,
+        flat_tgt_sparse: torch.Tensor,
+    ) -> None:
+        """Uniformly subsample transitions into CPU RAM buffer (0 MB extra GPU VRAM)."""
+        n_total = int(train_entities.shape[0])
+        k = min(self._ppg_samples_per_iter, n_total)
+        if k < n_total:
+            idx = torch.randperm(n_total, device=train_entities.device)[:k]
+            ent = train_entities.index_select(0, idx)
+            pads = train_pads.index_select(0, idx) if train_pads is not None else None
+            emask = train_emask.index_select(0, idx)
+            amask = train_amask.index_select(0, idx)
+            ret_s = flat_tgt_sparse.index_select(0, idx)
+        else:
+            ent = train_entities
+            pads = train_pads
+            emask = train_emask
+            amask = train_amask
+            ret_s = flat_tgt_sparse
+
+        self._ppg_buffer.append(
+            {
+                "entities": ent.detach().cpu().contiguous(),
+                "pads": pads.detach().cpu().contiguous() if pads is not None else None,
+                "emask": emask.detach().cpu().contiguous(),
+                "amask": amask.detach().cpu().contiguous(),
+                "ret_s": ret_s.detach().float().cpu().contiguous(),
+            }
+        )
+
+    def _run_ppg_aux_phase(self, *, cur_actor_lr: float) -> dict[str, float]:
+        """Run Cobbe et al. (ICML 2021) Dual-Network PPG Auxiliary Phase on actor_trunk + actor_aux_value_head.
+
+        Optimizes strictly in FP32 with action_mask + actor_alive_mask masking:
+            L_joint(theta) = L_HLGauss(V_aux_theta(s), returns_sparse) + beta_clone * KL(pi_old(.|s) || pi_theta(.|s))
+        Updates actor_trunk + actor_head in-place (preserving Policy-Phase CUDA-graph tensor pointers)
+        and leaves critic_trunk / critic_head / critic_optimizer completely untouched (E_V = 1).
+        """
+        assert self.ppg_aux_optimizer is not None
+        assert self.model.actor_aux_value_head is not None
+        t_aux0 = time.perf_counter()
+
+        buf = self._ppg_buffer
+        self._ppg_buffer = []
+        has_pads = buf[0]["pads"] is not None
+        all_ent = torch.cat([b["entities"] for b in buf], dim=0)  # type: ignore[arg-type]
+        all_pads = torch.cat([b["pads"] for b in buf], dim=0) if has_pads else None  # type: ignore[arg-type]
+        all_emask = torch.cat([b["emask"] for b in buf], dim=0)  # type: ignore[arg-type]
+        all_amask = torch.cat([b["amask"] for b in buf], dim=0)  # type: ignore[arg-type]
+        all_ret_s = torch.cat([b["ret_s"] for b in buf], dim=0)  # type: ignore[arg-type]
+        n_buf = int(all_ent.shape[0])
+        mb_size = min(self._ppg_aux_minibatch_size, n_buf)
+
+        # Keep actor_trunk + actor_head at cur_actor_lr; actor_aux_value_head at ppg_aux_head_lr (3e-4)
+        self.ppg_aux_optimizer.param_groups[0]["lr"] = float(cur_actor_lr)
+        self.ppg_aux_optimizer.param_groups[1]["lr"] = float(self._ppg_aux_head_lr)
+
+        # 1) Cache pre-aux masked log-probabilities log pi_old(.|s) strictly in FP32 on CPU
+        num_actions = int(all_amask.shape[-1])
+        all_log_p_old = torch.empty((n_buf, num_actions), dtype=torch.float32)
+        self.model.eval()
+        with torch.no_grad():
+            for start in range(0, n_buf, mb_size):
+                end = min(start + mb_size, n_buf)
+                mb_ent = all_ent[start:end].to(self.device, non_blocking=True)
+                mb_pads = all_pads[start:end].to(self.device, non_blocking=True) if all_pads is not None else None
+                mb_emask = all_emask[start:end].to(self.device, non_blocking=True)
+                mb_amask = all_amask[start:end].to(self.device, non_blocking=True)
+                with self._autocast():
+                    logits_old = self.model.actor_logits(mb_ent, mb_emask, mb_amask, pads=mb_pads)
+                log_p_old = F.log_softmax(logits_old.float(), dim=-1)
+                all_log_p_old[start:end].copy_(log_p_old.cpu())
+
+        # 2) Auxiliary-phase epochs over CPU buffer streamed to GPU
+        self.model.train()
+        aux_head = self.model.actor_aux_value_head
+        beta_clone = self._ppg_beta_clone
+        sum_v_loss = 0.0
+        sum_clone_kl = 0.0
+        n_steps = 0
+
+        for _ in range(self._ppg_e_aux):
+            perm = torch.randperm(n_buf)
+            for start in range(0, n_buf, mb_size):
+                idx = perm[start : start + mb_size]
+                mb_ent = all_ent.index_select(0, idx).to(self.device, non_blocking=True)
+                mb_pads = (
+                    all_pads.index_select(0, idx).to(self.device, non_blocking=True)
+                    if all_pads is not None
+                    else None
+                )
+                mb_emask = all_emask.index_select(0, idx).to(self.device, non_blocking=True)
+                mb_amask = all_amask.index_select(0, idx).to(self.device, non_blocking=True)
+                mb_ret_s = all_ret_s.index_select(0, idx).to(self.device, non_blocking=True)
+                mb_log_p_old = all_log_p_old.index_select(0, idx).to(self.device, non_blocking=True)
+
+                with self._autocast():
+                    logits_new, aux_v_logits, _ = self.model.actor_logits_and_aux_value(
+                        mb_ent, mb_emask, mb_amask, pads=mb_pads
+                    )
+
+                with torch.amp.autocast(device_type=self.device.type, enabled=False):
+                    alive = actor_alive_mask(mb_ent).float()
+                    alive_denom = alive.sum().clamp_min(1.0)
+
+                    # FP32 HL-Gauss CE loss (alive-masked)
+                    tgt_probs = aux_head.target_probs(mb_ret_s)
+                    log_q = F.log_softmax(aux_v_logits.float(), dim=-1)
+                    v_ce_per = -(tgt_probs * log_q).sum(dim=-1)
+                    aux_v_loss = (v_ce_per * alive).sum() / alive_denom
+
+                    # FP32 action_mask + actor_alive_mask masked forward KL(pi_old || pi_theta)
+                    log_p_new = F.log_softmax(logits_new.float(), dim=-1)
+                    p_old = mb_log_p_old.exp()
+                    legal_f = mb_amask > 0
+                    kl_terms = torch.where(
+                        legal_f,
+                        p_old * (mb_log_p_old - log_p_new),
+                        torch.zeros_like(p_old),
+                    )
+                    kl_per = kl_terms.sum(dim=-1).clamp_min(0.0)
+                    clone_kl = (kl_per * alive).sum() / alive_denom
+
+                    loss = aux_v_loss + beta_clone * clone_kl
+
+                self.ppg_aux_optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                if self._ppg_aux_max_grad_norm > 0.0:
+                    torch.nn.utils.clip_grad_norm_(
+                        self._ppg_all_params, self._ppg_aux_max_grad_norm
+                    )
+                self.ppg_aux_optimizer.step()
+
+                sum_v_loss += float(aux_v_loss.detach().item())
+                sum_clone_kl += float(clone_kl.detach().item())
+                n_steps += 1
+
+        # 3) Post-phase explained variance on alive buffered states (sample up to 8192 for speed)
+        ev_n = min(8192, n_buf)
+        with torch.no_grad():
+            ev_ent = all_ent[:ev_n].to(self.device, non_blocking=True)
+            ev_pads = all_pads[:ev_n].to(self.device, non_blocking=True) if all_pads is not None else None
+            ev_emask = all_emask[:ev_n].to(self.device, non_blocking=True)
+            ev_amask = all_amask[:ev_n].to(self.device, non_blocking=True)
+            ev_ret_s = all_ret_s[:ev_n].to(self.device, non_blocking=True)
+            with self._autocast():
+                _, _, ev_aux_v = self.model.actor_logits_and_aux_value(
+                    ev_ent, ev_emask, ev_amask, pads=ev_pads
+                )
+            ev_alive = actor_alive_mask(ev_ent) > 0.5
+            if int(ev_alive.sum().item()) > 1:
+                aux_ev = float(
+                    _explained_variance_t(ev_aux_v[ev_alive].float(), ev_ret_s[ev_alive].float()).item()
+                )
+            else:
+                aux_ev = 0.0
+
+        self._ppg_phases_completed += 1
+        phase_ms = (time.perf_counter() - t_aux0) * 1000.0
+        denom = max(1, n_steps)
+        return {
+            "ppg/aux_v_loss": sum_v_loss / denom,
+            "ppg/clone_kl": sum_clone_kl / denom,
+            "ppg/aux_ev": aux_ev,
+            "ppg/phase_ms": phase_ms,
+            "ppg/phases_completed": float(self._ppg_phases_completed),
+        }

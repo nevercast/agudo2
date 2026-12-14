@@ -884,6 +884,8 @@ class AsyncPPORunner:
                     flush=True,
                 )
         else:
+            if bool(getattr(cfg.ppo, "ppg_aux_enabled", False)):
+                cfg.model.ppg_aux_enabled = True
             model = ActorCriticEntityTx(cfg.model)
             init_train_state: dict[str, Any] | None = None
             if cfg.ppo.init_from_bundle:
@@ -898,7 +900,12 @@ class AsyncPPORunner:
                     and (k not in src_sd or src_sd[k].shape != dst_sd[k].shape)
                     for k in dst_sd
                 )
-                if critic_head_mismatch:
+                ppg_head_mismatch = any(
+                    k.startswith("actor_aux_value_head.")
+                    and (k not in src_sd or src_sd[k].shape != dst_sd[k].shape)
+                    for k in dst_sd
+                )
+                if critic_head_mismatch or ppg_head_mismatch:
                     model.actor_trunk.load_state_dict(src_model.actor_trunk.state_dict())
                     model.actor_head.load_state_dict(src_model.actor_head.state_dict())
                     model.critic_trunk.load_state_dict(src_model.critic_trunk.state_dict())
@@ -909,14 +916,23 @@ class AsyncPPORunner:
                     }
                     if matched_ch:
                         model.critic_head.load_state_dict(matched_ch, strict=False)
-                    # Check if mismatch is strictly additive (e.g. new Exp 2.2 aux critic heads appended)
+                    if model.actor_aux_value_head is not None and src_model.actor_aux_value_head is not None:
+                        model.actor_aux_value_head.load_state_dict(
+                            src_model.actor_aux_value_head.state_dict()
+                        )
+                    # Check if mismatch is strictly additive (e.g. new Exp 2.2 aux critic heads or Exp 2.4a PPG head)
                     # so we can preserve warm critic_trunk + primary head Adam moments!
                     additive_critic_aux = all(
                         (k in dst_sd and src_sd[k].shape == dst_sd[k].shape)
                         for k in src_sd
                         if k.startswith("critic_head.")
                     )
-                    if init_train_state and "critic_optimizer" in init_train_state and not additive_critic_aux:
+                    if (
+                        critic_head_mismatch
+                        and init_train_state
+                        and "critic_optimizer" in init_train_state
+                        and not additive_critic_aux
+                    ):
                         init_train_state = dict(init_train_state)
                         init_train_state["critic_optimizer"] = None
                 else:

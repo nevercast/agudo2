@@ -63,6 +63,7 @@ class ModelConfig:
     critic_hl_vmax: float = 1.0
     critic_hl_sigma_ratio: float = 0.75
     aux_critic_enabled: bool = False      # Opt-in KataGo aux critic heads + Multi-Gamma HL-Gauss (critic-only, inert by default)
+    ppg_aux_enabled: bool = False         # Opt-in Cobbe et al. (ICML 2021) Dual-Network PPG FP32 HL-Gauss head on actor_trunk
 
 
 @dataclass
@@ -136,6 +137,15 @@ class PPOConfig:
     aux_gamma_coef: float = 0.25          # Loss weight per multi-gamma HL-Gauss head (short & long)
     aux_ball_coef: float = 0.50           # Loss weight for right-censored future ball (pos, vel) prediction
     aux_boost_coef: float = 0.25          # Loss weight for right-censored future team boost-control delta prediction
+    # Dual-Network PPG Auxiliary Phase (Cobbe et al., ICML 2021; Exp 2.4a; 100% inert when False)
+    ppg_aux_enabled: bool = False         # Enable periodic actor-trunk value distillation + KL clone phase
+    ppg_n_pi: int = 32                    # Policy-phase PPO iterations between Auxiliary Phases (N_pi)
+    ppg_e_aux: int = 4                    # Auxiliary-phase epochs over buffered states (E_aux)
+    ppg_beta_clone: float = 1.0           # Behavior-cloning KL(pi_old || pi_theta) weight (beta_clone)
+    ppg_samples_per_iter: int = 4096      # Subsampled transitions stored per PPO iter in CPU RAM buffer
+    ppg_aux_minibatch_size: int = 4096    # Minibatch size streamed to GPU during Auxiliary Phase
+    ppg_aux_head_lr: float = 3.0e-4       # Learning rate for actor_aux_value_head (matches critic_lr)
+    ppg_aux_max_grad_norm: float = 0.5    # Gradient clipping norm during Auxiliary Phase
 
 
 @dataclass

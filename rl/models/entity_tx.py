@@ -13,6 +13,7 @@ except ImportError:  # pragma: no cover
 from rl.config import ModelConfig
 from rl.models.heads import (
     FactoredActionHead,
+    HLGaussAuxValueHead,
     HLGaussTwoHeadCritic,
     MaskedCategoricalHead,
     TwoHeadCritic,
@@ -400,6 +401,18 @@ class ActorCriticEntityTx(nn.Module):
                 action_perm = torch.arange(cfg.num_actions, dtype=torch.long)
         self.register_buffer("_action_mirror_perm", action_perm, persistent=False)
 
+        self.ppg_aux_enabled = bool(getattr(cfg, "ppg_aux_enabled", False))
+        if self.ppg_aux_enabled:
+            self.actor_aux_value_head: HLGaussAuxValueHead | None = HLGaussAuxValueHead(
+                cfg.d_model,
+                num_bins=int(getattr(cfg, "critic_hl_bins", 51)),
+                v_min=float(getattr(cfg, "critic_hl_vmin", -1.0)),
+                v_max=float(getattr(cfg, "critic_hl_vmax", 1.0)),
+                sigma_ratio=float(getattr(cfg, "critic_hl_sigma_ratio", 0.75)),
+            )
+        else:
+            self.actor_aux_value_head = None
+
         self.critic_trunk = EntityTxTrunk(cfg)
         self.critic_type = str(getattr(cfg, "critic_type", "scalar") or "scalar").strip().lower()
         aux_critic = bool(getattr(cfg, "aux_critic_enabled", False))
@@ -439,6 +452,31 @@ class ActorCriticEntityTx(nn.Module):
                 logits,
             )
         return logits
+
+    def actor_logits_and_aux_value(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single actor_trunk pass returning `(logits, aux_v_logits, aux_v)` for Dual-Network PPG."""
+        if self.actor_aux_value_head is None:
+            raise RuntimeError("actor_logits_and_aux_value requires ModelConfig.ppg_aux_enabled=True")
+        features = self.actor_trunk(entities, entity_mask, pads=pads)
+        if self.is_factored:
+            logits = self.actor_head(features, entities, action_mask)
+        else:
+            logits = self.actor_head(features, action_mask)
+        if self.equivariant_x_mirror:
+            flip = compute_x_mirror_mask(entities)
+            logits = torch.where(
+                flip.unsqueeze(-1),
+                logits.index_select(-1, self._action_mirror_perm),
+                logits,
+            )
+        aux_v_logits, aux_v = self.actor_aux_value_head.forward_logits_and_value(features)
+        return logits, aux_v_logits, aux_v
 
     def critic_values(
         self,
