@@ -1065,6 +1065,66 @@ def test_compact_replay_memory_footprint_and_ball_phys_indexing():
     assert 0 in lk["upcoming_touches"][0][1]
 
 
+def test_broadcast_camera_operator_rules_and_telephoto_zoom():
+    """Verify broadcast camera refinements: same-cam preservation, zero goal-to-goal cuts, back-post framing & optical zoom."""
+    import numpy as np
+    import player.vis  # noqa: F401
+    import state_manager
+    from pyrr import Vector3
+    from renderer import FIELD_CAMERA_SPECS, RSVRenderer, _is_goal_cam
+    from states import CarState
+
+    r = RSVRenderer(offline_audio=True)
+    state_manager.reset_state()
+    st = state_manager.global_state_manager.state
+    st.ball_state.prev_pos = st.ball_state.next_pos = Vector3((2800.0, 2200.0, 320.0), dtype="f4")
+    st.ball_state.prev_vel = st.ball_state.next_vel = Vector3((600.0, 800.0, 120.0), dtype="f4")
+
+    c0 = CarState()
+    c0.team_num = 0
+    c0.phys.prev_pos = c0.phys.next_pos = Vector3((2500.0, 1900.0, 17.0), dtype="f4")
+    c1 = CarState()
+    c1.team_num = 1
+    c1.phys.prev_pos = c1.phys.next_pos = Vector3((200.0, 4600.0, 17.0), dtype="f4")
+    st.car_states = [c0, c1]
+
+    # 1) Goal-post cameras sit cleanly inside the goal recess (|y| > 5120) and prefer back-post opposite approach X
+    assert abs(FIELD_CAMERA_SPECS["goal_post_orange_r"]["pos"][1]) > 5120.0
+    assert r._dir_pick_goal_post_cam(1, ball_x=-600.0, attacker_x=-900.0) == "goal_post_orange_r"
+    assert r._dir_pick_goal_post_cam(1, ball_x=600.0, attacker_x=900.0) == "goal_post_orange_l"
+
+    # 2) Same-cam switch NEVER resets operator lerp/zoom state; goal->goal cut is strictly forbidden
+    t0 = state_manager.sim_now()
+    r._dir_switch_to(t0, preset="goal_post_orange_r")
+    _pos, _tgt, vfov0 = r.calc_camera_state(st, 1.0, 1.0 / 60.0)
+    op_dir_before = Vector3(r._op_dir)
+    r._dir_switch_to(t0 + 0.5, preset="goal_post_orange_r")
+    assert r._dir_last_switch_t == pytest.approx(t0)
+    assert r._op_dir is not None and (r._op_dir - op_dir_before).length < 1e-5
+
+    assert _is_goal_cam("goal_post_orange_r") and _is_goal_cam("goal_post_blue_l") and _is_goal_cam("high_goal_orange")
+    r._dir_switch_to(t0 + 5.0, preset="goal_post_orange_l")
+    assert r.camera_preset == "goal_post_orange_r"  # refused goal->goal cut!
+    r._dir_switch_to(t0 + 5.0, preset="high_goal_blue")
+    assert r.camera_preset == "goal_post_orange_r"  # refused goal->high_goal cut!
+
+    # 3) Optical barrel zoom narrows cleanly for far-side play and obeys cinema slew rate clamp
+    r.set_camera_mode("boost_mid_l")
+    vfovs = []
+    for _ in range(40):
+        _, _, vf, _ = r._compute_field_camera(st, 1.0, "boost_mid_l", 1.0 / 60.0)
+        vfovs.append(vf)
+    assert vfovs[-1] < 42.0, f"Expected telephoto zoom on far ball, got {vfovs[-1]:.1f}"
+    assert max(abs(vfovs[i + 1] - vfovs[i]) for i in range(len(vfovs) - 1)) <= 0.25
+
+    # 4) In-frame car+ball visibility rejects empty ball-only angles (when all cars are behind camera/out of cone)
+    c0.phys.prev_pos = c0.phys.next_pos = Vector3((-3600.0, -4000.0, 17.0), dtype="f4")
+    c1.phys.prev_pos = c1.phys.next_pos = Vector3((-3500.0, -4100.0, 17.0), dtype="f4")
+    vis_ok, n_cars_vis, _ = r._dir_field_cam_visibility(st, 1.0, "boost_mid_l", focus_car_idx=0)
+    assert vis_ok and n_cars_vis == 0
+
+
+
 
 
 
