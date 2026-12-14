@@ -236,6 +236,12 @@ class ExItConfig:
     action_mode: str = "sampled_factored8"
     num_candidates: int = 8
     num_simulations: int = 32
+    playout_cap_full_prob: float = 1.0  # Wu (2019) KataGo Playout Cap Randomization (1.0=all full; 0.25=25% full policy+val / 75% fast val-only)
+    fast_num_simulations: int = 8       # Fast-playout sim count (value-only; NEVER enters actor distillation or exit_buffer)
+    fast_num_candidates: int = 8        # Fast-playout candidate count (<= fast_num_simulations)
+    opp_perturb_frac: float = 0.0       # Fraction of search roots using perturbed opponent policy (non-self search diversity)
+    opp_perturb_temp: float = 1.0       # Temperature for perturbed opponent search rollouts
+    collect_zoo_mix_frac: float = 0.0   # Fraction of harvesting arenas using diverse opponent temperature/policy
     edge_steps: int = 10
     action_hold_steps: int = 1
     search_gamma: float | None = None
@@ -262,6 +268,12 @@ class ExItConfig:
     anchor_num_states: int = 8192  # Broad on-policy PPG anchor states incl. kickoffs (0 = anchor on searched set only)
     q_gain_weighting: bool = False
     reset_ppo_actor_momentum_on_accept: bool = True
+    # Optional HL-Gauss Critic Unfreezing on mixed on-policy anchor + MCTS v_mix (default False = frozen critic)
+    refine_critic_enabled: bool = False
+    refine_critic_epochs: int = 2
+    refine_critic_lr: float = 1.0e-4
+    refine_critic_max_grad_norm: float = 5.0
+    refine_critic_anchor_weight: float = 0.5
 
     # H2H grading & gate
     eval_enabled: bool = True
@@ -270,6 +282,9 @@ class ExItConfig:
     eval_team_sizes: list[int] | None = None
     eval_temp: float = 0.0
     eval_kickoff_weight: float = 0.25  # Mix tactical open-play starts with kickoffs when mode bank exists (1.0 = kickoffs only)
+    eval_external_anchors: list[str] = field(default_factory=list)  # Optional external open-play gate anchors (e.g. ["nexto", "london"]; NEVER "ripple"!)
+    eval_external_seed_pairs: int = 4
+    eval_external_max_op_drop: float = 0.5
     rollback_on_regression: bool = True
     min_accept_winrate: float = 0.45
     save_pre_post_checkpoints: bool = True

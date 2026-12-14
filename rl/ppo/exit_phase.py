@@ -119,6 +119,32 @@ def _restore_actor_state(
             head_sd[k].copy_(v_cpu.to(device=head_sd[k].device, dtype=head_sd[k].dtype))
 
 
+def _snapshot_critic_state(model: ActorCriticEntityTx) -> dict[str, dict[str, torch.Tensor]]:
+    """Detach and clone ONLY critic parameters/buffers to CPU."""
+    return {
+        "critic_trunk": {
+            k: v.detach().cpu().clone() for k, v in model.critic_trunk.state_dict().items()
+        },
+        "critic_head": {
+            k: v.detach().cpu().clone() for k, v in model.critic_head.state_dict().items()
+        },
+    }
+
+
+def _restore_critic_state(
+    model: ActorCriticEntityTx,
+    state: dict[str, dict[str, torch.Tensor]],
+) -> None:
+    """Bit-for-bit in-place restore of critic weights/buffers (preserves CUDA-graph addresses)."""
+    with torch.no_grad():
+        trunk_sd = model.critic_trunk.state_dict()
+        for k, v_cpu in state["critic_trunk"].items():
+            trunk_sd[k].copy_(v_cpu.to(device=trunk_sd[k].device, dtype=trunk_sd[k].dtype))
+        head_sd = model.critic_head.state_dict()
+        for k, v_cpu in state["critic_head"].items():
+            head_sd[k].copy_(v_cpu.to(device=head_sd[k].device, dtype=head_sd[k].dtype))
+
+
 def _logits29_to_probs29_and_entropy(
     logits29: torch.Tensor,
     active_mask8: torch.Tensor,
@@ -247,6 +273,14 @@ class ExItPhaseOrchestrator:
         self.device = torch.device(device)
         self.output_dir = Path(output_dir)
         self.repo_root = REPO_ROOT
+
+        # Hard guardrail: held-out Ripple MUST NEVER enter ExIt training or acceptance gating!
+        ext_anchors = list(getattr(self.exit_cfg, "eval_external_anchors", []) or [])
+        for anc in ext_anchors:
+            if "ripple" in str(anc).strip().lower():
+                raise ValueError(
+                    f"Held-out Ripple ({anc!r}) MUST NEVER be used inside ExIt acceptance gating!"
+                )
 
         first_step = self.exit_cfg.first_trigger_step
         self.next_trigger_step: int = (
@@ -429,6 +463,7 @@ class ExItPhaseOrchestrator:
         *,
         temperature: float,
         use_bf16: bool,
+        per_player_temps: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, np.ndarray]:
         """Single batched actor + critic forward pass for state collection (isolated RNG)."""
         e_dev = entities.to(device=self.device, dtype=torch.float32, non_blocking=True)
@@ -443,6 +478,11 @@ class ExItPhaseOrchestrator:
         v_np = v_sparse.float().clamp(-1.0, 1.0).cpu().numpy()
 
         lf = logits.float()
+        temps_dev = (
+            per_player_temps.to(device=lf.device, dtype=lf.dtype).clamp_min(1e-3)
+            if per_player_temps is not None
+            else None
+        )
         if getattr(model, "is_factored", True):
             if temperature <= 0.0:
                 _, ctrls = greedy_factored_controls(lf)
@@ -450,7 +490,8 @@ class ExItPhaseOrchestrator:
             bins_list = []
             for k in range(8):
                 s, e = FACTORED_OFFSETS[k], FACTORED_OFFSETS[k + 1]
-                probs_cpu = F.softmax(lf[:, s:e] / float(temperature), dim=-1).cpu()
+                scaled = lf[:, s:e] / (temps_dev if temps_dev is not None else float(temperature))
+                probs_cpu = F.softmax(scaled, dim=-1).cpu()
                 bins_list.append(
                     torch.multinomial(
                         probs_cpu, num_samples=1, generator=self._torch_gen
@@ -462,7 +503,8 @@ class ExItPhaseOrchestrator:
         if temperature <= 0.0:
             idxs = lf.argmax(dim=-1).cpu().numpy()
         else:
-            probs_cpu = F.softmax(lf / float(temperature), dim=-1).cpu()
+            scaled = lf / (temps_dev if temps_dev is not None else float(temperature))
+            probs_cpu = F.softmax(scaled, dim=-1).cpu()
             idxs = (
                 torch.multinomial(probs_cpu, num_samples=1, generator=self._torch_gen)
                 .squeeze(-1)
@@ -568,6 +610,18 @@ class ExItPhaseOrchestrator:
             )
             collect_temp = float(self.exit_cfg.collect_temp)
             use_bf16 = bool(self.exit_cfg.search_use_bf16 and self.device.type == "cuda")
+            zoo_mix_frac = max(
+                0.0, min(1.0, float(getattr(self.exit_cfg, "collect_zoo_mix_frac", 0.0)))
+            )
+            opp_perturb_temp = max(
+                1e-3, float(getattr(self.exit_cfg, "opp_perturb_temp", 1.0))
+            )
+            per_player_temps: torch.Tensor | None = None
+            if zoo_mix_frac > 0.0 and collect_temp > 0.0:
+                n_diverse = max(1, int(round(n_arenas * zoo_mix_frac)))
+                t_arr = torch.full((n_arenas, p_per), collect_temp, dtype=torch.float32)
+                t_arr[:n_diverse, ts:] = opp_perturb_temp
+                per_player_temps = t_arr.reshape(-1, 1)
 
             n_goal_target = int(round(target_states * float(self.exit_cfg.collect_goal_rewind_frac)))
             n_dv_target = int(round(target_states * float(self.exit_cfg.collect_high_dv_frac)))
@@ -609,6 +663,7 @@ class ExItPhaseOrchestrator:
                         sim_buf.action_mask,
                         temperature=collect_temp,
                         use_bf16=use_bf16,
+                        per_player_temps=per_player_temps,
                     )
                     v_arenas = v_flat.reshape(n_arenas, p_per)
                     do_capture = (step_i % capture_stride) == 0
@@ -1229,6 +1284,203 @@ class ExItPhaseOrchestrator:
             else float(last_grad_norm),
         }
 
+    def _refine_critic_hl_gauss(
+        self,
+        *,
+        learner: Any,
+        val_entities: torch.Tensor,
+        val_entity_mask: torch.Tensor,
+        val_v_mix: torch.Tensor,
+        anchor_entities: torch.Tensor | None = None,
+        anchor_entity_mask: torch.Tensor | None = None,
+    ) -> dict[str, float]:
+        """Unfreeze & refine HL-Gauss critic on mixed on-policy anchor states + ALL MCTS (full+fast) v_mix.
+
+        Strictly preserves Policy-Phase CUDA-graph tensor & `.grad` pointers (`set_to_none=False`)
+        and keeps actor parameters completely frozen during critic refinement.
+        """
+        from rl.models.heads import HLGaussTwoHeadCritic
+
+        model: ActorCriticEntityTx = learner.model
+        n_val = int(val_entities.shape[0])
+        if n_val == 0 or not isinstance(model.critic_head, HLGaussTwoHeadCritic):
+            return {"critic_loss": 0.0, "critic_epochs": 0.0, "critic_targets": float(n_val)}
+
+        bs = max(1, int(self.exit_cfg.refine_batch_size))
+        use_bf16 = bool(self.cfg.model.use_bf16 and self.device.type == "cuda")
+        anchor_w = float(getattr(self.exit_cfg, "refine_critic_anchor_weight", 0.5))
+        use_anchor = (
+            anchor_w > 0.0
+            and anchor_entities is not None
+            and anchor_entity_mask is not None
+            and int(anchor_entities.shape[0]) > 0
+        )
+        n_anc = int(anchor_entities.shape[0]) if use_anchor and anchor_entities is not None else 0
+
+        was_training = model.training
+        model.eval()
+        # Cache pre-ExIt anchor v_sparse targets so critic stays calibrated on broad on-policy states
+        anc_v_pre: torch.Tensor | None = None
+        if use_anchor and anchor_entities is not None and anchor_entity_mask is not None:
+            chunks: list[torch.Tensor] = []
+            with torch.no_grad():
+                for start in range(0, n_anc, bs):
+                    end = min(start + bs, n_anc)
+                    e_a = anchor_entities[start:end].to(device=self.device, dtype=torch.float32)
+                    em_a = anchor_entity_mask[start:end].to(device=self.device)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                        v_s, _ = model.critic_values(e_a, em_a)
+                    chunks.append(v_s.float().cpu())
+            anc_v_pre = torch.cat(chunks, dim=0)
+
+        critic_params_attr = getattr(learner, "critic_params", None)
+        critic_params = (
+            list(critic_params_attr)
+            if critic_params_attr
+            else list(model.critic_trunk.parameters()) + list(model.critic_head.parameters())
+        )
+        actor_params = list(model.actor_trunk.parameters()) + list(model.actor_head.parameters())
+        critic_req = [p.requires_grad for p in critic_params]
+        actor_req = [p.requires_grad for p in actor_params]
+        for p in actor_params:
+            p.requires_grad_(False)
+        for p in critic_params:
+            p.requires_grad_(True)
+
+        critic_opt = torch.optim.AdamW(
+            critic_params,
+            lr=float(getattr(self.exit_cfg, "refine_critic_lr", 1.0e-4)),
+            weight_decay=float(self.exit_cfg.refine_weight_decay),
+        )
+        max_gn = float(getattr(self.exit_cfg, "refine_critic_max_grad_norm", 5.0))
+        epochs = max(1, int(getattr(self.exit_cfg, "refine_critic_epochs", 2)))
+        loss_sum = 0.0
+        steps = 0
+
+        try:
+            model.train()
+            anc_perm = torch.randperm(n_anc, generator=self._torch_gen) if use_anchor else None
+            anc_cursor = 0
+            for _ in range(epochs):
+                perm = torch.randperm(n_val, generator=self._torch_gen)
+                for start in range(0, n_val, bs):
+                    idx = perm[start : start + bs]
+                    e_b = val_entities[idx].to(device=self.device, dtype=torch.float32)
+                    em_b = val_entity_mask[idx].to(device=self.device)
+                    vm_b = val_v_mix[idx].to(device=self.device, dtype=torch.float32)
+
+                    critic_opt.zero_grad(set_to_none=False)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                        logits_s, _, _ = model.critic_logits_and_values(e_b, em_b)
+                    assert logits_s is not None
+                    with torch.amp.autocast(device_type=self.device.type, enabled=False):
+                        tgt_p = model.critic_head.target_probs(vm_b)
+                        log_q = F.log_softmax(logits_s.float(), dim=-1)
+                        loss = (-(tgt_p * log_q).sum(dim=-1)).mean()
+
+                    if use_anchor and anchor_entities is not None and anchor_entity_mask is not None and anc_v_pre is not None and anc_perm is not None:
+                        a_bs = min(bs, n_anc)
+                        if anc_cursor + a_bs > n_anc:
+                            anc_perm = torch.randperm(n_anc, generator=self._torch_gen)
+                            anc_cursor = 0
+                        a_idx = anc_perm[anc_cursor : anc_cursor + a_bs]
+                        anc_cursor += a_bs
+                        ea_b = anchor_entities[a_idx].to(device=self.device, dtype=torch.float32)
+                        ema_b = anchor_entity_mask[a_idx].to(device=self.device)
+                        va_b = anc_v_pre[a_idx].to(device=self.device, dtype=torch.float32)
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                            logits_a, _, _ = model.critic_logits_and_values(ea_b, ema_b)
+                        assert logits_a is not None
+                        with torch.amp.autocast(device_type=self.device.type, enabled=False):
+                            tgt_a = model.critic_head.target_probs(va_b)
+                            log_qa = F.log_softmax(logits_a.float(), dim=-1)
+                            loss_a = (-(tgt_a * log_qa).sum(dim=-1)).mean()
+                            loss = loss + anchor_w * loss_a
+
+                    loss.backward()
+                    if max_gn > 0.0:
+                        torch.nn.utils.clip_grad_norm_(critic_params, max_gn)
+                    critic_opt.step()
+                    loss_sum += float(loss.detach().item())
+                    steps += 1
+        finally:
+            critic_opt.zero_grad(set_to_none=False)
+            for p, req in zip(critic_params, critic_req):
+                p.requires_grad_(req)
+            for p, req in zip(actor_params, actor_req):
+                p.requires_grad_(req)
+            model.train(was_training)
+
+        return {
+            "critic_loss": loss_sum / max(steps, 1),
+            "critic_epochs": float(epochs),
+            "critic_targets": float(n_val),
+        }
+
+    def _grade_external_open_play(
+        self,
+        *,
+        post_model: ActorCriticEntityTx,
+        pre_actor_state: dict[str, dict[str, torch.Tensor]],
+        anchors: list[str],
+    ) -> dict[str, float]:
+        """Run 1v1 side-swapped open-play mini-Gauntlet against allowed external anchors (NEVER Ripple!)."""
+        for anc in anchors:
+            if "ripple" in str(anc).strip().lower():
+                raise ValueError(f"Held-out Ripple ({anc!r}) is strictly forbidden in ExIt gating!")
+        from rl.eval.external import load_external_bot
+        from rl.eval.runner import eval_head_to_head
+
+        pre_model = ActorCriticEntityTx(post_model.cfg).to(self.device)
+        pre_model.load_state_dict(post_model.state_dict())
+        _restore_actor_state(pre_model, pre_actor_state)
+        pre_model.eval()
+        post_model.eval()
+
+        seed_pairs = max(1, int(getattr(self.exit_cfg, "eval_external_seed_pairs", 4)))
+        reg_s = float(self.exit_cfg.eval_regulation_seconds)
+        base_seed = int(self._np_rng.integers(1, 2**30))
+        post_op_gd = 0.0
+        pre_op_gd = 0.0
+        n_anc = 0
+
+        for anc_name in anchors:
+            bot = load_external_bot(str(anc_name).strip().lower(), device="cpu")
+            r_post = eval_head_to_head(
+                post_model,
+                bot,
+                team_size=1,
+                seed_pairs=seed_pairs,
+                regulation_seconds=reg_s,
+                base_seed=base_seed,
+                device=self.device,
+                temp=0.0,
+            )
+            r_pre = eval_head_to_head(
+                pre_model,
+                bot,
+                team_size=1,
+                seed_pairs=seed_pairs,
+                regulation_seconds=reg_s,
+                base_seed=base_seed,
+                device=self.device,
+                temp=0.0,
+            )
+            post_op_gd += float(r_post.open_play_goals_for - r_post.open_play_goals_against) / float(max(r_post.games, 1))
+            pre_op_gd += float(r_pre.open_play_goals_for - r_pre.open_play_goals_against) / float(max(r_pre.games, 1))
+            n_anc += 1
+
+        del pre_model
+        if n_anc == 0:
+            return {"ext_post_op_gd": 0.0, "ext_pre_op_gd": 0.0, "ext_op_delta": 0.0}
+        post_mean = post_op_gd / float(n_anc)
+        pre_mean = pre_op_gd / float(n_anc)
+        return {
+            "ext_post_op_gd": post_mean,
+            "ext_pre_op_gd": pre_mean,
+            "ext_op_delta": post_mean - pre_mean,
+        }
+
     def _grade_post_vs_pre(
         self,
         *,
@@ -1397,8 +1649,10 @@ class ExItPhaseOrchestrator:
         self.last_exit_step = step_i
         self.next_trigger_step = step_i + max(1, int(self.exit_cfg.interval_steps))
 
-        # 2) Snapshot pre-ExIt actor state (CPU detached) and optionally save `_pre` bundle
+        # 2) Snapshot pre-ExIt actor (and optional critic) state (CPU detached) and optionally save `_pre` bundle
         pre_actor_state = _snapshot_actor_state(model)
+        refine_critic_enabled = bool(getattr(self.exit_cfg, "refine_critic_enabled", False))
+        pre_critic_state = _snapshot_critic_state(model) if refine_critic_enabled else None
         pre_meta_hash = parent_policy_hash
         if bool(self.exit_cfg.save_pre_post_checkpoints):
             pre_dir = (
@@ -1435,6 +1689,11 @@ class ExItPhaseOrchestrator:
         all_q_gain: list[torch.Tensor] = []
         all_root_v: list[torch.Tensor] = []
         all_v_mix: list[torch.Tensor] = []
+        # Value-only targets from BOTH full (policy+value) and fast (value-only) Wu (2019) playouts
+        all_val_entities: list[torch.Tensor] = []
+        all_val_emask: list[torch.Tensor] = []
+        all_val_v_mix: list[torch.Tensor] = []
+        total_fast_roots = 0
 
         all_anc_entities: list[torch.Tensor] = []
         all_anc_emask: list[torch.Tensor] = []
@@ -1504,6 +1763,20 @@ class ExItPhaseOrchestrator:
                 continue
 
             t_s0 = time.perf_counter()
+            full_prob = float(getattr(self.exit_cfg, "playout_cap_full_prob", 1.0))
+            opp_p_frac = float(getattr(self.exit_cfg, "opp_perturb_frac", 0.0))
+            opp_p_temp = float(getattr(self.exit_cfg, "opp_perturb_temp", 1.0))
+            n_snaps_m = len(snaps)
+            if full_prob < 0.999 and n_snaps_m > 1:
+                full_mask_np = self._np_rng.random(n_snaps_m) < full_prob
+                if not full_mask_np.any():
+                    full_mask_np[0] = True
+                full_idx = [i for i, flag in enumerate(full_mask_np) if flag]
+                fast_idx = [i for i, flag in enumerate(full_mask_np) if not flag]
+            else:
+                full_idx = list(range(n_snaps_m))
+                fast_idx = []
+
             frontend_cfg = MuZeroFrontendConfig(
                 bundle_path="",
                 critic_path=self.exit_cfg.critic_path,
@@ -1517,6 +1790,8 @@ class ExItPhaseOrchestrator:
                 tick_skip=int(self.cfg.sim.tick_skip),
                 search_gamma=search_gamma,
                 proposal_temp=float(self.exit_cfg.proposal_temp),
+                opp_perturb_frac=opp_p_frac,
+                opp_perturb_temp=opp_p_temp,
                 c_visit=float(self.exit_cfg.c_visit),
                 c_scale=float(self.exit_cfg.c_scale),
                 rescale_values=bool(self.exit_cfg.rescale_values),
@@ -1531,7 +1806,7 @@ class ExItPhaseOrchestrator:
             was_training = model.training
             frontend = MuZeroSearchFrontend(frontend_cfg, model=model)
             try:
-                ent_m, em_m, am_m = _extract_obs_from_snapshots(
+                ent_all, em_all, am_all = _extract_obs_from_snapshots(
                     frontend.sim_grp,
                     frontend.sim_buf,
                     frontend.n_sim_arenas,
@@ -1551,9 +1826,46 @@ class ExItPhaseOrchestrator:
                     all_anc_entities.append(a_ent_m)
                     all_anc_emask.append(a_em_m)
                     all_anc_amask.append(a_am_m)
+
+                # Full playouts (policy + value targets)
+                full_snaps = [snaps[i] for i in full_idx]
+                full_lps = [ego_lps[i] for i in full_idx]
+                full_idx_t = torch.tensor(full_idx, dtype=torch.long)
+                ent_m = ent_all.index_select(0, full_idx_t)
+                em_m = em_all.index_select(0, full_idx_t)
+                am_m = am_all.index_select(0, full_idx_t)
                 tgt_m, qg_m, rv_m, vm_m, s_stats = frontend.solve_batch(
-                    snaps, ego_lps, ent_m, em_m, am_m
+                    full_snaps, full_lps, ent_m, em_m, am_m
                 )
+                all_val_entities.append(ent_m)
+                all_val_emask.append(em_m)
+                all_val_v_mix.append(vm_m.cpu().float())
+
+                # Fast playouts (Wu 2019: value-only, policy_mask=0 — NEVER enters actor distillation or exit_buffer!)
+                if fast_idx:
+                    fast_snaps = [snaps[i] for i in fast_idx]
+                    fast_lps = [ego_lps[i] for i in fast_idx]
+                    fast_idx_t = torch.tensor(fast_idx, dtype=torch.long)
+                    ent_f = ent_all.index_select(0, fast_idx_t)
+                    em_f = em_all.index_select(0, fast_idx_t)
+                    am_f = am_all.index_select(0, fast_idx_t)
+                    fast_sims = max(2, int(getattr(self.exit_cfg, "fast_num_simulations", 8)))
+                    fast_cands = min(fast_sims, max(2, int(getattr(self.exit_cfg, "fast_num_candidates", 8))))
+                    orig_sims = frontend.num_simulations
+                    orig_cands = frontend.m_cands
+                    try:
+                        frontend.num_simulations = fast_sims
+                        frontend.m_cands = fast_cands
+                        _, _, _, vm_f, _ = frontend.solve_batch(
+                            fast_snaps, fast_lps, ent_f, em_f, am_f
+                        )
+                    finally:
+                        frontend.num_simulations = orig_sims
+                        frontend.m_cands = orig_cands
+                    all_val_entities.append(ent_f)
+                    all_val_emask.append(em_f)
+                    all_val_v_mix.append(vm_f.cpu().float())
+                    total_fast_roots += len(fast_idx)
             finally:
                 if hasattr(frontend, "close"):
                     frontend.close()
@@ -1648,6 +1960,19 @@ class ExItPhaseOrchestrator:
             anchor_entity_mask=cat_anc_em,
             anchor_action_mask=cat_anc_am,
         )
+        critic_refine_stats = {"critic_loss": 0.0, "critic_epochs": 0.0, "critic_targets": 0.0}
+        if refine_critic_enabled and all_val_entities:
+            cat_val_ent = torch.cat(all_val_entities, dim=0)
+            cat_val_em = torch.cat(all_val_emask, dim=0)
+            cat_val_vm = torch.cat(all_val_v_mix, dim=0)
+            critic_refine_stats = self._refine_critic_hl_gauss(
+                learner=learner,
+                val_entities=cat_val_ent,
+                val_entity_mask=cat_val_em,
+                val_v_mix=cat_val_vm,
+                anchor_entities=cat_anc_ent,
+                anchor_entity_mask=cat_anc_em,
+            )
         t_refine_s = time.perf_counter() - t_r0
         if hasattr(learner, "invalidate_step_graphs") and callable(learner.invalidate_step_graphs):
             learner.invalidate_step_graphs()
@@ -1690,6 +2015,8 @@ class ExItPhaseOrchestrator:
         }
         per_mode_reports: list[dict[str, Any]] = []
 
+        ext_gate_stats = {"ext_post_op_gd": 0.0, "ext_pre_op_gd": 0.0, "ext_op_delta": 0.0}
+        ext_anchors = list(getattr(self.exit_cfg, "eval_external_anchors", []) or [])
         if eval_enabled:
             eval_modes = (
                 list(dict.fromkeys(int(t) for t in self.exit_cfg.eval_team_sizes))
@@ -1702,6 +2029,12 @@ class ExItPhaseOrchestrator:
                 eval_team_sizes=eval_modes,
                 mode_banks=mode_banks,
             )
+            if ext_anchors:
+                ext_gate_stats = self._grade_external_open_play(
+                    post_model=model,
+                    pre_actor_state=pre_actor_state,
+                    anchors=ext_anchors,
+                )
         t_eval_s = time.perf_counter() - t_e0
 
         # Rollback gate
@@ -1713,13 +2046,17 @@ class ExItPhaseOrchestrator:
             h2h_wr = float(h2h_summary["win_rate"])
             # Reject exact 50.0% ties when min_accept_winrate >= 0.50 (while preserving min_accept_winrate=0.0 guaranteed-accept semantics)
             below_gate = (h2h_wr <= min_wr) if min_wr >= 0.50 else (h2h_wr < min_wr)
+            max_ext_drop = float(getattr(self.exit_cfg, "eval_external_max_op_drop", 0.5))
+            ext_regressed = bool(ext_anchors) and (float(ext_gate_stats["ext_op_delta"]) < -max_ext_drop)
             rejected = (
                 eval_enabled
                 and bool(self.exit_cfg.rollback_on_regression)
-                and below_gate
+                and (below_gate or ext_regressed)
             )
             if rejected:
                 _restore_actor_state(model, pre_actor_state)
+                if pre_critic_state is not None:
+                    _restore_critic_state(model, pre_critic_state)
                 accepted = 0.0
                 rolled_back = 1.0
                 self.total_phases_rolled_back += 1
@@ -1871,4 +2208,8 @@ class ExItPhaseOrchestrator:
             "exit/h2h_ko_goals_pre": float(h2h_summary["ko_goals_pre"]),
             "exit/h2h_open_goals_post": float(h2h_summary["open_goals_post"]),
             "exit/h2h_open_goals_pre": float(h2h_summary["open_goals_pre"]),
+            "exit/fast_roots_value_only": float(total_fast_roots),
+            "exit/critic_refine_loss": float(critic_refine_stats["critic_loss"]),
+            "exit/critic_refine_targets": float(critic_refine_stats["critic_targets"]),
+            "exit/ext_op_delta": float(ext_gate_stats["ext_op_delta"]),
         }
