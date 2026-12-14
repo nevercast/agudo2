@@ -16,6 +16,7 @@ Uses batched 32-sample exact Toeplitz biquads (~1.1 ms per 512-frame block on CP
 """
 from __future__ import annotations
 
+import functools
 import math
 
 import numpy as np
@@ -23,6 +24,99 @@ import numpy as np
 
 # Batched 32-sample exact IIR block size (32x32 float32 matrix = 4 KB, fits in L1 cache)
 _BLK = 32
+
+
+@functools.lru_cache(maxsize=512)
+def _design_biquad_coeffs(mode: str, q_fc: int, q_q: int, sr: int) -> tuple[float, float, float, float, float]:
+    fc = max(12.0, min(float(sr) * 0.42, float(q_fc)))
+    q = max(0.35, min(12.0, float(q_q) / 20.0))
+    w0 = 2.0 * math.pi * fc / float(sr)
+    cw = math.cos(w0)
+    sw = math.sin(w0)
+    alpha = sw / (2.0 * q)
+    a0 = 1.0 + alpha
+    if mode == "lpf":
+        b0 = (1.0 - cw) * 0.5 / a0
+        b1 = (1.0 - cw) / a0
+        b2 = b0
+    elif mode == "hpf":
+        b0 = (1.0 + cw) * 0.5 / a0
+        b1 = -(1.0 + cw) / a0
+        b2 = b0
+    else:  # "bpf" (constant 0 dB peak gain)
+        b0 = alpha / a0
+        b1 = 0.0
+        b2 = -alpha / a0
+    a1 = (-2.0 * cw) / a0
+    a2 = (1.0 - alpha) / a0
+    return b0, b1, b2, a1, a2
+
+
+@functools.lru_cache(maxsize=512)
+def _compute_biquad_matrices(
+    mode: str, q_fc: int, q_q: int, sr: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float, np.ndarray, np.ndarray]:
+    b0, b1, b2, a1, a2 = _design_biquad_coeffs(mode, q_fc, q_q, sr)
+    h = np.zeros(_BLK, dtype=np.float64)
+    c1 = np.zeros(_BLK, dtype=np.float64)
+    c2 = np.zeros(_BLK, dtype=np.float64)
+
+    z1 = z2 = 0.0
+    for n in range(_BLK):
+        xn = 1.0 if n == 0 else 0.0
+        yn = b0 * xn + z1
+        h[n] = yn
+        nz1 = b1 * xn - a1 * yn + z2
+        nz2 = b2 * xn - a2 * yn
+        z1, z2 = nz1, nz2
+
+    z1, z2 = 1.0, 0.0
+    for n in range(_BLK):
+        yn = z1
+        c1[n] = yn
+        nz1 = -a1 * yn + z2
+        nz2 = -a2 * yn
+        z1, z2 = nz1, nz2
+    d11, d21 = z1, z2
+
+    z1, z2 = 0.0, 1.0
+    for n in range(_BLK):
+        yn = z1
+        c2[n] = yn
+        nz1 = -a1 * yn + z2
+        nz2 = -a2 * yn
+        z1, z2 = nz1, nz2
+    d12, d22 = z1, z2
+
+    H = np.zeros((_BLK, _BLK), dtype=np.float32)
+    h32 = h.astype(np.float32)
+    for k in range(_BLK):
+        H[k:, k] = h32[: _BLK - k]
+
+    # Single O(_BLK) recurrence (replaces 528-iteration nested loop; bit-identical)
+    g1 = np.empty(_BLK, dtype=np.float32)
+    g2 = np.empty(_BLK, dtype=np.float32)
+    sz1 = b1 - a1 * b0
+    sz2 = b2 - a2 * b0
+    for k in range(_BLK):
+        idx = _BLK - 1 - k
+        g1[idx] = sz1
+        g2[idx] = sz2
+        yn = sz1
+        sz1 = -a1 * yn + sz2
+        sz2 = -a2 * yn
+
+    return (
+        np.ascontiguousarray(H.T),
+        c1.astype(np.float32),
+        c2.astype(np.float32),
+        d11,
+        d12,
+        d21,
+        d22,
+        g1,
+        g2,
+    )
 
 
 class _Biquad:
@@ -47,31 +141,10 @@ class _Biquad:
         self.z2 = 0.0
 
     def _design(self, fc: float, q: float, sr: int) -> tuple[float, float, float, float, float]:
-        fc = max(12.0, min(float(sr) * 0.42, float(fc)))
-        q = max(0.35, min(12.0, float(q)))
-        w0 = 2.0 * math.pi * fc / float(sr)
-        cw = math.cos(w0)
-        sw = math.sin(w0)
-        alpha = sw / (2.0 * q)
-        a0 = 1.0 + alpha
-        if self.mode == "lpf":
-            b0 = (1.0 - cw) * 0.5 / a0
-            b1 = (1.0 - cw) / a0
-            b2 = b0
-        elif self.mode == "hpf":
-            b0 = (1.0 + cw) * 0.5 / a0
-            b1 = -(1.0 + cw) / a0
-            b2 = b0
-        else:  # "bpf" (constant 0 dB peak gain)
-            b0 = alpha / a0
-            b1 = 0.0
-            b2 = -alpha / a0
-        a1 = (-2.0 * cw) / a0
-        a2 = (1.0 - alpha) / a0
-        return b0, b1, b2, a1, a2
+        return _design_biquad_coeffs(self.mode, int(round(fc)), int(round(q * 20.0)), int(sr))
 
     def _get_matrices(self, fc: float, q: float, sr: int) -> None:
-        # Quantize fc to ~3% steps (at least 8 Hz) and Q to 0.05 for fast cache reuse with zero audible stepping
+        # Quantize fc to ~3% steps (at least 8 Hz) and Q to 0.05 for fast shared LRU reuse with zero audible stepping
         step = max(8.0, fc * 0.03)
         q_fc = max(12, int(round(fc / step) * step))
         q_q = max(35, int(round(q * 20.0)))
@@ -79,58 +152,11 @@ class _Biquad:
         if self._cache_key == key and self._HT is not None:
             return
 
-        b0, b1, b2, a1, a2 = self._design(float(q_fc), q_q / 20.0, sr)
-        h = np.zeros(_BLK, dtype=np.float64)
-        c1 = np.zeros(_BLK, dtype=np.float64)
-        c2 = np.zeros(_BLK, dtype=np.float64)
-
-        z1 = z2 = 0.0
-        for n in range(_BLK):
-            xn = 1.0 if n == 0 else 0.0
-            yn = b0 * xn + z1
-            h[n] = yn
-            nz1 = b1 * xn - a1 * yn + z2
-            nz2 = b2 * xn - a2 * yn
-            z1, z2 = nz1, nz2
-
-        z1, z2 = 1.0, 0.0
-        for n in range(_BLK):
-            yn = z1
-            c1[n] = yn
-            nz1 = -a1 * yn + z2
-            nz2 = -a2 * yn
-            z1, z2 = nz1, nz2
-        d11, d21 = z1, z2
-
-        z1, z2 = 0.0, 1.0
-        for n in range(_BLK):
-            yn = z1
-            c2[n] = yn
-            nz1 = -a1 * yn + z2
-            nz2 = -a2 * yn
-            z1, z2 = nz1, nz2
-        d12, d22 = z1, z2
-
-        H = np.zeros((_BLK, _BLK), dtype=np.float32)
-        for k in range(_BLK):
-            H[k:, k] = h[: _BLK - k].astype(np.float32)
-
-        g1 = np.zeros(_BLK, dtype=np.float32)
-        g2 = np.zeros(_BLK, dtype=np.float32)
-        for j in range(_BLK):
-            sz1 = b1 - a1 * b0
-            sz2 = b2 - a2 * b0
-            for _ in range(_BLK - 1 - j):
-                yn = sz1
-                sz1 = -a1 * yn + sz2
-                sz2 = -a2 * yn
-            g1[j] = sz1
-            g2[j] = sz2
-
+        HT, c1, c2, d11, d12, d21, d22, g1, g2 = _compute_biquad_matrices(self.mode, q_fc, q_q, int(sr))
         self._cache_key = key
-        self._HT = np.ascontiguousarray(H.T)
-        self._c1 = c1.astype(np.float32)
-        self._c2 = c2.astype(np.float32)
+        self._HT = HT
+        self._c1 = c1
+        self._c2 = c2
         self._d11, self._d12, self._d21, self._d22 = d11, d12, d21, d22
         self._g1 = g1
         self._g2 = g2
@@ -407,29 +433,59 @@ class PhysicalEngineSynth:
         self.target_gain = base_g * (0.64 if boosting else 1.0)
         self.active = True
 
-    def render(self, mix: np.ndarray, n_frames: int, cat_gain: float) -> None:
+    def snapshot_params(self) -> tuple[float, float, float, float, float, float, float, float, int]:
+        """Lightweight immutable snapshot of control parameters for lock-free DSP rendering."""
+        return (
+            self.target_gain,
+            self.rpm,
+            self.load,
+            self.bog,
+            self.shift_cut,
+            self.overrun,
+            self.tire_gain,
+            self.speed_norm,
+            self.sr,
+        )
+
+    def render(
+        self,
+        mix: np.ndarray,
+        n_frames: int,
+        cat_gain: float,
+        params: tuple[float, float, float, float, float, float, float, float, int] | None = None,
+    ) -> None:
         """Synthesize `n_frames` of stereo dyno-matched cammed V8 engine audio into `mix`."""
-        if self.env_gain < 1e-5 and self.target_gain < 1e-5:
+        if params is not None:
+            target_gain, rpm, load, bog, shift_cut, overrun, tire_gain, speed_norm, sr = params
+        else:
+            target_gain = self.target_gain
+            rpm = self.rpm
+            load = self.load
+            bog = self.bog
+            shift_cut = self.shift_cut
+            overrun = self.overrun
+            tire_gain = self.tire_gain
+            speed_norm = self.speed_norm
+            sr = self.sr
+
+        if self.env_gain < 1e-5 and target_gain < 1e-5:
             self.env_gain = 0.0
             return
         if cat_gain < 1e-5:
-            f_cyc = self.rpm / 120.0
-            self.cycle_phase = (self.cycle_phase + f_cyc * (n_frames / float(self.sr))) % 1.0
+            f_cyc = rpm / 120.0
+            self.cycle_phase = (self.cycle_phase + f_cyc * (n_frames / float(sr))) % 1.0
             return
 
-        sr = self.sr
         block_dt = n_frames / float(sr)
-        tau_g = 0.038 if self.target_gain > self.env_gain else 0.078
-        next_gain = self.env_gain + (self.target_gain - self.env_gain) * (1.0 - math.exp(-block_dt / tau_g))
-        if self.target_gain == 0.0 and next_gain < 1e-4:
+        tau_g = 0.038 if target_gain > self.env_gain else 0.078
+        next_gain = self.env_gain + (target_gain - self.env_gain) * (1.0 - math.exp(-block_dt / tau_g))
+        if target_gain == 0.0 and next_gain < 1e-4:
             next_gain = 0.0
 
-        load = self.load
-        bog = self.bog
-        rpm_norm = max(0.0, min(1.0, (self.rpm - 820.0) / 4380.0))
+        rpm_norm = max(0.0, min(1.0, (rpm - 820.0) / 4380.0))
         idle_w_render = max(0.0, 1.0 - rpm_norm * 3.0)
-        idle_lope = max(0.0, min(1.0, (1850.0 - self.rpm) / 1000.0)) * (1.0 - 0.65 * load)
-        cut_scale = np.float32(0.16 if self.shift_cut > 0.0 else 1.0)
+        idle_lope = max(0.0, min(1.0, (1850.0 - rpm) / 1000.0)) * (1.0 - 0.65 * load)
+        cut_scale = np.float32(0.16 if shift_cut > 0.0 else 1.0)
 
         # 1. Slow 3.7 Hz organic cam-hunt LFO (matches the exact 3.7 Hz idle lope cadence in reference!)
         t_arr = np.arange(n_frames, dtype=np.float64) / float(sr)
@@ -438,7 +494,7 @@ class PhysicalEngineSynth:
         lope_wave = np.sin(2.0 * math.pi * lope_ph) + 0.35 * np.sin(4.0 * math.pi * lope_ph + 0.9)
 
         # Subtle cam-hunt RPM wander at idle (±36 RPM) + smooth continuous 720-deg crank phase
-        eff_rpm = self.rpm + idle_lope * 36.0 * float(lope_wave[0])
+        eff_rpm = rpm + idle_lope * 36.0 * float(lope_wave[0])
         f_cyc = max(5.5, eff_rpm / 120.0)   # ~7..43 Hz
         f_fire = f_cyc * 8.0                # ~56..347 Hz primary V8 firing rate
 
@@ -530,8 +586,8 @@ class PhysicalEngineSynth:
         # Keep crisp rev-match bark on downshifts, hold back rasp while bogging/coasting, tame harsh peaks
         rasp_load = load * (1.0 - 0.55 * bog)
         w_rasp = np.float32(0.035 + 0.48 * (rasp_load ** 1.15) * (0.20 + 0.80 * (rpm_norm ** 0.85)))
-        if self.overrun > 0.15 and load < 0.25:
-            coast = np.float32(1.0 - 0.45 * self.overrun)
+        if overrun > 0.15 and load < 0.25:
+            coast = np.float32(1.0 - 0.45 * overrun)
             w_mid *= coast
             w_rasp *= np.float32(0.24)
 
@@ -553,10 +609,10 @@ class PhysicalEngineSynth:
         core = self._hp_out.process(core, 20.0, 0.707, sr)
 
         # Subtle grounded turf/tire rolling bed (strictly sub-180 Hz, only when wheels touch ground)
-        if self.tire_gain > 0.02:
+        if tire_gain > 0.02:
             tire_raw = self.rng.standard_normal(n_frames).astype(np.float32)
-            tire = self._lp_tire.process(tire_raw, 110.0 + 70.0 * self.speed_norm, 0.70, sr)
-            core = core + tire * np.float32(0.12 * self.tire_gain)
+            tire = self._lp_tire.process(tire_raw, 110.0 + 70.0 * speed_norm, 0.70, sr)
+            core = core + tire * np.float32(0.12 * tire_gain)
 
         # Smooth RMS bus compressor / peak limiter so loudest WOT/blips never overwhelm idle!
         blk_rms = float(np.sqrt(np.mean(core * core))) + 1e-6

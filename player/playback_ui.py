@@ -34,21 +34,37 @@ class GoalTimelineSlider(QtWidgets.QWidget):
         self._position: float = 0.0
         self._goals: list[GoalMarker] = []
         self._dragging: bool = False
+        self._last_paint_play_px: int = -1
+        self._last_paint_buf_px: int = -1
+        self._last_paint_dur: float = -1.0
 
     def set_replay_meta(self, duration: float, goals: list[GoalMarker], buffered: float | None = None) -> None:
         self._duration = max(0.001, float(duration))
         self._buffered = self._duration if buffered is None else max(0.0, min(self._duration, float(buffered)))
         self._goals = list(goals)
+        self._last_paint_play_px = -1
+        self._last_paint_buf_px = -1
+        self._last_paint_dur = self._duration
         self.update()
 
     def set_position(self, seconds: float, *, buffered: float | None = None, duration: float | None = None) -> None:
+        dur_changed = False
         if duration is not None:
-            self._duration = max(0.001, float(duration))
+            new_d = max(0.001, float(duration))
+            if abs(new_d - self._duration) > 1e-3:
+                self._duration = new_d
+                dur_changed = True
         if buffered is not None:
             self._buffered = max(0.0, min(self._duration, float(buffered)))
         if not self._dragging:
             self._position = max(0.0, min(self._duration, float(seconds)))
-            self.update()
+            play_px = int(round(self._time_to_x(self._position)))
+            buf_px = int(round(self._time_to_x(self._buffered)))
+            if dur_changed or play_px != self._last_paint_play_px or buf_px != self._last_paint_buf_px:
+                self._last_paint_play_px = play_px
+                self._last_paint_buf_px = buf_px
+                self._last_paint_dur = self._duration
+                self.update()
 
     def _x_to_time(self, x: float) -> float:
         pad = 10.0
@@ -181,6 +197,26 @@ class PlayerTopBar(QtWidgets.QFrame):
                 padding: 3px 8px;
                 font-size: 12px;
             }
+            QComboBox:hover {
+                border-color: #60A5FA;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #1B212C;
+                color: #F1F5F9;
+                selection-background-color: #2563EB;
+                selection-color: #FFFFFF;
+                border: 1px solid #334155;
+                outline: 0;
+            }
+            QComboBox QAbstractItemView::item {
+                color: #F1F5F9;
+                padding: 4px 8px;
+                min-height: 22px;
+            }
+            QComboBox QAbstractItemView::item:selected {
+                background-color: #2563EB;
+                color: #FFFFFF;
+            }
             QLabel {
                 background: transparent;
                 border: none;
@@ -189,6 +225,8 @@ class PlayerTopBar(QtWidgets.QFrame):
             }
             """
         )
+
+        self._last_summary_key: tuple | None = None
 
         lay = QtWidgets.QHBoxLayout(self)
         lay.setContentsMargins(8, 6, 8, 6)
@@ -212,9 +250,17 @@ class PlayerTopBar(QtWidgets.QFrame):
         self.cam_combo = QtWidgets.QComboBox()
         self.cam_combo.setFocusPolicy(Qt.NoFocus)
         self.cam_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cam_combo.setMinimumContentsLength(10)
-        self.cam_combo.setMinimumWidth(115)
-        self.cam_combo.setMaximumWidth(190)
+        self.cam_combo.setMinimumContentsLength(12)
+        self.cam_combo.setMinimumWidth(145)
+        self.cam_combo.setMaximumWidth(235)
+        cam_view = QtWidgets.QListView(self.cam_combo)
+        cam_view.setMinimumWidth(260)
+        cam_view.setStyleSheet(
+            "QListView { background-color: #1B212C; color: #F1F5F9; border: 1px solid #334155; outline: 0; }"
+            "QListView::item { color: #F1F5F9; padding: 4px 8px; }"
+            "QListView::item:selected { background-color: #2563EB; color: #FFFFFF; }"
+        )
+        self.cam_combo.setView(cam_view)
         self.cam_combo.currentIndexChanged.connect(self._on_cam_changed)
         lay.addWidget(self.cam_combo)
 
@@ -263,15 +309,22 @@ class PlayerTopBar(QtWidgets.QFrame):
         lay.addWidget(self.export_btn)
 
     def load_replay(self, replay: MatchReplay) -> None:
+        self._last_summary_key = None
         self.update_buffer_status(replay)
+
+        import player.vis  # noqa: F401
+        from renderer import FIELD_CAMERA_SPECS
 
         self.cam_combo.blockSignals(True)
         self.cam_combo.clear()
         self.cam_combo.addItem("Auto Director [A]", "auto")
-        self.cam_combo.addItem("Stadium Overview [O]", "overview")
         for p in replay.players:
             dot = "🔵" if p.team == 0 else "🟠"
             self.cam_combo.addItem(f"{dot} {p.display_name}", p.slot_index)
+        self.cam_combo.addItem("3/4 Car — Rear Chase (Level)", "car_chase_rear")
+        self.cam_combo.addItem("3/4 Car — Forward (Level)", "car_chase_fwd")
+        for cam_key, spec in FIELD_CAMERA_SPECS.items():
+            self.cam_combo.addItem(str(spec["label"]), cam_key)
         self.cam_combo.setCurrentIndex(0)
         self.cam_combo.blockSignals(False)
 
@@ -281,8 +334,19 @@ class PlayerTopBar(QtWidgets.QFrame):
             self.map_combo.setCurrentIndex(idx)
         self.map_combo.blockSignals(False)
 
+    def sync_camera(self, mode_key: object) -> None:
+        self.cam_combo.blockSignals(True)
+        idx = self.cam_combo.findData(mode_key)
+        if idx >= 0:
+            self.cam_combo.setCurrentIndex(idx)
+        self.cam_combo.blockSignals(False)
+
     def update_buffer_status(self, replay: MatchReplay) -> None:
         if replay.is_complete:
+            key = ("done", replay.final_score_blue, replay.final_score_orange, replay.went_overtime, replay.seed)
+            if key == self._last_summary_key:
+                return
+            self._last_summary_key = key
             ot_tag = " (OT)" if replay.went_overtime else ""
             self.summary_lbl.setText(
                 f"{replay.matchup_label}  ·  Final {replay.final_score_blue} – {replay.final_score_orange}{ot_tag}  ·  Seed {replay.seed}"
@@ -296,6 +360,10 @@ class PlayerTopBar(QtWidgets.QFrame):
             buf_s = replay.buffered_duration
             est_s = replay.timeline_duration
             pct = min(99, int(round(100.0 * buf_s / max(est_s, 1.0))))
+            key = ("buf", int(buf_s), int(est_s), pct)
+            if key == self._last_summary_key:
+                return
+            self._last_summary_key = key
             self.summary_lbl.setText(
                 f"{replay.matchup_label}  ·  Buffering {format_mmss(buf_s)} / {format_mmss(est_s)} ({pct}%)"
             )
@@ -389,6 +457,18 @@ class VideoTransportBar(QtWidgets.QFrame):
                 border-radius: 5px;
                 padding: 3px 8px;
                 font-size: 12px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #1B212C;
+                color: #F1F5F9;
+                selection-background-color: #2563EB;
+                selection-color: #FFFFFF;
+                border: 1px solid #334155;
+                outline: 0;
+            }
+            QComboBox QAbstractItemView::item {
+                color: #F1F5F9;
+                padding: 3px 8px;
             }
             QLabel {
                 background: transparent;
@@ -484,9 +564,13 @@ class VideoTransportBar(QtWidgets.QFrame):
 
         self._duration = 0.0
         self._goal_count_rendered = -1
+        self._last_time_text = ""
+        self._last_play_text = ""
 
     def load_replay(self, replay: MatchReplay) -> None:
         self._goal_count_rendered = -1
+        self._last_time_text = ""
+        self._last_play_text = ""
         self.sync_replay(replay, 0.0, playing=True, buffering=False)
 
     def sync_replay(
@@ -530,18 +614,25 @@ class VideoTransportBar(QtWidgets.QFrame):
                 btn.clicked.connect(lambda _c, t=max(0.0, g.video_time - 4.0): self.goal_jump_clicked.emit(t))
                 self.goals_container.addWidget(btn)
             self.goals_container.addStretch(1)
+            self.timeline.set_position(play_time, buffered=buf_dur, duration=tl_dur)
         else:
             self.timeline.set_position(play_time, buffered=buf_dur, duration=tl_dur)
 
-        self.update_state(play_time, playing, buffering=buffering)
+        self._update_labels(play_time, playing, buffering=buffering)
+
+    def _update_labels(self, play_time: float, playing: bool, *, buffering: bool = False) -> None:
+        t_txt = f"{format_mmss(play_time)} / {format_mmss(self._duration)}"
+        if t_txt != self._last_time_text:
+            self._last_time_text = t_txt
+            self.time_lbl.setText(t_txt)
+        p_txt = "⏳ Buffering" if buffering else ("⏸ Pause" if playing else "▶ Play")
+        if p_txt != self._last_play_text:
+            self._last_play_text = p_txt
+            self.play_btn.setText(p_txt)
 
     def update_state(self, play_time: float, playing: bool, *, buffering: bool = False) -> None:
         self.timeline.set_position(play_time)
-        self.time_lbl.setText(f"{format_mmss(play_time)} / {format_mmss(self._duration)}")
-        if buffering:
-            self.play_btn.setText("⏳ Buffering")
-        else:
-            self.play_btn.setText("⏸ Pause" if playing else "▶ Play")
+        self._update_labels(play_time, playing, buffering=buffering)
 
     def _on_speed_changed(self, _idx: int) -> None:
         val = self.speed_combo.currentData()

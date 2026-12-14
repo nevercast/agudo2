@@ -24,6 +24,8 @@ player_teams: list[int] = []
 player_meta: list[dict[str, Any]] = []
 player_stats: list[dict[str, int]] = []
 goal_info: dict[str, Any] | None = None
+# Next-touch & segment lookahead populated by ReplayDriver for Auto Director (None when unavailable)
+director_lookahead: dict[str, Any] | None = None
 
 # Deterministic virtual simulation clock (offset by 1000.0 so age checks against 0.0 start clean)
 CLOCK_BASE: float = 1000.0
@@ -82,12 +84,13 @@ def reset_state() -> None:
     """Clear state, overlays, and event detector (used on seek or loading a new match)."""
     import events as rl_events
 
-    global hud_text, scoreboard, player_stats, goal_info
+    global hud_text, scoreboard, player_stats, goal_info, director_lookahead
     with global_state_mutex:
         global_state_manager.state = GameState()
         hud_text = ""
         scoreboard = None
         player_stats = []
         goal_info = None
+        director_lookahead = None
         rl_events.event_queue.clear()
         rl_events.g_detector = rl_events.EventDetector()

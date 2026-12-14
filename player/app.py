@@ -1,6 +1,7 @@
 """Main PyQt5 application window: Match Setup -> RocketSim v3 CPU Simulation -> BeautifulVis Video Player."""
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import threading
@@ -179,6 +180,10 @@ class _ExportOptionsDialog(QtWidgets.QDialog):
                 background: #1F2633; color: #F1F5F9; border: 1px solid #334155;
                 border-radius: 5px; padding: 5px 8px; font-size: 12px;
             }
+            QComboBox QAbstractItemView {
+                background: #1B212C; color: #F1F5F9; border: 1px solid #334155;
+                selection-background-color: #2563EB; selection-color: #FFFFFF; outline: 0;
+            }
             QPushButton {
                 background: #1F2633; color: #E2E8F0; border: 1px solid #334155;
                 border-radius: 5px; padding: 6px 14px; font-size: 12px; font-weight: 600;
@@ -352,6 +357,9 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         self._was_playing_before_scrub = False
         self._last_tick_wall = time.perf_counter()
         self._last_status_sync_wall = 0.0
+        self._last_audio_active: bool | None = None
+        self._paint_scheduled = False
+        self._gc_frozen = False
         self._export_worker: _ExportWorker | None = None
 
         lay = QtWidgets.QVBoxLayout(self)
@@ -405,6 +413,9 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         self.gl_widget = QRSVGLWidget(screen)
         self.gl_widget.setCursor(Qt.PointingHandCursor)
         self.gl_widget.on_left_click = self._on_play_pause
+        self.gl_widget.on_right_click = self._on_right_click_camera
+        self.gl_widget.on_before_paint = self._on_before_paint
+        self.gl_widget.on_after_paint = self._on_after_paint
         self.gl_widget.renderer.show_phys_hud = False
         self.viewport_layout.addWidget(self.gl_widget)
 
@@ -417,31 +428,79 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         self._hud_overlay_label.move(12, 12)
         self._hud_overlay_label.setVisible(self._hud_visible)
 
+    def _freeze_gc_if_complete(self) -> None:
+        """Move immutable completed replay frames into permanent GC generation to prevent 20-80 ms Gen-2 pauses."""
+        rep = self.driver.replay
+        if rep is not None and rep.is_complete and not self._gc_frozen:
+            gc.collect()
+            gc.freeze()
+            self._gc_frozen = True
+
+    def _unfreeze_gc(self) -> None:
+        if self._gc_frozen:
+            gc.unfreeze()
+            self._gc_frozen = False
+
+    def _set_audio_active(self, active: bool) -> None:
+        if self.gl_widget is None:
+            return
+        audio = getattr(self.gl_widget.renderer, "audio", None)
+        if audio is None:
+            return
+        active = bool(active)
+        if self._last_audio_active is not active:
+            self._last_audio_active = active
+            audio.set_active(active)
+
+    def _schedule_next_paint(self) -> None:
+        if self._paint_scheduled or self.gl_widget is None or not self.isVisible():
+            return
+        win = self.window()
+        if win is None or win.isMinimized():
+            return
+        if not self.driver.playing or self.driver.replay is None:
+            return
+        self._paint_scheduled = True
+        # When hardware VSync is enabled (default), wglSwapBuffers(swapInterval=1) paces frames cleanly at
+        # display VBlank with zero QTimer(17ms) beat-frequency judder; when VSync is disabled, cap to ~60 Hz.
+        vsync_on = int(getattr(self.gl_widget.config, "gfx_vsync", 1)) != 0
+        QTimer.singleShot(0 if vsync_on else 16, self._trigger_vsync_paint)
+
+    def _trigger_vsync_paint(self) -> None:
+        self._paint_scheduled = False
+        if self.gl_widget is not None and self.isVisible() and self.driver.playing:
+            win = self.window()
+            if win is not None and not win.isMinimized():
+                self.gl_widget.update()
+
     def load_replay(self, replay: MatchReplay) -> None:
+        self._unfreeze_gc()
         self.ensure_gl_initialized()
         assert self.gl_widget is not None
 
         self._pending_map = replay.map_name
+        self._last_audio_active = None
+        self._paint_scheduled = False
         self.top_bar.load_replay(replay)
         self.transport.load_replay(replay)
         self.driver.load(replay, renderer=self.gl_widget.renderer, autoplay=True)
+        self.top_bar.sync_camera(self.gl_widget.renderer.current_camera_ui_key())
         self._last_tick_wall = time.perf_counter()
 
-        # Match the 60 FPS replay cadence (avoids burning 2x integrated GPU/CPU power on 120Hz displays)
-        try:
-            app = QtWidgets.QApplication.instance()
-            hz = max(float(sc.refreshRate()) for sc in app.screens()) if app is not None else 60.0
-            if hz < 30.0:
-                hz = 60.0
-        except Exception:
-            hz = 60.0
-        interval_ms = max(1, int(round(1000.0 / min(hz, 60.0))))
-        self.render_timer.start(interval_ms)
+        # Freeze completed replays immediately (e.g. loaded from disk)
+        self._freeze_gc_if_complete()
+
+        # Lightweight 100 ms housekeeping/fallback timer (handles buffering/minimized/paused recovery;
+        # active smooth playback is driven directly by VSync-locked paintGL() via _on_after_paint).
+        self.render_timer.start(100)
         self.transport.update_state(self.driver.play_time, self.driver.playing)
+        self.gl_widget.update()
 
     def pause_and_stop_timer(self) -> None:
         self.driver.set_playing(False)
         self.render_timer.stop()
+        self._paint_scheduled = False
+        self._last_audio_active = None
         if self.gl_widget is not None:
             audio = getattr(self.gl_widget.renderer, "audio", None)
             if audio is not None:
@@ -449,6 +508,7 @@ class _VideoPlayerPage(QtWidgets.QWidget):
                 audio.stop_all()
 
     def close_audio(self) -> None:
+        self._unfreeze_gc()
         if self.gl_widget is not None:
             audio = getattr(self.gl_widget.renderer, "audio", None)
             if audio is not None and hasattr(audio, "close"):
@@ -488,7 +548,8 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         if self.gl_widget is not None:
             self.gl_widget.update()
 
-    def _on_frame_tick(self) -> None:
+    def _on_before_paint(self) -> None:
+        """Advance replay time right inside VSync-paced paintGL() so frame cadence locks to display VBlank."""
         if self.gl_widget is None or not self.isVisible():
             return
         now = time.perf_counter()
@@ -506,7 +567,9 @@ class _VideoPlayerPage(QtWidgets.QWidget):
             if target_map != self.gl_widget.renderer.map_name:
                 self.gl_widget.renderer.set_map(target_map, save=False)
 
-        self.driver.advance(real_dt, renderer=self.gl_widget.renderer)
+        if self.driver.playing:
+            self.driver.advance(real_dt, renderer=self.gl_widget.renderer)
+
         rep = self.driver.replay
         if rep is not None:
             self.transport.sync_replay(
@@ -521,16 +584,40 @@ class _VideoPlayerPage(QtWidgets.QWidget):
 
         win = self.window()
         win_active = win is not None and not win.isMinimized()
-        audio = getattr(self.gl_widget.renderer, "audio", None)
-        if audio is not None:
-            audio.set_active(bool(self.driver.playing and not self.driver.buffering and win_active))
-        if win_active:
+        self._set_audio_active(bool(self.driver.playing and not self.driver.buffering and win_active))
+
+    def _on_after_paint(self) -> None:
+        if self._hud_overlay_label is not None and self._hud_visible and self.gl_widget is not None:
+            txt = getattr(self.gl_widget.renderer, "last_ui_text", "")
+            if txt:
+                self._hud_overlay_label.setText(txt.strip())
+                self._hud_overlay_label.adjustSize()
+        self._schedule_next_paint()
+
+    def _on_frame_tick(self) -> None:
+        """100 ms housekeeping & resume fallback (handles un-minimizing, buffering recovery, and live progress)."""
+        if self.gl_widget is None or not self.isVisible():
+            return
+        now = time.perf_counter()
+        rep = self.driver.replay
+        if rep is not None:
+            if (not rep.is_complete) and (now - self._last_status_sync_wall) >= 0.2:
+                self._last_status_sync_wall = now
+                self.top_bar.update_buffer_status(rep)
+            self.transport.sync_replay(
+                rep,
+                self.driver.play_time,
+                playing=self.driver.playing,
+                buffering=self.driver.buffering,
+            )
+
+        win = self.window()
+        win_active = win is not None and not win.isMinimized()
+        self._set_audio_active(bool(self.driver.playing and not self.driver.buffering and win_active))
+        if win_active and self.driver.playing and not self._paint_scheduled:
+            # Kick the VSync paint loop back into motion after un-minimizing or buffering pause
+            self._last_tick_wall = now
             self.gl_widget.update()
-            if self._hud_overlay_label is not None and self._hud_visible:
-                txt = getattr(self.gl_widget.renderer, "last_ui_text", "")
-                if txt:
-                    self._hud_overlay_label.setText(txt.strip())
-                    self._hud_overlay_label.adjustSize()
 
     def notify_buffer_complete(self) -> None:
         rep = self.driver.replay
@@ -542,9 +629,11 @@ class _VideoPlayerPage(QtWidgets.QWidget):
                 playing=self.driver.playing,
                 buffering=self.driver.buffering,
             )
+            self._freeze_gc_if_complete()
 
     def _on_back(self) -> None:
         self.pause_and_stop_timer()
+        self._unfreeze_gc()
         if self.settings_dialog is not None and self.settings_dialog.isVisible():
             self.settings_dialog.hide()
         self.back_to_setup.emit()
@@ -554,8 +643,7 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         self.driver.toggle_play(renderer=renderer)
         self._last_tick_wall = time.perf_counter()
         self.transport.update_state(self.driver.play_time, self.driver.playing)
-        if renderer is not None and getattr(renderer, "audio", None) is not None:
-            renderer.audio.set_active(bool(self.driver.playing and not self.driver.buffering))
+        self._set_audio_active(bool(self.driver.playing and not self.driver.buffering))
         if self.gl_widget is not None:
             self.gl_widget.update()
 
@@ -617,18 +705,12 @@ class _VideoPlayerPage(QtWidgets.QWidget):
         if self.gl_widget is None:
             return
         r = self.gl_widget.renderer
-        if mode == "auto":
-            r._auto_cam_key = True
-            r._vis_auto_candidate = -1
-            r._kickoff_pick_done = False
-        elif mode == "overview":
-            r._auto_cam_key = False
-            r.spectate_idx = -1
-        else:
-            r._auto_cam_key = False
-            r.spectate_idx = int(mode)
-        r._reset_car_cam_blend()
+        r.set_camera_mode(mode)
         self.gl_widget.update()
+
+    def _on_right_click_camera(self) -> None:
+        if self.gl_widget is not None:
+            self.top_bar.sync_camera(self.gl_widget.renderer.current_camera_ui_key())
 
     def _on_ball_cam_toggle(self) -> None:
         if self.gl_widget is None:
@@ -767,7 +849,9 @@ class _VideoPlayerPage(QtWidgets.QWidget):
             if was_playing:
                 self.driver.set_playing(True)
             self._last_tick_wall = time.perf_counter()
-            self.render_timer.start()
+            self.render_timer.start(100)
+            if self.gl_widget is not None:
+                self.gl_widget.update()
 
         def _on_done(saved_path: str) -> None:
             _restore_timer()
@@ -823,6 +907,7 @@ class _VideoPlayerPage(QtWidgets.QWidget):
             self.gl_widget.renderer.handle_key_press(event)
             self.top_bar.sync_map(self.gl_widget.renderer.map_name)
             self.top_bar.sync_ball_cam(self.gl_widget.renderer.cam_manual)
+            self.top_bar.sync_camera(self.gl_widget.renderer.current_camera_ui_key())
             self.gl_widget.update()
             return True
         return False

@@ -616,6 +616,7 @@ class FX:
             a, b, c, d = V[:-1, :-1], V[:-1, 1:], V[1:, :-1], V[1:, 1:]
             out.append(np.stack([a, b, c, b, d, c], 2).reshape(-1, 10))
         data = np.concatenate(out, 0)[:self.TUBE3D_MAX]
+        self.tube3d_vbo.orphan()
         self.tube3d_vbo.write(data.tobytes())
         p = self.tube3d_prog
         p["m_vp"].write(m_vp_bytes)
@@ -666,6 +667,7 @@ class FX:
         i = np.nonzero(sid[:-1] == sid[1:])[0]
         j = i + 1
         data = np.stack([VL[i], VH[i], VL[j], VH[i], VH[j], VL[j]], 1).reshape(-1, 8)[:self.TUBE_MAX]
+        self.tube_vbo.orphan()
         self.tube_vbo.write(data.tobytes())
         self.tube_prog["m_vp"].write(m_vp_bytes)
         self.ctx.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA
@@ -786,6 +788,7 @@ class FX:
         buf[:, 3] = self.puff_age[order]
         buf[:, 4] = self.puff_seed[order]
         buf[:, 5] = self.puff_size[order]
+        self.puff_vbo.orphan()
         self.puff_vbo.write(buf.tobytes())
         pp = self.puff_prog
         pp["m_vp"].write(m_vp_bytes)
@@ -1221,6 +1224,7 @@ class FX:
         i = np.nonzero(sid[:-1] == sid[1:])[0]
         j = i + 1
         data = np.stack([VL[i], VH[i], VL[j], VH[i], VH[j], VL[j]], 1).reshape(-1, 7)[:self.TRAIL_MAX]
+        self.trail_vbo.orphan()
         self.trail_vbo.write(data.tobytes())
         self.trail_prog["m_vp"].write(m_vp_bytes)
         # premultiplied "over" (not additive): a blue trail stays blue on green turf instead of turning teal
@@ -1248,6 +1252,7 @@ class FX:
             if self._pad_glow is not None and na + nb + len(self._pad_glow) <= len(self.buf):
                 self.buf[na + nb:na + nb + len(self._pad_glow)] = self._pad_glow
                 nb += len(self._pad_glow)
+            self.vbo.orphan()
             self.vbo.write(self.buf[:na + nb].tobytes())
             if na:
                 ctx.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA

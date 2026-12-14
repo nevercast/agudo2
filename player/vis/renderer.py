@@ -319,6 +319,132 @@ def _write_settings(d):
         pass
 
 
+# Canonical non-clipping stadium/field camera rigs for both Auto Director and manual UI selection.
+# Coordinates stay comfortably inside Rocket League arena walls (|x|<=4096, |y|<=5120, |x|+|y|<=8064, z<=2044)
+# so near-plane clipping (10 uu) never slices through corner bevels, side walls, goal posts, or ceiling.
+FIELD_CAMERA_SPECS: dict[str, dict] = {
+    "overview": {
+        "label": "Stadium Overview [O]",
+        "pos": (-4000.0, 0.0, 1000.0),
+        "vfov": 60.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "overview",
+    },
+    "center_topdown": {
+        "label": "Center Top-Down (Kickoff)",
+        "pos": (0.0, 0.0, 1900.0),
+        "vfov": 98.0,
+        "up": (1.0, 0.0, 0.0),
+        "kind": "topdown",
+    },
+    "goal_post_blue_l": {
+        "label": "Goal Post — Blue Left",
+        "pos": (-820.0, -4920.0, 260.0),
+        "vfov": 58.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "goal_post",
+        "team": 0,
+    },
+    "goal_post_blue_r": {
+        "label": "Goal Post — Blue Right",
+        "pos": (820.0, -4920.0, 260.0),
+        "vfov": 58.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "goal_post",
+        "team": 0,
+    },
+    "goal_post_orange_l": {
+        "label": "Goal Post — Orange Left",
+        "pos": (-820.0, 4920.0, 260.0),
+        "vfov": 58.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "goal_post",
+        "team": 1,
+    },
+    "goal_post_orange_r": {
+        "label": "Goal Post — Orange Right",
+        "pos": (820.0, 4920.0, 260.0),
+        "vfov": 58.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "goal_post",
+        "team": 1,
+    },
+    "high_goal_blue": {
+        "label": "High Mid — Above Blue Goal",
+        "pos": (0.0, -4580.0, 1260.0),
+        "vfov": 58.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "high_goal",
+        "team": 0,
+    },
+    "high_goal_orange": {
+        "label": "High Mid — Above Orange Goal",
+        "pos": (0.0, 4580.0, 1260.0),
+        "vfov": 58.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "high_goal",
+        "team": 1,
+    },
+    "boost_mid_l": {
+        "label": "Boost Pad — Mid Left",
+        "pos": (-3720.0, 0.0, 290.0),
+        "vfov": 56.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "boost_mid",
+    },
+    "boost_mid_r": {
+        "label": "Boost Pad — Mid Right",
+        "pos": (3720.0, 0.0, 290.0),
+        "vfov": 56.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "boost_mid",
+    },
+    "boost_blue_l": {
+        "label": "Boost Pad — Blue Left",
+        "pos": (-3150.0, -4120.0, 265.0),
+        "vfov": 56.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "boost_corner",
+    },
+    "boost_blue_r": {
+        "label": "Boost Pad — Blue Right",
+        "pos": (3150.0, -4120.0, 265.0),
+        "vfov": 56.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "boost_corner",
+    },
+    "boost_orange_l": {
+        "label": "Boost Pad — Orange Left",
+        "pos": (-3150.0, 4120.0, 265.0),
+        "vfov": 56.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "boost_corner",
+    },
+    "boost_orange_r": {
+        "label": "Boost Pad — Orange Right",
+        "pos": (3150.0, 4120.0, 265.0),
+        "vfov": 56.0,
+        "up": (0.0, 0.0, 1.0),
+        "kind": "boost_corner",
+    },
+}
+
+
+def _clamp_cam_inside_arena(p: Vector3, margin: float = 130.0) -> Vector3:
+    """Keep dynamic chase/3-4 cameras cleanly inside standard RL arena walls & 45-deg corner bevels."""
+    x = max(-4096.0 + margin, min(4096.0 - margin, float(p[0])))
+    y = max(-5120.0 + margin, min(5120.0 - margin, float(p[1])))
+    z = max(36.0, min(2044.0 - margin, float(p[2])))
+    # 45-degree corner walls lie on |x| + |y| = 8064
+    bevel_lim = 8064.0 - margin * 1.45
+    absum = abs(x) + abs(y)
+    if absum > bevel_lim and absum > 1e-3:
+        excess = (absum - bevel_lim) * 0.5
+        x -= math.copysign(excess, x)
+        y -= math.copysign(excess, y)
+    return Vector3((x, y, z))
+
+
 class RSVRenderer:
     """All rendering + camera + effects/sound logic, independent of Qt: it draws into whatever
     framebuffer it is handed. QRSVGLWidget (bottom of this file) wraps it for the real window;
@@ -331,15 +457,30 @@ class RSVRenderer:
 
         self.spectate_count = 0
         self.spectate_idx = 0
+        self.camera_preset = None       # None = car cam; else key in FIELD_CAMERA_SPECS
+        self.car_view_mode = "standard" # "standard" | "chase_rear" | "chase_fwd"
+        self._cam_up = (0.0, 0.0, 1.0)
+        self._chase_h_fwd = None        # smoothed XY-only level-horizon forward unit vector
+        self._chase_side = 1.0          # +1 or -1 side quarter for 3/4 level-horizon car cams
+        self._chase_rival_idx = -1
         self.prev_interp_ratio = 0
         self.car_cam_time = 0
         self.cam_manual = None   # None = Ball Cam + Auto Dribble Car Cam (default); True = Locked Ball Cam; False = Car Cam
-        # Optional GUI-controlled target selection. A new closest car must hold that lead for the
-        # confirmation interval before the view changes, avoiding distracting one-frame cuts.
+        # Auto Director state (next-touch lookahead + multi-cam selection + kickoff/goal handling)
         self._vis_auto_switch = True
-        self._auto_cam_key = True   # Auto-follow closest player by default; toggle with A or toolbar
+        self._auto_cam_key = True
         self._vis_auto_candidate = -1
         self._vis_auto_candidate_since = 0.0
+        self._dir_last_switch_t = -1e9
+        self._dir_field_since_t = -1e9
+        self._dir_kickoff_ordinal = 0
+        self._dir_in_kickoff = False
+        self._dir_kickoff_cycle_t = -1e9
+        self._dir_kickoff_cycle_i = 0
+        self._dir_kickoff_touch_cut_done = False
+        self._dir_goal_scorer_idx = -1
+        self._dir_goal_pan_w = 0.0
+        self._dir_goal_pre_dir = None
         self._car_cam_offset_smooth = None   # exponential-smoothed car-cam offset/dir (None = snap next frame)
         self._car_cam_dir_smooth = None
         self.last_render_time = state_manager.sim_now()
@@ -658,6 +799,11 @@ class RSVRenderer:
         if self._turf_map != self.map_name:
             self._bake_turf()
             self.render_target.use()
+            # Restore perspective arena uniforms clobbered by _bake_turf()'s orthographic bake
+            self.prog_rl_arena["m_vp"].write(vp.tobytes())
+            self.prog_rl_arena["camPos"].value = (float(camera_pos[0]), float(camera_pos[1]), float(camera_pos[2]))
+            self.prog_rl_arena["detailBias"].value = 2.0 if self.config.gfx_detail == "sharp" else 1.0
+            self.ctx.enable(moderngl.CULL_FACE)
         cx, cy, cz = float(camera_pos[0]), float(camera_pos[1]), float(camera_pos[2])
         # Tile selection + blade-count buckets depend only on the camera POSITION (the view frustum is culled per tile
         # in GRASS_VERT), so they are rebuilt only when the camera has moved ~40 uu -- most frames reuse them as is.
@@ -686,7 +832,7 @@ class RSVRenderer:
                     if bm.any():
                         t = self._grass_tiles[idx[bm]]
                         buf, vao = self._grass_bucket(bi)
-                        buf.orphan(len(t) * 8)
+                        buf.orphan()
                         buf.write(t.tobytes())
                         self._grass_draws.append((vao, int(math.ceil(lo)) * 3, len(t)))
                         bi += 1
@@ -1753,6 +1899,7 @@ class RSVRenderer:
         """Draw a pre-stitched interleaved strip from _hud_stitch (one write + one draw)."""
         if inter is None or len(inter) == 0 or self._hud_ortho is None:
             return
+        self.hud_c_vbo.orphan()
         self.hud_c_vbo.write(inter.tobytes(), 0)
         self._hud_c_prog['m_vp'].write(self._hud_ortho.astype('f4'))
         self.render_target.use()
@@ -1785,6 +1932,7 @@ class RSVRenderer:
         """Per-vertex-colour triangles (interleaved (N,7) pos+rgba) in one draw."""
         if inter is None or len(inter) == 0 or self._hud_ortho is None:
             return
+        self.hud_c_vbo.orphan()
         self.hud_c_vbo.write(inter.tobytes(), 0)
         self._hud_c_prog['m_vp'].write(self._hud_ortho.astype('f4'))
         self.render_target.use()
@@ -2319,8 +2467,214 @@ class RSVRenderer:
         a = math.radians(angle_deg)
         return safe_normalize(d * math.cos(a) + up * math.sin(a))
 
+    def reset_director_state(self):
+        """Reset Auto Director dwell timers & transient state (called on replay seek / load)."""
+        self._vis_auto_candidate = -1
+        self._vis_auto_candidate_since = 0.0
+        self._dir_last_switch_t = -1e9
+        self._dir_field_since_t = -1e9
+        self._dir_in_kickoff = False
+        self._dir_kickoff_cycle_t = -1e9
+        self._dir_kickoff_touch_cut_done = False
+        self._dir_goal_scorer_idx = -1
+        self._dir_goal_pan_w = 0.0
+        self._dir_goal_pre_dir = None
+        self._chase_h_fwd = None
+        self._chase_rival_idx = -1
+        if self.auto_cam_enabled():
+            self.camera_preset = None
+            self.car_view_mode = "standard"
+
+    def set_camera_mode(self, mode):
+        """Unified camera selector for toolbar dropdown, hotkeys, and tests."""
+        if mode == "auto":
+            self._auto_cam_key = True
+            self.camera_preset = None
+            self.car_view_mode = "standard"
+            self.reset_director_state()
+        elif isinstance(mode, str) and mode in FIELD_CAMERA_SPECS:
+            self._auto_cam_key = False
+            self.camera_preset = mode
+            self.car_view_mode = "standard"
+            self.spectate_idx = -1
+        elif mode in ("car_chase_rear", "car_chase_fwd"):
+            self._auto_cam_key = False
+            self.camera_preset = None
+            self.car_view_mode = "chase_rear" if mode == "car_chase_rear" else "chase_fwd"
+            if self.spectate_idx < 0:
+                self.spectate_idx = 0
+        else:
+            self._auto_cam_key = False
+            self.camera_preset = None
+            self.car_view_mode = "standard"
+            self.spectate_idx = int(mode)
+        self._reset_car_cam_blend()
+
+    def current_camera_ui_key(self):
+        """Return the current camera dropdown key matching `VideoTopBar.cam_combo` item data."""
+        if self.auto_cam_enabled():
+            return "auto"
+        if self.camera_preset in FIELD_CAMERA_SPECS:
+            return self.camera_preset
+        if self.spectate_idx < 0:
+            return "overview"
+        if self.car_view_mode == "chase_rear":
+            return "car_chase_rear"
+        if self.car_view_mode == "chase_fwd":
+            return "car_chase_fwd"
+        return int(self.spectate_idx)
+
+    def _compute_level_horizon_chase(self, state, interp_ratio, delta_time, car_idx, mode):
+        """Level-horizon 3/4 car camera (`chase_rear` or `chase_fwd`) — strictly ground-level horizon,
+        never pitches or rolls with flips/dodges, and stays clamped cleanly inside arena walls."""
+        cs = state.car_states[car_idx]
+        car_pos = cs.phys.get_pos(interp_ratio)
+        car_vel = cs.phys.get_vel(interp_ratio)
+        car_fwd = cs.phys.get_forward(interp_ratio)
+        ball_pos = state.ball_state.get_pos(interp_ratio)
+
+        # Extract flip-immune horizontal travel heading (XY plane ONLY, z=0!)
+        h_vel = Vector3((float(car_vel[0]), float(car_vel[1]), 0.0))
+        h_fwd_car = Vector3((float(car_fwd[0]), float(car_fwd[1]), 0.0))
+        if h_vel.length > 220.0:
+            h_raw = safe_normalize(h_vel)
+        elif h_fwd_car.length > 0.25:
+            h_raw = safe_normalize(h_fwd_car)
+        elif self._chase_h_fwd is not None:
+            h_raw = self._chase_h_fwd
+        else:
+            h_raw = Vector3((0.0, 1.0 if cs.team_num == 0 else -1.0, 0.0))
+
+        # Smooth strictly on XY plane so flips/spins never twitch the horizon
+        if self._chase_h_fwd is None:
+            h_dir = h_raw
+        else:
+            alpha = 1.0 - math.exp(-max(0.0, delta_time) / 0.14)
+            blended = self._chase_h_fwd * (1.0 - alpha) + h_raw * alpha
+            blended = Vector3((float(blended[0]), float(blended[1]), 0.0))
+            h_dir = safe_normalize(blended) if blended.length > 1e-3 else h_raw
+        self._chase_h_fwd = h_dir
+        h_right = Vector3((-float(h_dir[1]), float(h_dir[0]), 0.0))  # strictly horizontal!
+
+        side = float(self._chase_side)
+        if mode == "chase_rear":
+            # Look BACKWARD past the lead car toward a chasing opponent behind it
+            chaser_pos = None
+            best_d = 1500.0
+            for j, ocs in enumerate(state.car_states):
+                if j == car_idx or ocs.is_demoed or ocs.team_num == cs.team_num:
+                    continue
+                op = ocs.phys.get_pos(interp_ratio)
+                dv = op - car_pos
+                dist = dv.length
+                if 120.0 < dist < best_d:
+                    # Prefer opponents actually behind the lead car
+                    dot_b = (float(dv[0]) * float(h_dir[0]) + float(dv[1]) * float(h_dir[1])) / max(dist, 1.0)
+                    if dot_b < -0.15:
+                        best_d = dist
+                        chaser_pos = op
+                        # Place 3/4 camera on opposite lateral side of chaser so lead car doesn't block chaser
+                        lat = float(dv[0]) * float(h_right[0]) + float(dv[1]) * float(h_right[1])
+                        side = -1.0 if lat >= 0.0 else 1.0
+            raw_pos = car_pos + h_dir * 260.0 + h_right * (side * 155.0) + Vector3((0.0, 0.0, 108.0))
+            cam_pos = _clamp_cam_inside_arena(raw_pos, margin=135.0)
+            if chaser_pos is not None:
+                # Frame lead car in foreground + chaser clearly visible behind it
+                target = car_pos * 0.45 + chaser_pos * 0.55 + Vector3((0.0, 0.0, 35.0))
+            else:
+                target = car_pos - h_dir * 260.0 + Vector3((0.0, 0.0, 42.0))
+            cam_dir = safe_normalize(target - cam_pos)
+            return cam_pos, cam_dir
+        else:
+            # `chase_fwd`: 3/4 rear-quarter offset looking FORWARD into upcoming action (level horizon!)
+            to_ball = ball_pos - car_pos
+            b_lat = float(to_ball[0]) * float(h_right[0]) + float(to_ball[1]) * float(h_right[1])
+            side = -1.0 if b_lat > 120.0 else (1.0 if b_lat < -120.0 else side)
+            raw_pos = car_pos - h_dir * 270.0 + h_right * (side * 150.0) + Vector3((0.0, 0.0, 118.0))
+            cam_pos = _clamp_cam_inside_arena(raw_pos, margin=135.0)
+            fwd_target = car_pos + h_dir * 480.0 + Vector3((0.0, 0.0, 42.0))
+            # Gently blend look target toward the ball when the ball is ahead of the car
+            b_dist = max(to_ball.length, 1.0)
+            b_dot = (float(to_ball[0]) * float(h_dir[0]) + float(to_ball[1]) * float(h_dir[1])) / b_dist
+            if b_dot > 0.35 and b_dist < 2600.0:
+                w_b = min(0.55, max(0.0, (b_dot - 0.35) * 0.85))
+                target = fwd_target * (1.0 - w_b) + ball_pos * w_b
+            else:
+                target = fwd_target
+            cam_dir = safe_normalize(target - cam_pos)
+            return cam_pos, cam_dir
+
+    def _compute_field_camera(self, state, interp_ratio, preset_key):
+        """Compute position, look direction, vertical FOV, and up-vector for a static stadium/field camera."""
+        spec = FIELD_CAMERA_SPECS.get(preset_key, FIELD_CAMERA_SPECS["overview"])
+        pos = Vector3(spec["pos"])
+        ball_pos = state.ball_state.get_pos(interp_ratio)
+        up_vec = spec.get("up", (0.0, 0.0, 1.0))
+        kind = spec.get("kind", "overview")
+        vfov = float(spec.get("vfov", self.config.camera_bird_fov.val))
+
+        if kind == "topdown":
+            # Look almost straight down at center field, tracking ball gently near center for kickoffs
+            tx = max(-600.0, min(600.0, float(ball_pos[0]) * 0.25))
+            ty = max(-600.0, min(600.0, float(ball_pos[1]) * 0.25))
+            target = Vector3((tx, ty, max(40.0, float(ball_pos[2]))))
+            cam_dir = safe_normalize(target - pos)
+            return pos, cam_dir, vfov, up_vec
+
+        if kind == "goal_post":
+            # Frame shooter + defender + ball on shots toward this goal!
+            def_team = int(spec.get("team", 0))
+            goal_y = -5120.0 if def_team == 0 else 5120.0
+            shooter_p = None
+            defender_p = None
+            best_sd = 2600.0
+            best_dd = 2200.0
+            for cs in state.car_states:
+                if cs.is_demoed:
+                    continue
+                cp = cs.phys.get_pos(interp_ratio)
+                d_ball = (cp - ball_pos).length
+                if cs.team_num != def_team:
+                    if d_ball < best_sd:
+                        best_sd = d_ball
+                        shooter_p = cp
+                else:
+                    d_goal = math.hypot(float(cp[0]), float(cp[1]) - goal_y)
+                    if d_goal < best_dd:
+                        best_dd = d_goal
+                        defender_p = cp
+            target = ball_pos * 0.65
+            w_rem = 0.35
+            if shooter_p is not None and defender_p is not None:
+                target = target + shooter_p * 0.20 + defender_p * 0.15
+                w_rem = 0.0
+            elif shooter_p is not None:
+                target = target + shooter_p * 0.25
+                w_rem = 0.10
+            elif defender_p is not None:
+                target = target + defender_p * 0.20
+                w_rem = 0.15
+            if w_rem > 0.0:
+                target = target + ball_pos * w_rem
+            # Keep target comfortably in front of the post so camera never looks back into the net mesh
+            min_in = 220.0
+            if def_team == 0:
+                ty = max(float(pos[1]) + min_in, float(target[1]))
+            else:
+                ty = min(float(pos[1]) - min_in, float(target[1]))
+            target = Vector3((float(target[0]), ty, max(60.0, float(target[2]))))
+            cam_dir = safe_normalize(target - pos)
+            return pos, cam_dir, vfov, up_vec
+
+        # Overview / high_goal / boost_mid / boost_corner: cleanly track the ball
+        cam_dir = safe_normalize(ball_pos - pos)
+        if kind == "overview":
+            vfov = self.config.camera_bird_fov.val
+        return pos, cam_dir, vfov, up_vec
+
     def calc_camera_state(self, state, interp_ratio, delta_time):
         self._update_auto_spectate(state, interp_ratio)
+        self._cam_up = (0.0, 0.0, 1.0)
         # Pose-editor override: sit behind the selected object (billiard/chase POV) while posing.
         pc = getattr(state_manager, "pose_cam", None)
         if pc is not None:
@@ -2328,22 +2682,37 @@ class RSVRenderer:
             return Vector3(pc[0]), Vector3(pc[1]), math.degrees(
                 2.0 * math.atan(math.tan(math.radians(self.config.camera_fov.val) / 2.0) / aspect))
 
-        pos = Vector3((-4000, 0, 1000))
         ball_pos = state.ball_state.get_pos(interp_ratio)
+        preset_key = self.camera_preset
+        if preset_key is None and self.spectate_idx < 0:
+            preset_key = "overview"
 
-        cam_dir = safe_normalize(ball_pos - pos)
+        is_spectating_car = (preset_key is None) and (self.spectate_idx > -1) and (len(state.car_states) > self.spectate_idx)
+        aspect = max(getattr(self, "_aspect", 16 / 9), 1e-3)
 
-        is_spectating_car = self.spectate_idx > -1 and len(state.car_states) > self.spectate_idx
-        if is_spectating_car:
+        if not is_spectating_car:
+            pos, cam_dir, vfov, up_vec = self._compute_field_camera(state, interp_ratio, preset_key or "overview")
+            self._cam_up = up_vec
+            self.car_cam_time = 0
+            self.dribble_duration = 0.0
+            self.no_dribble_duration = 0.0
+            self._dribble_confirmed_prev = False
+            self.car_cam_engaged = False
+            self._car_cam_offset_smooth = None
+            self._car_cam_dir_smooth = None
+            self._chase_h_fwd = None
+        elif self.car_view_mode in ("chase_rear", "chase_fwd"):
+            # Level-horizon 3/4 car camera (strictly up = (0, 0, 1), zero pitch/roll with flips!)
+            pos, cam_dir = self._compute_level_horizon_chase(state, interp_ratio, delta_time, self.spectate_idx, self.car_view_mode)
+            vfov = math.degrees(2.0 * math.atan(math.tan(math.radians(self.config.camera_fov.val) / 2.0) / aspect))
+            self._cam_up = (0.0, 0.0, 1.0)
+        else:
+            self._chase_h_fwd = None
             car_pos = state.car_states[self.spectate_idx].phys.get_pos(interp_ratio)
             car_vel = state.car_states[self.spectate_idx].phys.get_vel(interp_ratio)
             car_forward = state.car_states[self.spectate_idx].phys.get_forward(interp_ratio)
 
             # Ball cam -- Rocket League's model with spherical upward swivel:
-            # When the ball is low, the camera sits at (-Distance, 0, +Height) behind the car.
-            # When the ball rises high above the car, the camera arcs downward behind/under the car
-            # (clamped above the arena floor) and limits upward pitch so the car stays visible in
-            # the lower portion of the frame instead of dropping off the bottom edge.
             if True:
                 speed = car_vel.length
                 stiff = self.config.camera_stiffness.val
@@ -2356,11 +2725,8 @@ class RSVRenderer:
                     yaw_dir = Vector3((car_forward[0], car_forward[1], 0.0))
                 yaw_dir = safe_normalize(yaw_dir)
 
-                # Elevation angle from car to ball (radians, > 0 when ball is above car)
                 ball_elev = math.atan2(float(to_ball[2]), max(horiz_dist, 1.0))
                 elev_up = max(0.0, ball_elev)
-                # Swivel the camera arm downward behind the car as the ball rises (RL ball-cam arc)
-                # and pull back slightly for high/overhead balls so both car and ball fit comfortably.
                 swivel = min(elev_up * 0.90, math.radians(65.0))
                 arm_len = math.hypot(dist, height)
                 base_arm_ang = math.atan2(height, dist)
@@ -2376,14 +2742,10 @@ class RSVRenderer:
                 ))
 
                 raw_ball_dir = safe_normalize(ball_pos - ball_cam_pos)
-                # Blend out the downward angle tilt smoothly as we look up at high balls
                 angle_fade = max(0.0, 1.0 - elev_up / math.radians(25.0))
                 ball_cam_dir = self._pitch_dir(raw_ball_dir, self.config.camera_angle.val * angle_fade)
 
-                # Guarantee the car remains visible in the lower frame when looking up at a high ball:
-                # cap upward camera pitch relative to the car's line-of-sight to ~72% of half-vFOV.
-                aspect_now = max(getattr(self, "_aspect", 16 / 9), 1e-3)
-                half_vfov = math.atan(math.tan(math.radians(self.config.camera_fov.val) * 0.5) / aspect_now)
+                half_vfov = math.atan(math.tan(math.radians(self.config.camera_fov.val) * 0.5) / aspect)
                 car_target = car_pos + Vector3((0.0, 0.0, 22.0))
                 cam_to_car = car_target - ball_cam_pos
                 car_horiz = math.hypot(float(cam_to_car[0]), float(cam_to_car[1]))
@@ -2398,13 +2760,6 @@ class RSVRenderer:
                         math.sin(max_pitch),
                     )))
 
-            # Calculate car cam dir: genuinely AIRBORNE (>=200uu above the floor AND not touching any
-            # surface) -> follow MOMENTUM (velocity direction, full 3D) so an aerial dribble stays
-            # stable even as the car's facing spins around underneath the ball. Near the ground OR
-            # touching a WALL/ceiling (on_ground is a general surface-contact flag here, not floor-only
-            # -- a car driving up a wall is NOT "in the air") -> follow the car's FACING, XY-only
-            # (ignore pitch) so it reads as a normal level chase cam. car_pos.z is height above the
-            # floor (floor = z=0).
             if True:
                 on_surface = bool(state.car_states[self.spectate_idx].on_ground)
                 height_above_floor = car_pos.z
@@ -2417,35 +2772,11 @@ class RSVRenderer:
                     else:
                         cd = car_forward * Vector3((1, 1, 0))
                         car_cam_dir_raw = safe_normalize(cd) if cd.length > 0.1 else Vector3((1, 1, 0))
-                # SAME base distance as ball cam (camera_distance.val), and -- like ball cam's own
-                # "make sure we are actually of the correct distance" step -- RENORMALIZED back to that
-                # exact distance AFTER the z-override below. Without this, however much of the unit
-                # direction's length happened to be vertical (car_cam_dir_raw.z, discarded by the
-                # z-override) was simply LOST, so the resulting 3D offset length varied by mode: ground/
-                # wall's direction is always purely horizontal (nothing lost, offset stayed correct-
-                # looking "by luck"), while air's direction (raw 3D velocity) often has a big vertical
-                # component, silently shrinking the horizontal spread and giving air a DIFFERENT net
-                # distance than ground/wall for the exact same config value. Renormalizing guarantees
-                # all three modes sit the identical `dist` away from the car, matching ball cam exactly.
-                # RL car cam: same yaw-only (-Distance, +Height) offset as ball cam (no renormalising
-                # height into distance -- that is what made equal settings feel unlike the game),
-                # looking along the heading pitched by Angle.
                 dist_cc = dist
                 h_dir = safe_normalize(Vector3((car_cam_dir_raw[0], car_cam_dir_raw[1], 0.0)))
                 car_cam_offset_raw = -h_dir * dist_cc + Vector3((0.0, 0.0, self.config.camera_height.val))
                 car_cam_dir_raw = self._pitch_dir(car_cam_dir_raw, self.config.camera_angle.val)
 
-                # SMOOTHED car-cam movement: exponential low-pass on the CAR-RELATIVE OFFSET (not the
-                # absolute world-space camera position!). Smoothing the absolute position made the
-                # camera chase a moving target -- for a fast-moving car (much faster in the air than on
-                # ground/wall) the steady-state lag grows with speed (lag ~= car_speed * TAU), which is
-                # exactly the "2x too far, especially in the air" bug. Smoothing the OFFSET instead
-                # still irons out jerky direction changes but recombines with the CURRENT car_pos every
-                # frame, so there is zero translational lag regardless of how fast the car moves. Reset
-                # (snap, no lag) whenever we start/re-start spectating a car so it doesn't drift in from
-                # a stale previous car's state.
-                # Z (vertical) gets extra smoothing (TAU doubled) so horizontal tracking stays just as
-                # responsive while vertical bob/height changes ease in more gently.
                 TAU_XY = 0.24
                 TAU_Z = 0.48
                 lerp_xy = 1.0 - math.exp(-delta_time / TAU_XY)
@@ -2464,7 +2795,6 @@ class RSVRenderer:
                 self._car_cam_dir_smooth = car_cam_dir
                 car_cam_pos = car_pos + car_cam_offset
 
-            # Determine if dribbling (raw, per-frame)
             car_ball_delta = ball_pos - car_pos
             dribbling = False
             if car_vel.length > 500:
@@ -2473,18 +2803,11 @@ class RSVRenderer:
                         if ball_pos.z < 300:
                             dribbling = True
 
-            # Duration timers: how long `dribbling` has been continuously TRUE, and continuously FALSE
-            # (each resets the instant the other becomes true) -- single-frame blips on EITHER side
-            # shouldn't flip the cam.
             self.dribble_duration = (getattr(self, "dribble_duration", 0.0) + delta_time) if dribbling else 0.0
             self.no_dribble_duration = 0.0 if dribbling else (getattr(self, "no_dribble_duration", 0.0) + delta_time)
             confirmed_now = self.dribble_duration > 0.3
             confirmed_ended = self.no_dribble_duration > 0.3
 
-            # Closest OPPONENT gate: >500uu from the spectated car, checked ONLY at the MOMENT the
-            # dribble is first confirmed (the instant confirmed_now flips false->true this frame) -- an
-            # uncontested dribble START is safe to follow tight on the car for its whole duration, even
-            # if an opponent closes in later. No opponents on the field -> gate passes vacuously.
             was_confirmed = getattr(self, "_dribble_confirmed_prev", False)
             just_confirmed = confirmed_now and not was_confirmed
             self._dribble_confirmed_prev = confirmed_now
@@ -2501,12 +2824,6 @@ class RSVRenderer:
                 engaged = False
             self.car_cam_engaged = engaged
 
-            # cam_manual: None = AUTO (sticky `engaged` state above); True/False = user forced ball/car
-            # cam via Space (see keyPressEvent) -- a manual override bypasses the dribble/opponent
-            # gating entirely. Either way the desired state is a single boolean target that
-            # self.car_cam_time (0..1) ramps toward LINEARLY at a constant rate so a full switch always
-            # takes exactly TRANSITION_SEC, in EITHER direction -- ball-cam<->car-cam is never an
-            # instant cut.
             cam_manual = getattr(self, "cam_manual", None)
             want_car_cam = engaged if cam_manual is None else (not cam_manual)
             TRANSITION_SEC = 0.6 / max(0.5, self.config.camera_transition_speed.val)
@@ -2516,88 +2833,376 @@ class RSVRenderer:
                 self.car_cam_time = min(target, self.car_cam_time + step)
             else:
                 self.car_cam_time = max(target, self.car_cam_time - step)
-            # Slightly smoothed transition (S-curve / smoothstep): self.car_cam_time
-            # is still the RAW linear 0..1 progress (so the switch still takes exactly TRANSITION_SEC
-            # total), but the actual blend weight eases in/out -- slow-start, faster through the middle,
-            # slow-finish -- instead of a constant-speed linear blend.
             t = self.car_cam_time
-            car_cam_ratio = t * t * (3.0 - 2.0 * t)          # classic cubic smoothstep
+            car_cam_ratio = t * t * (3.0 - 2.0 * t)
 
             pos = ball_cam_pos*(1-car_cam_ratio) + car_cam_pos*car_cam_ratio
             cam_dir = safe_normalize(ball_cam_dir*(1-car_cam_ratio) + car_cam_dir*car_cam_ratio)
-        else:
-            self.car_cam_time = 0
-            self.dribble_duration = 0.0
-            self.no_dribble_duration = 0.0
-            self._dribble_confirmed_prev = False
-            self.car_cam_engaged = False
-            self._car_cam_offset_smooth = None
-            self._car_cam_dir_smooth = None
-
-        # RL's FOV setting is HORIZONTAL; the projection wants vertical.
-        aspect = max(getattr(self, "_aspect", 16 / 9), 1e-3)
-        if is_spectating_car:
             vfov = math.degrees(2.0 * math.atan(math.tan(math.radians(self.config.camera_fov.val) / 2.0) / aspect))
-        else:
-            vfov = self.config.camera_bird_fov.val
-        # Goal celebration: look at where the ball went in (eased in/out over ~0.4 s).
+
+        # Goal celebration: smoothly pan onto the scorer (or explosion if already spectating scorer) and hold!
         cel = getattr(state, "celebration_pos", None)
+        g_info = getattr(state_manager, "goal_info", None)
+        in_goal_cel = (cel is not None) or (isinstance(g_info, dict) and bool(getattr(state, "ball_hidden", False)))
         if cel is not None:
             self._cel_last = cel
-        w0 = getattr(self, "_cel_w", 0.0)
-        self._cel_w = min(1.0, w0 + delta_time / 0.4) if cel is not None else max(0.0, w0 - delta_time / 0.4)
-        if self._cel_w > 0.0 and getattr(self, "_cel_last", None) is not None:
-            to_goal = safe_normalize(Vector3(self._cel_last) - pos)
-            wgt = self._cel_w * self._cel_w * (3.0 - 2.0 * self._cel_w)
-            cam_dir = safe_normalize(cam_dir * (1.0 - wgt) + to_goal * wgt)
+        if in_goal_cel:
+            s_idx = -1
+            if isinstance(g_info, dict):
+                raw_si = g_info.get("scorer_idx")
+                if raw_si is not None and 0 <= int(raw_si) < len(state.car_states):
+                    s_idx = int(raw_si)
+                else:
+                    sname = str(g_info.get("scorer") or "")
+                    for idx_p, nm in enumerate(getattr(state_manager, "player_names", ())):
+                        if nm == sname and idx_p < len(state.car_states):
+                            s_idx = idx_p
+                            break
+            if s_idx >= 0:
+                self._dir_goal_scorer_idx = s_idx
+            self._cel_w = min(1.0, getattr(self, "_cel_w", 0.0) + delta_time / 0.55)
+        else:
+            self._cel_w = max(0.0, getattr(self, "_cel_w", 0.0) - delta_time / 0.35)
+            if self._cel_w <= 0.0:
+                self._dir_goal_scorer_idx = -1
+
+        if self._cel_w > 0.0:
+            pan_target = None
+            si = getattr(self, "_dir_goal_scorer_idx", -1)
+            # Smoothly pan to the scorer when the camera is on a field cam or another car;
+            # if already on the scorer's own car, look toward the goal explosion.
+            if 0 <= si < len(state.car_states) and (not is_spectating_car or si != self.spectate_idx):
+                sc_car = state.car_states[si]
+                if not sc_car.is_demoed:
+                    pan_target = sc_car.phys.get_pos(interp_ratio) + Vector3((0.0, 0.0, 35.0))
+            if pan_target is None and getattr(self, "_cel_last", None) is not None:
+                pan_target = Vector3(self._cel_last)
+            if pan_target is not None:
+                to_tgt = safe_normalize(pan_target - pos)
+                wgt = self._cel_w * self._cel_w * (3.0 - 2.0 * self._cel_w)
+                cam_dir = safe_normalize(cam_dir * (1.0 - wgt) + to_tgt * wgt)
+                # Ensure level up-vector during scorer pan (avoid topdown up-axis twist)
+                if abs(float(cam_dir[2])) < 0.92:
+                    self._cam_up = (0.0, 0.0, 1.0)
         return pos, pos + cam_dir, vfov
 
     def auto_cam_enabled(self):
         return self._vis_auto_switch if self._auto_cam_key is None else self._auto_cam_key
 
-    def _update_auto_spectate(self, state, interp_ratio):
-        """Follow a stably closest active car when auto camera is on (A key or player toolbar)."""
-        now = state_manager.sim_now()
+    def _dir_pick_goal_post_cam(self, target_team: int, ball_x: float) -> str:
+        """Pick the opposite corner goal post so the camera views the shot diagonally framing shooter + defender."""
+        if target_team == 0:
+            return "goal_post_blue_r" if ball_x <= 0.0 else "goal_post_blue_l"
+        return "goal_post_orange_r" if ball_x <= 0.0 else "goal_post_orange_l"
 
+    def _dir_pick_nearest_boost_cam(self, bx: float, by: float) -> str:
+        if abs(by) < 1650.0:
+            return "boost_mid_l" if bx <= 0.0 else "boost_mid_r"
+        if by < 0.0:
+            return "boost_blue_l" if bx <= 0.0 else "boost_blue_r"
+        return "boost_orange_l" if bx <= 0.0 else "boost_orange_r"
+
+    def _dir_shot_danger_team(self, ball_pos: Vector3, ball_vel: Vector3) -> int:
+        """Return defending team (0=Blue, 1=Orange) if ball is fast and heading into their goal mouth, else -1."""
+        bvx, bvy = float(ball_vel[0]), float(ball_vel[1])
+        spd = math.hypot(bvx, bvy, float(ball_vel[2]))
+        if spd < 850.0:
+            return -1
+        bx, by, bz = float(ball_pos[0]), float(ball_pos[1]), float(ball_pos[2])
+        for def_team, gy in ((0, -5120.0), (1, 5120.0)):
+            dy = gy - by
+            if dy * bvy <= 0.0:
+                continue
+            t_hit = dy / bvy
+            if 0.08 <= t_hit <= 1.65:
+                px = bx + bvx * t_hit
+                pz = bz + float(ball_vel[2]) * t_hit - 325.0 * t_hit * t_hit
+                if abs(px) <= 1050.0 and -80.0 <= pz <= 760.0:
+                    return def_team
+        return -1
+
+    def _dir_find_chaser_behind(self, state, interp_ratio, car_idx: int) -> int:
+        """Return opponent index if an opponent is closely chasing behind `car_idx` (demo/pressure threat), else -1."""
+        cs = state.car_states[car_idx]
+        if cs.is_demoed:
+            return -1
+        cpos = cs.phys.get_pos(interp_ratio)
+        cvel = cs.phys.get_vel(interp_ratio)
+        cspd = math.hypot(float(cvel[0]), float(cvel[1]))
+        if cspd < 850.0:
+            return -1
+        hx, hy = float(cvel[0]) / cspd, float(cvel[1]) / cspd
+        best_j = -1
+        best_d = 950.0
+        for j, ocs in enumerate(state.car_states):
+            if j == car_idx or ocs.is_demoed or ocs.team_num == cs.team_num:
+                continue
+            op = ocs.phys.get_pos(interp_ratio)
+            ov = ocs.phys.get_vel(interp_ratio)
+            dx, dy, dz = float(op[0] - cpos[0]), float(op[1] - cpos[1]), float(op[2] - cpos[2])
+            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if 180.0 < dist < best_d and abs(dz) < 260.0:
+                dot_pos = (dx * hx + dy * hy) / dist
+                ospd = math.hypot(float(ov[0]), float(ov[1]))
+                if dot_pos < -0.45 and ospd > 850.0:
+                    # Opponent is moving in roughly the same direction behind lead car (pursuit!)
+                    dot_vel = (float(ov[0]) * hx + float(ov[1]) * hy) / ospd
+                    if dot_vel > 0.55:
+                        best_d = dist
+                        best_j = j
+        return best_j
+
+    def _dir_switch_to(self, now: float, *, preset: str | None = None, car_idx: int = -1, car_mode: str = "standard"):
+        changed = (preset != self.camera_preset) or (car_idx != self.spectate_idx) or (car_mode != self.car_view_mode)
+        if not changed:
+            return
+        self.camera_preset = preset
+        self.spectate_idx = -1 if preset is not None else car_idx
+        self.car_view_mode = "standard" if preset is not None else car_mode
+        self._dir_last_switch_t = now
+        if preset is not None:
+            self._dir_field_since_t = now
+        self._vis_auto_candidate = -1
+        self._reset_car_cam_blend()
+        if car_mode != "standard":
+            self._chase_h_fwd = None
+
+    def _update_auto_spectate(self, state, interp_ratio):
+        """Horizon-gated next-touch Auto Director with full field/3-4 multi-cam selection."""
+        now = state_manager.sim_now()
         if not self.auto_cam_enabled():
             self._vis_auto_candidate = -1
             return
 
-        # Kickoff (ball parked at centre field): follow a RANDOM car until the ball is first touched,
-        # instead of whoever happens to be closest.
-        bp = state.ball_state.next_pos
-        # (a ball parked out of play during a goal celebration is NOT a kickoff: it sits at 0,0 too)
-        at_kickoff = (abs(float(bp[0])) < 5 and abs(float(bp[1])) < 5 and 50 < float(bp[2]) < 100
-                      and state.ball_state.next_vel.length < 1.0 and not getattr(state, "ball_hidden", False))
-        if at_kickoff:
-            if not getattr(self, "_kickoff_pick_done", False):
-                active_idx = [i for i, cs in enumerate(state.car_states) if not cs.is_demoed]
-                if active_idx:
-                    self.spectate_idx = random.choice(active_idx)
-                    self._reset_car_cam_blend()
-                    self._kickoff_pick_done = True
-            self._vis_auto_candidate = -1
-            return
-        self._kickoff_pick_done = False
+        # Guard against backward seek leaving stale future timestamps
+        if now < self._dir_last_switch_t - 0.05:
+            self.reset_director_state()
 
+        n_cars = len(state.car_states)
         active = [(i, cs) for i, cs in enumerate(state.car_states) if not cs.is_demoed]
         if not active:
             return
+        active_idx = [i for i, _ in active]
+        look = getattr(state_manager, "director_lookahead", None)
+        vid_t = float(look["t"]) if isinstance(look, dict) else max(0.0, now - state_manager.CLOCK_BASE)
+        match_seed = int(look.get("seed", 42)) if isinstance(look, dict) else 42
+
+        # 0. Goal Celebration: hold current camera (e.g. goal post cam) while calc_camera_state smoothly pans to scorer!
+        g_info = getattr(state_manager, "goal_info", None)
+        if getattr(state, "ball_hidden", False) or getattr(state, "celebration_pos", None) is not None or isinstance(g_info, dict):
+            self._dir_in_kickoff = False
+            self._dir_kickoff_touch_cut_done = False
+            return
+
         ball_pos = state.ball_state.get_pos(interp_ratio)
-        closest_idx = min(active, key=lambda item: (item[1].phys.get_pos(interp_ratio) - ball_pos).length)[0]
-        if closest_idx == self.spectate_idx:
-            self._vis_auto_candidate = -1
+        ball_vel = state.ball_state.get_vel(interp_ratio)
+        bp = state.ball_state.next_pos
+        hud_u = str(getattr(state_manager, "hud_text", "") or "").upper()
+        at_kickoff = (
+            abs(float(bp[0])) < 5.0
+            and abs(float(bp[1])) < 5.0
+            and 50.0 < float(bp[2]) < 100.0
+            and state.ball_state.next_vel.length < 1.0
+            and not getattr(state, "ball_hidden", False)
+        )
+        in_countdown = at_kickoff and ("KICKOFF" in hud_u or "OVERTIME" in hud_u)
+
+        # 1. KICKOFF COUNTDOWN & FIRST-TOUCH MOMENT
+        if at_kickoff:
+            if not self._dir_in_kickoff:
+                self._dir_in_kickoff = True
+                self._dir_kickoff_ordinal += 1
+                self._dir_kickoff_cycle_t = now
+                self._dir_kickoff_cycle_i = 0
+                self._dir_kickoff_touch_cut_done = False
+
+            # Check if we are right before the kickoff first touch (live kickoff charge!)
+            ko_first_touch_dt = None
+            ko_first_toucher = -1
+            if isinstance(look, dict):
+                up = look.get("upcoming_touches") or ()
+                if up:
+                    nt, ntouchers = up[0]
+                    ko_first_touch_dt = float(nt) - vid_t
+                    for ti in ntouchers:
+                        if 0 <= ti < n_cars and not state.car_states[ti].is_demoed:
+                            ko_first_toucher = ti
+                            break
+
+            if in_countdown:
+                # Cycle through active cars every 0.48s during the 3-2-1 countdown!
+                if (now - self._dir_kickoff_cycle_t) >= 0.48 or self.camera_preset is not None or self.spectate_idx not in active_idx:
+                    pick = active_idx[self._dir_kickoff_cycle_i % len(active_idx)]
+                    self._dir_kickoff_cycle_i += 1
+                    self._dir_kickoff_cycle_t = now
+                    self._dir_switch_to(now, preset=None, car_idx=pick, car_mode="standard")
+                return
+
+            # Kickoff is live (cars charging toward center ball): at first-touch approach (<= 0.70s),
+            # choose deterministically between a car cam (~50%) or {overview, mid-boost, center_topdown} (~50%)!
+            if not self._dir_kickoff_touch_cut_done and (ko_first_touch_dt is None or ko_first_touch_dt <= 0.75):
+                self._dir_kickoff_touch_cut_done = True
+                ko_rng = random.Random(match_seed * 1009 + self._dir_kickoff_ordinal * 97 + 13)
+                if ko_rng.random() < 0.50:
+                    # Wide/overhead kickoff angle: randomly pick from overview, mid-boost, or top-down center!
+                    ko_cam = ko_rng.choice(("overview", "boost_mid_l", "boost_mid_r", "center_topdown"))
+                    self._dir_switch_to(now, preset=ko_cam)
+                else:
+                    # Car cam on the first toucher (or closest charging car if live buffer hasn't seen touch yet)
+                    if ko_first_toucher < 0:
+                        ko_first_toucher = min(active, key=lambda it: (it[1].phys.get_pos(interp_ratio) - ball_pos).length)[0]
+                    self._dir_switch_to(now, preset=None, car_idx=ko_first_toucher, car_mode="standard")
             return
 
-        if closest_idx != self._vis_auto_candidate:
-            self._vis_auto_candidate = closest_idx
-            self._vis_auto_candidate_since = now
+        self._dir_in_kickoff = False
+        self._dir_kickoff_touch_cut_done = False
+
+        # 2. LIVE PLAY — HORIZON-GATED NEXT-TOUCH + INTELLIGENT MULTI-CAM SELECTION
+        POST_TOUCH_HOLD = 0.45
+        LOOKAHEAD_HORIZON = 1.85
+        MIN_DWELL = 1.15
+        FIELD_CAM_MAX_DWELL = 2.60
+
+        dwell = now - self._dir_last_switch_t
+        cur_car_demoed = (
+            self.camera_preset is None
+            and 0 <= self.spectate_idx < n_cars
+            and state.car_states[self.spectate_idx].is_demoed
+        )
+
+        # Priority A: Imminent goal (from lookahead) OR dangerous on-target shot -> Goal Corner Post Cam!
+        upcoming_goal = look.get("upcoming_goal") if isinstance(look, dict) else None
+        if upcoming_goal is not None:
+            gt, _gs_idx, gs_team = upcoming_goal
+            dt_goal = float(gt) - vid_t
+            if 0.05 <= dt_goal <= 1.85:
+                def_team = 1 - int(gs_team)
+                gp_cam = self._dir_pick_goal_post_cam(def_team, float(ball_pos[0]))
+                if self.camera_preset != gp_cam and (dwell >= 0.60 or self.camera_preset is None):
+                    self._dir_switch_to(now, preset=gp_cam)
+                return
+
+        danger_team = self._dir_shot_danger_team(ball_pos, ball_vel)
+        if danger_team >= 0 and (dwell >= 0.80 or cur_car_demoed):
+            gp_cam = self._dir_pick_goal_post_cam(danger_team, float(ball_pos[0]))
+            if self.camera_preset != gp_cam:
+                self._dir_switch_to(now, preset=gp_cam)
             return
 
-        if now - self._vis_auto_candidate_since >= 0.75:
-            self.spectate_idx = closest_idx
-            self._vis_auto_candidate = -1
-            self._reset_car_cam_blend()
+        # Enforce minimum dwell (unless current car got demoed or a field cam has exceeded max dwell)
+        field_expired = (self.camera_preset is not None) and ((now - self._dir_field_since_t) >= FIELD_CAM_MAX_DWELL)
+        if (not cur_car_demoed) and (not field_expired) and dwell < MIN_DWELL:
+            return
+
+        # Respect post-touch follow-through on the current car so shots/clears never clip mid-swing
+        prev_touch_t = look.get("prev_touch_t") if isinstance(look, dict) else None
+        prev_touchers = look.get("prev_touchers") if isinstance(look, dict) else ()
+        if (
+            not cur_car_demoed
+            and self.camera_preset is None
+            and prev_touch_t is not None
+            and (vid_t - float(prev_touch_t)) < POST_TOUCH_HOLD
+            and self.spectate_idx in prev_touchers
+        ):
+            return
+
+        # Resolve next known toucher from lookahead index (within LOOKAHEAD_HORIZON)
+        next_touch_dt: float | None = None
+        next_toucher: int = -1
+        is_50_50 = False
+        if isinstance(look, dict):
+            up = look.get("upcoming_touches") or ()
+            if up:
+                t0, cars0 = up[0]
+                dt0 = float(t0) - vid_t
+                if dt0 <= LOOKAHEAD_HORIZON:
+                    next_touch_dt = dt0
+                    # Detect 50/50: multiple cars touch same frame OR different car touches within 0.25s
+                    if len(cars0) > 1:
+                        is_50_50 = True
+                    elif len(up) > 1 and (float(up[1][0]) - float(t0)) <= 0.25:
+                        if any(c not in cars0 for c in up[1][1]):
+                            is_50_50 = True
+                    # Choose valid non-demoed toucher (if 50/50, prefer current car if involved, else follow-up winner)
+                    cand_list = list(cars0)
+                    if is_50_50 and len(up) > 1:
+                        if self.spectate_idx in cars0 and not state.car_states[self.spectate_idx].is_demoed:
+                            cand_list = [self.spectate_idx] + cand_list
+                        else:
+                            cand_list = list(up[1][1]) + cand_list
+                    for ci in cand_list:
+                        if 0 <= ci < n_cars and not state.car_states[ci].is_demoed:
+                            next_toucher = ci
+                            break
+
+        # Priority B: Situational Field / High-Mid / Boost-Pad Angles (only if not already exceeding field dwell)
+        ball_spd = ball_vel.length
+        can_use_field = (self.camera_preset is None) or (not field_expired)
+        if can_use_field and not cur_car_demoed:
+            # High aerial / backboard play near either box -> High Mid Above Goal!
+            if float(ball_pos[2]) > 680.0 and abs(float(ball_pos[1])) > 1650.0:
+                hg_cam = "high_goal_blue" if float(ball_pos[1]) < 0.0 else "high_goal_orange"
+                if self.camera_preset != hg_cam and dwell >= MIN_DWELL:
+                    self._dir_switch_to(now, preset=hg_cam)
+                return
+
+            # 50/50 contest -> occasionally frame from nearest big boost pad (~40% deterministic)
+            if is_50_50 and next_touch_dt is not None and next_touch_dt <= 0.85:
+                h_val = (match_seed * 31 + int(round(vid_t * 2.0)) * 17) % 10
+                if h_val < 4:
+                    bcam = self._dir_pick_nearest_boost_cam(float(ball_pos[0]), float(ball_pos[1]))
+                    if self.camera_preset != bcam:
+                        self._dir_switch_to(now, preset=bcam)
+                    return
+
+            # Booming untouched cross-field clear (no touch within horizon & fast ball) -> Mid Boost Pad Cam!
+            if next_touch_dt is None and ball_spd > 1350.0 and isinstance(look, dict) and look.get("buffered_headroom", 0.0) >= 1.5:
+                bcam = self._dir_pick_nearest_boost_cam(float(ball_pos[0]), float(ball_pos[1]))
+                if self.camera_preset != bcam and dwell >= MIN_DWELL:
+                    self._dir_switch_to(now, preset=bcam)
+                return
+
+        # Priority C: Target car selection — Next Known Toucher (or graceful closest-car fallback when unbuffered)
+        target_car = next_toucher
+        if target_car < 0:
+            # Graceful fallback when lookahead buffer has no imminent touch yet
+            closest_idx = min(active, key=lambda item: (item[1].phys.get_pos(interp_ratio) - ball_pos).length)[0]
+            if cur_car_demoed or field_expired or self.spectate_idx not in active_idx:
+                target_car = closest_idx
+            else:
+                if closest_idx == self.spectate_idx:
+                    self._vis_auto_candidate = -1
+                    return
+                if closest_idx != self._vis_auto_candidate:
+                    self._vis_auto_candidate = closest_idx
+                    self._vis_auto_candidate_since = now
+                    return
+                if now - self._vis_auto_candidate_since < 0.75:
+                    return
+                target_car = closest_idx
+
+        # Choose Car Camera Style on `target_car` (favor standard Ball Cam, use level-horizon 3/4 when cinematic!)
+        desired_mode = "standard"
+        chaser_j = self._dir_find_chaser_behind(state, interp_ratio, target_car)
+        if chaser_j >= 0:
+            # Rival closely hunting from behind -> Level-Horizon 3/4 Rear-Chase Cam!
+            desired_mode = "chase_rear"
+            self._chase_rival_idx = chaser_j
+        else:
+            t_cs = state.car_states[target_car]
+            t_spd = t_cs.phys.get_vel(interp_ratio).length
+            t_pos = t_cs.phys.get_pos(interp_ratio)
+            # Fast breakaway / charging toward ball -> occasionally (~20%) use Level-Horizon 3/4 Forward Cam
+            if (
+                t_spd > 1650.0
+                and abs(float(t_pos[1])) < 3800.0
+                and (t_pos - ball_pos).length < 1500.0
+                and ((match_seed + int(round(vid_t * 0.5)) * 7 + target_car) % 5 == 0)
+            ):
+                desired_mode = "chase_fwd"
+
+        if self.camera_preset is not None or target_car != self.spectate_idx or desired_mode != self.car_view_mode:
+            self._dir_switch_to(now, preset=None, car_idx=target_car, car_mode=desired_mode)
 
     def _reset_car_cam_blend(self):
         """Reset dribble/car-cam blend state when switching cars so the new car starts cleanly in Ball Cam."""
@@ -2608,6 +3213,7 @@ class RSVRenderer:
         self.car_cam_engaged = False
         self._car_cam_offset_smooth = None
         self._car_cam_dir_smooth = None
+        self._chase_h_fwd = None
 
     def _ensure_render_target(self, width, height):
         """-> (render_w, render_h). The 3D scene ALWAYS renders into our own MSAA framebuffer (the
@@ -2859,7 +3465,9 @@ class RSVRenderer:
                 _gs.ball_state.rotate_with_ang_vel(delta_time, _r)
 
             _dc0 = time.perf_counter() if PERF else 0.0
-            state = copy.deepcopy(global_state_manager.state)
+            # Local Match Player writes and reads `global_state_manager.state` on the same GUI thread;
+            # avoiding per-frame `copy.deepcopy(state)` eliminates ~50+ GC object allocations every frame.
+            state = _gs
             if PERF:
                 self._perf_deepcopy += time.perf_counter() - _dc0
                 self._perf_lock += _dc0 - _lk0
@@ -2894,9 +3502,10 @@ class RSVRenderer:
 
         self._aspect = width / max(1, height)
         camera_pos, camera_target_pos, camera_fov = self.calc_camera_state(state, interp_ratio, delta_time)
+        cam_up = getattr(self, "_cam_up", (0.0, 0.0, 1.0))
         # near 10 uu (not 1): 10x the depth precision far out -- distant trims no longer z-fight (flicker)
         proj = Matrix44.perspective_projection(camera_fov, -width/height, 10.0, 120 * 1000.0)
-        lookat = Matrix44(fastvec.look_at(camera_pos, camera_target_pos, (0.0, 0.0, 1.0)))
+        lookat = Matrix44(fastvec.look_at(camera_pos, camera_target_pos, cam_up))
         vp = (proj * lookat).astype('f4')
         # Dynamic DoF focus distance: focus smoothly on the ball/action so cars & ball stay 100% sharp
         self._dof_focus_dist = float(max(250.0, min(5500.0, (Vector3(camera_target_pos) - Vector3(camera_pos)).length)))
@@ -2916,7 +3525,7 @@ class RSVRenderer:
         # Listener for 3D sound: "right" = the world direction that appears on the RIGHT of the screen
         # (the projection mirrors x, see the negative aspect above).
         fwd_v = safe_normalize(Vector3(camera_target_pos) - Vector3(camera_pos))
-        scr_right = safe_normalize(fastvec.cross((0.0, 0.0, 1.0), fwd_v))
+        scr_right = safe_normalize(fastvec.cross(cam_up, fwd_v))
         if hasattr(self.audio, "sync_config"):
             self.audio.sync_config(self.config)
         self.audio.set_listener(camera_pos, scr_right)
@@ -2990,6 +3599,7 @@ class RSVRenderer:
             for k_, rows in enumerate(inst):
                 if rows:
                     name = self._pad_vaos[k_]
+                    self._pad_inst_buf[name].orphan()
                     self._pad_inst_buf[name].write(np.asarray(rows, "f4").tobytes())
                     self._pad_inst_vao[name].render(moderngl.TRIANGLES, instances=len(rows))
             pp["instanced"].value = 0
@@ -3201,7 +3811,7 @@ class RSVRenderer:
         self.render_target.use()
         px_scale = height / (2.0 * math.tan(math.radians(camera_fov) / 2.0))
         cam_f = safe_normalize(Vector3(camera_target_pos) - Vector3(camera_pos))
-        cam_r = safe_normalize(fastvec.cross(cam_f, (0.0, 0.0, 1.0)))
+        cam_r = safe_normalize(fastvec.cross(cam_f, cam_up))
         self.fx.cam_right = np.asarray(cam_r, "f4")
         self.fx.cam_up = np.asarray(fastvec.cross(cam_r, cam_f), "f4")
         self._update_speed_lines(state, interp_ratio, spectated)
@@ -3558,6 +4168,7 @@ class RSVRenderer:
                          (cx - px * w, cy - py * w, 0.0, 0.35, 0.75, 1.0, 0.85 * k),
                          (ex, ey, 0.0, 0.8, 0.95, 1.0, 0.0)]
         arr = np.asarray(tris, "f4")
+        self.hud_c_vbo.orphan()
         self.hud_c_vbo.write(arr.tobytes(), 0)
         self._hud_c_prog['m_vp'].write(ortho.astype('f4'))
         self.render_target.use()
@@ -3573,11 +4184,13 @@ class RSVRenderer:
             if self.spectate_count == 0:
                 return False
             self._auto_cam_key = False
+            self.camera_preset = None
+            self.car_view_mode = "standard"
             self.spectate_idx += 1
             if self.spectate_idx >= self.spectate_count:
                 self.spectate_idx = -1
-            self._car_cam_offset_smooth = None
-            self._car_cam_dir_smooth = None
+                self.camera_preset = "overview"
+            self._reset_car_cam_blend()
             return True
         return False
 
@@ -3600,21 +4213,20 @@ class RSVRenderer:
                     self._toast("Ball Cam: AUTO DRIBBLE")
             return
 
-        # Auto camera: follow whichever player has been closest to the ball
+        # Auto camera: next-touch multi-cam Auto Director
         if event.key() == Qt.Key_A:
             if not event.isAutoRepeat():
-                self._auto_cam_key = not self.auto_cam_enabled()
-                self._vis_auto_candidate = -1
-                self._kickoff_pick_done = False
-                self._toast("Auto Camera: " + ("ON" if self._auto_cam_key else "OFF"))
+                if self.auto_cam_enabled():
+                    self._auto_cam_key = False
+                    self._toast("Auto Director: OFF")
+                else:
+                    self.set_camera_mode("auto")
+                    self._toast("Auto Director: ON")
             return
 
         # Overview / Bird's-eye camera toggle (O)
         if event.key() == Qt.Key_O and not event.isAutoRepeat():
-            self._auto_cam_key = False
-            self.spectate_idx = -1
-            self._car_cam_offset_smooth = None
-            self._car_cam_dir_smooth = None
+            self.set_camera_mode("overview")
             self._toast("Overview Camera")
             return
 
@@ -3637,10 +4249,7 @@ class RSVRenderer:
                     if dist_to_ball < closest_dist:
                         closest_idx = i
                         closest_dist = dist_to_ball
-                self._auto_cam_key = False
-                self.spectate_idx = closest_idx
-                self._car_cam_offset_smooth = None
-                self._car_cam_dir_smooth = None
+                self.set_camera_mode(closest_idx)
 
 
 def _is_foreground(window):
@@ -3830,6 +4439,9 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
             self.renderer.ctx.viewport = (0, 0, phys_w, phys_h)
 
     def paintGL(self):
+        before_cb = getattr(self, "on_before_paint", None)
+        if callable(before_cb):
+            before_cb()
         want = int(self.config.gfx_vsync)
         pacer = getattr(self, "pacer", None)
         if pacer is not None:
@@ -3852,6 +4464,9 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
         phys_w = max(1, int(round(self.width() * dpr)))
         phys_h = max(1, int(round(self.height() * dpr)))
         self.renderer.paint(phys_w, phys_h, self.renderer.ctx.screen)
+        after_cb = getattr(self, "on_after_paint", None)
+        if callable(after_cb):
+            after_cb()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -3860,6 +4475,9 @@ class QRSVGLWidget(QtOpenGL.QGLWidget):
                 cb()
                 return
         if self.renderer.handle_mouse_press(event):
+            rcb = getattr(self, "on_right_click", None)
+            if callable(rcb):
+                rcb()
             # Force an immediate repaint after re-aiming the camera so the click never leaves a stale frame.
             self.update()
 

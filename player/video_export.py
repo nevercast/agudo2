@@ -117,7 +117,7 @@ def export_replay_mp4(
         depth_rb = ctx.depth_renderbuffer((width, height))
         fbo = ctx.framebuffer(color_attachments=[color_tex], depth_attachment=depth_rb)
 
-        driver = ReplayDriver()
+        driver = ReplayDriver(lookahead_horizon=4.0)
         driver.load(replay, renderer=renderer, autoplay=True)
 
         # Configure offline deterministic stereo audio mixer if sound stems are present

@@ -12,13 +12,14 @@ class ReplayDriver:
     SPEED_OPTIONS: tuple[float, ...] = (0.25, 0.5, 1.0, 1.5, 2.0, 4.0)
     REBUFFER_RESUME_SECONDS: float = 0.95
 
-    def __init__(self) -> None:
+    def __init__(self, *, lookahead_horizon: float = 2.5) -> None:
         self.replay: MatchReplay | None = None
         self.play_time: float = 0.0
         self.playing: bool = False
         self.buffering: bool = False
         self.speed: float = 1.0
         self._applied_idx: int = -1
+        self.lookahead_horizon: float = max(0.5, float(lookahead_horizon))
 
     @property
     def buffered_duration(self) -> float:
@@ -134,10 +135,13 @@ class ReplayDriver:
             rl_events.event_queue.clear()
 
         self._applied_idx = idx
+        state_manager.director_lookahead = self.replay.query_director_lookahead(t, horizon=self.lookahead_horizon)
         if renderer is not None:
             renderer.reset_transient_fx()
             renderer._car_cam_offset_smooth = None
             renderer._car_cam_dir_smooth = None
+            if hasattr(renderer, "reset_director_state"):
+                renderer.reset_director_state()
 
     def advance(self, real_dt: float, renderer: Any = None) -> bool:
         """Advance playback by `real_dt * speed` seconds. Returns True when a completed replay finishes."""
@@ -195,6 +199,7 @@ class ReplayDriver:
                     state_manager.apply_frame_dict(fr, ft, dt_f)
             self._applied_idx = target_idx
 
+        state_manager.director_lookahead = self.replay.query_director_lookahead(new_time, horizon=self.lookahead_horizon)
         return reached_end
 
     def skip_by(self, delta_seconds: float, renderer: Any = None) -> None:

@@ -447,6 +447,7 @@ def simulate_match(
     celebration_goal_pos = [0.0, 0.0, 200.0]
     celebration_scorer_text = ""
     celebration_scorer_name = ""
+    celebration_scorer_idx: int | None = None
     celebration_speed_kph = 0.0
     celebration_team = 0
 
@@ -605,6 +606,7 @@ def simulate_match(
                         "pos": celebration_goal_pos,
                         "time_left": round(rem, 3),
                         "scorer": celebration_scorer_name,
+                        "scorer_idx": celebration_scorer_idx,
                         "speed_kph": celebration_speed_kph,
                         "team": celebration_team,
                     },
@@ -706,56 +708,49 @@ def simulate_match(
         ticks_since_go += 1
         sim_tick_counter += 1
 
-        # Track touches & detect when kickoff ball becomes live
-        step_state: dict[str, Any] | None = None
-        need_state_now = (
-            (sim_tick_counter % ticks_per_frame == 0)
-            or (not kickoff_ball_live)
-            or (sim.ball_scored_team() >= 0)
-            or (not is_overtime and reg_ticks_left <= 1)
-        )
-        if need_state_now:
-            step_state = sim.get_state()
-            sim_now_s = sim_tick_counter / float(TICKS_PER_SECOND)
-            bpos_now = step_state["ball"]["pos"]
-            bvel_now = step_state["ball"]["vel"]
-            for i, c in enumerate(step_state["cars"]):
-                if c.get("ball_touched"):
-                    touched_accum[i] = True
-                    p_team = players_info[i].team
-                    if (not touch_history) or touch_history[-1][1] != i or (sim_now_s - touch_history[-1][0]) > 0.15:
-                        touch_history.append((sim_now_s, i, p_team))
-                        if len(touch_history) > 12:
-                            del touch_history[:-12]
-                    # Check Save: defender intercepts active opponent shot threat near their own goal
-                    own_sign = -1.0 if p_team == 0 else 1.0
-                    if (
-                        shot_threat_team == p_team
-                        and (sim_now_s - shot_threat_time) <= 2.6
-                        and float(bpos_now[1]) * own_sign >= 1800.0
-                        and not _ball_on_target_for_team(bpos_now, bvel_now, p_team, max_time=2.5, min_speed=250.0)
-                    ):
-                        if (sim_now_s - last_save_time[i]) >= 2.0:
-                            player_stats[i]["saves"] += 1
-                            last_save_time[i] = sim_now_s
-                        shot_threat_team = -1
-                    # Check Shot: attacker hits ball on target into opponent goal
-                    opp_team = 1 - p_team
-                    if _ball_on_target_for_team(bpos_now, bvel_now, opp_team):
-                        if (sim_now_s - last_shot_time[i]) >= 2.2:
-                            player_stats[i]["shots"] += 1
-                            last_shot_time[i] = sim_now_s
-                        shot_threat_team = opp_team
-                        shot_threat_time = sim_now_s
-                    elif shot_threat_team == opp_team:
-                        shot_threat_team = -1
-            if shot_threat_team >= 0 and (sim_now_s - shot_threat_time) > 3.2:
-                shot_threat_team = -1
-            if not kickoff_ball_live:
-                bx, by, _ = bpos_now
-                bvx, bvy, _ = bvel_now
-                if any(touched_accum) or abs(bx) > 5.0 or abs(by) > 5.0 or (bvx * bvx + bvy * bvy) > 25.0:
-                    kickoff_ball_live = True
+        # Capture car-ball touches on EVERY 120 Hz tick so 1-tick collisions on odd ticks
+        # are never cleared by `sim.step_ticks(1)` before being accumulated into the 60/30 FPS frame.
+        step_state = sim.get_state()
+        sim_now_s = sim_tick_counter / float(TICKS_PER_SECOND)
+        bpos_now = step_state["ball"]["pos"]
+        bvel_now = step_state["ball"]["vel"]
+        for i, c in enumerate(step_state["cars"]):
+            if c.get("ball_touched"):
+                touched_accum[i] = True
+                p_team = players_info[i].team
+                if (not touch_history) or touch_history[-1][1] != i or (sim_now_s - touch_history[-1][0]) > 0.15:
+                    touch_history.append((sim_now_s, i, p_team))
+                    if len(touch_history) > 12:
+                        del touch_history[:-12]
+                # Check Save: defender intercepts active opponent shot threat near their own goal
+                own_sign = -1.0 if p_team == 0 else 1.0
+                if (
+                    shot_threat_team == p_team
+                    and (sim_now_s - shot_threat_time) <= 2.6
+                    and float(bpos_now[1]) * own_sign >= 1800.0
+                    and not _ball_on_target_for_team(bpos_now, bvel_now, p_team, max_time=2.5, min_speed=250.0)
+                ):
+                    if (sim_now_s - last_save_time[i]) >= 2.0:
+                        player_stats[i]["saves"] += 1
+                        last_save_time[i] = sim_now_s
+                    shot_threat_team = -1
+                # Check Shot: attacker hits ball on target into opponent goal
+                opp_team = 1 - p_team
+                if _ball_on_target_for_team(bpos_now, bvel_now, opp_team):
+                    if (sim_now_s - last_shot_time[i]) >= 2.2:
+                        player_stats[i]["shots"] += 1
+                        last_shot_time[i] = sim_now_s
+                    shot_threat_team = opp_team
+                    shot_threat_time = sim_now_s
+                elif shot_threat_team == opp_team:
+                    shot_threat_team = -1
+        if shot_threat_team >= 0 and (sim_now_s - shot_threat_time) > 3.2:
+            shot_threat_team = -1
+        if not kickoff_ball_live:
+            bx, by, _ = bpos_now
+            bvx, bvy, _ = bvel_now
+            if any(touched_accum) or abs(bx) > 5.0 or abs(by) > 5.0 or (bvx * bvx + bvy * bvy) > 25.0:
+                kickoff_ball_live = True
 
         # Advance regulation or overtime clock only once kickoff ball is live
         if kickoff_ball_live:
@@ -827,6 +822,7 @@ def simulate_match(
             # Emit the exact goal-crossing frame so BeautifulVis's event detector triggers the goal explosion!
             celebration_goal_pos = [round(float(bpos[0]), 2), round(float(bpos[1]), 2), round(float(bpos[2]), 2)]
             celebration_scorer_name = scorer_name
+            celebration_scorer_idx = scorer_idx
             celebration_speed_kph = goal_speed_kph
             celebration_team = int(scored_team)
             celebration_scorer_text = f"{'BLUE' if scored_team == 0 else 'ORANGE'} SCORED — {scorer_name}"
@@ -838,6 +834,7 @@ def simulate_match(
                     "pos": celebration_goal_pos,
                     "time_left": round(float(config.goal_celebration_seconds), 3),
                     "scorer": celebration_scorer_name,
+                    "scorer_idx": celebration_scorer_idx,
                     "speed_kph": celebration_speed_kph,
                     "team": celebration_team,
                 },

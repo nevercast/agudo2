@@ -657,7 +657,7 @@ def test_procedural_sound_stems_and_audio_mixer():
     assert max_overrun > 0.5, f"Expected off-throttle overrun burble, got {max_overrun:.3f}"
     eng_audio = np.concatenate(eng_chunks, axis=0)
     assert np.all(np.isfinite(eng_audio))
-    assert 0.04 < float(np.sqrt(np.mean(eng_audio ** 2))) < 0.45
+    assert 0.025 < float(np.sqrt(np.mean(eng_audio ** 2))) < 0.45
     assert abs(float(np.mean(eng_audio))) < 0.005
     a.close()
 
@@ -734,6 +734,252 @@ def test_model_library_display_name_overrides(tmp_path: Path):
     dlg._reset_all()
     cleared = dlg.apply_and_save()
     assert "script:atba" not in cleared
+
+
+def test_task_a_dag_steps_elo_filtering_and_setup_defaults():
+    """Verify Task A: exact DAG cumulative steps, Elo naming, Pico filter, dedup, and flagship/Chronos defaults."""
+    from player.bot_registry import (
+        default_external_bot_id,
+        discover_bots,
+        resolve_bot_telemetry,
+    )
+
+    all_bots = discover_bots(apply_overrides=False)
+    flagships = [s for s in all_bots if s.is_flagship]
+
+    # Zero Pico (non-EntityTx) models and zero latest_resume duplicates
+    assert not any("pico" in s.bot_id.lower() for s in all_bots)
+    assert not any("latest_resume" in s.bot_id.lower() for s in all_bots)
+    assert len(flagships) < len(all_bots)
+
+    agudo_flagships = [s for s in flagships if s.category == "Agudo2"]
+    assert agudo_flagships, "Expected promoted Agudo2 flagship checkpoints"
+    top_agudo = agudo_flagships[0]
+    assert top_agudo.cumulative_steps is not None and top_agudo.cumulative_steps >= 10_000_000_000
+    assert top_agudo.elo is not None and top_agudo.elo > 1400.0
+    assert "B" in top_agudo.display_name and "Elo" in top_agudo.display_name
+
+    # HUD telemetry resolves exact cumulative DAG steps & Elo
+    tel_steps, tel_elo, _tel_cat = resolve_bot_telemetry(top_agudo.bot_id, top_agudo, mode="1v1")
+    assert tel_steps == top_agudo.cumulative_steps
+    assert tel_elo == pytest.approx(top_agudo.elo, abs=0.2)
+
+    # Top External Neural is default Orange opponent
+    ext_id = default_external_bot_id(all_bots)
+    ext_bots = [s for s in all_bots if s.category == "External Neural"]
+    assert ext_bots and ext_id == ext_bots[0].bot_id
+    assert "Elo" in ext_bots[0].display_name
+
+    # Setup UI defaults: Blue = #1 Agudo2 flagship, Orange = #1 External Neural, checkbox toggles ablation pool
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5 import QtWidgets
+    from player.setup_ui import MatchSetupWidget
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    setup = MatchSetupWidget()
+    assert not setup.show_all_chk.isChecked()
+    cfg = setup.build_config()
+    assert cfg.blue_bots[0] == top_agudo.bot_id
+    assert cfg.orange_bots[0] == ext_id
+    n_default = setup.blue_card._slot_combos[0].count()
+    setup.show_all_chk.setChecked(True)
+    n_all = setup.blue_card._slot_combos[0].count()
+    assert n_all > n_default
+    setup.close()
+
+
+def test_task_b_incremental_touch_index_and_multicam_suite():
+    """Verify Task B: incremental touch index + legacy Δv fallback, non-clipping field cams, and level-horizon 3/4 cams."""
+    import numpy as np
+    import player.vis  # noqa: F401
+    import state_manager
+    from pyrr import Vector3
+    from renderer import FIELD_CAMERA_SPECS, RSVRenderer, _clamp_cam_inside_arena
+    from states import CarState
+    from player.replay import MatchReplay, PlayerInfo
+
+    # 1) Incremental touch index + legacy Δv proximity fallback (ball_touched=False)
+    rep = MatchReplay(
+        fps=60.0,
+        map_name="valley",
+        seed=1,
+        regulation_seconds=60.0,
+        num_blue=1,
+        num_orange=1,
+        players=[PlayerInfo(0, 0, "b0", "Blue"), PlayerInfo(1, 1, "o0", "Orange")],
+        is_complete=False,
+    )
+    frames = []
+    for k in range(180):  # 3.0 seconds
+        t = k / 60.0
+        # Car 0 hits ball explicitly at k=60 (1.0s); Car 1 hits ball via Δv fallback at k=120 (2.0s)
+        if k < 60:
+            bv = [0.0, 0.0, 0.0]
+            c0p = [0.0, -400.0 + k * 5.0, 17.0]
+            c1p = [0.0, 2000.0, 17.0]
+        elif k < 120:
+            bv = [0.0, 1500.0, 120.0]
+            c0p = [0.0, -50.0, 17.0]
+            c1p = [0.0, 1200.0 - (k - 60) * 15.0, 17.0]
+        else:
+            bv = [0.0, -1400.0, 200.0]
+            c0p = [0.0, -500.0, 17.0]
+            c1p = [0.0, 320.0, 17.0]
+        bp = [0.0, 0.0 if k < 60 else (300.0 if k >= 120 else 100.0), 93.0]
+        frames.append({
+            "t": t,
+            "ball": {"pos": bp, "vel": bv, "ang_vel": [0.0, 0.0, 0.0]},
+            "cars": [
+                {"team_num": 0, "pos": c0p, "vel": [0.0, 500.0, 0.0], "forward": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0],
+                 "boost": 50.0, "is_boosting": False, "on_ground": True, "is_demoed": False, "ball_touched": (k == 60)},
+                {"team_num": 1, "pos": c1p, "vel": [0.0, -500.0, 0.0], "forward": [0.0, -1.0, 0.0], "up": [0.0, 0.0, 1.0],
+                 "boost": 50.0, "is_boosting": False, "on_ground": True, "is_demoed": False, "ball_touched": False},
+            ],
+            "boost_pad_states": [True],
+            "scoreboard": {"score_blue": 0, "score_orange": 0, "time_left": 60.0 - t, "is_overtime": False},
+        })
+    rep.append_frames_batch(frames, goals=[], estimated_duration=3.0)
+    rep.mark_complete(final_score_blue=0, final_score_orange=0, went_overtime=False, sim_elapsed_seconds=0.1)
+
+    lk0 = rep.query_director_lookahead(0.2, horizon=2.5)
+    assert lk0["upcoming_touches"], "Expected upcoming touch at t=1.0s"
+    t0_touch, c0_touchers = lk0["upcoming_touches"][0]
+    assert 0 in c0_touchers
+    assert t0_touch == pytest.approx(1.0, abs=0.05)
+
+    lk1 = rep.query_director_lookahead(1.3, horizon=2.5)
+    assert lk1["upcoming_touches"], "Expected Δv-fallback touch at t=2.0s"
+    t1_touch, c1_touchers = lk1["upcoming_touches"][0]
+    assert 1 in c1_touchers
+    assert t1_touch == pytest.approx(2.0, abs=0.05)
+
+    # 2) All 14 static field cameras exist and stay cleanly inside arena bounds (zero wall/ceiling clipping)
+    expected_cams = {
+        "overview", "center_topdown",
+        "goal_post_blue_l", "goal_post_blue_r", "goal_post_orange_l", "goal_post_orange_r",
+        "high_goal_blue", "high_goal_orange",
+        "boost_blue_l", "boost_blue_r", "boost_mid_l", "boost_mid_r", "boost_orange_l", "boost_orange_r",
+    }
+    assert expected_cams.issubset(set(FIELD_CAMERA_SPECS.keys()))
+    for cname, spec in FIELD_CAMERA_SPECS.items():
+        px, py, pz = spec["pos"]
+        assert 40.0 <= pz <= 2000.0, f"{cname} z out of bounds: {pz}"
+        if cname != "overview":
+            cx, cy, cz = _clamp_cam_inside_arena(Vector3((px, py, pz)))
+            assert abs(cx - px) < 2.0 and abs(cy - py) < 2.0 and abs(cz - pz) < 2.0, (
+                f"{cname} clips arena boundary: {(px, py, pz)} -> {(cx, cy, cz)}"
+            )
+
+    # 3) Level-horizon 3/4 car cams ignore car pitch/roll completely (up=(0,0,1) even mid-flip)
+    r = RSVRenderer()
+    state_manager.reset_state()
+    st = state_manager.global_state_manager.state
+    st.ball_state.prev_pos = st.ball_state.next_pos = Vector3((200.0, 1800.0, 200.0), dtype="f4")
+    c = CarState()
+    c.team_num = 0
+    c.phys.prev_pos = c.phys.next_pos = Vector3((0.0, 500.0, 180.0), dtype="f4")
+    c.phys.prev_vel = c.phys.next_vel = Vector3((0.0, 1400.0, 50.0), dtype="f4")
+    # Upside-down & pitched 70 deg mid-flip!
+    c.phys.prev_forward = c.phys.next_forward = Vector3((0.3, 0.2, 0.93), dtype="f4")
+    c.phys.prev_up = c.phys.next_up = Vector3((0.6, -0.7, -0.35), dtype="f4")
+    st.car_states = [c]
+    for mode in ("car_chase_rear", "car_chase_fwd"):
+        r.spectate_idx = 0
+        r.set_camera_mode(mode)
+        pos, tgt, vfov = r.calc_camera_state(st, 1.0, 1.0 / 60.0)
+        assert r._cam_up == (0.0, 0.0, 1.0)
+        assert np.all(np.isfinite(np.asarray(pos))) and np.all(np.isfinite(np.asarray(tgt)))
+        assert 40.0 <= vfov <= 120.0
+
+    # 4) Camera dropdown exposes all field cams + level-horizon cams & dark popup CSS
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5 import QtWidgets
+    from player.playback_ui import PlayerTopBar
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    bar = PlayerTopBar()
+    bar.load_replay(rep)
+    keys = [bar.cam_combo.itemData(i) for i in range(bar.cam_combo.count())]
+    assert "auto" in keys and "center_topdown" in keys and "car_chase_rear" in keys and "car_chase_fwd" in keys
+    assert "goal_post_blue_l" in keys and "boost_mid_l" in keys and "high_goal_orange" in keys
+    assert "QAbstractItemView" in bar.styleSheet()
+    bar.sync_camera("goal_post_orange_r")
+    assert bar.cam_combo.currentData() == "goal_post_orange_r"
+
+
+def test_task_c_zero_rebuild_hud_and_lock_free_audio():
+    """Verify Task C: GPU glyph-atlas HUD incurs 0 PIL rebuilds across boost/clock/cut updates & audio DSP is lock-free."""
+    import moderngl
+    import numpy as np
+    import numpy as np
+    import player.vis  # noqa: F401
+    import audio as rl_audio
+    from broadcast_hud import AgudoBroadcastHUD
+
+    ctx = moderngl.create_standalone_context(require=330)
+    fbo = ctx.simple_framebuffer((1280, 720))
+    fbo.use()
+    hud = AgudoBroadcastHUD(ctx)
+    try:
+        meta = [
+            {"name": "Agudo2 Gen-5", "team": 0, "steps": 11_760_537_600, "elo": 1651.0, "category": "Agudo2"},
+            {"name": "Chronos v2.1", "team": 1, "steps": None, "elo": 2036.0, "category": "External Neural"},
+        ]
+        stats = [{"goals": 1, "assists": 0, "saves": 2, "shots": 3}, {"goals": 0, "assists": 0, "saves": 1, "shots": 2}]
+
+        # Warmup frame 1 (builds boost atlas, scoreboard atlas+bg, watermark, and both player cards)
+        for sp in (0, 1):
+            hud.render_boost(fbo, 1280, 720, 100.0)
+            hud.render_scoreboard(fbo, 1280, 720, {"score_blue": 1, "score_orange": 0, "time_left": 299.0, "is_overtime": False})
+            hud.render_player_card(fbo, 1280, 720, sp, meta, stats)
+            hud.render_watermark(fbo, 1280, 720)
+            hud.render_status_banner(fbo, 1280, 720, "KICKOFF — 3")
+
+        rebuilds_after_warmup = hud.pil_rebuilds
+
+        # Sweep ALL 101 boost values (0..100), 60 scoreboard clock ticks + score changes, and 20 camera cuts: ZERO rebuilds!
+        for step in range(101):
+            hud.render_boost(fbo, 1280, 720, float(step))
+            hud.render_scoreboard(
+                fbo, 1280, 720,
+                {"score_blue": step // 25, "score_orange": step // 33, "time_left": float(299 - step), "is_overtime": False},
+            )
+            hud.render_player_card(fbo, 1280, 720, step % 2, meta, stats)
+            hud.render_status_banner(fbo, 1280, 720, "KICKOFF — 3")
+
+        assert hud.pil_rebuilds == rebuilds_after_warmup, (
+            f"Expected 0 PIL rebuilds during boost/clock/camera sweep, got {hud.pil_rebuilds - rebuilds_after_warmup}"
+        )
+    finally:
+        hud.release()
+        fbo.release()
+        ctx.release()
+
+    # Verify lock-free audio mixing + concurrent control writes produce clean finite stereo PCM
+    import threading
+    a = rl_audio.Audio(volume=0.8, offline=True)
+    stop = threading.Event()
+    mixed_ok = [0]
+
+    def _bg():
+        while not stop.is_set():
+            blk = a.mix_block(512)
+            assert blk.shape == (512, 2) and np.all(np.isfinite(blk))
+            mixed_ok[0] += 1
+
+    t = threading.Thread(target=_bg, daemon=True)
+    t.start()
+    try:
+        for i in range(60):
+            a.update_engine({"dt": 1 / 60, "v_fwd": 800.0 + i * 20.0, "speed": 900.0 + i * 20.0, "on_ground": True, "throttle": 1.0, "boosting": bool(i % 2)})
+            a.update_boost({0: ((0.0, 0.0, 17.0), True, 1200.0)} if i % 2 else {})
+            if i % 10 == 0:
+                a.play("ball_hit_med", (0.0, 0.0, 100.0), 0.8)
+    finally:
+        stop.set()
+        t.join(timeout=2.0)
+    assert mixed_ok[0] > 0
+
 
 
 

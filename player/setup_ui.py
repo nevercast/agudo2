@@ -9,7 +9,9 @@ from PyQt5.QtCore import Qt, pyqtSignal
 
 from player.bot_registry import (
     BotSpec,
+    _format_step,
     default_bot_id,
+    default_external_bot_id,
     discover_bots,
     load_display_name_overrides,
     make_custom_checkpoint_spec,
@@ -205,8 +207,8 @@ class _TeamCard(QtWidgets.QFrame):
     def selected_bot_ids(self) -> list[str]:
         return [str(self._slot_combos[i].currentData()) for i in range(self._count)]
 
-    def refresh_specs(self, specs: list[BotSpec]) -> None:
-        """Reload bot dropdown labels (e.g. after Model Library renames) while keeping current selections."""
+    def refresh_specs(self, specs: list[BotSpec], *, all_specs: list[BotSpec] | None = None) -> None:
+        """Reload bot dropdown labels (e.g. after Model Library renames or filter toggle) while keeping selections."""
         selected = [combo.currentData() for combo in self._slot_combos]
         overrides = load_display_name_overrides()
         updated_custom: dict[str, BotSpec] = {}
@@ -229,6 +231,15 @@ class _TeamCard(QtWidgets.QFrame):
                 updated_custom[bid] = spec
         self.custom_specs = updated_custom
         merged = list(updated_custom.values()) + [s for s in specs if s.bot_id not in updated_custom]
+        # Preserve any currently selected non-flagship bot so toggling the filter never silently swaps slots
+        by_id_all = {s.bot_id: s for s in (all_specs if all_specs is not None else specs)}
+        merged_ids = {s.bot_id for s in merged}
+        for cur_id in selected:
+            if cur_id is not None:
+                sid = str(cur_id)
+                if sid not in merged_ids and sid in by_id_all:
+                    merged.append(by_id_all[sid])
+                    merged_ids.add(sid)
         self.specs = merged
         for combo, cur_id in zip(self._slot_combos, selected):
             self._populate_combo(combo, str(cur_id) if cur_id is not None else None)
@@ -355,8 +366,10 @@ class ModelLibraryDialog(QtWidgets.QDialog):
         self.filter_edit.textChanged.connect(self._apply_filter)
         lay.addWidget(self.filter_edit)
 
-        self.table = QtWidgets.QTableWidget(len(self._base_specs), 4)
-        self.table.setHorizontalHeaderLabels(["Category", "Default Model Name", "Display Name (Player Only)", "Model ID"])
+        self.table = QtWidgets.QTableWidget(len(self._base_specs), 6)
+        self.table.setHorizontalHeaderLabels(
+            ["Category", "Default Model Name", "Display Name (Player Only)", "Model ID", "Steps", "1v1 Elo"]
+        )
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.verticalHeader().setVisible(False)
@@ -371,7 +384,9 @@ class ModelLibraryDialog(QtWidgets.QDialog):
         hh.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
         hh.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
         hh.setSectionResizeMode(3, QtWidgets.QHeaderView.Interactive)
-        self.table.setColumnWidth(3, 190)
+        hh.setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(5, QtWidgets.QHeaderView.ResizeToContents)
+        self.table.setColumnWidth(3, 175)
 
         self._populating = True
         for row, spec in enumerate(self._base_specs):
@@ -395,10 +410,30 @@ class ModelLibraryDialog(QtWidgets.QDialog):
             id_it.setForeground(QtGui.QColor("#64748B"))
             id_it.setToolTip(spec.path or spec.bot_id)
 
+            step_txt = _format_step(spec.cumulative_steps) if spec.cumulative_steps else "—"
+            step_it = QtWidgets.QTableWidgetItem(step_txt)
+            step_it.setFlags(step_it.flags() & ~Qt.ItemIsEditable)
+            step_it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            step_it.setForeground(QtGui.QColor("#CBD5E1"))
+            if spec.lineage_summary:
+                step_it.setToolTip(f"Lineage: {spec.lineage_summary}")
+
+            elo_txt = f"{spec.elo:.0f}" if spec.elo is not None else "—"
+            elo_it = QtWidgets.QTableWidgetItem(elo_txt)
+            elo_it.setFlags(elo_it.flags() & ~Qt.ItemIsEditable)
+            elo_it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            elo_it.setForeground(QtGui.QColor("#38BDF8" if spec.elo is not None else "#64748B"))
+            if spec.elo is not None:
+                se_s = f" ± {spec.elo_se:.0f}" if spec.elo_se is not None else ""
+                g_s = f" ({spec.elo_games}g)" if spec.elo_games > 0 else ""
+                elo_it.setToolTip(f"1v1 Gauntlet: {spec.elo:.1f}{se_s} Elo{g_s}")
+
             self.table.setItem(row, 0, cat_it)
             self.table.setItem(row, 1, def_it)
             self.table.setItem(row, 2, disp_it)
             self.table.setItem(row, 3, id_it)
+            self.table.setItem(row, 4, step_it)
+            self.table.setItem(row, 5, elo_it)
         self._populating = False
         self.table.itemChanged.connect(self._on_item_changed)
         lay.addWidget(self.table, 1)
@@ -462,7 +497,7 @@ class ModelLibraryDialog(QtWidgets.QDialog):
                 continue
             hay = " ".join(
                 (self.table.item(row, col).text() if self.table.item(row, col) is not None else "")
-                for col in range(4)
+                for col in range(self.table.columnCount())
             ).lower()
             self.table.setRowHidden(row, q not in hay)
 
@@ -607,6 +642,12 @@ class MatchSetupWidget(QtWidgets.QWidget):
         top_bar.addLayout(title_col)
         top_bar.addStretch(1)
 
+        refresh_btn = QtWidgets.QPushButton("↻ Refresh")
+        refresh_btn.setToolTip("Rescan local checkpoints and Gauntlet ledger ratings")
+        refresh_btn.setCursor(Qt.PointingHandCursor)
+        refresh_btn.clicked.connect(self.refresh_bot_library)
+        top_bar.addWidget(refresh_btn)
+
         library_btn = QtWidgets.QPushButton("Model Library...")
         library_btn.setToolTip("Rename how models appear inside the Match Player")
         library_btn.setCursor(Qt.PointingHandCursor)
@@ -633,6 +674,16 @@ class MatchSetupWidget(QtWidgets.QWidget):
             preset_bar.addWidget(btn)
         preset_bar.addStretch(1)
 
+        self.show_all_chk = QtWidgets.QCheckBox("Show all ablations && zoo seeds")
+        self.show_all_chk.setChecked(False)
+        self.show_all_chk.setToolTip(
+            "When unchecked, dropdowns show promoted Agudo2 trunk/flagships, External Neural bots, and Scripted bots. "
+            "Check to reveal all side-branch ablations, exploiters, and Zoo seeds."
+        )
+        self.show_all_chk.toggled.connect(self._on_filter_toggled)
+        preset_bar.addWidget(self.show_all_chk)
+        preset_bar.addSpacing(6)
+
         swap_btn = QtWidgets.QPushButton("⇄ Swap Sides")
         swap_btn.setFixedHeight(26)
         swap_btn.setCursor(Qt.PointingHandCursor)
@@ -644,31 +695,12 @@ class MatchSetupWidget(QtWidgets.QWidget):
         teams_row = QtWidgets.QHBoxLayout()
         teams_row.setSpacing(12)
 
-        blue_default = default_bot_id(
-            self.specs,
-            (
-                "ckpt:tier2_ablations/checkpoints/t2_21b_exp",
-                "ckpt:tier2_ablations/checkpoints/t2_21a_mmd_003",
-                "ckpt:phase4_core/checkpoints/gen5_core_4b",
-                "ckpt:checkpoints/gen4_2b_final",
-                "ckpt:checkpoints/gen4_phasec_winner",
-                "ext:nexto",
-                "script:atba",
-            ),
-        )
-        orange_default = default_bot_id(
-            self.specs,
-            (
-                "ckpt:tier2_ablations/checkpoints/t2_21b_ctrl",
-                "ext:nexto",
-                "ext:ripple",
-                "ckpt:checkpoints/gen4_2b_1000m",
-                "script:atba",
-            ),
-        )
+        visible_specs = self._filtered_specs()
+        blue_default = default_bot_id(visible_specs)
+        orange_default = default_external_bot_id(visible_specs)
 
-        self.blue_card = _TeamCard("Blue", "#3B82F6", (59, 130, 246), self.specs, blue_default)
-        self.orange_card = _TeamCard("Orange", "#F97316", (249, 115, 22), self.specs, orange_default)
+        self.blue_card = _TeamCard("Blue", "#3B82F6", (59, 130, 246), visible_specs, blue_default)
+        self.orange_card = _TeamCard("Orange", "#F97316", (249, 115, 22), visible_specs, orange_default)
         self.blue_card.count_changed.connect(self._update_vs_badge)
         self.orange_card.count_changed.connect(self._update_vs_badge)
 
@@ -832,11 +864,22 @@ class MatchSetupWidget(QtWidgets.QWidget):
         if path:
             self.load_replay_requested.emit(path)
 
+    def _filtered_specs(self) -> list[BotSpec]:
+        if hasattr(self, "show_all_chk") and self.show_all_chk.isChecked():
+            return list(self.specs)
+        return [s for s in self.specs if s.is_flagship]
+
+    def _on_filter_toggled(self, _checked: bool) -> None:
+        vis = self._filtered_specs()
+        self.blue_card.refresh_specs(vis, all_specs=self.specs)
+        self.orange_card.refresh_specs(vis, all_specs=self.specs)
+
     def refresh_bot_library(self) -> None:
-        """Reload bot specs (with updated player display names) and refresh both team cards."""
+        """Reload bot specs (with updated checkpoints, ledger Elo, and display names) and refresh both team cards."""
         self.specs = discover_bots(self.repo_root)
-        self.blue_card.refresh_specs(self.specs)
-        self.orange_card.refresh_specs(self.specs)
+        vis = self._filtered_specs()
+        self.blue_card.refresh_specs(vis, all_specs=self.specs)
+        self.orange_card.refresh_specs(vis, all_specs=self.specs)
 
     def all_custom_specs(self) -> dict[str, BotSpec]:
         merged: dict[str, BotSpec] = {}

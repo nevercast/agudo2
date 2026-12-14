@@ -369,12 +369,18 @@ if QtCore is not None and QtMultimedia is not None:
                     if out.error() == QtMultimedia.QAudio.UnderrunError:
                         self.underrun_count += 1
                     free_frames = out.bytesFree() // FRAME_BYTES
-                    while free_frames >= CHUNK_FRAMES and not self._stop_ev.is_set():
-                        take = min(free_frames, 2048)
+                    # When >50 ms (~2205 frames) is already buffered, push at most 1 chunk per tick so the
+                    # audio thread never steals long back-to-back GIL bursts from the OpenGL frame thread.
+                    buffered = max(0, BUFFER_FRAMES - free_frames)
+                    max_chunks = 1 if buffered > 2205 else 4
+                    chunks_written = 0
+                    while free_frames >= CHUNK_FRAMES and chunks_written < max_chunks and not self._stop_ev.is_set():
+                        take = min(free_frames, 1024 if buffered > 2205 else 2048)
                         pcm = self._engine._mix_pcm16(take)
                         written = io.write(pcm)
                         if written <= 0:
                             break
+                        chunks_written += 1
                         free_frames = out.bytesFree() // FRAME_BYTES
 
                 timer = QtCore.QTimer()
@@ -414,17 +420,24 @@ class Audio:
         self._stems: dict[str, _StemBank] = {}
         self._stems_loaded: bool = False
 
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()      # tiny staging lock (<5 us); NEVER held during NumPy DSP
+        self._mix_lock = threading.Lock()  # mixer-only lock (never contended by GUI thread)
         self._rng = random.Random()
         self._active: bool = True
         self._voice_seq: int = 0
         self._voices: list[_OneShotVoice] = []
+        self._pending_voices: list[_OneShotVoice] = []
+        self._pending_stop_all: bool = False
+        self._pending_silence: bool = False
+        self._pending_boost_targets: dict[int, tuple[float, float, float, _LoopVoice | None]] | None = None
+        self._pending_pad_target: tuple[float, float, float] | None = None
 
         # Master output envelope (smooths mute/pause/volume changes with zero clicks)
         self._master_gain_cur: float = self.volume
 
         # Continuous loop & real-time physical engine state
         self._boost_cars: dict[int, _BoostCarState] = {}
+        self._boost_gui_state: dict[int, tuple[tuple[float, float, float] | None, bool]] = {}
         self._engine_synth: PhysicalEngineSynth | None = PhysicalEngineSynth(sr=self.sample_rate)
         self._engine_idle: _LoopVoice | None = None
         self._engine_rev: _LoopVoice | None = None
@@ -545,7 +558,7 @@ class Audio:
 
         try:
             th = _AudioPumpThread(self)
-            th.start(QtCore.QThread.HighPriority)
+            th.start(QtCore.QThread.NormalPriority)
             if not th._ready_ev.wait(timeout=2.0) or not th.started_ok:
                 th.request_stop()
                 th.wait(1000)
@@ -619,7 +632,9 @@ class Audio:
         with self._lock:
             self._active = active
             if not active:
-                self._silence_loops_locked()
+                if self._engine_synth is not None:
+                    self._engine_synth.silence()
+                self._pending_silence = True
 
     def distance(self, pos) -> float:
         lst = self.listener
@@ -690,17 +705,14 @@ class Audio:
 
     def stop_all(self) -> None:
         with self._lock:
-            self._voices.clear()
-            self._boost_cars.clear()
+            self._pending_voices.clear()
+            self._pending_boost_targets = None
+            self._pending_pad_target = None
+            self._pending_stop_all = True
+            self._boost_gui_state.clear()
             if self._engine_synth is not None:
-                self._engine_synth.reset_silent()
-            if self._engine_idle is not None:
-                self._engine_idle.reset_silent()
-            if self._engine_rev is not None:
-                self._engine_rev.reset_silent()
+                self._engine_synth.silence()
             self._engine_rpm = 0.0
-            if self._pad_voice is not None:
-                self._pad_voice.reset_silent()
 
     def play(self, key: str, pos=None, gain: float = 1.0, local: bool = False) -> None:
         if not self._stems_loaded:
@@ -735,12 +747,9 @@ class Audio:
                 category=bank.category,
                 seq=self._voice_seq,
             )
-            if len(self._voices) >= MAX_VOICES:
-                # Steal oldest active one-shot voice
-                oldest_idx = min(range(len(self._voices)), key=lambda i: self._voices[i].seq)
-                self._voices[oldest_idx] = voice
-            else:
-                self._voices.append(voice)
+            if len(self._pending_voices) >= MAX_VOICES:
+                self._pending_voices.pop(0)
+            self._pending_voices.append(voice)
 
     # ---- Continuous loops -----------------------------------------------------------------------
 
@@ -750,88 +759,66 @@ class Audio:
             return
         if not self._active:
             with self._lock:
-                self._silence_loops_locked()
+                self._pending_silence = True
+                self._boost_gui_state.clear()
             return
 
         active_map = boosting if isinstance(boosting, dict) else {}
         edges_start: list[tuple[str, tuple[float, float, float] | None, float, bool]] = []
         edges_end: list[tuple[str, tuple[float, float, float] | None, float, bool]] = []
+        staged: dict[int, tuple[float, float, float, _LoopVoice | None]] = {}
+
+        for cid, info in active_map.items():
+            try:
+                raw_pos, is_local, raw_speed = info
+            except (TypeError, ValueError):
+                continue
+            pos = _to_vec3(raw_pos)
+            is_local = bool(is_local)
+            speed = max(0.0, float(raw_speed))
+            atten, pan = self._spatial(pos, is_local)
+            speed_norm = min(1.0, speed / 2300.0)
+            pitch = 0.84 + 0.22 * speed_norm
+            tgt_gain = (0.88 if is_local else 0.56 * atten)
+
+            prev_gui = self._boost_gui_state.get(cid)
+            new_voice: _LoopVoice | None = None
+            if prev_gui is None:
+                loop_key = self._resolve_key("boost_loop", is_local)
+                if loop_key is None:
+                    continue
+                bank = self._stems[loop_key]
+                data = bank.pick(self._rng)
+                init_phase = self._rng.uniform(0.0, float(data.shape[0]))
+                new_voice = _LoopVoice(
+                    data,
+                    stem_gain=bank.gain,
+                    category=bank.category or "vol_boost",
+                    phase=init_phase,
+                    pitch=pitch,
+                    attack_tau=0.030,
+                    release_tau=0.060,
+                    param_tau=0.040,
+                )
+                new_voice.pan = pan
+                new_voice.target_pan = pan
+                new_voice.target_gain = tgt_gain
+                new_voice.target_pitch = pitch
+                start_key = self._resolve_key("boost_start", is_local)
+                if start_key is not None:
+                    edges_start.append((start_key, pos, 0.95 if is_local else 0.72, is_local))
+            self._boost_gui_state[cid] = (pos, is_local)
+            staged[cid] = (tgt_gain, pan, pitch, new_voice)
+
+        ended = [cid for cid in self._boost_gui_state if cid not in staged]
+        for cid in ended:
+            prev_pos, prev_local = self._boost_gui_state.pop(cid)
+            end_key = self._resolve_key("boost_end", prev_local)
+            if end_key is not None:
+                edges_end.append((end_key, prev_pos, 0.85 if prev_local else 0.60, prev_local))
 
         with self._lock:
-            # Handle currently boosting cars
-            for cid, info in active_map.items():
-                try:
-                    raw_pos, is_local, raw_speed = info
-                except (TypeError, ValueError):
-                    continue
-                pos = _to_vec3(raw_pos)
-                is_local = bool(is_local)
-                speed = max(0.0, float(raw_speed))
-                atten, pan = self._spatial(pos, is_local)
-                speed_norm = min(1.0, speed / 2300.0)
-                pitch = 0.84 + 0.22 * speed_norm
-                tgt_gain = (0.88 if is_local else 0.56 * atten)
-
-                st = self._boost_cars.get(cid)
-                if st is None:
-                    loop_key = self._resolve_key("boost_loop", is_local)
-                    if loop_key is None:
-                        continue
-                    bank = self._stems[loop_key]
-                    data = bank.pick(self._rng)
-                    # Randomize initial phase so simultaneous cars never phase-comb
-                    init_phase = self._rng.uniform(0.0, float(data.shape[0]))
-                    voice = _LoopVoice(
-                        data,
-                        stem_gain=bank.gain,
-                        category=bank.category or "vol_boost",
-                        phase=init_phase,
-                        pitch=pitch,
-                        attack_tau=0.030,
-                        release_tau=0.060,
-                        param_tau=0.040,
-                    )
-                    voice.pan = pan
-                    voice.target_pan = pan
-                    voice.target_gain = tgt_gain
-                    voice.target_pitch = pitch
-                    self._boost_cars[cid] = _BoostCarState(
-                        voice=voice,
-                        active=True,
-                        pos=pos,
-                        is_local=is_local,
-                        speed=speed,
-                    )
-                    start_key = self._resolve_key("boost_start", is_local)
-                    if start_key is not None:
-                        edges_start.append((start_key, pos, 0.95 if is_local else 0.72, is_local))
-                else:
-                    if not st.active:
-                        st.active = True
-                        start_key = self._resolve_key("boost_start", is_local)
-                        if start_key is not None:
-                            edges_start.append((start_key, pos, 0.95 if is_local else 0.72, is_local))
-                    st.pos = pos
-                    st.is_local = is_local
-                    st.speed = speed
-                    st.voice.target_gain = tgt_gain
-                    st.voice.target_pan = pan
-                    st.voice.target_pitch = pitch
-
-            # Handle falling edges and garbage-collect finished boost loops
-            to_remove: list[int] = []
-            for cid, st in self._boost_cars.items():
-                if cid not in active_map:
-                    if st.active:
-                        st.active = False
-                        st.voice.target_gain = 0.0
-                        end_key = self._resolve_key("boost_end", st.is_local)
-                        if end_key is not None:
-                            edges_end.append((end_key, st.pos, 0.85 if st.is_local else 0.60, st.is_local))
-                    elif st.voice.gain < 1e-4:
-                        to_remove.append(cid)
-            for cid in to_remove:
-                del self._boost_cars[cid]
+            self._pending_boost_targets = staged
 
         for k, p, g, loc in edges_start:
             self.play(k, p, g, loc)
@@ -919,50 +906,53 @@ class Audio:
         if not self._stems_loaded or self._pad_voice is None:
             return
 
+        if not self._active or not recharging or self.listener is None:
+            with self._lock:
+                self._pending_pad_target = (0.0, 0.75, 0.0)
+            return
+
+        lp = self.listener[0]
+        best_d = 2400.0
+        best_pos: tuple[float, float, float] | None = None
+        best_prog = 0.0
+
+        for item in recharging:
+            try:
+                _idx, raw_pos, raw_prog = item
+            except (TypeError, ValueError):
+                continue
+            p = _to_vec3(raw_pos)
+            if p is None:
+                continue
+            dx = p[0] - lp[0]
+            dy = p[1] - lp[1]
+            dz = p[2] - lp[2]
+            d = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if d < best_d:
+                best_d = d
+                best_pos = p
+                best_prog = max(0.0, min(1.0, float(raw_prog)))
+
+        if best_pos is None:
+            with self._lock:
+                self._pending_pad_target = (0.0, 0.75, 0.0)
+            return
+
+        _, pan = self._spatial(best_pos, False)
+        dist_gain = (1.0 - best_d / 2400.0) ** 1.5
+        prog_env = min(1.0, best_prog / 0.05) * (0.55 + 0.45 * best_prog)
+        tgt_g = 0.45 * dist_gain * prog_env
+        tgt_p = 0.75 + 0.85 * best_prog
         with self._lock:
-            if not self._active or not recharging or self.listener is None:
-                self._pad_voice.target_gain = 0.0
-                return
-
-            lp = self.listener[0]
-            best_d = 2400.0
-            best_pos: tuple[float, float, float] | None = None
-            best_prog = 0.0
-
-            for item in recharging:
-                try:
-                    _idx, raw_pos, raw_prog = item
-                except (TypeError, ValueError):
-                    continue
-                p = _to_vec3(raw_pos)
-                if p is None:
-                    continue
-                dx = p[0] - lp[0]
-                dy = p[1] - lp[1]
-                dz = p[2] - lp[2]
-                d = math.sqrt(dx * dx + dy * dy + dz * dz)
-                if d < best_d:
-                    best_d = d
-                    best_pos = p
-                    best_prog = max(0.0, min(1.0, float(raw_prog)))
-
-            if best_pos is None:
-                self._pad_voice.target_gain = 0.0
-                return
-
-            _, pan = self._spatial(best_pos, False)
-            dist_gain = (1.0 - best_d / 2400.0) ** 1.5
-            prog_env = min(1.0, best_prog / 0.05) * (0.55 + 0.45 * best_prog)
-            self._pad_voice.target_gain = 0.45 * dist_gain * prog_env
-            self._pad_voice.target_pitch = 0.75 + 0.85 * best_prog
-            self._pad_voice.target_pan = pan
+            self._pending_pad_target = (tgt_g, tgt_p, pan)
 
     # ---- Real-time NumPy stereo mixer -----------------------------------------------------------
 
     def mix_block(self, n_frames: int) -> np.ndarray:
         """Render ``n_frames`` of stereo float32 audio ``(n_frames, 2)``.
 
-        Works both live (driven by ``QAudioOutput``) and headlessly for unit tests.
+        Acquires ``self._lock`` for <5 us to drain staged control updates and snapshot scalars,
+        then executes all NumPy/biquad DSP lock-free so the GUI thread never blocks on audio DSP.
         """
         n_frames = int(n_frames)
         if n_frames <= 0:
@@ -972,17 +962,85 @@ class Audio:
         if not self._stems_loaded:
             return mix
 
+        # ---- Phase 1: <5 us staging drain & scalar snapshot (ONLY time self._lock is held!) ----
         with self._lock:
+            do_stop_all = self._pending_stop_all
+            self._pending_stop_all = False
+            do_silence = self._pending_silence
+            self._pending_silence = False
+            new_voices = self._pending_voices
+            if new_voices:
+                self._pending_voices = []
+            staged_boost = self._pending_boost_targets
+            self._pending_boost_targets = None
+            staged_pad = self._pending_pad_target
+            self._pending_pad_target = None
             target_master = 0.0 if (self.muted or not self._active) else max(0.0, min(1.0, float(self.volume)))
+            sr = self.sample_rate
+            cat_map = dict(self.cat)
+            eng_params = self._engine_synth.snapshot_params() if self._engine_synth is not None else None
+
+        # ---- Phase 2: Lock-free DSP (never blocks GUI thread!) ----
+        with self._mix_lock:
+            if do_stop_all:
+                self._voices.clear()
+                self._boost_cars.clear()
+                if self._engine_synth is not None:
+                    self._engine_synth.env_gain = 0.0
+                    self._engine_synth._comp_env = 0.0
+                    self._engine_synth._reset_filters()
+                if self._engine_idle is not None:
+                    self._engine_idle.reset_silent()
+                if self._engine_rev is not None:
+                    self._engine_rev.reset_silent()
+                if self._pad_voice is not None:
+                    self._pad_voice.reset_silent()
+            elif do_silence:
+                self._silence_loops_locked()
+
+            if new_voices:
+                for voice in new_voices:
+                    if len(self._voices) >= MAX_VOICES:
+                        oldest_idx = min(range(len(self._voices)), key=lambda i: self._voices[i].seq)
+                        self._voices[oldest_idx] = voice
+                    else:
+                        self._voices.append(voice)
+
+            if staged_boost is not None:
+                for cid, (tgt_gain, pan, pitch, new_voice) in staged_boost.items():
+                    st = self._boost_cars.get(cid)
+                    if st is None:
+                        if new_voice is not None:
+                            self._boost_cars[cid] = _BoostCarState(
+                                voice=new_voice, active=True, pos=None, is_local=False, speed=0.0
+                            )
+                    else:
+                        st.active = True
+                        st.voice.target_gain = tgt_gain
+                        st.voice.target_pan = pan
+                        st.voice.target_pitch = pitch
+                to_remove: list[int] = []
+                for cid, st in self._boost_cars.items():
+                    if cid not in staged_boost:
+                        if st.active:
+                            st.active = False
+                            st.voice.target_gain = 0.0
+                        elif st.voice.gain < 1e-4:
+                            to_remove.append(cid)
+                for cid in to_remove:
+                    del self._boost_cars[cid]
+
+            if staged_pad is not None and self._pad_voice is not None:
+                self._pad_voice.target_gain = staged_pad[0]
+                self._pad_voice.target_pitch = staged_pad[1]
+                self._pad_voice.target_pan = staged_pad[2]
+
             start_master = self._master_gain_cur
 
             # Fast silent exit once master envelope has fully ramped to zero
             if target_master < 1e-5 and start_master < 1e-5:
                 self._master_gain_cur = 0.0
                 return mix
-
-            sr = self.sample_rate
-            cat_map = self.cat
 
             # 1. One-shot voices
             if self._voices:
@@ -1033,7 +1091,7 @@ class Audio:
 
             if self._engine_synth is not None:
                 cat_g = cat_map.get("vol_engine", 1.0)
-                self._engine_synth.render(mix, n_frames, cat_g)
+                self._engine_synth.render(mix, n_frames, cat_g, params=eng_params)
             else:
                 if self._engine_idle is not None:
                     cat_g = cat_map.get(self._engine_idle.category, 1.0) if self._engine_idle.category else 1.0

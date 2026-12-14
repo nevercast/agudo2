@@ -346,7 +346,7 @@ def _with_soft_shadow(
 
 
 class _CachedQuad:
-    __slots__ = ("key", "tex", "w", "h", "pad")
+    __slots__ = ("key", "tex", "w", "h", "pad", "meta")
 
     def __init__(self) -> None:
         self.key: Any = None
@@ -354,6 +354,7 @@ class _CachedQuad:
         self.w: int = 0
         self.h: int = 0
         self.pad: int = 0
+        self.meta: dict[str, Any] = {}
 
     def release(self) -> None:
         if self.tex is not None:
@@ -363,24 +364,164 @@ class _CachedQuad:
                 pass
             self.tex = None
         self.key = None
+        self.meta.clear()
+
+
+class _GlyphAtlas:
+    """Single-texture 2x-supersampled GPU glyph/sprite atlas (eliminates per-frame PIL rebuilds)."""
+
+    __slots__ = ("key", "tex", "w", "h", "glyphs", "meta")
+
+    def __init__(self) -> None:
+        self.key: Any = None
+        self.tex: moderngl.Texture | None = None
+        self.w: int = 0
+        self.h: int = 0
+        # maps (style, token) -> (u0, v0, u1, v1, draw_w, draw_h, pad_x, pad_y, vis_w, vis_h, adv_x)
+        self.glyphs: dict[tuple[str, str], tuple[float, ...]] = {}
+        self.meta: dict[str, Any] = {}
+
+    def release(self) -> None:
+        if self.tex is not None:
+            try:
+                self.tex.release()
+            except Exception:
+                pass
+            self.tex = None
+        self.key = None
+        self.glyphs.clear()
+        self.meta.clear()
+
+
+def _pack_glyph_atlas(
+    ctx: moderngl.Context,
+    sprites: list[tuple[tuple[str, str], Image.Image, float, float, float, float, float]],
+    *,
+    gutter: int = 2,
+) -> tuple[moderngl.Texture, int, int, dict[tuple[str, str], tuple[float, ...]]]:
+    """Pack pre-rendered 1x RGBA glyph/label sprites into one OpenGL texture with clean gutters.
+
+    Each sprite entry is ``((style, token), img_1x, pad_x, pad_y, vis_w, vis_h, adv_x)``.
+    """
+    if not sprites:
+        tex = ctx.texture((4, 4), 4, bytes(4 * 4 * 4))
+        return tex, 4, 4, {}
+
+    # Simple shelf packer (atlas widths stay ~512-1024 px)
+    max_w = max(512, max(s[1].width for s in sprites) + 2 * gutter)
+    cur_x = gutter
+    cur_y = gutter
+    shelf_h = 0
+    placements: list[tuple[tuple[str, str], Image.Image, int, int, float, float, float, float, float]] = []
+    used_w = gutter
+    for gkey, img, px, py, vw, vh, adv in sprites:
+        iw, ih = img.size
+        if cur_x + iw + gutter > max_w and cur_x > gutter:
+            cur_x = gutter
+            cur_y += shelf_h + gutter
+            shelf_h = 0
+        placements.append((gkey, img, cur_x, cur_y, px, py, vw, vh, adv))
+        cur_x += iw + gutter
+        used_w = max(used_w, cur_x)
+        shelf_h = max(shelf_h, ih)
+    atlas_w = max(4, int(used_w))
+    atlas_h = max(4, int(cur_y + shelf_h + gutter))
+
+    sheet = Image.new("RGBA", (atlas_w, atlas_h), (0, 0, 0, 0))
+    glyphs: dict[tuple[str, str], tuple[float, ...]] = {}
+    inv_w = 1.0 / float(atlas_w)
+    inv_h = 1.0 / float(atlas_h)
+    for gkey, img, ox, oy, px, py, vw, vh, adv in placements:
+        iw, ih = img.size
+        sheet.paste(img, (ox, oy))
+        glyphs[gkey] = (
+            ox * inv_w,
+            oy * inv_h,
+            (ox + iw) * inv_w,
+            (oy + ih) * inv_h,
+            float(iw),
+            float(ih),
+            float(px),
+            float(py),
+            float(vw),
+            float(vh),
+            float(adv),
+        )
+
+    tex = ctx.texture((atlas_w, atlas_h), 4, sheet.tobytes())
+    tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    tex.repeat_x = False
+    tex.repeat_y = False
+    return tex, atlas_w, atlas_h, glyphs
+
+
+def _render_glyph_sprite(
+    ch: str,
+    font: Any,
+    fill: tuple[int, int, int, int],
+    *,
+    ss: int = 2,
+    glow_fill: tuple[int, int, int, int] | None = None,
+    glow_radius_ss: float = 0.0,
+) -> tuple[Image.Image, float, float, float, float, float]:
+    """Render a single glyph at 2x supersampling and downsample with LANCZOS -> (img_1x, pad_x, pad_y, vis_w, vis_h, adv_x)."""
+    probe = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+    gw, gh, gl, gt = _text_size(probe, ch, font)
+    adv_ss = float(probe.textlength(ch, font=font))
+    pad_ss = max(4, int(math.ceil(glow_radius_ss * 2.5 + 4))) if glow_fill is not None else 4
+    # Even-aligned 2x canvas so LANCZOS /ss lands on exact pixel boundaries
+    cw_ss = int(math.ceil(max(gw, 1.0) + 2 * pad_ss))
+    ch_ss = int(math.ceil(max(gh, 1.0) + 2 * pad_ss))
+    cw_ss += cw_ss % ss
+    ch_ss += ch_ss % ss
+
+    canvas = Image.new("RGBA", (cw_ss, ch_ss), (0, 0, 0, 0))
+    tx = float(pad_ss) - gl
+    ty = float(pad_ss) - gt
+    if glow_fill is not None and glow_radius_ss > 0.0:
+        gl_img = Image.new("RGBA", (cw_ss, ch_ss), (0, 0, 0, 0))
+        ImageDraw.Draw(gl_img).text((tx, ty), ch, font=font, fill=glow_fill)
+        gl_img = gl_img.filter(ImageFilter.GaussianBlur(radius=glow_radius_ss))
+        canvas.alpha_composite(gl_img)
+    ImageDraw.Draw(canvas).text((tx, ty), ch, font=font, fill=fill)
+    img_1x = canvas.resize((max(1, cw_ss // ss), max(1, ch_ss // ss)), Image.Resampling.LANCZOS)
+    return img_1x, pad_ss / float(ss), pad_ss / float(ss), gw / float(ss), gh / float(ss), adv_ss / float(ss)
 
 
 class AgudoBroadcastHUD:
-    """Renders the Agudo Broadcast HUD v2 directly onto the OpenGL framebuffer."""
+    """Renders the Agudo Broadcast HUD v2 directly onto the OpenGL framebuffer.
+
+    Dynamic numerals (boost gauge 0-100, scoreboard scores & clock) render via pre-baked GPU glyph
+    atlases, and player cards use a multi-slot LRU texture cache, ensuring ZERO PIL rebuilds or GL
+    texture reallocations during steady playback.
+    """
+
+    _MAX_PLAYER_CACHE = 16
+    _MAX_SB_BG_CACHE = 4
 
     def __init__(self, ctx: moderngl.Context) -> None:
         self.ctx = ctx
         self.prog = ctx.program(vertex_shader=_HUD_VERT, fragment_shader=_HUD_FRAG)
-        self.vbo = ctx.buffer(reserve=6 * 4 * 4)
+        # Dynamic batched quad VBO (up to 64 quads per draw call; orphaned cleanly before each write)
+        self._vbo_max_quads = 64
+        self.vbo = ctx.buffer(reserve=self._vbo_max_quads * 6 * 4 * 4, dynamic=True)
         self.vao = ctx.vertex_array(self.prog, [(self.vbo, "2f 2f", "in_pos", "in_uv")])
         self._boost_prog = ctx.program(vertex_shader=_HUD_VERT, fragment_shader=_BOOST_HDR_FRAG)
         self._boost_vao = ctx.vertex_array(self._boost_prog, [(self.vbo, "2f 2f", "in_pos", "in_uv")])
         self._q_scoreboard = _CachedQuad()
+        self._sb_bg_cache: dict[tuple[bool, int, int], _CachedQuad] = {}
+        self._sb_atlas = _GlyphAtlas()
         self._q_watermark = _CachedQuad()
         self._q_boost = _CachedQuad()
+        self._boost_atlas = _GlyphAtlas()
         self._q_player = _CachedQuad()
+        self._player_cache: dict[Any, _CachedQuad] = {}
         self._q_goal = _CachedQuad()
         self._q_status = _CachedQuad()
+        self._status_cache: dict[Any, _CachedQuad] = {}
+        self._ortho_key: tuple[int, int] | None = None
+        self._ortho_bytes: bytes = b""
+        self.pil_rebuilds: int = 0
 
     def release(self) -> None:
         for q in (
@@ -392,13 +533,39 @@ class AgudoBroadcastHUD:
             self._q_status,
         ):
             q.release()
+        for q in self._sb_bg_cache.values():
+            q.release()
+        self._sb_bg_cache.clear()
+        for q in self._player_cache.values():
+            q.release()
+        self._player_cache.clear()
+        for q in self._status_cache.values():
+            q.release()
+        self._status_cache.clear()
+        self._sb_atlas.release()
+        self._boost_atlas.release()
         for obj in (self.vao, self._boost_vao, self.vbo, self.prog, self._boost_prog):
             try:
                 obj.release()
             except Exception:
                 pass
 
-    def _upload_image(self, slot: _CachedQuad, key: Any, img: Image.Image, pad_px: int = 0) -> None:
+    def _get_ortho_bytes(self, width: int, height: int) -> bytes:
+        key = (int(width), int(height))
+        if self._ortho_key != key:
+            ortho = Matrix44.orthogonal_projection(0.0, float(width), float(height), 0.0, -1.0, 1.0)
+            self._ortho_bytes = ortho.astype("f4").tobytes()
+            self._ortho_key = key
+        return self._ortho_bytes
+
+    def _upload_image(
+        self,
+        slot: _CachedQuad,
+        key: Any,
+        img: Image.Image,
+        pad_px: int = 0,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
         if slot.tex is not None:
             try:
                 slot.tex.release()
@@ -414,6 +581,45 @@ class AgudoBroadcastHUD:
         slot.w = w
         slot.h = h
         slot.pad = pad_px
+        slot.meta = dict(meta) if meta else {}
+        self.pil_rebuilds += 1
+
+    def _draw_quads_tex(
+        self,
+        tex: moderngl.Texture,
+        target: Any,
+        width: int,
+        height: int,
+        quads: list[tuple[float, float, float, float, float, float, float, float]],
+        *,
+        alpha: float = 1.0,
+    ) -> None:
+        """Draw 1..N textured quads from ``tex`` in a single orphaned-VBO draw call."""
+        if not quads or alpha <= 1e-3:
+            return
+        n_q = min(len(quads), self._vbo_max_quads)
+        verts = np.empty((n_q * 6, 4), dtype="f4")
+        for i in range(n_q):
+            x0, y0, x1, y1, u0, v0, u1, v1 = quads[i]
+            b = i * 6
+            verts[b + 0] = (x0, y0, u0, v0)
+            verts[b + 1] = (x1, y0, u1, v0)
+            verts[b + 2] = (x1, y1, u1, v1)
+            verts[b + 3] = (x0, y0, u0, v0)
+            verts[b + 4] = (x1, y1, u1, v1)
+            verts[b + 5] = (x0, y1, u0, v1)
+        self.vbo.orphan()
+        self.vbo.write(verts.tobytes())
+        self.prog["m_vp"].write(self._get_ortho_bytes(width, height))
+        self.prog["u_tex"].value = 0
+        self.prog["u_alpha"].value = float(max(0.0, min(1.0, alpha)))
+        target.use()
+        self.ctx.disable(moderngl.DEPTH_TEST)
+        self.ctx.disable(moderngl.CULL_FACE)
+        self.ctx.enable(moderngl.BLEND)
+        self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+        tex.use(location=0)
+        self.vao.render(moderngl.TRIANGLES, vertices=n_q * 6)
 
     def _draw_slot(
         self,
@@ -434,31 +640,14 @@ class AgudoBroadcastHUD:
         # Adjust so (x, y) aligns with the visual card origin (ignoring drop-shadow padding)
         x0 = x - slot.pad * scale
         y0 = y - slot.pad * scale
-        x1 = x0 + dw
-        y1 = y0 + dh
-        verts = np.asarray(
-            [
-                (x0, y0, 0.0, 0.0),
-                (x1, y0, 1.0, 0.0),
-                (x1, y1, 1.0, 1.0),
-                (x0, y0, 0.0, 0.0),
-                (x1, y1, 1.0, 1.0),
-                (x0, y1, 0.0, 1.0),
-            ],
-            dtype="f4",
+        self._draw_quads_tex(
+            slot.tex,
+            target,
+            width,
+            height,
+            [(x0, y0, x0 + dw, y0 + dh, 0.0, 0.0, 1.0, 1.0)],
+            alpha=alpha,
         )
-        ortho = Matrix44.orthogonal_projection(0.0, float(width), float(height), 0.0, -1.0, 1.0)
-        self.vbo.write(verts.tobytes())
-        self.prog["m_vp"].write(ortho.astype("f4"))
-        self.prog["u_tex"].value = 0
-        self.prog["u_alpha"].value = float(max(0.0, min(1.0, alpha)))
-        target.use()
-        self.ctx.disable(moderngl.DEPTH_TEST)
-        self.ctx.disable(moderngl.CULL_FACE)
-        self.ctx.enable(moderngl.BLEND)
-        self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
-        slot.tex.use(location=0)
-        self.vao.render(moderngl.TRIANGLES, vertices=6)
 
     # ------------------------------------------------------------------ #
     # 1. Top-Center Scoreboard                                           #
@@ -589,6 +778,157 @@ class AgudoBroadcastHUD:
         final_img = final_ss.resize((final_ss.width // ss, final_ss.height // ss), Image.Resampling.LANCZOS)
         return final_img, pad_ss // ss
 
+    @staticmethod
+    def _build_scoreboard_bg_image(
+        is_overtime: bool,
+        height: int,
+        hud_scale: float = 1.40,
+    ) -> tuple[Image.Image, int, dict[str, float]]:
+        """Build the static scoreboard backdrop + shadow (cached once per OT state & size)."""
+        sc = AgudoBroadcastHUD._clamp_hud_scale(hud_scale)
+        s = max(0.55, height / 1080.0)
+        ss = 2
+        k = s * sc * ss
+
+        card_w = int(round(436 * k))
+        card_h = int(round(68 * k))
+        rad = max(2, int(round(5 * k)))
+        bw = max(1, int(round(1.5 * k)))
+        accent_w = max(4, int(round(4 * k)))
+        side_w = int(round(130 * k))
+        mid_x0 = side_w
+        mid_x1 = card_w - side_w
+
+        card = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(card)
+        d.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=rad, fill=COL_CARD_SCORE)
+
+        inner_overlay = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+        di = ImageDraw.Draw(inner_overlay)
+        di.rectangle([0, 0, mid_x0, card_h], fill=COL_BLUE_TINT)
+        di.rectangle([mid_x1, 0, card_w, card_h], fill=COL_ORANGE_TINT)
+        di.rectangle([mid_x0, 0, mid_x1, card_h], fill=COL_WELL)
+        di.rectangle([0, 0, accent_w - 1, card_h], fill=COL_BLUE)
+        di.rectangle([card_w - accent_w, 0, card_w - 1, card_h], fill=COL_ORANGE)
+        if is_overtime:
+            di.rectangle([mid_x0, card_h - max(2, int(round(2 * k))), mid_x1, card_h], fill=COL_AMBER_MUTE)
+
+        mask = Image.new("L", (card_w, card_h), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=rad, fill=255)
+        _composite_clipped(card, inner_overlay, mask)
+
+        d = ImageDraw.Draw(card)
+        d.line([(mid_x0, bw), (mid_x0, card_h - bw - 1)], fill=COL_BORDER, width=bw)
+        d.line([(mid_x1, bw), (mid_x1, card_h - bw - 1)], fill=COL_BORDER, width=bw)
+        border_col = COL_BORDER_EMPH if is_overtime else COL_BORDER
+        d.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=rad, outline=border_col, width=bw)
+
+        f_tag = _load_font("sans_bold", int(round(14 * k)))
+        f_ot = _load_font("sans_bold", int(round(12 * k)))
+        _, blu_tag_h, _, blu_tag_t = _text_size(d, "BLU", f_tag, tracking=1.1 * k)
+        _draw_tracked_text(
+            d, accent_w + 14 * k, (card_h - blu_tag_h) * 0.5 - blu_tag_t, "BLU", f_tag, COL_BLUE_HI, tracking=1.1 * k
+        )
+        org_tag_w, org_tag_h, _, org_tag_t = _text_size(d, "ORG", f_tag, tracking=1.1 * k)
+        _draw_tracked_text(
+            d,
+            card_w - accent_w - 14 * k - org_tag_w,
+            (card_h - org_tag_h) * 0.5 - org_tag_t,
+            "ORG",
+            f_tag,
+            COL_ORANGE_HI,
+            tracking=1.1 * k,
+        )
+
+        mid_cx = 0.5 * (mid_x0 + mid_x1)
+        f_clock = _load_font("mono_semi", int(round((28 if is_overtime else 30) * k)))
+        _, ck_h, _, _ = _text_size(d, "0:00", f_clock)
+        if is_overtime:
+            ot_w, ot_h, _, ot_t = _text_size(d, "OT", f_ot, tracking=1.8 * k)
+            gap_y = 3 * k
+            total_h = ot_h + gap_y + ck_h
+            y_top = (card_h - total_h) * 0.5 - 1 * k
+            _draw_tracked_text(d, mid_cx - ot_w * 0.5, y_top - ot_t, "OT", f_ot, COL_AMBER, tracking=1.8 * k)
+            clock_cy_ss = y_top + ot_h + gap_y + ck_h * 0.5
+        else:
+            clock_cy_ss = card_h * 0.5 - 0.5 * k
+
+        pad_ss = max(6, int(round(10 * k)))
+        final_ss = _with_soft_shadow(card, pad=pad_ss, offset_y=max(2, int(round(2 * k))), blur_radius=max(2.0, 5.0 * k))
+        final_img = final_ss.resize((final_ss.width // ss, final_ss.height // ss), Image.Resampling.LANCZOS)
+        inv_ss = 1.0 / float(ss)
+        meta = {
+            "card_w": card_w * inv_ss,
+            "card_h": card_h * inv_ss,
+            "sb_right_x": (mid_x0 - 18.0 * k) * inv_ss,
+            "so_left_x": (mid_x1 + 18.0 * k) * inv_ss,
+            "score_cy": (card_h * 0.5 - 1.0 * k) * inv_ss,
+            "mid_cx": mid_cx * inv_ss,
+            "clock_cy": clock_cy_ss * inv_ss,
+        }
+        return final_img, pad_ss // ss, meta
+
+    def _ensure_scoreboard_atlas(self, height: int, hud_scale: float) -> None:
+        sc = self._clamp_hud_scale(hud_scale)
+        scale_q = int(round(sc * 100.0))
+        key = (height, scale_q)
+        if self._sb_atlas.key == key and self._sb_atlas.tex is not None:
+            return
+        self._sb_atlas.release()
+        s = max(0.55, height / 1080.0)
+        ss = 2
+        k = s * sc * ss
+        f_score = _load_font("mono_bold", int(round(38 * k)))
+        f_clk = _load_font("mono_semi", int(round(30 * k)))
+        f_clk_ot = _load_font("mono_semi", int(round(28 * k)))
+        sprites: list[tuple[tuple[str, str], Image.Image, float, float, float, float, float]] = []
+        for ch in "0123456789":
+            sprites.append((("score", ch), *_render_glyph_sprite(ch, f_score, COL_TEXT, ss=ss)))
+        for ch in "0123456789:":
+            sprites.append((("clk", ch), *_render_glyph_sprite(ch, f_clk, COL_TEXT, ss=ss)))
+        for ch in "0123456789:+":
+            sprites.append((("clk_ot", ch), *_render_glyph_sprite(ch, f_clk_ot, COL_AMBER_HI, ss=ss)))
+        tex, aw, ah, glyphs = _pack_glyph_atlas(self.ctx, sprites)
+        self._sb_atlas.key = key
+        self._sb_atlas.tex = tex
+        self._sb_atlas.w = aw
+        self._sb_atlas.h = ah
+        self._sb_atlas.glyphs = glyphs
+        self.pil_rebuilds += 1
+
+    @staticmethod
+    def _layout_atlas_string(
+        atlas: _GlyphAtlas,
+        style: str,
+        text: str,
+        anchor_x: float,
+        center_y: float,
+        align: str = "center",
+    ) -> list[tuple[float, float, float, float, float, float, float, float]]:
+        entries = [atlas.glyphs[(style, ch)] for ch in text if (style, ch) in atlas.glyphs]
+        if not entries:
+            return []
+        total_w = sum(e[10] for e in entries)
+        if align == "center":
+            cx = anchor_x - total_w * 0.5
+        elif align == "right":
+            cx = anchor_x - total_w
+        else:
+            cx = anchor_x
+        # Use max digit height in this string so ':' aligns cleanly to numeric midline
+        ref_h = max(e[9] for e in entries)
+        quads: list[tuple[float, float, float, float, float, float, float, float]] = []
+        for u0, v0, u1, v1, dw, dh, px, py, vw, vh, adv in entries:
+            # Center each glyph horizontally inside its tabular advance and vertically on center_y
+            gx = cx + (adv - vw) * 0.5 - px
+            gy = center_y - vh * 0.5 - py
+            if vh < ref_h * 0.7:
+                # Punctuation (':', '+') sits centered vertically on the numeral midline
+                gy = center_y - vh * 0.5 - py
+            quads.append((gx, gy, gx + dw, gy + dh, u0, v0, u1, v1))
+            cx += adv
+        return quads
+
     def render_scoreboard(
         self,
         target: Any,
@@ -606,16 +946,54 @@ class AgudoBroadcastHUD:
         so = int(scoreboard.get("score_orange", 0) or 0)
         tl = max(0, int(round(float(scoreboard.get("time_left", 0.0) or 0.0))))
         ot = bool(scoreboard.get("is_overtime", False))
-        key = (sb, so, tl, ot, height, scale_q)
-        if self._q_scoreboard.key != key:
-            img, pad = self.build_scoreboard_image(sb, so, float(tl), ot, height, hud_scale=sc)
-            self._upload_image(self._q_scoreboard, key, img, pad_px=pad)
+
+        bg_key = (ot, height, scale_q)
+        bg_slot = self._sb_bg_cache.get(bg_key)
+        if bg_slot is None:
+            if len(self._sb_bg_cache) >= self._MAX_SB_BG_CACHE:
+                old_k = next(iter(self._sb_bg_cache))
+                self._sb_bg_cache.pop(old_k).release()
+            bg_slot = _CachedQuad()
+            img, pad, meta = self._build_scoreboard_bg_image(ot, height, hud_scale=sc)
+            self._upload_image(bg_slot, bg_key, img, pad_px=pad, meta=meta)
+            self._sb_bg_cache[bg_key] = bg_slot
+
+        self._ensure_scoreboard_atlas(height, sc)
 
         s = max(0.55, height / 1080.0)
         top_y = max(12.0, round(20.0 * s))
-        visual_w = self._q_scoreboard.w - 2 * self._q_scoreboard.pad
+        visual_w = bg_slot.w - 2 * bg_slot.pad
         x = (width - visual_w) * 0.5
-        self._draw_slot(self._q_scoreboard, target, width, height, x, top_y)
+        # 1) Static obsidian card + shadow
+        self._draw_slot(bg_slot, target, width, height, x, top_y)
+
+        # 2) Dynamic score & clock glyphs from GPU atlas (zero PIL rebuilds!)
+        m = bg_slot.meta
+        mins, secs = divmod(tl, 60)
+        clock_str = f"+{mins}:{secs:02d}" if ot else f"{mins}:{secs:02d}"
+        quads: list[tuple[float, float, float, float, float, float, float, float]] = []
+        quads.extend(
+            self._layout_atlas_string(
+                self._sb_atlas, "score", str(sb), x + m["sb_right_x"], top_y + m["score_cy"], align="right"
+            )
+        )
+        quads.extend(
+            self._layout_atlas_string(
+                self._sb_atlas, "score", str(so), x + m["so_left_x"], top_y + m["score_cy"], align="left"
+            )
+        )
+        quads.extend(
+            self._layout_atlas_string(
+                self._sb_atlas,
+                "clk_ot" if ot else "clk",
+                clock_str,
+                x + m["mid_cx"],
+                top_y + m["clock_cy"],
+                align="center",
+            )
+        )
+        if self._sb_atlas.tex is not None and quads:
+            self._draw_quads_tex(self._sb_atlas.tex, target, width, height, quads)
 
     # ------------------------------------------------------------------ #
     # 2. Bottom-Right Agudo Watermark (Scales & Aligns With Boost Gauge) #
@@ -814,6 +1192,88 @@ class AgudoBroadcastHUD:
         final_img = card.resize((card.width // ss, card.height // ss), Image.Resampling.LANCZOS)
         return final_img, 0
 
+    def _ensure_boost_atlas(self, height: int, boost_scale: float) -> None:
+        """Build ONE supersampled GPU atlas for all boost numerals (0..100) + 'BOOST' label."""
+        sc = self._clamp_boost_scale(boost_scale)
+        scale_q = int(round(sc * 100.0))
+        key = (height, scale_q)
+        if self._boost_atlas.key == key and self._boost_atlas.tex is not None:
+            return
+        self._boost_atlas.release()
+        s = max(0.55, height / 1080.0)
+        ss = 2
+        k = s * sc * ss
+        diam_ss = max(48, int(round(148 * k)))
+        inset_ss = max(4, int(round(8 * k)))
+        f_num = _load_font("mono_bold", max(14, int(round(46 * k))))
+        f_lbl = _load_font("sans_bold", max(8, int(round(12.5 * k))))
+        lbl_track = 0.14 * 12.5 * k
+        glow_r = max(2.0, 5.5 * k)
+
+        sprites: list[tuple[tuple[str, str], Image.Image, float, float, float, float, float]] = []
+        for ch in "0123456789":
+            sprites.append((("dim", ch), *_render_glyph_sprite(ch, f_num, COL_TEXT_DIM, ss=ss)))
+            sprites.append((("norm", ch), *_render_glyph_sprite(ch, f_num, COL_TEXT, ss=ss)))
+            sprites.append(
+                (
+                    ("warm", ch),
+                    *_render_glyph_sprite(
+                        ch, f_num, COL_TEXT, ss=ss, glow_fill=(255, 175, 55, 135), glow_radius_ss=glow_r
+                    ),
+                )
+            )
+            sprites.append(
+                (
+                    ("hot", ch),
+                    *_render_glyph_sprite(
+                        ch,
+                        f_num,
+                        (255, 244, 224, 255),
+                        ss=ss,
+                        glow_fill=(255, 175, 55, 195),
+                        glow_radius_ss=glow_r,
+                    ),
+                )
+            )
+
+        # Pre-render "BOOST" micro-label (muted and amber-hi variants)
+        probe = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+        lw, lh, _, lt = _text_size(probe, "BOOST", f_lbl, tracking=lbl_track)
+        lpad = 4
+        lcw = int(math.ceil(lw + 2 * lpad))
+        lch = int(math.ceil(lh + 2 * lpad))
+        lcw += lcw % ss
+        lch += lch % ss
+        for style_name, lcol in (("lbl_norm", COL_TEXT_MUTE), ("lbl_hot", COL_AMBER_HI)):
+            limg = Image.new("RGBA", (lcw, lch), (0, 0, 0, 0))
+            _draw_tracked_text(ImageDraw.Draw(limg), float(lpad), float(lpad) - lt, "BOOST", f_lbl, lcol, tracking=lbl_track)
+            l1x = limg.resize((max(1, lcw // ss), max(1, lch // ss)), Image.Resampling.LANCZOS)
+            sprites.append(
+                (
+                    (style_name, "BOOST"),
+                    l1x,
+                    lpad / float(ss),
+                    lpad / float(ss),
+                    lw / float(ss),
+                    lh / float(ss),
+                    lw / float(ss),
+                )
+            )
+
+        tex, aw, ah, glyphs = _pack_glyph_atlas(self.ctx, sprites)
+        inv_ss = 1.0 / float(ss)
+        self._boost_atlas.key = key
+        self._boost_atlas.tex = tex
+        self._boost_atlas.w = aw
+        self._boost_atlas.h = ah
+        self._boost_atlas.glyphs = glyphs
+        self._boost_atlas.meta = {
+            "diam": float(diam_ss // ss),
+            "num_cy_off": (-5.0 * k) * inv_ss,
+            "lbl_cy": (diam_ss - inset_ss - lh * 0.5 - 3.0 * k) * inv_ss,
+        }
+        self.pil_rebuilds += 1
+
     def render_boost(
         self,
         target: Any,
@@ -823,15 +1283,11 @@ class AgudoBroadcastHUD:
         *,
         boost_scale: float = 1.55,
     ) -> float:
-        """Render the GPU HDR glowing boost gauge + crisp numeral overlay; return horizontal center x."""
+        """Render the GPU HDR glowing boost gauge + zero-rebuild GPU digit atlas; return horizontal center x."""
         sc = self._clamp_boost_scale(boost_scale)
-        scale_q = int(round(sc * 100.0))
         boost_clamped = max(0.0, min(100.0, float(boost_amount)))
         b_int = int(round(boost_clamped))
-        key = (b_int, height, scale_q)
-        if self._q_boost.key != key:
-            img, pad = self.build_boost_text_image(b_int, height, boost_scale=sc)
-            self._upload_image(self._q_boost, key, img, pad_px=pad)
+        self._ensure_boost_atlas(height, sc)
 
         # Ensure watermark metrics for exact vertical clearance directly above the scaled Agudo mark
         _wm_w, wm_h = self._ensure_watermark(height, boost_scale=sc)
@@ -840,7 +1296,7 @@ class AgudoBroadcastHUD:
         wm_margin_b = round(16.0 * s)
         gap_y = round(10.0 * s * (0.6 + 0.4 * sc))
         margin_b = wm_margin_b + wm_h + gap_y
-        diam = float(self._q_boost.w)
+        diam = float(self._boost_atlas.meta["diam"])
         x = width - margin_r - diam
         y = height - margin_b - diam
         cx = x + diam * 0.5
@@ -861,9 +1317,9 @@ class AgudoBroadcastHUD:
             ],
             dtype="f4",
         )
-        ortho = Matrix44.orthogonal_projection(0.0, float(width), float(height), 0.0, -1.0, 1.0)
+        self.vbo.orphan()
         self.vbo.write(verts.tobytes())
-        self._boost_prog["m_vp"].write(ortho.astype("f4"))
+        self._boost_prog["m_vp"].write(self._get_ortho_bytes(width, height))
         self._boost_prog["u_fill"].value = boost_clamped / 100.0
         target.use()
         self.ctx.disable(moderngl.DEPTH_TEST)
@@ -872,8 +1328,32 @@ class AgudoBroadcastHUD:
         self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
         self._boost_vao.render(moderngl.TRIANGLES, vertices=6)
 
-        # 2) Composite crisp supersampled numeral + BOOST label on top
-        self._draw_slot(self._q_boost, target, width, height, x, y)
+        # 2) Composite GPU-atlas numerals + 'BOOST' label in ONE draw call (zero PIL work!)
+        if self._boost_atlas.tex is not None:
+            if b_int <= 0:
+                num_style = "dim"
+            elif b_int >= 90:
+                num_style = "hot"
+            elif b_int >= 75:
+                num_style = "warm"
+            else:
+                num_style = "norm"
+            quads = self._layout_atlas_string(
+                self._boost_atlas,
+                num_style,
+                str(b_int),
+                cx,
+                cy + float(self._boost_atlas.meta["num_cy_off"]),
+                align="center",
+            )
+            lbl_style = "lbl_hot" if b_int >= 85 else "lbl_norm"
+            lbl_entry = self._boost_atlas.glyphs.get((lbl_style, "BOOST"))
+            if lbl_entry is not None:
+                u0, v0, u1, v1, dw, dh, px, py, vw, vh, _adv = lbl_entry
+                lx = cx - vw * 0.5 - px
+                ly = y + float(self._boost_atlas.meta["lbl_cy"]) - vh * 0.5 - py
+                quads.append((lx, ly, lx + dw, ly + dh, u0, v0, u1, v1))
+            self._draw_quads_tex(self._boost_atlas.tex, target, width, height, quads)
         return cx
 
     # ------------------------------------------------------------------ #
@@ -1088,19 +1568,28 @@ class AgudoBroadcastHUD:
             int(stats.get("shots", 0)),
         )
         key = (spectated, name, team, steps, elo, category, st_key, show_assists, height, scale_q)
-        if self._q_player.key != key:
+        slot = self._player_cache.get(key)
+        if slot is None:
+            if len(self._player_cache) >= self._MAX_PLAYER_CACHE:
+                old_k = next(iter(self._player_cache))
+                self._player_cache.pop(old_k).release()
+            slot = _CachedQuad()
             img, pad = self.build_player_card_image(
                 name, team, steps, elo, category, stats, show_assists, height, hud_scale=sc
             )
-            self._upload_image(self._q_player, key, img, pad_px=pad)
+            self._upload_image(slot, key, img, pad_px=pad)
+            self._player_cache[key] = slot
+        else:
+            # Refresh LRU recency in O(1)
+            self._player_cache[key] = self._player_cache.pop(key)
 
         s = max(0.55, height / 1080.0)
         margin_l = round(36.0 * s)
         margin_b = round(24.0 * s)
-        vis_h = self._q_player.h - 2 * self._q_player.pad
+        vis_h = slot.h - 2 * slot.pad
         x = float(margin_l)
         y = float(height - margin_b - vis_h)
-        self._draw_slot(self._q_player, target, width, height, x, y)
+        self._draw_slot(slot, target, width, height, x, y)
 
     # ------------------------------------------------------------------ #
     # 5. Goal & Kickoff / Status Banners (Center-Upper, 28% from top)    #
@@ -1286,12 +1775,20 @@ class AgudoBroadcastHUD:
         sc = self._clamp_hud_scale(hud_scale)
         scale_q = int(round(sc * 100.0))
         key = (str(text), height, scale_q)
-        if self._q_status.key != key:
+        slot = self._status_cache.get(key)
+        if slot is None:
+            if len(self._status_cache) >= 16:
+                old_k = next(iter(self._status_cache))
+                self._status_cache.pop(old_k).release()
+            slot = _CachedQuad()
             img, pad = self.build_status_banner_image(str(text), height, hud_scale=sc)
-            self._upload_image(self._q_status, key, img, pad_px=pad)
+            self._upload_image(slot, key, img, pad_px=pad)
+            self._status_cache[key] = slot
+        else:
+            self._status_cache[key] = self._status_cache.pop(key)
 
-        vis_w = self._q_status.w - 2 * self._q_status.pad
-        vis_h = self._q_status.h - 2 * self._q_status.pad
+        vis_w = slot.w - 2 * slot.pad
+        vis_h = slot.h - 2 * slot.pad
         x = (width - vis_w) * 0.5
         y = height * 0.28 - vis_h * 0.5
-        self._draw_slot(self._q_status, target, width, height, x, y)
+        self._draw_slot(slot, target, width, height, x, y)
