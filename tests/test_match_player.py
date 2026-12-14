@@ -1293,6 +1293,29 @@ def test_optical_dof_and_engine_block_continuity():
         for _ in range(42):
             _, _, gp_vf_wide, _ = r._compute_field_camera(st, 1.0, "goal_post_orange_r", 1.0 / 60.0)
         assert gp_vf_wide >= gp_vf1 + 8.5, f"Expected +10 deg pre-goal widen, got {gp_vf1:.1f} -> {gp_vf_wide:.1f}"
+
+        # Part 1 (Energy/Attention) + Part 3 (Lookahead Rack-Focus Handover):
+        # a) Booming ball with idle car -> ball dominates focus
+        r.set_camera_mode("boost_blue_r")
+        _sm.director_lookahead = {"t": 10.0, "upcoming_touches": []}
+        st.ball_state.prev_pos = st.ball_state.next_pos = Vector3((0.0, 0.0, 350.0), dtype="f4")
+        st.ball_state.prev_vel = st.ball_state.next_vel = Vector3((0.0, 1900.0, 100.0), dtype="f4")
+        c0.phys.prev_pos = c0.phys.next_pos = Vector3((1800.0, -500.0, 17.0), dtype="f4")
+        c0.phys.prev_vel = c0.phys.next_vel = Vector3((0.0, 50.0, 0.0), dtype="f4")
+        c0.is_boosting = False
+        _subj_b, _li_b, w_car_boom, rack_boom = r._resolve_story_focus(st, 1.0)
+        assert w_car_boom < 0.45 and rack_boom == 0.0
+
+        # b) Slow wall-setup ball + boosting rushing next-touch car -> car dominates focus & pre-cut rack hits ~1.0!
+        st.ball_state.prev_vel = st.ball_state.next_vel = Vector3((0.0, 140.0, 0.0), dtype="f4")
+        c0.phys.prev_pos = c0.phys.next_pos = Vector3((-1600.0, -400.0, 17.0), dtype="f4")
+        c0.phys.prev_vel = c0.phys.next_vel = Vector3((1550.0, 380.0, 0.0), dtype="f4")
+        c0.is_boosting = True
+        r._dir_field_since_t = _sm.sim_now() - 2.30  # ~0.10s before dwell exit -> rack-focus handover!
+        _sm.director_lookahead = {"t": 10.0, "upcoming_touches": [(10.45, (0,))]}
+        subj_c, lead_c, w_car_rush, rack_rush = r._resolve_story_focus(st, 1.0)
+        assert lead_c == 0 and w_car_rush >= 0.85 and rack_rush >= 0.85
+        assert (subj_c - c0.phys.next_pos).length < 250.0
     finally:
         _sm.director_lookahead = prev_lk
 

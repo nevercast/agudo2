@@ -2653,6 +2653,101 @@ class RSVRenderer:
             cam_dir = safe_normalize(target - cam_pos)
             return cam_pos, cam_dir
 
+    def _resolve_story_focus(self, state, interp_ratio) -> tuple[Vector3, int, float, float]:
+        """Part 1 (Energy & Attention weighting) + Part 3 (Lookahead Rack-Focus Handover).
+
+        Returns ``(focus_subject_pos, lead_car_idx, w_car, rack_alpha)`` where:
+          - ``w_car`` in [0, 1] is how strongly focus/attention favors the lead car over the ball
+          - ``rack_alpha`` in [0, 1] is the pre-cut rack-focus ramp (~0.95s before cutting to next-touch car)
+        """
+        ball_pos = state.ball_state.get_pos(interp_ratio)
+        ball_vel = state.ball_state.get_vel(interp_ratio)
+        b_spd = float(ball_vel.length)
+        bx, by, bz = float(ball_pos[0]), float(ball_pos[1]), float(ball_pos[2])
+
+        # Ball kinetic / threat energy (booming shots dominate; slow wall setups yield attention to the rushing car!)
+        e_ball = 0.22 + 0.95 * min(1.6, (b_spd / 1350.0) ** 1.15)
+        if abs(by) > 3600.0 and ((by > 0.0 and float(ball_vel[1]) > 350.0) or (by < 0.0 and float(ball_vel[1]) < -350.0)):
+            e_ball += 0.45
+        if bz > 350.0 and b_spd > 650.0:
+            e_ball += 0.22
+
+        # Resolve imminent next toucher from Auto Director lookahead
+        look = getattr(state_manager, "director_lookahead", None)
+        next_toucher = -1
+        next_touch_dt = 99.0
+        n_cars = len(state.car_states)
+        if isinstance(look, dict):
+            up = look.get("upcoming_touches") or ()
+            if up:
+                t0, cars0 = up[0]
+                dt0 = float(t0) - float(look.get("t", 0.0))
+                if -0.05 <= dt0 <= 3.2:
+                    for ci in cars0:
+                        if 0 <= ci < n_cars and not state.car_states[ci].is_demoed:
+                            next_toucher = int(ci)
+                            next_touch_dt = max(0.0, dt0)
+                            break
+
+        # Score each active car by physical energy, closing velocity onto the ball, and upcoming touch agency
+        lead_idx = -1
+        lead_e = 0.0
+        lead_pos: Vector3 | None = None
+        car_energies: dict[int, float] = {}
+        for i, cs in enumerate(state.car_states):
+            if cs.is_demoed:
+                continue
+            cp = cs.phys.get_pos(interp_ratio)
+            cv = cs.phys.get_vel(interp_ratio)
+            to_b = ball_pos - cp
+            d_cb = float(to_b.length)
+            if d_cb > 3800.0 and i != next_toucher:
+                continue
+            c_spd = float(cv.length)
+            v_close = float(cv[0] * to_b[0] + cv[1] * to_b[1] + cv[2] * to_b[2]) / max(d_cb, 1.0)
+            prox = max(0.22, 1.0 - d_cb / 3900.0)
+            spd_term = 0.65 * min(1.6, c_spd / 1350.0) + (0.48 if cs.is_boosting else 0.0)
+            close_term = 0.85 * min(1.5, max(0.0, v_close - 180.0) / 1150.0)
+            touch_term = 0.0
+            if i == next_toucher and next_touch_dt <= 2.6:
+                touch_term = 1.05 * (1.0 - 0.35 * (next_touch_dt / 2.6))
+            ec = prox * (spd_term + close_term + touch_term)
+            car_energies[i] = ec
+            if ec > lead_e:
+                lead_e = ec
+                lead_idx = i
+                lead_pos = cp
+        self._story_car_energies = car_energies
+
+        # Part 3: Lookahead Rack-Focus Handover (~0.95s before Auto Director cuts from stadium cam to next_toucher)
+        rack_alpha = 0.0
+        if next_toucher >= 0 and self.camera_preset is not None and not _is_goal_cam(self.camera_preset):
+            now = state_manager.sim_now()
+            field_elapsed = max(0.0, now - float(getattr(self, "_dir_field_since_t", now)))
+            t_until_dwell = max(0.0, 2.40 - field_elapsed)
+            t_until_touch_win = max(0.0, next_touch_dt - 1.85)
+            t_until_cut = max(t_until_dwell, t_until_touch_win)
+            # Also rack smoothly during the final ~0.95s before a solo next-touch setup even on manual stadium cams
+            t_rack = min(t_until_cut, next_touch_dt) if next_touch_dt <= 1.05 else t_until_cut
+            if t_rack <= 0.95:
+                # Smooth S-curve ramp 0.95s -> 0.10s so "here comes Orange!" sharpens cleanly before the cut
+                u = max(0.0, min(1.0, (0.95 - t_rack) / 0.85))
+                rack_alpha = u * u * (3.0 - 2.0 * u)
+                lead_idx = next_toucher
+                lead_pos = state.car_states[next_toucher].phys.get_pos(interp_ratio)
+
+        if lead_pos is None:
+            return ball_pos, -1, 0.0, 0.0
+
+        # Energy-weighted car share (ball dominates fast open clears; rushing/setup car takes focus on slow setups!)
+        w_energy = lead_e / max(e_ball + lead_e, 1e-4)
+        # Keep mild ball bias when ball is genuinely booming, let rushing car take over cleanly when car energy leads
+        if b_spd > 1300.0 and rack_alpha < 0.2:
+            w_energy = min(w_energy, 0.42)
+        w_car = max(0.0, min(1.0, max(w_energy, rack_alpha)))
+        subject = ball_pos * (1.0 - w_car) + lead_pos * w_car
+        return subject, lead_idx, w_car, rack_alpha
+
     def _field_cam_raw_aim(self, state, interp_ratio, preset_key, *, lead_vel: Vector3 | None = None):
         """Compute ideal (pos, aim_target, desired_vfov, up_vec, kind) for a stadium camera before human smoothing."""
         spec = FIELD_CAMERA_SPECS.get(preset_key, FIELD_CAMERA_SPECS["overview"])
@@ -2750,30 +2845,53 @@ class RSVRenderer:
                         des_vfov = base_vfov + 10.0
             return pos, target, des_vfov, up_vec, kind
 
-        # Overview / boost_mid / boost_corner: story-subject screen-space framing solver!
+        # Overview / boost_mid / boost_corner: story-subject screen-space framing + energy/attention weighting!
         # Identify the 2-3 story subjects (ball + closest attacker + defender/contestant + goalmouth anchor on attacks)
-        # and solve the real broadcast telephoto FOV (~13-60 deg) so the story fills ~45-60% of the frame!
+        # and weight aim by real kinetic energy / setup intent while keeping all story subjects cleanly in frame!
         aim_ball = ball_pos + lead
+        _story_subj, focus_car_idx, w_car_attn, _rack_a = self._resolve_story_focus(state, interp_ratio)
         near_cars = []
-        for cs in state.car_states:
+        for ci, cs in enumerate(state.car_states):
             if cs.is_demoed:
                 continue
             cp = cs.phys.get_pos(interp_ratio)
             dc = (cp - ball_pos).length
-            if dc < 2600.0:
-                near_cars.append((dc, int(cs.team_num), cp))
+            if dc < 2600.0 or (ci == focus_car_idx and dc < 3400.0):
+                near_cars.append((dc, int(cs.team_num), cp, ci))
         near_cars.sort(key=lambda item: item[0])
 
-        # Select up to 2 key contesting cars (prefer 1 from each team -> duel/kickoff/save story!)
+        # Select up to 2 key contesting cars (prefer the high-energy/focus attacker + closest opposing challenger!)
         story_cars: list[Vector3] = []
-        if near_cars and near_cars[0][0] < 2200.0:
+        story_car_ids: list[int] = []
+        focus_car_pos: Vector3 | None = None
+        if focus_car_idx >= 0 and focus_car_idx < len(state.car_states) and not state.car_states[focus_car_idx].is_demoed:
+            fcp = state.car_states[focus_car_idx].phys.get_pos(interp_ratio)
+            if (fcp - ball_pos).length < 3400.0:
+                focus_car_pos = fcp
+        if focus_car_pos is not None:
+            story_cars.append(focus_car_pos)
+            story_car_ids.append(focus_car_idx)
+            ft0 = int(state.car_states[focus_car_idx].team_num)
+            opp_item = next((c for c in near_cars if c[3] != focus_car_idx and c[1] != ft0 and c[0] < 2500.0), None)
+            if opp_item is not None:
+                story_cars.append(opp_item[2])
+                story_car_ids.append(opp_item[3])
+            else:
+                other_item = next((c for c in near_cars if c[3] != focus_car_idx and c[0] < 1350.0), None)
+                if other_item is not None:
+                    story_cars.append(other_item[2])
+                    story_car_ids.append(other_item[3])
+        elif near_cars and near_cars[0][0] < 2200.0:
             story_cars.append(near_cars[0][2])
+            story_car_ids.append(near_cars[0][3])
             t0 = near_cars[0][1]
-            opp_car = next((c[2] for c in near_cars[1:] if c[1] != t0 and c[0] < 2500.0), None)
-            if opp_car is not None:
-                story_cars.append(opp_car)
+            opp_item = next((c for c in near_cars[1:] if c[1] != t0 and c[0] < 2500.0), None)
+            if opp_item is not None:
+                story_cars.append(opp_item[2])
+                story_car_ids.append(opp_item[3])
             elif len(near_cars) > 1 and near_cars[1][0] < 1350.0:
                 story_cars.append(near_cars[1][2])
+                story_car_ids.append(near_cars[1][3])
 
         # Goalmouth emotional anchor ONLY when play is genuinely threatening the goalmouth (never on wide aerials!)
         goal_anchor: Vector3 | None = None
@@ -2782,18 +2900,25 @@ class RSVRenderer:
             gx_a = max(-580.0, min(580.0, float(ball_pos[0]) * 0.50))
             goal_anchor = Vector3((gx_a, gy_a, 220.0))
 
-        # Weighted aim centroid across the 2-3 story subjects
+        # Energy-weighted aim midpoint across all active actors [ball, car_0, car_1] (higher-energy actor pulls harder!)
+        car_w = min(0.56, 0.20 + 0.36 * w_car_attn)
+        energies_map = getattr(self, "_story_car_energies", {})
         if len(story_cars) == 2:
-            car_avg = story_cars[0] * 0.55 + story_cars[1] * 0.45
+            e0 = max(0.15, float(energies_map.get(story_car_ids[0], 0.5)))
+            e1 = max(0.15, float(energies_map.get(story_car_ids[1], 0.3)))
+            w0 = e0 / (e0 + e1)
+            car_avg = story_cars[0] * w0 + story_cars[1] * (1.0 - w0)
             if goal_anchor is not None:
-                target = aim_ball * 0.62 + car_avg * 0.26 + goal_anchor * 0.12
+                bw = max(0.32, 0.88 - car_w)
+                target = aim_ball * bw + car_avg * car_w + goal_anchor * (1.0 - bw - car_w)
             else:
-                target = aim_ball * 0.70 + car_avg * 0.30
+                target = aim_ball * (1.0 - car_w) + car_avg * car_w
         elif len(story_cars) == 1:
             if goal_anchor is not None:
-                target = aim_ball * 0.66 + story_cars[0] * 0.22 + goal_anchor * 0.12
+                bw = max(0.32, 0.88 - car_w)
+                target = aim_ball * bw + story_cars[0] * car_w + goal_anchor * (1.0 - bw - car_w)
             else:
-                target = aim_ball * 0.76 + story_cars[0] * 0.24
+                target = aim_ball * (1.0 - car_w) + story_cars[0] * car_w
         else:
             target = (aim_ball * 0.85 + goal_anchor * 0.15) if goal_anchor is not None else aim_ball
 
@@ -3675,9 +3800,12 @@ class RSVRenderer:
             self._dof_last_cam_key = (preset, int(getattr(self, "spectate_idx", -1)))
             return
 
-        # Compute real world subject position: blend ball + closest active contesting car (or scorer on celebration)
+        # Compute world focus subject: scorer on celebration, else Part 1 (Energy/Attention) + Part 3 (Rack-Focus Handover)
+        # Tight shallow optical DoF is strictly preserved (NO dynamic iris flattening!)
         ball_pos = state.ball_state.get_pos(interp_ratio)
         subject = ball_pos
+        rack_alpha = 0.0
+        w_car = 0.0
         cel_w = float(getattr(self, "_cel_w", 0.0))
         if cel_w > 0.25:
             si = int(getattr(self, "_dir_goal_scorer_idx", -1))
@@ -3686,18 +3814,7 @@ class RSVRenderer:
             elif getattr(self, "_cel_last", None) is not None:
                 subject = Vector3(self._cel_last)
         elif state.car_states:
-            best_d = 1800.0
-            best_cp = None
-            for cs in state.car_states:
-                if cs.is_demoed:
-                    continue
-                cp = cs.phys.get_pos(interp_ratio)
-                d = (cp - ball_pos).length
-                if d < best_d:
-                    best_d = d
-                    best_cp = cp
-            if best_cp is not None:
-                subject = ball_pos * 0.78 + best_cp * 0.22
+            subject, _lead_ci, w_car, rack_alpha = self._resolve_story_focus(state, interp_ratio)
 
         cam_pos_v = Vector3(camera_pos)
         cam_fwd = safe_normalize(Vector3(camera_target_pos) - cam_pos_v)
@@ -3711,7 +3828,9 @@ class RSVRenderer:
             self._dof_focus_dist = raw_focus
             self._dof_last_cam_key = cam_key
         else:
-            alpha = 1.0 - math.exp(-float(delta_time) / 0.22)
+            # Snappier cinema focus pull (tau=0.14s) during active rack-focus handovers so the car sharpens cleanly!
+            tau_f = 0.14 if (rack_alpha > 0.15 or w_car > 0.65) else 0.22
+            alpha = 1.0 - math.exp(-float(delta_time) / tau_f)
             self._dof_focus_dist = float(self._dof_focus_dist + (raw_focus - self._dof_focus_dist) * alpha)
 
         tele = max(0.0, min(1.0, (focal_mm - 18.0) / 28.0))
