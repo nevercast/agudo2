@@ -536,6 +536,7 @@ class ArenaPolicyRouter:
         vram_cache_max_entries: int = 48,
         cache_device: str = "auto",
         group_team_sizes: list[int] | None = None,
+        group_orange_team_sizes: list[int] | None = None,
         group_arenas: list[int] | None = None,
         repo_root: str | Path = ".",
         infer_stream: torch.cuda.Stream | None = None,
@@ -547,6 +548,19 @@ class ArenaPolicyRouter:
             else [int(team_size)] * int(num_groups)
         )
         self.num_groups = len(self.group_team_sizes)
+        self.group_orange_team_sizes = (
+            [int(ts) for ts in group_orange_team_sizes]
+            if group_orange_team_sizes is not None
+            else list(self.group_team_sizes)
+        )
+        if len(self.group_orange_team_sizes) != self.num_groups:
+            raise ValueError(
+                f"group_orange_team_sizes length ({len(self.group_orange_team_sizes)}) "
+                f"!= group_team_sizes length ({self.num_groups})"
+            )
+        self.group_is_asymmetric = [
+            nb != no for nb, no in zip(self.group_team_sizes, self.group_orange_team_sizes)
+        ]
         self.group_arenas = (
             [int(a) for a in group_arenas]
             if group_arenas is not None
@@ -560,7 +574,9 @@ class ArenaPolicyRouter:
         # Preserve backward-compatible scalar attributes (for uniform configs/tests)
         self.arenas_per_group = self.group_arenas[0]
         self.team_size = self.group_team_sizes[0]
-        self.group_players_per_arena = [2 * ts for ts in self.group_team_sizes]
+        self.group_players_per_arena = [
+            nb + no for nb, no in zip(self.group_team_sizes, self.group_orange_team_sizes)
+        ]
         self.group_players = [a * ppa for a, ppa in zip(self.group_arenas, self.group_players_per_arena)]
         self.group_offsets: list[int] = []
         off = 0
@@ -603,7 +619,8 @@ class ArenaPolicyRouter:
         self.rng = random.Random(seed)
 
         self.group_n_mirror = [
-            max(0, min(a, int(round(a * self.mirror_fraction)))) for a in self.group_arenas
+            0 if asym else max(0, min(a, int(round(a * self.mirror_fraction))))
+            for a, asym in zip(self.group_arenas, self.group_is_asymmetric)
         ]
         self.group_n_zoo = [a - m for a, m in zip(self.group_arenas, self.group_n_mirror)]
         self.n_mirror_arenas = self.group_n_mirror[0]
@@ -611,8 +628,9 @@ class ArenaPolicyRouter:
         # Default per-slot capacity sized for full multi-mode selection so unified CUDA graphs
         # never reallocate or recapture as PFSP draws vary across modes.
         self._default_unified_slot_cap = sum(
-            ((z + max(1, min(self.max_active_opponents, z)) - 1) // max(1, min(self.max_active_opponents, z))) * ts
-            for z, ts in zip(self.group_n_zoo, self.group_team_sizes)
+            ((z + max(1, min(self.max_active_opponents, z)) - 1) // max(1, min(self.max_active_opponents, z)))
+            * max(nb, no)
+            for z, nb, no in zip(self.group_n_zoo, self.group_team_sizes, self.group_orange_team_sizes)
             if z > 0
         )
 
@@ -761,15 +779,16 @@ class ArenaPolicyRouter:
             if not occ:
                 continue
             g_off = self.group_offsets[g]
-            ts = self.group_team_sizes[g]
+            nb = self.group_team_sizes[g]
+            asym = self.group_is_asymmetric[g]
             ppa = self.group_players_per_arena[g]
             for a in occ:
                 a_off = g_off + a * ppa
-                opp_is_orange = (a % 2 == 0)
+                opp_is_orange = True if asym else (a % 2 == 0)
                 if opp_is_orange:
-                    mask[a_off + ts : a_off + ppa] = False
+                    mask[a_off + nb : a_off + ppa] = False
                 else:
-                    mask[a_off : a_off + ts] = False
+                    mask[a_off : a_off + nb] = False
         return mask
 
     def _is_bmm_eligible(self, cfg: ModelConfig) -> bool:
@@ -921,10 +940,10 @@ class ArenaPolicyRouter:
 
         neural_kinds = {"historical", "seed", "exploiter", "milestone"}
 
-        # Sample once per distinct team_size so homogeneous groups share the same PFSP draw
+        # Sample once per distinct opponent team_size (orange team size) so homogeneous groups share the same PFSP draw
         sampled_neural_by_ts: dict[int, list[ZooEntry]] = {}
         sampled_ext_by_ts: dict[int, list[ZooEntry]] = {}
-        for ts in sorted(set(self.group_team_sizes)):
+        for ts in sorted(set(self.group_orange_team_sizes)):
             sampled_neural_by_ts[ts] = zoo.sample_pfsp(
                 self.max_active_opponents,
                 mode=pfsp_mode,
@@ -977,12 +996,14 @@ class ArenaPolicyRouter:
             n_zoo = self.group_n_zoo[g]
             if n_zoo <= 0:
                 continue
-            ts = self.group_team_sizes[g]
+            nb = self.group_team_sizes[g]
+            no = self.group_orange_team_sizes[g]
+            asym = self.group_is_asymmetric[g]
             ppa = self.group_players_per_arena[g]
             g_off = self.group_offsets[g]
             n_mirror = self.group_n_mirror[g]
-            neural_entries = sampled_neural_by_ts[ts]
-            ext_entries = sampled_ext_by_ts[ts]
+            neural_entries = sampled_neural_by_ts[no]
+            ext_entries = [] if asym else sampled_ext_by_ts[no]
 
             n_ext_arenas = 0
             if ext_entries and self.external_arena_fraction > 0.0:
@@ -1003,13 +1024,13 @@ class ArenaPolicyRouter:
                     occupied_per_group[g].add(a)
                     slot_k = idx_z % k_act
                     a_off = a * ppa
-                    opp_is_orange = (a % 2 == 0)
+                    opp_is_orange = True if asym else (a % 2 == 0)
                     if opp_is_orange:
-                        per_slot_idxs[slot_k].extend(range(a_off + ts, a_off + ppa))
+                        per_slot_idxs[slot_k].extend(range(a_off + nb, a_off + ppa))
                         per_slot_probes[slot_k].append(a_off)
                     else:
-                        per_slot_idxs[slot_k].extend(range(a_off, a_off + ts))
-                        per_slot_probes[slot_k].append(a_off + ts)
+                        per_slot_idxs[slot_k].extend(range(a_off, a_off + nb))
+                        per_slot_probes[slot_k].append(a_off + nb)
 
                 for slot_k, entry in enumerate(neural_entries):
                     if not per_slot_idxs[slot_k]:
@@ -1030,15 +1051,15 @@ class ArenaPolicyRouter:
                     occupied_per_group[g].add(a)
                     slot_k = idx_e % k_ext
                     a_off = a * ppa
-                    opp_is_orange = (a % 2 == 0)
+                    opp_is_orange = True if asym else (a % 2 == 0)
                     if opp_is_orange:
-                        for lp in range(ts, ppa):
+                        for lp in range(nb, ppa):
                             per_ext_assign[slot_k].append((a, lp, a_off + lp))
                         per_ext_probes[slot_k].append(a_off)
                     else:
-                        for lp in range(0, ts):
+                        for lp in range(0, nb):
                             per_ext_assign[slot_k].append((a, lp, a_off + lp))
-                        per_ext_probes[slot_k].append(a_off + ts)
+                        per_ext_probes[slot_k].append(a_off + nb)
 
                 for slot_k, entry in enumerate(ext_entries):
                     if not per_ext_assign[slot_k]:

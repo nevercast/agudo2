@@ -56,11 +56,13 @@ def _resolve_curriculum_for_group(
     cfg: TrainConfig,
     *,
     team_size: int,
+    orange_team_size: int | None = None,
     bank_path: str | None,
     kickoff_weight_override: float | None = None,
     preloaded_snapshots: list[ArenaSnapshot] | None = None,
 ) -> tuple[list[float], list[ArenaSnapshot], dict[str, Any]]:
     """Validate and resolve per-group setter weights + optional mined snapshot bank."""
+    orange_ts = int(team_size if orange_team_size is None else orange_team_size)
     cc = cfg.curriculum
     has_snaps = bool(preloaded_snapshots) or bool(bank_path)
     if kickoff_weight_override is not None:
@@ -101,11 +103,11 @@ def _resolve_curriculum_for_group(
         if not snapshots:
             raise ValueError(f"Loaded snapshot bank is empty: {bank_path}")
         matching = [
-            s for s in snapshots if s.num_blue == team_size and s.num_orange == team_size
+            s for s in snapshots if s.num_blue == team_size and s.num_orange == orange_ts
         ]
         if not matching:
             raise ValueError(
-                f"Snapshot bank {bank_path} has 0 snapshots matching team_size={team_size}"
+                f"Snapshot bank {bank_path} has 0 snapshots matching {team_size}v{orange_ts}"
             )
         if cc.max_ball_z is not None:
             z_cap = float(cc.max_ball_z)
@@ -191,6 +193,7 @@ def _resolve_group_threads(
     cfg: TrainConfig,
     group_team_sizes: list[int],
     group_num_arenas: list[int],
+    group_orange_team_sizes: list[int] | None = None,
 ) -> list[int]:
     """Allocate CPU worker threads across SimGroups so `all_par` saturates all vCPUs evenly.
 
@@ -213,8 +216,11 @@ def _resolve_group_threads(
     if cpu_cnt <= n_groups:
         return [1] * n_groups
 
+    orange_sizes = (
+        group_orange_team_sizes if group_orange_team_sizes is not None else group_team_sizes
+    )
     weights = [
-        float(group_num_arenas[g] * (2 * group_team_sizes[g]) + 2 * group_num_arenas[g])
+        float(group_num_arenas[g] * (group_team_sizes[g] + orange_sizes[g]) + 2 * group_num_arenas[g])
         for g in range(n_groups)
     ]
     total_w = sum(weights)
@@ -572,6 +578,15 @@ class AsyncPPORunner:
             self.group_team_sizes = [int(cfg.sim.team_size)] * self.num_groups
         assert self.num_groups >= 1
 
+        if cfg.sim.group_orange_team_sizes is not None:
+            self.group_orange_team_sizes = [int(ts) for ts in cfg.sim.group_orange_team_sizes]
+            if len(self.group_orange_team_sizes) != self.num_groups:
+                raise ValueError(
+                    f"sim.group_orange_team_sizes length ({len(self.group_orange_team_sizes)}) != num_groups ({self.num_groups})"
+                )
+        else:
+            self.group_orange_team_sizes = list(self.group_team_sizes)
+
         if cfg.sim.group_num_arenas is not None:
             self.group_num_arenas = [int(a) for a in cfg.sim.group_num_arenas]
             if len(self.group_num_arenas) != self.num_groups:
@@ -644,7 +659,7 @@ class AsyncPPORunner:
                 self.sfl_manager.build_uniform_static_pool(g) for g in range(self.num_groups)
             ]
             mode_desc = ", ".join(
-                f"{self.group_team_sizes[g]}v{self.group_team_sizes[g]}:{len(self.sfl_manager.group_buckets[g])}b/{len(preloaded_per_group[g] or [])}s"
+                f"{self.group_team_sizes[g]}v{self.group_orange_team_sizes[g]}:{len(self.sfl_manager.group_buckets[g])}b/{len(preloaded_per_group[g] or [])}s"
                 for g in range(self.num_groups)
             )
             print(
@@ -660,6 +675,7 @@ class AsyncPPORunner:
             _resolve_curriculum_for_group(
                 cfg,
                 team_size=self.group_team_sizes[g],
+                orange_team_size=self.group_orange_team_sizes[g],
                 bank_path=None if preloaded_per_group[g] is not None else group_banks[g],
                 kickoff_weight_override=group_ko[g],
                 preloaded_snapshots=preloaded_per_group[g],
@@ -683,7 +699,10 @@ class AsyncPPORunner:
         self.curriculum_bank_meta = group_curricula[0][2]
 
         self.group_num_threads = _resolve_group_threads(
-            cfg, self.group_team_sizes, self.group_num_arenas
+            cfg,
+            self.group_team_sizes,
+            self.group_num_arenas,
+            self.group_orange_team_sizes,
         )
 
         group_subgame_caps: list[float] | None = None
@@ -721,6 +740,8 @@ class AsyncPPORunner:
             grp, buf = make_sim_group(
                 num_arenas=self.group_num_arenas[g],
                 team_size=self.group_team_sizes[g],
+                blue_team_size=self.group_team_sizes[g],
+                orange_team_size=self.group_orange_team_sizes[g],
                 base_seed=cfg.seed + g * 1_000_003,
                 num_threads=g_threads,
                 tick_skip=cfg.sim.tick_skip,
@@ -1197,6 +1218,7 @@ class AsyncPPORunner:
                 arenas_per_group=self.group_num_arenas[0],
                 team_size=self.group_team_sizes[0],
                 group_team_sizes=self.group_team_sizes,
+                group_orange_team_sizes=self.group_orange_team_sizes,
                 group_arenas=self.group_num_arenas,
                 mirror_fraction=cfg.league.mirror_fraction,
                 max_active_opponents=cfg.league.max_active_opponents,
@@ -1294,16 +1316,16 @@ class AsyncPPORunner:
         # RolloutSlot is already pre-filtered to active trained players -> learner needs zero mask copy!
         self._slot_train_masks[slot_idx] = None
         # Compute contiguous per-mode player slices for optional per-mode advantage normalization
-        raw_mode_ranges: list[tuple[int, int, int]] = []
+        raw_mode_ranges: list[tuple[tuple[int, int], int, int]] = []
         for g in range(self.num_groups):
             sl = group_train_dst[g] if group_train_dst[g] is not None else self.group_slices[g]
             if sl[1] > sl[0]:
-                ts = self.group_team_sizes[g]
-                if raw_mode_ranges and raw_mode_ranges[-1][0] == ts and raw_mode_ranges[-1][2] == sl[0]:
-                    prev_ts, prev_s, _ = raw_mode_ranges[-1]
-                    raw_mode_ranges[-1] = (prev_ts, prev_s, sl[1])
+                mode_key = (self.group_team_sizes[g], self.group_orange_team_sizes[g])
+                if raw_mode_ranges and raw_mode_ranges[-1][0] == mode_key and raw_mode_ranges[-1][2] == sl[0]:
+                    prev_key, prev_s, _ = raw_mode_ranges[-1]
+                    raw_mode_ranges[-1] = (prev_key, prev_s, sl[1])
                 else:
-                    raw_mode_ranges.append((ts, sl[0], sl[1]))
+                    raw_mode_ranges.append((mode_key, sl[0], sl[1]))
         self._slot_mode_train_slices[slot_idx] = (
             [(s, e) for _, s, e in raw_mode_ranges] if len(raw_mode_ranges) > 1 else None
         )
@@ -1584,7 +1606,7 @@ class AsyncPPORunner:
                 kind="historical",
                 added_iter=completed_iter,
                 protected_ids=active_ids,
-                supported_modes=sorted(set(self.group_team_sizes)),
+                supported_modes=sorted(set(self.group_team_sizes) | set(self.group_orange_team_sizes)),
             )
             promoted = True
         refreshed = False

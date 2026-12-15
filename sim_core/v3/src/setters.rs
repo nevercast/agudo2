@@ -114,7 +114,8 @@ impl SetterPool {
     pub fn apply_kickoff(
         arena: &mut Arena,
         ordered_car_idxs: &[usize],
-        team_size: usize,
+        num_blue: usize,
+        num_orange: usize,
         car_actually_jumped: &mut [bool],
         car_jump_times: &mut [f32],
         car_flip_times: &mut [f32],
@@ -130,38 +131,63 @@ impl SetterPool {
             order.swap(i, j);
         }
 
-        for slot in 0..team_size {
+        let seed_car = |arena: &mut Arena,
+                        car_slot_i: usize,
+                        car_idx: usize,
+                        x: f32,
+                        y: f32,
+                        yaw: f32,
+                        car_actually_jumped: &mut [bool],
+                        car_jump_times: &mut [f32],
+                        car_flip_times: &mut [f32],
+                        car_was_flipping: &mut [bool]| {
+            let phys = PhysState {
+                pos: Vec3A::new(x, y, consts::car::spawn::REST_Z),
+                rot_mat: rotator_to_rotmat(0.0, yaw, 0.0),
+                vel: Vec3A::ZERO,
+                ang_vel: Vec3A::ZERO,
+            };
+            let mut cs = CarState::from(CarCore::grounded(phys, consts::car::boost::SPAWN_AMOUNT));
+            cs.set_contact_flags(true, [false; 4]);
+            arena.reset_car_transient_contacts(car_idx);
+            arena.seed_car_state(car_idx, cs);
+            arena.set_car_controls(car_idx, CarControls::DEFAULT);
+
+            car_actually_jumped[car_slot_i] = false;
+            car_jump_times[car_slot_i] = 0.0;
+            car_flip_times[car_slot_i] = 0.0;
+            car_was_flipping[car_slot_i] = false;
+        };
+
+        for slot in 0..num_blue {
             let sp = locs[order[slot]];
-            let blue_idx = ordered_car_idxs[slot];
-            let orange_idx = ordered_car_idxs[team_size + slot];
-
-            for (car_slot_i, car_idx, x, y, yaw) in [
-                (slot, blue_idx, sp.x, sp.y, sp.yaw_ang),
-                (
-                    team_size + slot,
-                    orange_idx,
-                    -sp.x,
-                    -sp.y,
-                    sp.yaw_ang + std::f32::consts::PI,
-                ),
-            ] {
-                let phys = PhysState {
-                    pos: Vec3A::new(x, y, consts::car::spawn::REST_Z),
-                    rot_mat: rotator_to_rotmat(0.0, yaw, 0.0),
-                    vel: Vec3A::ZERO,
-                    ang_vel: Vec3A::ZERO,
-                };
-                let mut cs = CarState::from(CarCore::grounded(phys, consts::car::boost::SPAWN_AMOUNT));
-                cs.set_contact_flags(true, [false; 4]);
-                arena.reset_car_transient_contacts(car_idx);
-                arena.seed_car_state(car_idx, cs);
-                arena.set_car_controls(car_idx, CarControls::DEFAULT);
-
-                car_actually_jumped[car_slot_i] = false;
-                car_jump_times[car_slot_i] = 0.0;
-                car_flip_times[car_slot_i] = 0.0;
-                car_was_flipping[car_slot_i] = false;
-            }
+            seed_car(
+                arena,
+                slot,
+                ordered_car_idxs[slot],
+                sp.x,
+                sp.y,
+                sp.yaw_ang,
+                car_actually_jumped,
+                car_jump_times,
+                car_flip_times,
+                car_was_flipping,
+            );
+        }
+        for slot in 0..num_orange {
+            let sp = locs[order[slot]];
+            seed_car(
+                arena,
+                num_blue + slot,
+                ordered_car_idxs[num_blue + slot],
+                -sp.x,
+                -sp.y,
+                sp.yaw_ang + std::f32::consts::PI,
+                car_actually_jumped,
+                car_jump_times,
+                car_flip_times,
+                car_was_flipping,
+            );
         }
 
         let mut bs = BallState::DEFAULT;
@@ -180,7 +206,8 @@ impl SetterPool {
     pub fn apply_procedural(
         arena: &mut Arena,
         ordered_car_idxs: &[usize],
-        team_size: usize,
+        num_blue: usize,
+        num_orange: usize,
         car_actually_jumped: &mut [bool],
         car_jump_times: &mut [f32],
         car_flip_times: &mut [f32],
@@ -209,9 +236,9 @@ impl SetterPool {
         arena.set_ball_state(bs);
         arena.wake_ball();
 
-        let n_players = 2 * team_size;
+        let n_players = num_blue + num_orange;
         for (i, &car_idx) in ordered_car_idxs[..n_players].iter().enumerate() {
-            let is_blue = i < team_size;
+            let is_blue = i < num_blue;
             let y_lo = if is_blue { -4200.0 } else { -1500.0 };
             let y_hi = if is_blue { 1500.0 } else { 4200.0 };
             let phys = PhysState {
@@ -265,7 +292,8 @@ impl SetterPool {
         &self,
         arena: &mut Arena,
         ordered_car_idxs: &[usize],
-        team_size: usize,
+        num_blue: usize,
+        num_orange: usize,
         car_actually_jumped: &mut [bool],
         car_jump_times: &mut [f32],
         car_flip_times: &mut [f32],
@@ -290,13 +318,13 @@ impl SetterPool {
         if mode == SETTER_SNAPSHOT && !snaps.is_empty() {
             let idx = (rng.next_u64() % (snaps.len() as u64)) as usize;
             let mut snap = snaps[idx];
-            if usize::from(snap.num_blue) == team_size && usize::from(snap.num_orange) == team_size
+            if usize::from(snap.num_blue) == num_blue && usize::from(snap.num_orange) == num_orange
             {
                 let sym_bits = rng.next_u64();
                 if (sym_bits & 1) != 0 {
                     snap = mirror_snapshot_left_right(&snap, pad_sym);
                 }
-                if (sym_bits & 2) != 0 {
+                if num_blue == num_orange && (sym_bits & 2) != 0 {
                     snap = swap_snapshot_teams(&snap, pad_sym);
                 }
                 apply_snapshot(
@@ -318,7 +346,8 @@ impl SetterPool {
             let tick = Self::apply_procedural(
                 arena,
                 ordered_car_idxs,
-                team_size,
+                num_blue,
+                num_orange,
                 car_actually_jumped,
                 car_jump_times,
                 car_flip_times,
@@ -330,7 +359,8 @@ impl SetterPool {
             let tick = Self::apply_kickoff(
                 arena,
                 ordered_car_idxs,
-                team_size,
+                num_blue,
+                num_orange,
                 car_actually_jumped,
                 car_jump_times,
                 car_flip_times,

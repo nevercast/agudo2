@@ -125,6 +125,8 @@ class GroupBuffers:
 def make_sim_group(
     num_arenas: int,
     team_size: int = 1,
+    blue_team_size: int | None = None,
+    orange_team_size: int | None = None,
     base_seed: int = 1,
     num_threads: int = 0,
     tick_skip: int = 8,
@@ -140,9 +142,19 @@ def make_sim_group(
     use_direct_controls: bool = False,
     subgame_max_episode_seconds: float = 0.0,
 ) -> tuple[SimGroup, GroupBuffers]:
+    nb = int(team_size if blue_team_size is None else blue_team_size)
+    no = int(team_size if orange_team_size is None else orange_team_size)
     cfg = SimConfig()
     cfg.num_arenas = num_arenas
-    cfg.team_size = team_size
+    cfg.team_size = nb
+    if hasattr(cfg, "blue_team_size"):
+        cfg.blue_team_size = nb
+    if hasattr(cfg, "orange_team_size"):
+        cfg.orange_team_size = no
+    elif nb != no:
+        raise ValueError(
+            f"Asymmetric teams ({nb}v{no}) require sim_core v3 backend; active backend={BACKEND!r}"
+        )
     cfg.num_threads = num_threads
     cfg.tick_skip = tick_skip
     cfg.action_delay = action_delay

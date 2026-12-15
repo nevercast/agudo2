@@ -30,7 +30,8 @@ class SimConfig:
     num_arenas_per_group: int = 256
     num_groups: int = 2
     team_size: int = 1
-    group_team_sizes: list[int] | None = None    # Optional per-group team sizes (e.g. [1, 2, 3])
+    group_team_sizes: list[int] | None = None    # Optional per-group Blue team sizes (e.g. [1, 2, 3] or [1, 2, 3, 1, 1, 2])
+    group_orange_team_sizes: list[int] | None = None  # Optional per-group Orange team sizes (defaults to group_team_sizes; e.g. [1, 2, 3, 2, 3, 3] for 1v2/1v3/2v3)
     group_num_arenas: list[int] | None = None    # Optional per-group arena counts (e.g. [256, 128, 96])
     group_num_threads: list[int] | None = None   # Optional per-group CPU threads (auto-balanced when None)
     num_threads_per_group: int = 0

@@ -134,6 +134,10 @@ mod py_bindings {
         #[pyo3(get, set)]
         team_size: usize,
         #[pyo3(get, set)]
+        blue_team_size: usize,
+        #[pyo3(get, set)]
+        orange_team_size: usize,
+        #[pyo3(get, set)]
         num_threads: usize,
         #[pyo3(get, set)]
         tick_skip: usize,
@@ -168,6 +172,8 @@ mod py_bindings {
             Ok(Self {
                 num_arenas: d.num_arenas,
                 team_size: d.team_size,
+                blue_team_size: d.blue_team_size,
+                orange_team_size: d.orange_team_size,
                 num_threads: d.num_threads,
                 tick_skip: d.tick_skip,
                 action_delay: d.action_delay,
@@ -303,6 +309,8 @@ mod py_bindings {
             let rust_cfg = SimConfig {
                 num_arenas: config.num_arenas,
                 team_size: config.team_size,
+                blue_team_size: config.blue_team_size,
+                orange_team_size: config.orange_team_size,
                 num_threads: config.num_threads,
                 tick_skip: config.tick_skip,
                 action_delay: config.action_delay,
@@ -491,6 +499,14 @@ mod py_bindings {
         #[getter]
         fn team_size(&self) -> usize {
             self.inner.team_size()
+        }
+        #[getter]
+        fn blue_team_size(&self) -> usize {
+            self.inner.blue_team_size()
+        }
+        #[getter]
+        fn orange_team_size(&self) -> usize {
+            self.inner.orange_team_size()
         }
         #[getter]
         fn players_per_arena(&self) -> usize {
@@ -1675,6 +1691,85 @@ mod tests {
             if initial_modes[a] == SETTER_KICKOFF as u8 {
                 assert_eq!(terminals[2 * a], TERMINAL_TRUNCATED);
                 assert_eq!(setter_modes[a], SETTER_KICKOFF as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn test_simgroup_asymmetric_1v2_1v3_2v3() {
+        let dir = repo_assets_dir();
+        for (nb, no) in [(1usize, 2usize), (1, 3), (2, 3), (2, 1)] {
+            let n_arenas = 2usize;
+            let ppa = nb + no;
+            let n_players = n_arenas * ppa;
+            let mut cfg = SimConfig::default();
+            cfg.num_arenas = n_arenas;
+            cfg.team_size = nb;
+            cfg.blue_team_size = nb;
+            cfg.orange_team_size = no;
+            cfg.num_threads = 1;
+            cfg.collision_meshes_dir = dir.clone();
+
+            let mut grp = SimGroup::new(cfg, 9001).expect("SimGroup::new asymmetric failed");
+            assert_eq!(grp.blue_team_size(), nb);
+            assert_eq!(grp.orange_team_size(), no);
+            assert_eq!(grp.players_per_arena(), ppa);
+            assert_eq!(grp.num_players(), n_players);
+
+            let mut entities = vec![0.0f32; n_players * ENTITY_COUNT * ENTITY_DIM];
+            let mut entity_mask = vec![0u8; n_players * ENTITY_COUNT];
+            let mut action_mask = vec![0u8; n_players * NUM_ACTIONS_90V2];
+            let mut actions = vec![0i32; n_players];
+            let mut rewards = vec![0.0f32; n_players * 2];
+            let mut terminals = vec![0i8; n_players];
+            let mut boot_indices = vec![0i32; n_players];
+            let mut boot_entities = vec![0.0f32; n_players * ENTITY_COUNT * ENTITY_DIM];
+            let mut boot_entity_mask = vec![0u8; n_players * ENTITY_COUNT];
+            let mut setter_modes = vec![0u8; n_arenas];
+
+            let mut ptrs = GroupBufferPointers::default();
+            ptrs.set_ptrs(
+                entities.as_mut_ptr() as usize,
+                entity_mask.as_mut_ptr() as usize,
+                action_mask.as_mut_ptr() as usize,
+                actions.as_mut_ptr() as usize,
+                rewards.as_mut_ptr() as usize,
+                terminals.as_mut_ptr() as usize,
+                boot_indices.as_mut_ptr() as usize,
+                boot_entities.as_mut_ptr() as usize,
+                boot_entity_mask.as_mut_ptr() as usize,
+                0,
+                setter_modes.as_mut_ptr() as usize,
+            );
+            grp.bind_buffers(ptrs).unwrap();
+            grp.set_setter_weights(&[0.5, 0.5, 0.0]).unwrap();
+            grp.reset_all().unwrap();
+
+            for a in 0..n_arenas {
+                let base = a * ppa;
+                for b in 0..nb {
+                    let m = &entity_mask[(base + b) * ENTITY_COUNT..(base + b + 1) * ENTITY_COUNT];
+                    let tm_cnt: usize = m[2..4].iter().map(|&v| v as usize).sum();
+                    let opp_cnt: usize = m[4..7].iter().map(|&v| v as usize).sum();
+                    assert_eq!(tm_cnt, nb - 1);
+                    assert_eq!(opp_cnt, no);
+                }
+                for o in 0..no {
+                    let m = &entity_mask[(base + nb + o) * ENTITY_COUNT..(base + nb + o + 1) * ENTITY_COUNT];
+                    let tm_cnt: usize = m[2..4].iter().map(|&v| v as usize).sum();
+                    let opp_cnt: usize = m[4..7].iter().map(|&v| v as usize).sum();
+                    assert_eq!(tm_cnt, no - 1);
+                    assert_eq!(opp_cnt, nb);
+                }
+            }
+
+            for _ in 0..4 {
+                grp.step_first_half_async().unwrap();
+                grp.sync().unwrap();
+                grp.step_second_half_async().unwrap();
+                grp.sync().unwrap();
+                assert!(entities.iter().all(|v| v.is_finite()));
+                assert!(rewards.iter().all(|v| v.is_finite()));
             }
         }
     }

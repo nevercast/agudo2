@@ -91,6 +91,8 @@ fn pin_current_thread_to_core(_core_id: usize) {}
 pub struct SimConfig {
     pub num_arenas: usize,
     pub team_size: usize,
+    pub blue_team_size: usize,
+    pub orange_team_size: usize,
     pub num_threads: usize,
     pub tick_skip: usize,
     pub action_delay: usize,
@@ -105,11 +107,30 @@ pub struct SimConfig {
     pub use_direct_controls: bool,
 }
 
+impl SimConfig {
+    #[inline]
+    pub const fn resolved_team_sizes(&self) -> (usize, usize) {
+        let nb = if self.blue_team_size > 0 {
+            self.blue_team_size
+        } else {
+            self.team_size
+        };
+        let no = if self.orange_team_size > 0 {
+            self.orange_team_size
+        } else {
+            self.team_size
+        };
+        (nb, no)
+    }
+}
+
 impl Default for SimConfig {
     fn default() -> Self {
         Self {
             num_arenas: 256,
             team_size: 1,
+            blue_team_size: 0,
+            orange_team_size: 0,
             num_threads: 0,
             tick_skip: 8,
             action_delay: 7,
@@ -412,8 +433,11 @@ impl SimGroup {
         if config.num_arenas == 0 {
             return Err("SimConfig.num_arenas must be > 0".into());
         }
-        if config.team_size < 1 || config.team_size > 3 {
-            return Err("SimConfig.team_size must be 1, 2, or 3".into());
+        let (num_blue, num_orange) = config.resolved_team_sizes();
+        if num_blue < 1 || num_blue > 3 || num_orange < 1 || num_orange > 3 {
+            return Err(format!(
+                "SimConfig team sizes must be 1, 2, or 3 (got blue={num_blue}, orange={num_orange})"
+            ));
         }
         if config.tick_skip == 0 {
             return Err("SimConfig.tick_skip must be > 0".into());
@@ -430,7 +454,7 @@ impl SimGroup {
             );
         }
 
-        let players_per_arena = 2 * config.team_size;
+        let players_per_arena = num_blue + num_orange;
         let num_players = config.num_arenas * players_per_arena;
         let max_no_touch_ticks = if config.no_touch_seconds > 0.0 {
             (config.no_touch_seconds * 120.0).round() as usize
@@ -561,16 +585,17 @@ impl SimGroup {
                 let mut arena = Arena::try_new_with_config(arena_cfg)
                     .expect("SimGroup: Arena::try_new_with_config failed");
 
+                let (num_blue, num_orange) = shared.config.resolved_team_sizes();
                 let mut ordered_car_idxs = [0usize; MAX_CARS];
                 let mut car_teams = [Team::Blue; MAX_CARS];
-                for i in 0..shared.config.team_size {
+                for i in 0..num_blue {
                     ordered_car_idxs[i] = arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
                     car_teams[i] = Team::Blue;
                 }
-                for i in 0..shared.config.team_size {
-                    ordered_car_idxs[shared.config.team_size + i] =
+                for i in 0..num_orange {
+                    ordered_car_idxs[num_blue + i] =
                         arena.add_car(Team::Orange, CarBodyConfig::OCTANE);
-                    car_teams[shared.config.team_size + i] = Team::Orange;
+                    car_teams[num_blue + i] = Team::Orange;
                 }
 
                 ws.arenas.push(ArenaSlot {
@@ -674,10 +699,12 @@ impl SimGroup {
         write_setter_mode: bool,
     ) {
         let p_per = shared.players_per_arena;
+        let (num_blue, num_orange) = shared.config.resolved_team_sizes();
         let (tick, setter_mode) = shared.setter_pool.reset_arena(
             &mut slot.arena,
             &slot.ordered_car_idxs[..p_per],
-            shared.config.team_size,
+            num_blue,
+            num_orange,
             &mut slot.car_actually_jumped[..p_per],
             &mut slot.car_jump_times[..p_per],
             &mut slot.car_flip_times[..p_per],
@@ -1058,13 +1085,14 @@ impl SimGroup {
                 snapshots.len()
             ));
         }
+        let (num_blue, num_orange) = self.config.resolved_team_sizes();
         for (i, snap) in snapshots.iter().enumerate() {
-            if usize::from(snap.num_blue) != self.config.team_size
-                || usize::from(snap.num_orange) != self.config.team_size
+            if usize::from(snap.num_blue) != num_blue
+                || usize::from(snap.num_orange) != num_orange
             {
                 return Err(format!(
-                    "SimGroup::restore_snapshots: snapshot[{i}] lineup ({}v{}) mismatch with team_size={}",
-                    snap.num_blue, snap.num_orange, self.config.team_size
+                    "SimGroup::restore_snapshots: snapshot[{i}] lineup ({}v{}) mismatch with {}v{}",
+                    snap.num_blue, snap.num_orange, num_blue, num_orange
                 ));
             }
         }
@@ -1290,7 +1318,13 @@ impl SimGroup {
         self.config.num_arenas
     }
     pub const fn team_size(&self) -> usize {
-        self.config.team_size
+        self.config.resolved_team_sizes().0
+    }
+    pub const fn blue_team_size(&self) -> usize {
+        self.config.resolved_team_sizes().0
+    }
+    pub const fn orange_team_size(&self) -> usize {
+        self.config.resolved_team_sizes().1
     }
     pub const fn players_per_arena(&self) -> usize {
         self.players_per_arena

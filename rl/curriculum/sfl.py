@@ -549,6 +549,8 @@ class SFLCurriculumManager:
         per_mode: dict[str, Any] = {}
         try:
             for g in range(self.num_groups):
+                if not self.group_buckets[g]:
+                    continue
                 g_opps = (
                     group_opponent_models[g]
                     if (group_opponent_models is not None and g < len(group_opponent_models))
