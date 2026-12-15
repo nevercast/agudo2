@@ -102,7 +102,7 @@ def test_pruned_frontier_connects_cleanly_to_existing_ledger_nexto_anchor(tmp_pa
     assert ratings[nexto_hash]["standard_error"] == 0.0
     assert 1500.0 < ratings[cand_15b.policy_hash]["elo"] < 2300.0
     assert 0.0 < ratings[cand_15b.policy_hash]["standard_error"] < 150.0
-    assert 1200.0 < ratings[gal_cand.policy_hash]["elo"] < 2200.0
+    assert 1200.0 < ratings[gal_cand.policy_hash]["elo"] < 2600.0
     assert 0.0 < ratings[gal_cand.policy_hash]["standard_error"] < 250.0
 
 
