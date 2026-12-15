@@ -23,6 +23,7 @@ from rl.eval.bots import (
     ACTION_TABLE_90,
     ChronosBot,
     ElementBot,
+    GalactusBot,
     LondonBot,
     NectoBot,
     NextoBot,
@@ -37,7 +38,7 @@ from rl.zoo.bundle import load_checkpoint_bundle
 from sim_core import TERMINAL_NORMAL, make_sim_group
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-EXTERNAL_BOT_NAMES = frozenset({"element", "necto", "nexto", "london", "chronos"})
+EXTERNAL_BOT_NAMES = frozenset({"element", "necto", "nexto", "london", "chronos", "galactus"})
 
 
 def _resolve_device(device: str) -> torch.device:
@@ -56,7 +57,7 @@ def _normal_one_sided_p(points: float, n_games: int, p0: float = 0.5) -> float:
     return 0.5 * math.erfc(z / math.sqrt(2.0))
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _entity_tx_act_batch(
     model: ActorCriticEntityTx,
     ent: torch.Tensor,
@@ -69,11 +70,22 @@ def _entity_tx_act_batch(
     rng_gen: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Run one batched forward pass of EntityTx and return CPU float32 [B, 8] controls."""
-    e_dev = ent.to(device=device, dtype=torch.float32, non_blocking=True)
-    m_dev = emask.to(device=device, non_blocking=True)
-    a_dev = amask.to(device=device, non_blocking=True)
+    nb = device.type == "cuda"
+    if ent.shape[1] > 8:
+        trunk = getattr(model, "actor_trunk", None)
+        pad_attn = getattr(trunk, "pad_cross_attn", None)
+        pad_kv = getattr(pad_attn, "pad_kv", None)
+        pad_dim = int(getattr(pad_kv, "in_features", 11))
+        e_dev = ent[:, :8, :].to(device=device, dtype=torch.float32, non_blocking=nb)
+        p_dev = ent[:, 8:, :pad_dim].to(device=device, dtype=torch.float32, non_blocking=nb)
+        m_dev = emask[:, :8].to(device=device, non_blocking=nb)
+    else:
+        e_dev = ent.to(device=device, dtype=torch.float32, non_blocking=nb)
+        p_dev = None
+        m_dev = emask.to(device=device, non_blocking=nb)
+    a_dev = amask.to(device=device, non_blocking=nb)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(use_bf16 and device.type == "cuda")):
-        logits = model.actor_logits(e_dev, m_dev, a_dev)
+        logits = model.actor_logits(e_dev, m_dev, a_dev, pads=p_dev)
     if getattr(model, "is_factored", True):
         if temperature <= 0.0:
             _, ctrls = greedy_factored_controls(logits.float())
@@ -150,6 +162,8 @@ class BatchedEvalContext:
                 bot = LondonBot(tp / "redd", device=self.device)
             elif key == "chronos":
                 bot = ChronosBot(tp / "chronos", device=self.device)
+            elif key == "galactus":
+                bot = GalactusBot(tp / "galactus", device=self.device, collision_meshes_dir=self.repo_root / "assets")
             else:
                 raise ValueError(f"Unsupported external bot for batched eval: {opp_name!r}")
             self._ext_cache[key] = bot

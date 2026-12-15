@@ -252,6 +252,16 @@ class _RocketSimBallPredictor:
         self._grp.set_setter_weights([0.0, 0.0, 1.0])
         self._buf.controls.zero_()
         self._dt = float(self.tick_skip) / float(RIPPLE_TICKS_PER_SECOND)
+        self._has_raw = hasattr(self._grp, "fill_raw_states")
+        if self._has_raw:
+            self._raw_ball = torch.zeros((1, 9), dtype=torch.float32)
+            self._raw_cars = torch.zeros((1, 2, 32), dtype=torch.float32)
+            self._raw_pads = torch.zeros((1, 34, 2), dtype=torch.float32)
+            self._raw_ball_ptr = self._raw_ball.data_ptr()
+            self._raw_cars_ptr = self._raw_cars.data_ptr()
+            self._raw_pads_ptr = self._raw_pads.data_ptr()
+            self._raw_ball_np = self._raw_ball.numpy()
+            self._raw_cars_np = self._raw_cars.numpy()
 
     def clear(self) -> None:
         self.predictions.fill(0.0)
@@ -273,8 +283,12 @@ class _RocketSimBallPredictor:
                 b[1] = float(np.copysign(RIPPLE_GOAL_THRESHOLD, b[1] if b[1] != 0.0 else b[4]))
             self._scored = True
             return b, True
-        st = self._grp.get_arena_state(0)
-        b = _ball_vec9(st["ball"]) * self._inv_ball
+        if self._has_raw:
+            self._grp.fill_raw_states(self._raw_ball_ptr, self._raw_cars_ptr, self._raw_pads_ptr)
+            b = self._raw_ball_np[0].astype(np.float64) * self._inv_ball
+        else:
+            st = self._grp.get_arena_state(0)
+            b = _ball_vec9(st["ball"]) * self._inv_ball
         if abs(b[1]) >= RIPPLE_GOAL_THRESHOLD:
             self._scored = True
             return b, True
@@ -302,8 +316,13 @@ class _RocketSimBallPredictor:
         self._grp.reset_all()
 
         # Recover exact dihedral flip applied by SetterPool (mirror_x / swap_teams) from car[0].
-        st0 = self._grp.get_arena_state(0)
-        c0_x, c0_y, _ = st0["cars"][0]["pos"]
+        if self._has_raw:
+            self._grp.fill_raw_states(self._raw_ball_ptr, self._raw_cars_ptr, self._raw_pads_ptr)
+            c0_x = float(self._raw_cars_np[0, 0, 1])
+            c0_y = float(self._raw_cars_np[0, 0, 2])
+        else:
+            st0 = self._grp.get_arena_state(0)
+            c0_x, c0_y, _ = st0["cars"][0]["pos"]
         sx = 1.0 if c0_x > 0.0 else -1.0
         sy = 1.0 if c0_y > 0.0 else -1.0
         self._inv_ball = np.array([sx, sy, 1.0, sx, sy, 1.0, sy, sx, sx * sy], dtype=np.float64)
@@ -346,7 +365,11 @@ class _OnnxRippleSession:
 
     def __call__(self, obs: tuple[np.ndarray, ...]) -> np.ndarray:
         feeds = {
-            name: np.ascontiguousarray(arr, dtype=np.float32)
+            name: (
+                arr
+                if (arr.dtype == np.float32 and arr.flags.c_contiguous)
+                else np.ascontiguousarray(arr, dtype=np.float32)
+            )
             for name, arr in zip(RIPPLE_INPUT_NAMES, obs)
         }
         return self.session.run(["logits"], feeds)[0]
@@ -401,6 +424,11 @@ class RippleBot:
         )
 
         self._pad_map: list[int] | None = None
+        self._boost_static = np.empty((34, 4), dtype=np.float64)
+        self._boost_static[:, :3] = RIPPLE_BOOST_LOCATIONS
+        self._boost_static[:, 3] = 0.12 + 0.88 * (RIPPLE_BOOST_LOCATIONS[:, 2] > 72.0)
+        self._pad_timers = np.empty(34, dtype=np.float64)
+        self._obs_scratch: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
         self._initialized = False
         self._n_players = 0
         self._n_ctrl = 0
@@ -567,10 +595,18 @@ class RippleBot:
             self._init_episode_state(arena_state, ordered_cars, n_ctrl)
 
         n_slots = max(6, n_players)
-        players = np.zeros((n_ctrl, n_slots, 32), dtype=np.float64)
-        balls = np.zeros((n_ctrl, 1 + RIPPLE_BALL_STEPS, 9), dtype=np.float64)
-        actions = np.zeros((n_ctrl, RIPPLE_QUEUE_STEPS, 8), dtype=np.float64)
-        boosts = np.zeros((n_ctrl, 34, 5), dtype=np.float64)
+        skey = (n_ctrl, n_slots)
+        bufs = self._obs_scratch.get(skey)
+        if bufs is None:
+            players = np.zeros((n_ctrl, n_slots, 32), dtype=np.float64)
+            balls = np.zeros((n_ctrl, 1 + RIPPLE_BALL_STEPS, 9), dtype=np.float64)
+            actions = np.zeros((n_ctrl, RIPPLE_QUEUE_STEPS, 8), dtype=np.float64)
+            boosts = np.zeros((n_ctrl, 34, 5), dtype=np.float64)
+            self._obs_scratch[skey] = (players, balls, actions, boosts)
+        else:
+            players, balls, actions, boosts = bufs
+            players.fill(0.0)
+            actions.fill(0.0)
 
         cur_ball = _ball_vec9(arena_state["ball"])
         ball_slices = self.ball_predictor.update(cur_ball, elapsed_ticks=elapsed_ticks)
@@ -606,13 +642,14 @@ class RippleBot:
         pads = arena_state["boost_pads"]
         if self._pad_map is None:
             self._pad_map = _build_ripple_pad_map(pads)
-        boosts[:, :, :3] = RIPPLE_BOOST_LOCATIONS
-        boosts[:, :, 3] = 0.12 + 0.88 * (RIPPLE_BOOST_LOCATIONS[:, 2] > 72.0)
-        pad_timers = np.array(
-            [0.0 if pads[self._pad_map[k]]["is_active"] else float(pads[self._pad_map[k]]["cooldown"]) for k in range(34)],
-            dtype=np.float64,
-        )
-        boosts[:, :, 4] = np.clip(pad_timers, 0.0, 10.0) / 10.0
+        boosts[:, :, :4] = self._boost_static
+        pad_timers = self._pad_timers
+        for k, p_idx in enumerate(self._pad_map):
+            p = pads[p_idx]
+            pad_timers[k] = 0.0 if p["is_active"] else float(p["cooldown"])
+        np.clip(pad_timers, 0.0, 10.0, out=pad_timers)
+        pad_timers *= 0.1
+        boosts[:, :, 4] = pad_timers
 
         # Convert each controlled car's view to ego-relative, blue-side, right-side (x >= 0) canonical frame
         for i in range(n_ctrl):

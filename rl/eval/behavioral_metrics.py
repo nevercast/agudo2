@@ -46,6 +46,11 @@ class BehavioralTracker:
         self.time_since_ko = 0.0
         self._ko_active = True
         self._prev_state: dict[str, Any] | None = None
+        self._prev_goal_snapshot: tuple[
+            tuple[float, float, float],
+            tuple[float, float, float],
+            list[tuple[int, bool, tuple[float, float, float]]],
+        ] | None = None
         self._prev_ball_vel: tuple[float, float, float] | None = None
         self._prev_car_boost: list[float] | None = None
         self._prev_car_demoed: list[bool] | None = None
@@ -203,7 +208,129 @@ class BehavioralTracker:
                                 self.shots_on_target[closest_car_team] += 1
 
         self._prev_state = state
+        self._prev_goal_snapshot = None
         self._prev_ball_vel = (float(b_vel[0]), float(b_vel[1]), float(b_vel[2]))
+        self._prev_car_boost = cur_boosts
+        self._prev_car_demoed = cur_demoed
+
+    def observe_raw(self, ball_row: Any, cars_rows: Any, dt: float) -> None:
+        """Zero-dict variant of `observe()` consuming `RawStateBuffers` slices (`ball[9]`, `cars[P, 32]`)."""
+        dt_f = max(float(dt), 1e-6)
+        self.elapsed_s += dt_f
+        self.time_since_ko += dt_f
+        self.frames += 1
+
+        bx, by, bz = float(ball_row[0]), float(ball_row[1]), float(ball_row[2])
+        bvx, bvy, bvz = float(ball_row[3]), float(ball_row[4]), float(ball_row[5])
+        b_speed = math.sqrt(bvx * bvx + bvy * bvy + bvz * bvz)
+
+        near_ball_count = [0, 0]
+        closest_car_team = -1
+        closest_car_dist = 1e9
+
+        cur_boosts: list[float] = []
+        cur_demoed: list[bool] = []
+        goal_cars: list[tuple[int, bool, tuple[float, float, float]]] = []
+
+        n_cars = len(cars_rows)
+        for idx in range(n_cars):
+            row = cars_rows[idx]
+            team = 0 if int(float(row[0])) == 0 else 1
+            demoed = float(row[22]) > 0.5
+            boost = float(row[19])
+            cx, cy, cz = float(row[1]), float(row[2]), float(row[3])
+            cur_boosts.append(boost)
+            cur_demoed.append(demoed)
+            goal_cars.append((team, demoed, (cx, cy, cz)))
+
+            if self._prev_car_demoed is not None and idx < len(self._prev_car_demoed):
+                if (not self._prev_car_demoed[idx]) and demoed:
+                    opp = 1 - team
+                    self.demos_against[team] += 1
+                    self.demos_for[opp] += 1
+                    self._last_demo_against_time[team] = self.elapsed_s
+
+            if demoed:
+                continue
+
+            self.alive_car_frames[team] += 1
+            vx, vy, vz = float(row[4]), float(row[5]), float(row[6])
+            on_ground = float(row[20]) > 0.5
+
+            if (not on_ground) and cz > 150.0:
+                self.air_frames[team] += 1
+                if cz > 380.0:
+                    self.high_air_frames[team] += 1
+
+            if math.sqrt(vx * vx + vy * vy + vz * vz) >= SUPERSONIC_SPEED:
+                self.supersonic_frames[team] += 1
+
+            self.boost_sum[team] += boost
+            if boost < 5.0:
+                self.zero_boost_frames[team] += 1
+
+            if (
+                self._prev_car_boost is not None
+                and self._prev_car_demoed is not None
+                and idx < len(self._prev_car_boost)
+                and not self._prev_car_demoed[idx]
+            ):
+                delta_b = self._prev_car_boost[idx] - boost
+                if delta_b > 0.0:
+                    self.boost_burned[team] += delta_b
+
+            dx_b, dy_b, dz_b = cx - bx, cy - by, cz - bz
+            d_ball = math.sqrt(dx_b * dx_b + dy_b * dy_b + dz_b * dz_b)
+            if d_ball < 800.0:
+                near_ball_count[team] += 1
+            if d_ball < closest_car_dist:
+                closest_car_dist = d_ball
+                closest_car_team = team
+
+        if self.team_size >= 2:
+            for t in (0, 1):
+                if near_ball_count[t] >= 2:
+                    self.double_commit_frames[t] += 1
+
+        if self._ko_active:
+            if b_speed > 50.0 or math.hypot(bx, by) > 40.0:
+                self._ko_active = False
+                self.ko_total += 1
+                if closest_car_team in (0, 1):
+                    self.ko_first_touches[closest_car_team] += 1
+                    self.ko_times_to_ball_s[closest_car_team].append(self.time_since_ko)
+            elif self.time_since_ko > 10.0:
+                self._ko_active = False
+
+        if self._prev_ball_vel is not None and closest_car_team in (0, 1) and closest_car_dist <= 280.0:
+            dvx = bvx - self._prev_ball_vel[0]
+            dvy = bvy - self._prev_ball_vel[1]
+            dvz_net = (bvz - self._prev_ball_vel[2]) - (GRAVITY_Z * dt_f)
+            dv_xy = math.hypot(dvx, dvy)
+            if (dv_xy > 120.0 or abs(dvz_net) > 160.0) and (
+                self.elapsed_s - self._last_touch_time[closest_car_team] >= 0.25
+            ):
+                self._last_touch_time[closest_car_team] = self.elapsed_s
+                self.touches[closest_car_team] += 1
+                if bz > 300.0:
+                    self.aerial_touches[closest_car_team] += 1
+
+                target_y = GOAL_Y if closest_car_team == 0 else -GOAL_Y
+                v_toward = bvy if closest_car_team == 0 else -bvy
+                dist_y = (target_y - by) if closest_car_team == 0 else (by - target_y)
+                if v_toward > 400.0 and dist_y > 0.0:
+                    t_hit = dist_y / v_toward
+                    if 0.0 < t_hit <= 3.5:
+                        x_proj = bx + bvx * t_hit
+                        if abs(x_proj) <= (GOAL_HALF_WIDTH + 300.0):
+                            speed_kph = b_speed * UU_PER_SEC_TO_KPH
+                            self.shot_speeds_kph[closest_car_team].append(speed_kph)
+                            if abs(x_proj) <= (GOAL_HALF_WIDTH + 30.0) and bz <= (GOAL_HEIGHT + 300.0):
+                                self.shots_on_target[closest_car_team] += 1
+
+        self._prev_state = None
+        self._prev_goal_snapshot = ((bx, by, bz), (bvx, bvy, bvz), goal_cars)
+        self._prev_ball_vel = (bvx, bvy, bvz)
         self._prev_car_boost = cur_boosts
         self._prev_car_demoed = cur_demoed
 
@@ -225,6 +352,18 @@ class BehavioralTracker:
                     and (not bool(c.get("is_demoed", False)))
                     and (_dist3(c["pos"], b_pos) <= 2500.0)
                     for c in self._prev_state["cars"]
+                )
+                if defender_nearby_alive:
+                    self.slow_roller_goals_conceded[defender] += 1
+        elif self._prev_goal_snapshot is not None:
+            b_pos, b_vel, goal_cars = self._prev_goal_snapshot
+            speed_kph = _hypot3(b_vel) * UU_PER_SEC_TO_KPH
+            if speed_kph < 55.0:
+                defender_nearby_alive = any(
+                    (c_team == defender)
+                    and (not c_demoed)
+                    and (_dist3(c_pos, b_pos) <= 2500.0)
+                    for c_team, c_demoed, c_pos in goal_cars
                 )
                 if defender_nearby_alive:
                     self.slow_roller_goals_conceded[defender] += 1

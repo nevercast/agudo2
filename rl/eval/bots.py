@@ -196,11 +196,20 @@ class EntityTxPolicy:
         device: str | torch.device = "cpu",
         deterministic: bool = True,
         temperature: float | None = None,
+        use_bf16: bool | None = None,
     ) -> None:
         self.device = torch.device(device)
-        self.model, self.meta, _ = load_checkpoint_bundle(bundle_dir, device=self.device)
+        self.model, self.meta, _ = load_checkpoint_bundle(bundle_dir, device=self.device, load_train_state=False)
         self.model.eval()
         self.is_factored = bool(getattr(self.model, "is_factored", False))
+        if use_bf16 is None:
+            self.use_bf16 = bool(self.device.type == "cuda" and getattr(self.model.cfg, "use_bf16", True))
+        else:
+            self.use_bf16 = bool(use_bf16 and self.device.type == "cuda")
+        trunk = getattr(self.model, "actor_trunk", None)
+        pad_attn = getattr(trunk, "pad_cross_attn", None)
+        pad_kv = getattr(pad_attn, "pad_kv", None)
+        self._pad_dim = int(getattr(pad_kv, "in_features", 11))
         if temperature is None:
             self.temperature = 0.0 if deterministic else 1.0
         else:
@@ -211,7 +220,53 @@ class EntityTxPolicy:
     def reset(self) -> None:
         pass
 
-    @torch.no_grad()
+    @torch.inference_mode()
+    def act_batch_controls_split(
+        self,
+        dyn: torch.Tensor,
+        pads: torch.Tensor | None,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> np.ndarray:
+        """Batched 8-float controls from compact `[B, 8, D]` dynamic + optional `[B, 34, pad_dim]` pad tensors."""
+        nb = self.device.type == "cuda"
+        d_dev = dyn.to(self.device, non_blocking=nb)
+        p_dev = pads.to(self.device, non_blocking=nb) if pads is not None else None
+        em_dev = entity_mask.to(self.device, non_blocking=nb)
+        am_dev = action_mask.to(self.device, non_blocking=nb)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
+            logits = self.model.actor_logits(d_dev, em_dev, am_dev, pads=p_dev)
+        logits_f = logits.float()
+        temp = 0.0 if self.deterministic else max(0.0, float(self.temperature))
+        if self.is_factored:
+            if temp <= 0.0:
+                _, ctrl = greedy_factored_controls(logits_f)
+            else:
+                act_m = factored_active_axis_mask(d_dev, am_dev)
+                _, ctrl, _ = sample_factored_gumbel_max(logits_f / temp, act_m)
+            return ctrl.detach().cpu().numpy().astype(np.float32, copy=False)
+        idxs = _sample_logits(logits_f, temp).cpu().numpy()
+        return ACTION_TABLE_90[idxs].copy()
+
+    @torch.inference_mode()
+    def act_batch_controls(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> np.ndarray:
+        """Batched 8-float controls from full `[B, 42, 26]` (or `[B, 8, 26]`) SimGroup observation tensors."""
+        if entities.shape[1] > 8:
+            dyn = entities[:, :8, :]
+            pads: torch.Tensor | None = entities[:, 8:, : self._pad_dim]
+            em = entity_mask[:, :8]
+        else:
+            dyn = entities
+            pads = None
+            em = entity_mask
+        return self.act_batch_controls_split(dyn, pads, em, action_mask)
+
+    @torch.inference_mode()
     def act_controls(
         self,
         arena_state: dict[str, Any],
@@ -221,22 +276,14 @@ class EntityTxPolicy:
         action_mask: torch.Tensor,
     ) -> np.ndarray:
         """Return native 8-float RocketSim control vector (supports both discrete90 and factored8)."""
-        e = entity_obs.unsqueeze(0).to(self.device)
-        em = entity_mask.unsqueeze(0).to(self.device)
-        am = action_mask.unsqueeze(0).to(self.device)
-        logits = self.model.actor_logits(e, em, am)
-        temp = 0.0 if self.deterministic else max(0.0, float(self.temperature))
-        if self.is_factored:
-            if temp <= 0.0:
-                _, ctrl = greedy_factored_controls(logits)
-            else:
-                act_m = factored_active_axis_mask(e, am)
-                _, ctrl, _ = sample_factored_gumbel_max(logits / temp, act_m)
-            return ctrl[0].detach().cpu().numpy().astype(np.float32, copy=False)
-        idx = int(_sample_logits(logits, temp).item())
-        return ACTION_TABLE_90[idx].copy()
+        del arena_state, player_idx
+        return self.act_batch_controls(
+            entity_obs.unsqueeze(0),
+            entity_mask.unsqueeze(0),
+            action_mask.unsqueeze(0),
+        )[0]
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(
         self,
         arena_state: dict[str, Any],
@@ -250,12 +297,21 @@ class EntityTxPolicy:
             # Nearest-neighbor fallback into Action90V2 for legacy 90-index callers
             diffs = np.abs(ACTION_TABLE_90 - ctrl[None, :]).sum(axis=1)
             return int(np.argmin(diffs))
-        e = entity_obs.unsqueeze(0).to(self.device)
-        em = entity_mask.unsqueeze(0).to(self.device)
-        am = action_mask.unsqueeze(0).to(self.device)
-        logits = self.model.actor_logits(e, em, am)
+        e = entity_obs.unsqueeze(0)
+        em = entity_mask.unsqueeze(0)
+        am = action_mask.unsqueeze(0)
+        if e.shape[1] > 8:
+            dyn = e[:, :8, :].to(self.device)
+            pads: torch.Tensor | None = e[:, 8:, : self._pad_dim].to(self.device)
+            em_s = em[:, :8].to(self.device)
+        else:
+            dyn = e.to(self.device)
+            pads = None
+            em_s = em.to(self.device)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
+            logits = self.model.actor_logits(dyn, em_s, am.to(self.device), pads=pads)
         temp = 0.0 if self.deterministic else max(0.0, float(self.temperature))
-        return int(_sample_logits(logits, temp).item())
+        return int(_sample_logits(logits.float(), temp).item())
 
 
 def policy_act_controls(
@@ -572,7 +628,7 @@ class LondonBot:
             raise ValueError(f"LondonBot requires 1v1 (109 features), got {arr.shape}")
         return arr
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act_batch_controls(
         self,
         arena_states: list[dict[str, Any]],
@@ -594,7 +650,7 @@ class LondonBot:
         idxs = _sample_logits(masked, self.temperature).numpy().astype(np.int32)
         return idxs, ACTION_TABLE_90[idxs].copy()
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(
         self,
         arena_state: dict[str, Any],
@@ -841,7 +897,7 @@ class ChronosBot:
             raise ValueError(f"ChronosBot expected 225 features, got {arr.shape}")
         return arr, mirror_x
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act_batch_world_logits(
         self,
         arena_states: list[dict[str, Any]],
@@ -872,7 +928,7 @@ class ChronosBot:
             logits = logits.masked_fill(~action_masks.cpu().bool(), -1e9)
         return logits
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act_batch_controls(
         self,
         arena_states: list[dict[str, Any]],
@@ -886,7 +942,7 @@ class ChronosBot:
         idxs = _sample_logits(logits, self.temperature).numpy().astype(np.int32)
         return idxs, ACTION_TABLE_90[idxs].copy()
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(
         self,
         arena_state: dict[str, Any],
@@ -1204,7 +1260,7 @@ class GalactusBot:
             raise ValueError(f"GalactusBot expected 258 features, got {arr.shape}")
         return arr
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(
         self,
         arena_state: dict[str, Any],
@@ -1221,6 +1277,32 @@ class GalactusBot:
         idx = int(_sample_logits(logits, self.temperature).item())
         self._prev_action = ACTION_TABLE_90[idx].copy()
         return idx
+
+    @torch.inference_mode()
+    def act_batch_controls(
+        self,
+        arena_states: list[dict[str, Any]],
+        player_indices: list[int],
+        action_masks: torch.Tensor,
+        *,
+        need_action90: bool = True,
+        shuffle_slots: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        del need_action90
+        obs_list = [
+            self.build_obs_258(
+                st,
+                pidx,
+                prev_action=np.asarray(st["cars"][pidx]["last_controls"], dtype=np.float32),
+                shuffle_slots=shuffle_slots,
+            )
+            for st, pidx in zip(arena_states, player_indices)
+        ]
+        x = torch.from_numpy(np.stack(obs_list, axis=0)).to(self.device)
+        logits = self.policy(self.shared_head(x)).float().cpu()
+        logits = logits.masked_fill(~action_masks.cpu().bool(), -1e9)
+        idxs = _sample_logits(logits, self.temperature).numpy().astype(np.int32)
+        return idxs, ACTION_TABLE_90[idxs].copy()
 
     def act_controls(
         self,
@@ -1383,7 +1465,7 @@ class NextoBot:
             torch.from_numpy(m).to(self.device),
         )
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act_batch_controls(
         self,
         arena_states: list[dict[str, Any]],
@@ -1455,7 +1537,7 @@ class NextoBot:
             return ctrl
         return None
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act_controls(
         self,
         arena_state: dict[str, Any],
@@ -1484,7 +1566,7 @@ class NextoBot:
                 return ko_ctrl
         return self._last_nn_ctrl.copy()
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(
         self,
         arena_state: dict[str, Any],
@@ -1629,7 +1711,7 @@ class NectoBot:
             torch.from_numpy(mask).to(self.device),
         )
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act_controls(
         self,
         arena_state: dict[str, Any],
@@ -1651,7 +1733,7 @@ class NectoBot:
         self._prev_action = ctrl8
         return ctrl8
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act_batch_controls(
         self,
         arena_states: list[dict[str, Any]],
@@ -1691,7 +1773,7 @@ class NectoBot:
         )
         return idxs, ctrls
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(
         self,
         arena_state: dict[str, Any],
@@ -1849,7 +1931,7 @@ class ElementBot:
             raise ValueError(f"ElementBot requires 1v1 (107 features), got {arr.shape}")
         return arr
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act_controls(
         self,
         arena_state: dict[str, Any],
@@ -1871,7 +1953,7 @@ class ElementBot:
             ctrl8[3] = 0.0
         return ctrl8
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act_batch_controls(
         self,
         arena_states: list[dict[str, Any]],
@@ -1909,7 +1991,7 @@ class ElementBot:
         )
         return idxs, ctrls
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(
         self,
         arena_state: dict[str, Any],
@@ -2017,7 +2099,7 @@ class TensorBot:
             dtype=np.float32,
         )
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(
         self,
         arena_state: dict[str, Any],

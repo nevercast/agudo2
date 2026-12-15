@@ -38,8 +38,9 @@ class GauntletLedger:
         self.db_path = self.root / "ledger.sqlite"
         exists = self.db_path.is_file()
 
-        self.db = sqlite3.connect(self.db_path)
+        self.db = sqlite3.connect(self.db_path, timeout=30.0)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout=30000")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -98,7 +99,15 @@ class GauntletLedger:
             )
             self.db.commit()
 
+    def checkpoint_wal(self) -> None:
+        """Flush WAL frames into main ledger.sqlite so R2/file copies capture all committed tournaments."""
+        try:
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+
     def close(self) -> None:
+        self.checkpoint_wal()
         self.db.close()
 
     def __enter__(self) -> "GauntletLedger":

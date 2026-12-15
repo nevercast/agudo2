@@ -39,6 +39,11 @@ from rl.eval.behavioral_metrics import (
     aggregate_behavioral_records,
     format_behavioral_line,
 )
+from rl.distill.fast_obs import (
+    BatchedGalactusBallPredictor,
+    build_chronos_obs_batch,
+    build_galactus_obs_batch,
+)
 from rl.eval.bots import (
     ACTION90_MIRROR_X_T,
     ACTION_TABLE_90,
@@ -67,9 +72,7 @@ from rl.eval.domain import (
 from rl.eval.ledger import GauntletLedger
 from rl.eval.ripple import RippleActionMode, RippleBot
 from rl.eval.runner import run_match_1v1
-from rl.models import greedy_factored_controls
 from rl.telemetry import push_eval_matches, resolve_telemetry_config
-from rl.zoo import load_checkpoint_bundle
 from sim_core import TERMINAL_NORMAL, make_sim_group
 
 POOL_ID = "gen4-8anchor-full-1v1"
@@ -189,21 +192,46 @@ def _run_one_fixture(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@torch.no_grad()
-def _run_chronos_gpu_fixtures(
+def _resolve_device(device: str) -> torch.device:
+    d = str(device or "auto").strip().lower()
+    if d == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(d)
+
+
+@torch.inference_mode()
+def _run_1v1_batched_fixtures(
     bundle_path: Path,
     fxs: list[dict[str, Any]],
     cand_hash: str,
     regulation_seconds: float,
+    *,
+    opp_kind: str,
+    opp_bundle_path: Path | None = None,
+    device: torch.device | None = None,
 ) -> list[dict[str, Any]]:
-    """Run all Chronos fixtures in lockstep on GPU with exact per-fixture seeds & sides."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model, _, _ = load_checkpoint_bundle(bundle_path, device=device, load_train_state=False)
-    model.eval()
-    is_factored = bool(getattr(model, "is_factored", False))
-    opp = ChronosBot(REPO_ROOT / "third_party_bots" / "chronos", device=device)
-    mirror_t = ACTION90_MIRROR_X_T.to(device)
+    """Run 1v1 fixtures (`external_chronos`, `external_galactus`, or `h2h`) in lockstep with exact fixture seeds."""
+    if not fxs:
+        return []
+    dev = device if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    nb = dev.type == "cuda"
 
+    pol_cand = EntityTxPolicy(bundle_path, device=dev, deterministic=True)
+    if opp_kind == "h2h":
+        if opp_bundle_path is None:
+            raise ValueError("opp_bundle_path required for h2h batched runner")
+        opp_pol: Any = EntityTxPolicy(opp_bundle_path, device=dev, deterministic=True)
+        opp_model: Any = None
+    elif opp_kind == "chronos":
+        opp_pol = None
+        opp_model = ChronosBot(REPO_ROOT / "third_party_bots" / "chronos", device=dev)
+    elif opp_kind == "galactus":
+        opp_pol = None
+        opp_model = GalactusBot(REPO_ROOT / "third_party_bots" / "galactus", device=dev, collision_meshes_dir=REPO_ROOT / "assets")
+    else:
+        raise ValueError(f"Unsupported opp_kind for batched 1v1 runner: {opp_kind!r}")
+
+    mirror_t = ACTION90_MIRROR_X_T.to(dev)
     n = len(fxs)
     grps = []
     bufs = []
@@ -212,12 +240,32 @@ def _run_chronos_gpu_fixtures(
         g, b = make_sim_group(
             num_arenas=1, team_size=1, base_seed=int(fx["seed"]), num_threads=1,
             tick_skip=8, action_delay=7, no_touch_seconds=0.0, max_episode_seconds=0.0,
-            collision_meshes_dir=REPO_ROOT / "assets", pin_memory=False, use_direct_controls=True,
+            collision_meshes_dir=REPO_ROOT / "assets", pin_memory=nb, use_direct_controls=True,
         )
         g.reset_all()
         grps.append(g)
         bufs.append(b)
         stu_sides.append(0 if fx["blue_policy_hash"] == cand_hash else 1)
+
+    has_raw = hasattr(grps[0], "fill_raw_states")
+    if has_raw:
+        from rl.eval.bots import _build_pad_index_map
+        st0 = grps[0].get_arena_state(0)
+        cmn_to_canon = torch.tensor(_build_pad_index_map(st0["boost_pads"]), dtype=torch.long)
+        cmn_to_canon_dev = cmn_to_canon.to(dev)
+        ball_cpu = torch.zeros((n, 9), dtype=torch.float32, pin_memory=nb)
+        cars_cpu = torch.zeros((n, 2, 32), dtype=torch.float32, pin_memory=nb)
+        pads_can_cpu = torch.zeros((n, 34, 2), dtype=torch.float32, pin_memory=nb)
+        ball_ptrs = [ball_cpu[i].data_ptr() for i in range(n)]
+        cars_ptrs = [cars_cpu[i].data_ptr() for i in range(n)]
+        pads_ptrs = [pads_can_cpu[i].data_ptr() for i in range(n)]
+        ball_np = ball_cpu.numpy()
+        cars_np = cars_cpu.numpy()
+        arena_idxs_dev = torch.arange(n, dtype=torch.long, device=dev)
+        opp_lps_dev = torch.tensor([1 - s for s in stu_sides], dtype=torch.long, device=dev)
+        gal_pred = BatchedGalactusBallPredictor(REPO_ROOT / "assets") if opp_kind == "galactus" else None
+    else:
+        gal_pred = None
 
     bg = np.zeros(n, dtype=int); og = np.zeros(n, dtype=int)
     bko = np.zeros(n, dtype=int); oko = np.zeros(n, dtype=int)
@@ -226,67 +274,104 @@ def _run_chronos_gpu_fixtures(
     opp_prev = np.zeros((n, 8), dtype=np.float32)
     trackers = [BehavioralTracker(team_size=1) for _ in range(n)]
 
-    total_steps = int(round(regulation_seconds * 120.0 / 8.0))
+    total_steps = max(1, int(round(regulation_seconds * 120.0 / 8.0)))
     step_dt = 8.0 / 120.0
-    for _ in range(total_steps):
-        states = [grps[i].get_arena_state(0) for i in range(n)]
-        for i in range(n):
-            trackers[i].observe(states[i], step_dt)
-        s_dyn = torch.stack([bufs[i].entities[stu_sides[i], :8, :] for i in range(n)], 0).to(device)
-        s_pad = torch.stack([bufs[i].entities[stu_sides[i], 8:42, :11] for i in range(n)], 0).to(device)
-        s_em = torch.stack([bufs[i].entity_mask[stu_sides[i], :8] for i in range(n)], 0).to(device)
-        s_am = torch.stack([bufs[i].action_mask[stu_sides[i]] for i in range(n)], 0).to(device)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-            s_logits = model.actor_logits(s_dyn, s_em, s_am, pads=s_pad)
-        if is_factored:
-            _, s_ctrl_t = greedy_factored_controls(s_logits.float())
-            s_ctrls = s_ctrl_t.cpu().numpy()
-        else:
-            s_ctrls = ACTION_TABLE_90[s_logits.argmax(-1).cpu().numpy()]
-
-        obs_list, mirrors, o_ams = [], [], []
-        for i in range(n):
-            ol = 1 - stu_sides[i]
-            obs_np, mx = opp.build_obs_225(states[i], ol, prev_action=opp_prev[i])
-            obs_list.append(obs_np); mirrors.append(mx); o_ams.append(bufs[i].action_mask[ol])
-        x = torch.from_numpy(np.stack(obs_list, 0)).to(device)
-        o_logits = opp.policy(opp.shared_head(x)).float()
-        for i, mx in enumerate(mirrors):
-            if mx:
-                o_logits[i] = o_logits[i, mirror_t]
-        o_am_t = torch.stack(o_ams, 0).to(device).bool()
-        o_logits = o_logits.masked_fill(~o_am_t, -1e9)
-        o_act = o_logits.argmax(-1).cpu().numpy()
-        o_ctrls = ACTION_TABLE_90[o_act]
-        opp_prev[:] = o_ctrls
-
-        for i in range(n):
-            if stu_sides[i] == 0:
-                bufs[i].controls[0].copy_(torch.from_numpy(s_ctrls[i]))
-                bufs[i].controls[1].copy_(torch.from_numpy(o_ctrls[i]))
+    pad_dim = pol_cand._pad_dim
+    try:
+        for _ in range(total_steps):
+            if has_raw:
+                for i in range(n):
+                    grps[i].fill_raw_states(ball_ptrs[i], cars_ptrs[i], pads_ptrs[i])
+                    trackers[i].observe_raw(ball_np[i], cars_np[i], step_dt)
             else:
-                bufs[i].controls[0].copy_(torch.from_numpy(o_ctrls[i]))
-                bufs[i].controls[1].copy_(torch.from_numpy(s_ctrls[i]))
-            grps[i].step_first_half_async()
-        for i in range(n):
-            grps[i].sync()
-            grps[i].step_second_half_async()
-        for i in range(n):
-            grps[i].sync()
-            steps_since[i] += 1
-            if int(bufs[i].terminals[0].item()) == TERMINAL_NORMAL:
-                rb = float(bufs[i].rewards[0, 0].item())
-                is_ko = (steps_since[i] * step_dt) <= 10.0
-                if rb > 0.0:
-                    bg[i] += 1; (bko if is_ko else bop)[i] += 1
-                    trackers[i].on_goal(0)
-                elif rb < 0.0:
-                    og[i] += 1; (oko if is_ko else oop)[i] += 1
-                    trackers[i].on_goal(1)
+                states = [grps[i].get_arena_state(0) for i in range(n)]
+                for i in range(n):
+                    trackers[i].observe(states[i], step_dt)
+
+            s_dyn = torch.stack([bufs[i].entities[stu_sides[i], :8, :] for i in range(n)], 0)
+            s_pad = torch.stack([bufs[i].entities[stu_sides[i], 8:42, :pad_dim] for i in range(n)], 0)
+            s_em = torch.stack([bufs[i].entity_mask[stu_sides[i], :8] for i in range(n)], 0)
+            s_am = torch.stack([bufs[i].action_mask[stu_sides[i]] for i in range(n)], 0)
+            s_ctrls = pol_cand.act_batch_controls_split(s_dyn, s_pad, s_em, s_am)
+
+            if opp_kind == "h2h":
+                o_dyn = torch.stack([bufs[i].entities[1 - stu_sides[i], :8, :] for i in range(n)], 0)
+                o_pad = torch.stack([bufs[i].entities[1 - stu_sides[i], 8:42, :opp_pol._pad_dim] for i in range(n)], 0)
+                o_em = torch.stack([bufs[i].entity_mask[1 - stu_sides[i], :8] for i in range(n)], 0)
+                o_am = torch.stack([bufs[i].action_mask[1 - stu_sides[i]] for i in range(n)], 0)
+                o_ctrls = opp_pol.act_batch_controls_split(o_dyn, o_pad, o_em, o_am)
+            elif has_raw:
+                b_d = ball_cpu.to(dev, non_blocking=nb)
+                c_d = cars_cpu.to(dev, non_blocking=nb)
+                p_cmn_d = pads_can_cpu.to(dev, non_blocking=nb).index_select(1, cmn_to_canon_dev)
+                o_am_d = torch.stack([bufs[i].action_mask[1 - stu_sides[i]] for i in range(n)], 0).to(dev, non_blocking=nb).bool()
+                if opp_kind == "chronos":
+                    x_o, mx_o = build_chronos_obs_batch(b_d, c_d, p_cmn_d, arena_idxs_dev, opp_lps_dev)
+                    o_logits = opp_model.policy(opp_model.shared_head(x_o)).float()
+                    o_logits = torch.where(mx_o.unsqueeze(-1), o_logits.index_select(1, mirror_t), o_logits)
                 else:
-                    trackers[i].reset_kickoff()
-                steps_since[i] = 0
-                opp_prev[i] = 0.0
+                    assert gal_pred is not None
+                    bp = gal_pred.update(ball_cpu, step_ticks=8).to(dev, non_blocking=nb)
+                    x_o = build_galactus_obs_batch(b_d, c_d, p_cmn_d, bp, arena_idxs_dev, opp_lps_dev)
+                    o_logits = opp_model.policy(opp_model.shared_head(x_o)).float()
+                o_logits = o_logits.masked_fill(~o_am_d, -1e9)
+                o_ctrls = ACTION_TABLE_90[o_logits.argmax(-1).cpu().numpy()]
+            else:
+                obs_list, mirrors, o_ams = [], [], []
+                for i in range(n):
+                    ol = 1 - stu_sides[i]
+                    if opp_kind == "chronos":
+                        obs_np, mx = opp_model.build_obs_225(states[i], ol, prev_action=opp_prev[i])
+                    else:
+                        obs_np = opp_model.build_obs_258(states[i], ol, prev_action=opp_prev[i], shuffle_slots=False)
+                        mx = False
+                    obs_list.append(obs_np); mirrors.append(mx); o_ams.append(bufs[i].action_mask[ol])
+                x = torch.from_numpy(np.stack(obs_list, 0)).to(dev)
+                o_logits = opp_model.policy(opp_model.shared_head(x)).float()
+                for i, mx in enumerate(mirrors):
+                    if mx:
+                        o_logits[i] = o_logits[i, mirror_t]
+                o_am_t = torch.stack(o_ams, 0).to(dev).bool()
+                o_logits = o_logits.masked_fill(~o_am_t, -1e9)
+                o_ctrls = ACTION_TABLE_90[o_logits.argmax(-1).cpu().numpy()]
+                opp_prev[:] = o_ctrls
+
+            s_ctrls_t = torch.from_numpy(s_ctrls)
+            o_ctrls_t = torch.from_numpy(o_ctrls)
+            for i in range(n):
+                if stu_sides[i] == 0:
+                    bufs[i].controls[0].copy_(s_ctrls_t[i])
+                    bufs[i].controls[1].copy_(o_ctrls_t[i])
+                else:
+                    bufs[i].controls[0].copy_(o_ctrls_t[i])
+                    bufs[i].controls[1].copy_(s_ctrls_t[i])
+                grps[i].step_first_half_async()
+            for i in range(n):
+                grps[i].sync()
+                grps[i].step_second_half_async()
+            for i in range(n):
+                grps[i].sync()
+                steps_since[i] += 1
+                if int(bufs[i].terminals[0].item()) == TERMINAL_NORMAL:
+                    rb = float(bufs[i].rewards[0, 0].item())
+                    is_ko = (steps_since[i] * step_dt) <= 10.0
+                    if rb > 0.0:
+                        bg[i] += 1; (bko if is_ko else bop)[i] += 1
+                        trackers[i].on_goal(0)
+                    elif rb < 0.0:
+                        og[i] += 1; (oko if is_ko else oop)[i] += 1
+                        trackers[i].on_goal(1)
+                    else:
+                        trackers[i].reset_kickoff()
+                    steps_since[i] = 0
+                    opp_prev[i] = 0.0
+                    if gal_pred is not None and gal_pred._age_ticks is not None:
+                        gal_pred._age_ticks[i] = 10_000
+    finally:
+        del grps, bufs
+        del pol_cand, opp_pol, opp_model
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
     recs = []
     for i, fx in enumerate(fxs):
@@ -304,9 +389,23 @@ def _run_chronos_gpu_fixtures(
             "duration_seconds": float(regulation_seconds), "termination": "regulation",
             "behavioral_raw": trackers[i].export_raw(),
         })
-    del model, opp
-    torch.cuda.empty_cache()
     return recs
+
+
+def _run_chronos_gpu_fixtures(
+    bundle_path: Path,
+    fxs: list[dict[str, Any]],
+    cand_hash: str,
+    regulation_seconds: float,
+) -> list[dict[str, Any]]:
+    """Backward-compatible wrapper for lockstep Chronos 1v1 fixtures."""
+    return _run_1v1_batched_fixtures(
+        bundle_path,
+        fxs,
+        cand_hash,
+        regulation_seconds,
+        opp_kind="chronos",
+    )
 
 
 def _summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -340,7 +439,11 @@ def main() -> None:
     ap.add_argument("--display-step", type=int, default=None, help="Cumulative step for reporting (defaults to meta.step)")
     ap.add_argument("--seed-pairs", type=int, default=8)
     ap.add_argument("--h2h-pairs", type=int, default=15)
+    ap.add_argument("--regulation-seconds", type=float, default=REGULATION_SECONDS)
     ap.add_argument("--workers", type=int, default=24)
+    ap.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
+    ap.add_argument("--snapshot-out", default=None, help="Optional snapshot dir for crash-safe R2 ledger backup")
+    ap.add_argument("--train-sps", type=float, default=151000.0, help="Reference training SPS for step-cost logging")
     ap.add_argument(
         "--include-legacy-anchors",
         action="store_true",
@@ -354,6 +457,8 @@ def main() -> None:
     )
     ap.add_argument("--push-telemetry", action="store_true")
     args = ap.parse_args()
+    device = _resolve_device(args.device)
+    reg_seconds = float(args.regulation_seconds)
 
     # Load telemetry env if present
     for cand_env in (Path("/workspace/.telemetry.env"), Path("/workspace/.env.vast"), REPO_ROOT / "dashboard" / ".env.local"):
@@ -401,12 +506,25 @@ def main() -> None:
         if unknown:
             raise ValueError(f"Unknown anchor(s): {unknown}; valid: {sorted(anchor_lookup)}")
         active_all_anchors = [(a, anchor_lookup[a]) for a in args.anchors]
-        active_cpu_anchors = [(a, k) for a, k in active_all_anchors if a != "external_chronos"]
-        run_chronos_gpu = any(a == "external_chronos" for a, _ in active_all_anchors)
     else:
-        active_cpu_anchors = CPU_8_ANCHORS if args.include_legacy_anchors else ACTIVE_CPU_ANCHORS
         active_all_anchors = ALL_9_ANCHORS if args.include_legacy_anchors else ACTIVE_FRONTIER_ANCHORS
-        run_chronos_gpu = True
+
+    gpu_capable_anchors = {"external_chronos", "external_galactus"}
+    if device.type == "cuda":
+        active_batched_anchors = [(a, k) for a, k in active_all_anchors if a in gpu_capable_anchors]
+        active_cpu_anchors = [(a, k) for a, k in active_all_anchors if a not in gpu_capable_anchors]
+        run_h2h_batched = cand_ref is not None
+    else:
+        active_batched_anchors = [(a, k) for a, k in active_all_anchors if a == "external_chronos"]
+        active_cpu_anchors = [(a, k) for a, k in active_all_anchors if a != "external_chronos"]
+        run_h2h_batched = False
+
+    if int(args.seed_pairs) < 8:
+        print(f"  [WARN] --seed-pairs={args.seed_pairs} (<16g) is below AGENTS.md >=16g Gauntlet floor.", flush=True)
+    if cand_ref is not None and int(args.h2h_pairs) < 15:
+        print(f"  [WARN] --h2h-pairs={args.h2h_pairs} (<30g) is below AGENTS.md >=30g H2H floor.", flush=True)
+    if not any(a == "external_ripple" for a, _ in active_all_anchors):
+        print("  [WARN] Held-out OOD anchor external_ripple omitted from 1v1 Gauntlet.", flush=True)
 
     anchor_cands: dict[str, Candidate] = {}
     spec_by_hash: dict[str, str] = {cand_new.policy_hash: "candidate_new"}
@@ -430,9 +548,15 @@ def main() -> None:
     print(f"Candidate: {cand_new.name} (cumul_step={display_step:,}, hash={cand_new.policy_hash[:12]})", flush=True)
 
     cpu_matchups = [(cand_new, anchor_cands[name], args.seed_pairs) for name, _ in active_cpu_anchors]
-    if cand_ref is not None:
+    if cand_ref is not None and not run_h2h_batched:
         cpu_matchups.append((cand_new, cand_ref, args.h2h_pairs))
-    total_matchups = len(cpu_matchups) + (1 if run_chronos_gpu else 0)
+    batched_matchups: list[tuple[Candidate, Candidate, int, str, Path | None]] = [
+        (cand_new, anchor_cands[name], args.seed_pairs, name.replace("external_", ""), None)
+        for name, _ in active_batched_anchors
+    ]
+    if cand_ref is not None and run_h2h_batched:
+        batched_matchups.append((cand_new, cand_ref, args.h2h_pairs, "h2h", bundle_ref))
+    total_matchups = len(cpu_matchups) + len(batched_matchups)
 
     all_records: list[dict[str, Any]] = []
     matchup_summaries: dict[str, dict[str, Any]] = {}
@@ -440,24 +564,39 @@ def main() -> None:
     if bundle_ref is not None:
         bundle_paths["candidate_ref"] = str(bundle_ref)
 
-    ctx = multiprocessing.get_context("spawn")
-    with concurrent.futures.ProcessPoolExecutor(
-        max_workers=args.workers, mp_context=ctx,
-        initializer=_worker_init, initargs=(str(REPO_ROOT), bundle_paths),
-    ) as pool:
-        for idx, (left, right, sp) in enumerate(cpu_matchups, 1):
-            pm_t0 = time.perf_counter()
+    if cpu_matchups:
+        ctx = multiprocessing.get_context("spawn")
+        all_cpu_tasks: list[dict[str, Any]] = []
+        matchup_slices: list[tuple[Candidate, Candidate, int, int]] = []
+        for left, right, sp in cpu_matchups:
             fxs = paired_games(left, right, tournament_seed=TOURNAMENT_SEED, seed_pairs=sp)
-            tasks = [
-                {
-                    "fx": fx,
-                    "blue_spec": spec_by_hash[fx["blue_policy_hash"]],
-                    "orange_spec": spec_by_hash[fx["orange_policy_hash"]],
-                    "regulation_seconds": REGULATION_SECONDS,
-                }
-                for fx in fxs
-            ]
-            recs = list(pool.map(_run_one_fixture, tasks))
+            start_i = len(all_cpu_tasks)
+            for fx in fxs:
+                all_cpu_tasks.append(
+                    {
+                        "fx": fx,
+                        "blue_spec": spec_by_hash[fx["blue_policy_hash"]],
+                        "orange_spec": spec_by_hash[fx["orange_policy_hash"]],
+                        "regulation_seconds": reg_seconds,
+                    }
+                )
+            matchup_slices.append((left, right, start_i, len(all_cpu_tasks)))
+
+        pm_cpu_t0 = time.perf_counter()
+        if int(args.workers) <= 1:
+            _worker_init(str(REPO_ROOT), bundle_paths)
+            cpu_recs = [_run_one_fixture(t) for t in all_cpu_tasks]
+        else:
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=max(1, min(len(all_cpu_tasks), int(args.workers))),
+                mp_context=ctx,
+                initializer=_worker_init,
+                initargs=(str(REPO_ROOT), bundle_paths),
+            ) as pool:
+                cpu_recs = list(pool.map(_run_one_fixture, all_cpu_tasks))
+        cpu_wall = time.perf_counter() - pm_cpu_t0
+        for idx, (left, right, s_i, e_i) in enumerate(matchup_slices, 1):
+            recs = cpu_recs[s_i:e_i]
             all_records.extend(recs)
             summ = _summarize(recs)
             matchup_summaries[f"{left.name} vs {right.name}"] = summ
@@ -468,35 +607,42 @@ def main() -> None:
                 f"g {summ['goals_for']:3d}-{summ['goals_against']:3d} "
                 f"(KO {summ['kickoff_goals_for']}-{summ['kickoff_goals_against']}, "
                 f"OP {summ['open_play_goals_for']}-{summ['open_play_goals_against']}) "
-                f"[{time.perf_counter()-pm_t0:5.1f}s]",
+                f"[{cpu_wall/len(matchup_slices):5.1f}s CPU]",
                 flush=True,
             )
             beh_line = format_behavioral_line(summ.get("behavioral") or {})
             if beh_line:
                 print(f"      beh(Ag/Opp): {beh_line}", flush=True)
 
-    # Optional GPU-batched Chronos matchup (16 side-swapped 180s games in ~18s!)
-    if run_chronos_gpu:
+    # Lockstep GPU-batched matchups (Chronos, Galactus, H2H) preserving exact per-fixture seeds
+    for b_idx, (left, right, sp, opp_kind, opp_bpath) in enumerate(batched_matchups, len(cpu_matchups) + 1):
         pm_t0 = time.perf_counter()
-        c_anchor = anchor_cands["external_chronos"]
-        fxs_c = paired_games(cand_new, c_anchor, tournament_seed=TOURNAMENT_SEED, seed_pairs=args.seed_pairs)
-        recs_c = _run_chronos_gpu_fixtures(bundle_new, fxs_c, cand_new.policy_hash, REGULATION_SECONDS)
-        all_records.extend(recs_c)
-        summ_c = _summarize(recs_c)
-        matchup_summaries[f"{cand_new.name} vs {c_anchor.name}"] = summ_c
+        fxs_b = paired_games(left, right, tournament_seed=TOURNAMENT_SEED, seed_pairs=sp)
+        recs_b = _run_1v1_batched_fixtures(
+            bundle_new,
+            fxs_b,
+            cand_new.policy_hash,
+            reg_seconds,
+            opp_kind=opp_kind,
+            opp_bundle_path=opp_bpath,
+            device=device,
+        )
+        all_records.extend(recs_b)
+        summ_b = _summarize(recs_b)
+        matchup_summaries[f"{left.name} vs {right.name}"] = summ_b
         print(
-            f"  [{total_matchups:2d}/{total_matchups}] {cand_new.name} vs {c_anchor.name:36s}: "
-            f"{summ_c['winrate']*100:5.1f}% +- {summ_c['se']*100:4.1f}% "
-            f"({summ_c['wins']}-{summ_c['draws']}-{summ_c['losses']}) "
-            f"g {summ_c['goals_for']:3d}-{summ_c['goals_against']:3d} "
-            f"(KO {summ_c['kickoff_goals_for']}-{summ_c['kickoff_goals_against']}, "
-            f"OP {summ_c['open_play_goals_for']}-{summ_c['open_play_goals_against']}) "
-            f"[{time.perf_counter()-pm_t0:5.1f}s GPU]",
+            f"  [{b_idx:2d}/{total_matchups}] {left.name} vs {right.name:36s}: "
+            f"{summ_b['winrate']*100:5.1f}% +- {summ_b['se']*100:4.1f}% "
+            f"({summ_b['wins']}-{summ_b['draws']}-{summ_b['losses']}) "
+            f"g {summ_b['goals_for']:3d}-{summ_b['goals_against']:3d} "
+            f"(KO {summ_b['kickoff_goals_for']}-{summ_b['kickoff_goals_against']}, "
+            f"OP {summ_b['open_play_goals_for']}-{summ_b['open_play_goals_against']}) "
+            f"[{time.perf_counter()-pm_t0:5.1f}s {device.type.upper()}]",
             flush=True,
         )
-        beh_line_c = format_behavioral_line(summ_c.get("behavioral") or {})
-        if beh_line_c:
-            print(f"      beh(Ag/Opp): {beh_line_c}", flush=True)
+        beh_line_b = format_behavioral_line(summ_b.get("behavioral") or {})
+        if beh_line_b:
+            print(f"      beh(Ag/Opp): {beh_line_b}", flush=True)
 
     wall_s = time.perf_counter() - t0
     nexto_hash = anchor_policy_hash(RLGYM_ANCHOR_NAME)
@@ -541,16 +687,25 @@ def main() -> None:
                 ),
                 "candidate": cand_new.name, "step": cand_new.step,
                 "cumulative_step": display_step,
-                "regulation_seconds": REGULATION_SECONDS,
+                "regulation_seconds": reg_seconds,
                 "seed_pairs": args.seed_pairs, "h2h_pairs": args.h2h_pairs if cand_ref is not None else 0,
                 "tournament_seed": TOURNAMENT_SEED, "anchor_elo": bt_anchor_elo,
                 "include_legacy_anchors": bool(args.include_legacy_anchors),
             },
             games=[{k: v for k, v in r.items() if k != "behavioral_raw"} for r in all_records], ratings=ratings, anchor_hash=bt_anchor_hash, wall_seconds=wall_s,
         )
+        ledger.checkpoint_wal()
+        if args.snapshot_out:
+            snap_manifest = ledger.export_snapshot(Path(args.snapshot_out))
+            print(f"Saved crash-safe ledger snapshot -> {args.snapshot_out} (sha256={snap_manifest['sha256'][:12]})", flush=True)
 
     name_by_hash = {c.policy_hash: c.name for c in all_cands}
-    print(f"\n=== Joint Bradley-Terry Elo ({bt_anchor_label}) | wall={wall_s:.1f}s ===", flush=True)
+    step_cost_m = wall_s * float(args.train_sps) / 1e6
+    print(
+        f"\n=== Joint Bradley-Terry Elo ({bt_anchor_label}) | wall={wall_s:.1f}s "
+        f"(~{step_cost_m:.1f}M train steps @ {args.train_sps/1e3:.0f}k SPS) ===",
+        flush=True,
+    )
     elo_table = []
     for h, info in sorted(ratings.items(), key=lambda kv: -kv[1]["elo"]):
         row = {
