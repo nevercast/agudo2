@@ -112,3 +112,92 @@ def test_side_swapped_uneven_1v2_london_and_2v3_nexto_smoke() -> None:
     )
     assert g_2v3.n_agudo == 2 and g_2v3.n_opp == 3
     assert g_2v3.behavioral_raw["frames"] > 0
+
+
+def test_uneven_nexto_hardcoded_kickoffs_per_car_and_legacy_toggle() -> None:
+    nexto_ko = UnevenTeamPolicy("nexto", 2, REPO_ROOT, seed=301, device="cpu")
+    assert nexto_ko.nexto_hardcoded_kickoffs is True
+    assert nexto_ko.tick_skip == 4
+    assert nexto_ko.action_delay == 0
+    assert nexto_ko._bots is not None
+    assert len(nexto_ko._bots) == 2
+    assert nexto_ko._bots[0] is not nexto_ko._bots[1]
+    assert all(b.hardcoded_kickoffs is True for b in nexto_ko._bots)
+
+    # Legacy opt-out preserves 15 Hz (tick_skip=8, action_delay=7)
+    nexto_legacy = UnevenTeamPolicy(
+        "nexto", 2, REPO_ROOT, seed=302, device="cpu", nexto_hardcoded_kickoffs=False
+    )
+    assert nexto_legacy.nexto_hardcoded_kickoffs is False
+    assert nexto_legacy.tick_skip == 8
+    assert nexto_legacy.action_delay == 7
+    assert nexto_legacy._bots is None
+    assert nexto_legacy._policy.hardcoded_kickoffs is False
+
+    # Short 1v2 Nexto vs Nexto smoke verifies per-car hardcoded kickoff stepping & reset
+    nexto_1 = UnevenTeamPolicy("nexto", 1, REPO_ROOT, seed=303, device="cpu")
+    g = run_uneven_game(
+        blue_policy=nexto_1,
+        orange_policy=nexto_ko,
+        num_blue=1,
+        num_orange=2,
+        agudo_team=0,
+        seed=303,
+        match_seconds=3.0,
+        collision_meshes_dir=REPO_ROOT / "assets",
+    )
+    assert g.behavioral_raw["frames"] > 0
+
+
+def test_discord_role_nexto_hardcoded_kickoffs_defaults_and_cadence() -> None:
+    from rl.eval.fast_batch import BatchedEvalContext
+    from rl.eval.runner import policy_cadence
+    from scripts.eval_discord_role import (
+        _build_opponent,
+        _run_race_native_cadence,
+        parse_args,
+    )
+
+    args_def = parse_args(["--bundle", "dummy"])
+    assert args_def.nexto_hardcoded_kickoffs is True
+    args_off = parse_args(["--bundle", "dummy", "--no-nexto-hardcoded-kickoffs"])
+    assert args_off.nexto_hardcoded_kickoffs is False
+
+    opp_on = _build_opponent("nexto", REPO_ROOT, seed=11, nexto_hardcoded_kickoffs=True)
+    opp_off = _build_opponent("nexto", REPO_ROOT, seed=11, nexto_hardcoded_kickoffs=False)
+    assert opp_on.hardcoded_kickoffs is True
+    assert policy_cadence(opp_on) == (4, 0)
+    assert opp_off.hardcoded_kickoffs is False
+    assert policy_cadence(opp_off) == (8, 7)
+
+    # BatchedEvalContext defaults to False to preserve canonical ledger.sqlite Nexto=1102 parity
+    ctx = BatchedEvalContext(device="cpu", repo_root=REPO_ROOT)
+    assert ctx.nexto_hardcoded_kickoffs is False
+    b_def = ctx._get_external_bot("nexto")
+    b_opt = ctx._get_external_bot("nexto", nexto_hardcoded_kickoffs=True)
+    assert b_def.hardcoded_kickoffs is False
+    assert b_opt.hardcoded_kickoffs is True
+    assert b_def is not b_opt
+
+    # Short 2v2 native-cadence race smoke with per-car hardcoded-KO Nexto bots
+    if CANONICAL_16B.exists():
+        from rl.eval.bots import EntityTxPolicy
+
+        stu = EntityTxPolicy(CANONICAL_16B, device="cpu", deterministic=True)
+        opps = [
+            _build_opponent("nexto", REPO_ROOT, seed=50 + i, nexto_hardcoded_kickoffs=True)
+            for i in range(2)
+        ]
+        res = _run_race_native_cadence(
+            stu,
+            opps,
+            team_size=2,
+            blue_is_stu=True,
+            seed=50,
+            target_goals=1,
+            opp_limit=1,
+            max_minutes=0.05,
+            kickoff_window_seconds=5.0,
+            collision_meshes_dir=REPO_ROOT / "assets",
+        )
+        assert res["game_seconds"] > 0.0

@@ -118,11 +118,14 @@ class UnevenTeamPolicy:
         repo_root: Path,
         seed: int,
         device: str = "cpu",
+        nexto_hardcoded_kickoffs: bool = True,
     ) -> None:
         self.spec = spec
         self.team_size = int(team_size)
         self.device = device
+        self.nexto_hardcoded_kickoffs = bool(nexto_hardcoded_kickoffs)
         self._prev_actions = np.zeros((self.team_size, 8), dtype=np.float32)
+        self._bots: list[NextoBot] | None = None
         tp = repo_root / "third_party_bots"
 
         if spec.startswith("agudo:"):
@@ -140,9 +143,28 @@ class UnevenTeamPolicy:
             self._policy = LondonBot(tp / "redd", device=device, temperature=0.0)
         elif spec == "nexto":
             self.kind = "nexto"
-            self.tick_skip = 8
-            self.action_delay = 7
-            self._policy = NextoBot(tp / "nexto" / "nexto-model.pt", device=device)
+            if self.nexto_hardcoded_kickoffs:
+                self.tick_skip = 4
+                self.action_delay = 0
+                self._bots = [
+                    NextoBot(
+                        tp / "nexto" / "nexto-model.pt",
+                        device=device,
+                        hardcoded_kickoffs=True,
+                        stochastic_kickoffs=False,
+                        seed=int(seed) + i * 97,
+                    )
+                    for i in range(self.team_size)
+                ]
+                self._policy = self._bots[0]
+            else:
+                self.tick_skip = 8
+                self.action_delay = 7
+                self._policy = NextoBot(
+                    tp / "nexto" / "nexto-model.pt",
+                    device=device,
+                    hardcoded_kickoffs=False,
+                )
         elif spec == "galactus":
             self.kind = "galactus"
             self.tick_skip = 8
@@ -178,7 +200,11 @@ class UnevenTeamPolicy:
 
     def reset(self) -> None:
         self._prev_actions.fill(0.0)
-        self._policy.reset()
+        if self._bots is not None:
+            for b in self._bots:
+                b.reset()
+        else:
+            self._policy.reset()
 
     def act_team(
         self,
@@ -252,6 +278,14 @@ class UnevenTeamPolicy:
             self._prev_actions[:] = out
             return out
         if self.kind == "nexto":
+            if self._bots is not None:
+                out = np.zeros((len(player_indices), 8), dtype=np.float32)
+                for i, lp in enumerate(player_indices):
+                    out[i] = self._bots[i].act_controls(
+                        state, lp, entities[lp], entity_mask[lp], action_mask[lp]
+                    )
+                self._prev_actions[:] = out
+                return out
             nbot: NextoBot = self._policy
             qs, kvs, ms = [], [], []
             for i, lp in enumerate(player_indices):
@@ -434,8 +468,14 @@ def _worker_run_pair(task: dict[str, Any]) -> tuple[dict[str, Any], dict[str, An
     match_seconds = float(task["match_seconds"])
     device = str(task["device"])
 
-    agudo_pol = UnevenTeamPolicy(agudo_spec, n_agudo, repo_root, seed=seed, device=device)
-    opp_pol = UnevenTeamPolicy(opp_spec, n_opp, repo_root, seed=seed + 17, device=device)
+    nexto_ko = bool(task.get("nexto_hardcoded_kickoffs", True))
+
+    agudo_pol = UnevenTeamPolicy(
+        agudo_spec, n_agudo, repo_root, seed=seed, device=device, nexto_hardcoded_kickoffs=nexto_ko
+    )
+    opp_pol = UnevenTeamPolicy(
+        opp_spec, n_opp, repo_root, seed=seed + 17, device=device, nexto_hardcoded_kickoffs=nexto_ko
+    )
 
     # Game A: Blue = Agudo (n_agudo), Orange = Opp (n_opp)
     g_a = run_uneven_game(
@@ -524,6 +564,12 @@ def main() -> None:
     parser.add_argument("--match-seconds", type=float, default=180.0, help="Match duration in seconds")
     parser.add_argument("--workers", type=int, default=4, help="Parallel worker processes")
     parser.add_argument("--device", default="cpu", help="Torch device (cpu or cuda)")
+    parser.add_argument(
+        "--nexto-hardcoded-kickoffs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use official RLBot Nexto hardcoded 30 Hz speedflip kickoffs (default: True)",
+    )
     parser.add_argument("--json-out", default=None, help="Optional JSON output path")
     args = parser.parse_args()
 
@@ -532,6 +578,7 @@ def main() -> None:
         "bundle": args.bundle,
         "match_seconds": args.match_seconds,
         "seed_pairs": args.seed_pairs,
+        "nexto_hardcoded_kickoffs": bool(args.nexto_hardcoded_kickoffs),
         "matchups": {},
     }
 
@@ -550,6 +597,7 @@ def main() -> None:
                     "seed": args.base_seed + i * 31,
                     "match_seconds": args.match_seconds,
                     "device": args.device,
+                    "nexto_hardcoded_kickoffs": bool(args.nexto_hardcoded_kickoffs),
                 }
                 for i in range(args.seed_pairs)
             ]

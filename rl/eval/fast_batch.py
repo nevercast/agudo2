@@ -127,10 +127,12 @@ class BatchedEvalContext:
         sim_threads: int = 0,
         use_bf16: bool = False,
         repo_root: str | Path = REPO_ROOT,
+        nexto_hardcoded_kickoffs: bool = False,
     ) -> None:
         self.device = _resolve_device(device)
         self.use_bf16 = bool(use_bf16 and self.device.type == "cuda")
         self.repo_root = Path(repo_root)
+        self.nexto_hardcoded_kickoffs = bool(nexto_hardcoded_kickoffs)
         if sim_threads > 0:
             self.sim_threads = int(sim_threads)
         else:
@@ -147,15 +149,30 @@ class BatchedEvalContext:
             self._entity_cache[key] = model
         return model
 
-    def _get_external_bot(self, opp_name: str) -> Any:
+    def _get_external_bot(
+        self,
+        opp_name: str,
+        *,
+        nexto_hardcoded_kickoffs: bool | None = None,
+    ) -> Any:
         key = opp_name.strip().lower()
-        bot = self._ext_cache.get(key)
+        use_nexto_ko = (
+            self.nexto_hardcoded_kickoffs
+            if nexto_hardcoded_kickoffs is None
+            else bool(nexto_hardcoded_kickoffs)
+        )
+        cache_key = f"nexto:ko{int(use_nexto_ko)}" if key == "nexto" else key
+        bot = self._ext_cache.get(cache_key)
         if bot is None:
             tp = self.repo_root / "third_party_bots"
             if key == "necto":
                 bot = NectoBot(tp / "necto" / "necto-model.pt", device=self.device)
             elif key == "nexto":
-                bot = NextoBot(tp / "nexto" / "nexto-model.pt", device=self.device)
+                bot = NextoBot(
+                    tp / "nexto" / "nexto-model.pt",
+                    device=self.device,
+                    hardcoded_kickoffs=use_nexto_ko,
+                )
             elif key == "element":
                 bot = ElementBot(tp / "element" / "model.p", device=self.device)
             elif key == "london":
@@ -166,7 +183,7 @@ class BatchedEvalContext:
                 bot = GalactusBot(tp / "galactus", device=self.device, collision_meshes_dir=self.repo_root / "assets")
             else:
                 raise ValueError(f"Unsupported external bot for batched eval: {opp_name!r}")
-            self._ext_cache[key] = bot
+            self._ext_cache[cache_key] = bot
         return bot
 
     @torch.no_grad()

@@ -62,7 +62,13 @@ MULTI_MODE_EXTERNAL = {"necto", "nexto", "chronos"}
 ONE_V_ONE_ONLY = {"tensorbot", "element", "london", "ripple"}
 
 
-def _build_opponent(opp_spec: str, repo_root: Path, seed: int = 0) -> Any:
+def _build_opponent(
+    opp_spec: str,
+    repo_root: Path,
+    seed: int = 0,
+    *,
+    nexto_hardcoded_kickoffs: bool = True,
+) -> Any:
     key = opp_spec.strip().lower()
     tp = repo_root / "third_party_bots"
     if key == "tensorbot":
@@ -72,7 +78,13 @@ def _build_opponent(opp_spec: str, repo_root: Path, seed: int = 0) -> Any:
     if key == "necto":
         return NectoBot(tp / "necto" / "necto-model.pt", device="cpu")
     if key == "nexto":
-        return NextoBot(tp / "nexto" / "nexto-model.pt", device="cpu")
+        return NextoBot(
+            tp / "nexto" / "nexto-model.pt",
+            device="cpu",
+            hardcoded_kickoffs=bool(nexto_hardcoded_kickoffs),
+            stochastic_kickoffs=False,
+            seed=int(seed),
+        )
     if key == "london":
         return LondonBot(tp / "redd", device="cpu")
     if key == "chronos":
@@ -202,10 +214,11 @@ def _run_race_standard_15hz(
     }
 
 
-def _run_race_native_cadence_1v1(
+def _run_race_native_cadence(
     stu_pol: EntityTxPolicy,
-    opp_pol: Any,
+    opps: list[Any],
     *,
+    team_size: int,
     blue_is_stu: bool,
     seed: int,
     target_goals: int,
@@ -214,15 +227,25 @@ def _run_race_native_cadence_1v1(
     kickoff_window_seconds: float,
     collision_meshes_dir: Path,
 ) -> dict[str, Any]:
-    """120 Hz native-cadence continuous race-to-N match (required for 30 Hz Ripple)."""
-    blue_pol = stu_pol if blue_is_stu else opp_pol
-    orange_pol = opp_pol if blue_is_stu else stu_pol
-    b_skip, b_delay = policy_cadence(blue_pol, default_tick_skip=8, default_action_delay=7)
-    o_skip, o_delay = policy_cadence(orange_pol, default_tick_skip=8, default_action_delay=7)
+    """120 Hz native-cadence continuous race-to-N match for 1v1/2v2/3v3 (e.g. Ripple or hardcoded-KO Nexto)."""
+    ts = int(team_size)
+    p_per_arena = 2 * ts
+    car_pols: list[Any] = []
+    car_skips: list[int] = []
+    car_delays: list[int] = []
+    for lp in range(p_per_arena):
+        is_blue = lp < ts
+        slot = lp if is_blue else (lp - ts)
+        is_stu_car = (is_blue and blue_is_stu) or ((not is_blue) and (not blue_is_stu))
+        pol = stu_pol if is_stu_car else opps[slot]
+        skip, delay = policy_cadence(pol, default_tick_skip=8, default_action_delay=7)
+        car_pols.append(pol)
+        car_skips.append(skip)
+        car_delays.append(delay)
 
     grp, buf = make_sim_group(
         num_arenas=1,
-        team_size=1,
+        team_size=ts,
         base_seed=seed,
         num_threads=1,
         tick_skip=1,
@@ -234,16 +257,17 @@ def _run_race_native_cadence_1v1(
         use_direct_controls=True,
     )
     grp.reset_all()
-    blue_pol.reset()
-    orange_pol.reset()
+    stu_pol.reset()
+    for op in opps:
+        op.reset()
 
     max_ticks = max(1, int(round(max_minutes * 60.0 * 120.0)))
     ko_ticks = int(round(kickoff_window_seconds * 120.0))
 
     zero_ctrl = np.zeros(8, dtype=np.float32)
-    active_ctrl = [zero_ctrl.copy(), zero_ctrl.copy()]
-    pending_ctrl: list[np.ndarray | None] = [None, None]
-    apply_at_tick = [-1, -1]
+    active_ctrl = [zero_ctrl.copy() for _ in range(p_per_arena)]
+    pending_ctrl: list[np.ndarray | None] = [None] * p_per_arena
+    apply_at_tick = [-1] * p_per_arena
     buf.controls.zero_()
 
     ag = og = ako = oko = 0
@@ -251,45 +275,36 @@ def _run_race_native_cadence_1v1(
     total_ticks = 0
 
     for _ in range(max_ticks):
-        need_b = (ticks_since_reset % b_skip) == 0
-        need_o = (ticks_since_reset % o_skip) == 0
-        b_dirty = False
-        o_dirty = False
-        if need_b or need_o:
+        need_any = any((ticks_since_reset % car_skips[lp]) == 0 for lp in range(p_per_arena))
+        dirty = False
+        if need_any:
             st = grp.get_arena_state(0)
-            if need_b:
-                c0 = policy_act_controls(
-                    blue_pol, st, 0, buf.entities[0], buf.entity_mask[0], buf.action_mask[0]
-                )
-                if b_delay == 0:
-                    active_ctrl[0] = c0
-                    b_dirty = True
-                else:
-                    pending_ctrl[0] = c0
-                    apply_at_tick[0] = ticks_since_reset + b_delay
-            if need_o:
-                c1 = policy_act_controls(
-                    orange_pol, st, 1, buf.entities[1], buf.entity_mask[1], buf.action_mask[1]
-                )
-                if o_delay == 0:
-                    active_ctrl[1] = c1
-                    o_dirty = True
-                else:
-                    pending_ctrl[1] = c1
-                    apply_at_tick[1] = ticks_since_reset + o_delay
+            for lp in range(p_per_arena):
+                if (ticks_since_reset % car_skips[lp]) == 0:
+                    c = policy_act_controls(
+                        car_pols[lp],
+                        st,
+                        lp,
+                        buf.entities[lp],
+                        buf.entity_mask[lp],
+                        buf.action_mask[lp],
+                    )
+                    if car_delays[lp] == 0:
+                        active_ctrl[lp] = c
+                        dirty = True
+                    else:
+                        pending_ctrl[lp] = c
+                        apply_at_tick[lp] = ticks_since_reset + car_delays[lp]
 
-        if pending_ctrl[0] is not None and ticks_since_reset >= apply_at_tick[0]:
-            active_ctrl[0] = pending_ctrl[0]
-            pending_ctrl[0] = None
-            b_dirty = True
-        if pending_ctrl[1] is not None and ticks_since_reset >= apply_at_tick[1]:
-            active_ctrl[1] = pending_ctrl[1]
-            pending_ctrl[1] = None
-            o_dirty = True
+        for lp in range(p_per_arena):
+            if pending_ctrl[lp] is not None and ticks_since_reset >= apply_at_tick[lp]:
+                active_ctrl[lp] = pending_ctrl[lp]
+                pending_ctrl[lp] = None
+                dirty = True
 
-        if b_dirty or o_dirty:
-            buf.controls[0].copy_(torch.from_numpy(active_ctrl[0]))
-            buf.controls[1].copy_(torch.from_numpy(active_ctrl[1]))
+        if dirty:
+            for lp in range(p_per_arena):
+                buf.controls[lp].copy_(torch.from_numpy(active_ctrl[lp]))
 
         grp.step_first_half_async()
         grp.sync()
@@ -316,12 +331,13 @@ def _run_race_native_cadence_1v1(
                     ag += 1
                     ako += int(is_ko)
             ticks_since_reset = 0
-            active_ctrl = [zero_ctrl.copy(), zero_ctrl.copy()]
-            pending_ctrl = [None, None]
-            apply_at_tick = [-1, -1]
+            active_ctrl = [zero_ctrl.copy() for _ in range(p_per_arena)]
+            pending_ctrl = [None] * p_per_arena
+            apply_at_tick = [-1] * p_per_arena
             buf.controls.zero_()
-            blue_pol.reset()
-            orange_pol.reset()
+            stu_pol.reset()
+            for op in opps:
+                op.reset()
             if ag >= target_goals or og >= opp_limit:
                 break
 
@@ -334,6 +350,33 @@ def _run_race_native_cadence_1v1(
         "opp_open_goals": og - oko,
         "game_seconds": round(total_ticks / 120.0, 1),
     }
+
+
+def _run_race_native_cadence_1v1(
+    stu_pol: EntityTxPolicy,
+    opp_pol: Any,
+    *,
+    blue_is_stu: bool,
+    seed: int,
+    target_goals: int,
+    opp_limit: int,
+    max_minutes: float,
+    kickoff_window_seconds: float,
+    collision_meshes_dir: Path,
+) -> dict[str, Any]:
+    """1v1 convenience wrapper around `_run_race_native_cadence`."""
+    return _run_race_native_cadence(
+        stu_pol,
+        [opp_pol],
+        team_size=1,
+        blue_is_stu=blue_is_stu,
+        seed=seed,
+        target_goals=target_goals,
+        opp_limit=opp_limit,
+        max_minutes=max_minutes,
+        kickoff_window_seconds=kickoff_window_seconds,
+        collision_meshes_dir=collision_meshes_dir,
+    )
 
 
 def _worker_trial(payload: dict[str, Any]) -> dict[str, Any]:
@@ -350,16 +393,29 @@ def _worker_trial(payload: dict[str, Any]) -> dict[str, Any]:
     opp_limit = int(payload["opp_limit"])
     max_minutes = float(payload["max_minutes"])
     ko_win = float(payload["kickoff_window_seconds"])
+    nexto_ko = bool(payload.get("nexto_hardcoded_kickoffs", True))
 
     stu_pol = EntityTxPolicy(bundle, device="cpu", deterministic=True)
     opp_key = opp_spec.strip().lower()
-    if opp_key == "ripple":
-        if team_size != 1:
-            raise ValueError("ripple only supports 1v1")
-        opp_pol = _build_opponent(opp_spec, repo_root, seed=seed * 31 + trial_idx)
-        res = _run_race_native_cadence_1v1(
+    if opp_key == "ripple" and team_size != 1:
+        raise ValueError("ripple only supports 1v1")
+
+    opps = [
+        _build_opponent(
+            opp_spec,
+            repo_root,
+            seed=seed * 31 + trial_idx * 7 + i,
+            nexto_hardcoded_kickoffs=nexto_ko,
+        )
+        for i in range(team_size)
+    ]
+    stu_cad = policy_cadence(stu_pol, default_tick_skip=8, default_action_delay=7)
+    opp_cad = policy_cadence(opps[0], default_tick_skip=8, default_action_delay=7)
+    if stu_cad != (8, 7) or opp_cad != (8, 7):
+        res = _run_race_native_cadence(
             stu_pol,
-            opp_pol,
+            opps,
+            team_size=team_size,
             blue_is_stu=blue_is_stu,
             seed=seed,
             target_goals=target_goals,
@@ -369,7 +425,6 @@ def _worker_trial(payload: dict[str, Any]) -> dict[str, Any]:
             collision_meshes_dir=repo_root / "assets",
         )
     else:
-        opps = [_build_opponent(opp_spec, repo_root, seed=seed + i) for i in range(team_size)]
         res = _run_race_standard_15hz(
             stu_pol,
             opps,
@@ -429,6 +484,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--kickoff-window-seconds", type=float, default=5.0, help="Seconds after kickoff counted as kickoff goal")
     ap.add_argument("--base-seed", type=int, default=20264228)
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument(
+        "--nexto-hardcoded-kickoffs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use official RLBot Nexto hardcoded 30 Hz speedflip kickoffs (default: True)",
+    )
     ap.add_argument("--json-out", type=str, default="", help="Optional JSON report path")
     return ap.parse_args(argv)
 
@@ -478,6 +539,7 @@ def main(argv: list[str] | None = None) -> None:
                     "opp_limit": int(args.opp_limit),
                     "max_minutes": float(args.max_minutes),
                     "kickoff_window_seconds": float(args.kickoff_window_seconds),
+                    "nexto_hardcoded_kickoffs": bool(args.nexto_hardcoded_kickoffs),
                 }
             )
 
@@ -564,6 +626,7 @@ def main(argv: list[str] | None = None) -> None:
             "target_goals": int(args.target_goals),
             "opp_limit": int(args.opp_limit),
             "trials": int(args.trials),
+            "nexto_hardcoded_kickoffs": bool(args.nexto_hardcoded_kickoffs),
             "wall_seconds": wall_total,
             "summary": summary,
         }
