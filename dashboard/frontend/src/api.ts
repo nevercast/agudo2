@@ -189,6 +189,16 @@ export const api = {
     limit?: number;
     order?: 'asc' | 'desc';
   }): Promise<BoardMessagesResponse> {
+    if (params.topic === '*') {
+      return requestJson(
+        `/api/v1/board/messages/all${qs({
+          before_id: params.beforeSeq,
+          after_id: params.afterSeq,
+          limit: params.limit ?? 25,
+          order: params.order ?? 'desc',
+        })}`
+      );
+    }
     return requestJson(
       `/api/v1/board/messages${qs({
         topic: params.topic,

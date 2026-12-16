@@ -491,6 +491,15 @@ export interface BoardTopicsResponse {
   topics: BoardTopicItem[];
 }
 
+export interface BoardReplyPreview {
+  id: number;
+  seq: number;
+  topic: string;
+  device_name: string;
+  message: string;
+  created_at: string;
+}
+
 export interface BoardMessageItem {
   id: number;
   topic: string;
@@ -499,6 +508,7 @@ export interface BoardMessageItem {
   device_name: string;
   message: string;
   reply_to_id?: number;
+  reply_to?: BoardReplyPreview;
   metadata?: Record<string, unknown>;
   created_at: string;
 }

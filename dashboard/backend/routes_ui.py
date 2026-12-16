@@ -38,6 +38,7 @@ from dashboard.backend.service import (
     list_runs_data,
     post_board_message_data,
     provision_device_key_data,
+    read_all_board_messages_data,
     read_board_messages_data,
     revoke_device_key_data,
     update_alert_rule_data,
@@ -280,6 +281,25 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
             metadata=payload.get("metadata"),
         )
 
+    @router.get("/board/messages/all")
+    def board_read_all_messages(
+        request: Request,
+        after_id: int | None = Query(default=None),
+        before_id: int | None = Query(default=None),
+        limit: int = Query(default=25, ge=1, le=100),
+        order: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        ident = resolve_board_identity(request, cfg, db)
+        data = read_all_board_messages_data(
+            db,
+            after_id=after_id,
+            before_id=before_id,
+            limit=limit,
+            order=order,
+        )
+        data["viewer"] = {"device_id": ident["device_id"], "device_name": ident["device_name"]}
+        return data
+
     @router.get("/board/messages")
     def board_read_messages(
         request: Request,
@@ -292,16 +312,26 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
         order: str | None = Query(default=None),
     ) -> dict[str, Any]:
         ident = resolve_board_identity(request, cfg, db)
-        data = read_board_messages_data(
-            db,
-            topic=topic,
-            after_seq=after_seq,
-            before_seq=before_seq,
-            cursor=cursor,
-            offset=offset,
-            limit=limit,
-            order=order,
-        )
+        if topic.strip() == "*":
+            data = read_all_board_messages_data(
+                db,
+                after_id=after_seq,
+                before_id=before_seq,
+                limit=limit,
+                order=order,
+            )
+        else:
+            data = read_board_messages_data(
+                db,
+                topic=topic,
+                after_seq=after_seq,
+                before_seq=before_seq,
+                cursor=cursor,
+                offset=offset,
+                limit=limit,
+                order=order,
+                include_reply_preview=True,
+            )
         data["viewer"] = {"device_id": ident["device_id"], "device_name": ident["device_name"]}
         return data
 

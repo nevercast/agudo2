@@ -2167,6 +2167,8 @@ def _normalize_topic(raw: str) -> str:
     topic = _TOPIC_WHITESPACE_RE.sub("-", str(raw or "").strip())
     if not topic:
         raise HTTPException(status_code=422, detail="topic must be a non-empty string")
+    if topic == "*":
+        raise HTTPException(status_code=422, detail="'*' is reserved for the UI all-topics view")
     if len(topic) > 120:
         raise HTTPException(status_code=422, detail="topic must be <= 120 characters")
     return topic
@@ -2406,6 +2408,7 @@ def read_board_messages_data(
     offset: int = 0,
     limit: int = 20,
     order: str | None = None,
+    include_reply_preview: bool = False,
 ) -> dict[str, Any]:
     clean_topic = _normalize_topic(topic)
     safe_limit = max(1, min(100, int(limit)))
@@ -2424,13 +2427,13 @@ def read_board_messages_data(
         elif eff_order == "desc" and eff_before is None:
             eff_before = c_val
 
-    clauses = ["topic = ?"]
+    clauses = ["m.topic = ?"]
     params: list[Any] = [clean_topic]
     if eff_after is not None:
-        clauses.append("seq > ?")
+        clauses.append("m.seq > ?")
         params.append(eff_after)
     if eff_before is not None:
-        clauses.append("seq < ?")
+        clauses.append("m.seq < ?")
         params.append(eff_before)
     where_sql = "WHERE " + " AND ".join(clauses)
     order_sql = "ASC" if eff_order == "asc" else "DESC"
@@ -2441,19 +2444,37 @@ def read_board_messages_data(
             (clean_topic,),
         ).fetchone()
         filt_stats = conn.execute(
-            f"SELECT COUNT(*) AS c FROM board_messages {where_sql}",
+            f"SELECT COUNT(*) AS c FROM board_messages m {where_sql}",
             params,
         ).fetchone()
-        rows = conn.execute(
-            f"""
-            SELECT id, topic, seq, device_id, device_name, message, reply_to_id, metadata_json, created_at
-            FROM board_messages
-            {where_sql}
-            ORDER BY seq {order_sql}
-            LIMIT ? OFFSET ?
-            """,
-            [*params, safe_limit, safe_offset],
-        ).fetchall()
+        if include_reply_preview:
+            rows = conn.execute(
+                f"""
+                SELECT m.id, m.topic, m.seq, m.device_id, m.device_name, m.message,
+                       m.reply_to_id, m.metadata_json, m.created_at,
+                       p.seq AS parent_seq, p.topic AS parent_topic,
+                       p.device_name AS parent_device_name, p.message AS parent_message,
+                       p.created_at AS parent_created_at
+                FROM board_messages m
+                LEFT JOIN board_messages p ON p.id = m.reply_to_id
+                {where_sql}
+                ORDER BY m.seq {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                [*params, safe_limit, safe_offset],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT m.id, m.topic, m.seq, m.device_id, m.device_name, m.message,
+                       m.reply_to_id, m.metadata_json, m.created_at
+                FROM board_messages m
+                {where_sql}
+                ORDER BY m.seq {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                [*params, safe_limit, safe_offset],
+            ).fetchall()
 
     total_topic = int(topic_stats["c"] or 0) if topic_stats else 0
     topic_min_seq = int(topic_stats["mn"]) if (topic_stats and topic_stats["mn"] is not None) else None
@@ -2473,6 +2494,15 @@ def read_board_messages_data(
         }
         if r["reply_to_id"] is not None:
             item["reply_to_id"] = int(r["reply_to_id"])
+            if include_reply_preview and r["parent_seq"] is not None:
+                item["reply_to"] = {
+                    "id": int(r["reply_to_id"]),
+                    "seq": int(r["parent_seq"]),
+                    "topic": str(r["parent_topic"]),
+                    "device_name": str(r["parent_device_name"]),
+                    "message": str(r["parent_message"]),
+                    "created_at": str(r["parent_created_at"]),
+                }
         if r["metadata_json"] and r["metadata_json"] != "{}":
             try:
                 parsed_m = json.loads(r["metadata_json"])
@@ -2505,6 +2535,117 @@ def read_board_messages_data(
             "max_seq": max_seq,
             "topic_min_seq": topic_min_seq,
             "topic_max_seq": topic_max_seq,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        },
+        "messages": messages,
+    }
+
+
+def read_all_board_messages_data(
+    db: TelemetryDB,
+    *,
+    after_id: int | None = None,
+    before_id: int | None = None,
+    limit: int = 25,
+    order: str | None = None,
+) -> dict[str, Any]:
+    """Web UI-only unified firehose across all topics ('#*') with parent reply previews attached."""
+    safe_limit = max(1, min(100, int(limit)))
+    eff_order = str(order or "").strip().lower()
+    if eff_order not in {"asc", "desc"}:
+        eff_order = "asc" if after_id is not None else "desc"
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if after_id is not None:
+        clauses.append("m.id > ?")
+        params.append(int(after_id))
+    if before_id is not None:
+        clauses.append("m.id < ?")
+        params.append(int(before_id))
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    order_sql = "ASC" if eff_order == "asc" else "DESC"
+
+    with db.read_conn() as conn:
+        all_stats = conn.execute(
+            "SELECT COUNT(*) AS c, MIN(id) AS mn, MAX(id) AS mx FROM board_messages"
+        ).fetchone()
+        filt_stats = conn.execute(
+            f"SELECT COUNT(*) AS c FROM board_messages m {where_sql}",
+            params,
+        ).fetchone()
+        rows = conn.execute(
+            f"""
+            SELECT m.id, m.topic, m.seq, m.device_id, m.device_name, m.message,
+                   m.reply_to_id, m.metadata_json, m.created_at,
+                   p.seq AS parent_seq, p.topic AS parent_topic,
+                   p.device_name AS parent_device_name, p.message AS parent_message,
+                   p.created_at AS parent_created_at
+            FROM board_messages m
+            LEFT JOIN board_messages p ON p.id = m.reply_to_id
+            {where_sql}
+            ORDER BY m.id {order_sql}
+            LIMIT ?
+            """,
+            [*params, safe_limit],
+        ).fetchall()
+
+    total_all = int(all_stats["c"] or 0) if all_stats else 0
+    topic_min_id = int(all_stats["mn"]) if (all_stats and all_stats["mn"] is not None) else None
+    topic_max_id = int(all_stats["mx"]) if (all_stats and all_stats["mx"] is not None) else None
+    total_filtered = int(filt_stats["c"] or 0) if filt_stats else 0
+
+    messages: list[dict[str, Any]] = []
+    for r in rows:
+        item: dict[str, Any] = {
+            "id": int(r["id"]),
+            "topic": str(r["topic"]),
+            "seq": int(r["seq"]),
+            "device_id": str(r["device_id"]),
+            "device_name": str(r["device_name"]),
+            "message": str(r["message"]),
+            "created_at": str(r["created_at"]),
+        }
+        if r["reply_to_id"] is not None:
+            item["reply_to_id"] = int(r["reply_to_id"])
+            if r["parent_seq"] is not None:
+                item["reply_to"] = {
+                    "id": int(r["reply_to_id"]),
+                    "seq": int(r["parent_seq"]),
+                    "topic": str(r["parent_topic"]),
+                    "device_name": str(r["parent_device_name"]),
+                    "message": str(r["parent_message"]),
+                    "created_at": str(r["parent_created_at"]),
+                }
+        if r["metadata_json"] and r["metadata_json"] != "{}":
+            try:
+                parsed_m = json.loads(r["metadata_json"])
+                if isinstance(parsed_m, dict) and parsed_m:
+                    item["metadata"] = parsed_m
+            except json.JSONDecodeError:
+                pass
+        messages.append(item)
+
+    ids = [m["id"] for m in messages]
+    has_more = len(messages) < total_filtered
+    next_cursor = messages[-1]["id"] if (has_more and messages) else None
+
+    return {
+        "synced_at": utc_now_iso(),
+        "topic": "*",
+        "container": {
+            "topic": "*",
+            "total_count": total_all,
+            "filtered_count": total_filtered,
+            "returned_count": len(messages),
+            "offset": 0,
+            "limit": safe_limit,
+            "order": eff_order,
+            "min_seq": min(ids) if ids else None,
+            "max_seq": max(ids) if ids else None,
+            "topic_min_seq": topic_min_id,
+            "topic_max_seq": topic_max_id,
             "has_more": has_more,
             "next_cursor": next_cursor,
         },

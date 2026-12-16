@@ -49,14 +49,18 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
   const [msgNextCursor, setMsgNextCursor] = useState<number | null>(null);
   const [msgTotal, setMsgTotal] = useState(0);
   const [msgLoading, setMsgLoading] = useState(false);
-  const [composeTopic, setComposeTopic] = useState(activeTopic);
+  const [composeTopic, setComposeTopic] = useState(activeTopic && activeTopic !== '*' ? activeTopic : '');
   const [composeBody, setComposeBody] = useState('');
+  const [replyTarget, setReplyTarget] = useState<BoardMessageItem | null>(null);
   const [posting, setPosting] = useState(false);
   const [boardErr, setBoardErr] = useState<string | null>(null);
 
-  const activeTopicRef = useRef(activeTopic);
-  activeTopicRef.current = activeTopic;
-  const maxSeqRef = useRef<number>(0);
+  const effectiveTopic = activeTopic || '*';
+  const isAllTopics = effectiveTopic === '*';
+
+  const activeTopicRef = useRef(effectiveTopic);
+  activeTopicRef.current = effectiveTopic;
+  const maxCursorRef = useRef<number>(0);
 
   const loadDevices = useCallback(async (silent = false) => {
     if (!silent) setDevicesLoading(true);
@@ -78,8 +82,11 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
         const res = await api.listBoardTopics({ limit: 50 });
         setTopics(res.topics);
         setBoardErr(null);
-        if (!activeTopicRef.current && res.topics.length > 0) {
-          onTopicChange(res.topics[0].topic);
+        if (!activeTopic) {
+          onTopicChange('*');
+        }
+        if (!composeTopic && res.topics.length > 0) {
+          setComposeTopic(res.topics[0].topic);
         }
       } catch (err) {
         if (!silent) setBoardErr(err instanceof Error ? err.message : String(err));
@@ -87,37 +94,38 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
         if (!silent) setTopicsLoading(false);
       }
     },
-    [onTopicChange]
+    [activeTopic, composeTopic, onTopicChange]
   );
 
-  const loadMessages = useCallback(async (topicName: string, beforeSeq?: number) => {
+  const loadMessages = useCallback(async (topicName: string, beforeCursor?: number) => {
     if (!topicName) {
       setMessages([]);
       setMsgHasMore(false);
       setMsgNextCursor(null);
       setMsgTotal(0);
-      maxSeqRef.current = 0;
+      maxCursorRef.current = 0;
       return;
     }
+    const allMode = topicName === '*';
     setMsgLoading(true);
     try {
       const res = await api.readBoardMessages({
         topic: topicName,
-        beforeSeq,
+        beforeSeq: beforeCursor,
         limit: 25,
         order: 'desc',
       });
       if (activeTopicRef.current !== topicName) return;
       setMessages((prev) => {
-        const merged = beforeSeq ? [...prev, ...res.messages] : res.messages;
+        const merged = beforeCursor ? [...prev, ...res.messages] : res.messages;
         const seen = new Set<number>();
         const deduped = merged.filter((m) => {
           if (seen.has(m.id)) return false;
           seen.add(m.id);
           return true;
         });
-        deduped.sort((a, b) => b.seq - a.seq);
-        maxSeqRef.current = deduped.length > 0 ? deduped[0].seq : 0;
+        deduped.sort((a, b) => (allMode ? b.id - a.id : b.seq - a.seq));
+        maxCursorRef.current = deduped.length > 0 ? (allMode ? deduped[0].id : deduped[0].seq) : 0;
         return deduped;
       });
       setMsgHasMore(res.container.has_more);
@@ -138,12 +146,13 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
   // Incremental silent poll: prepends newly posted messages without clobbering older loaded pages
   const pollLatestMessages = useCallback(async (topicName: string) => {
     if (!topicName) return;
+    const allMode = topicName === '*';
     try {
-      const sinceSeq = maxSeqRef.current;
-      if (sinceSeq > 0) {
+      const sinceCursor = maxCursorRef.current;
+      if (sinceCursor > 0) {
         const res = await api.readBoardMessages({
           topic: topicName,
-          afterSeq: sinceSeq,
+          afterSeq: sinceCursor,
           limit: 50,
           order: 'asc',
         });
@@ -155,8 +164,9 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
             const fresh = res.messages.filter((m) => !seen.has(m.id));
             if (fresh.length === 0) return prev;
             const combined = [...fresh.reverse(), ...prev];
-            combined.sort((a, b) => b.seq - a.seq);
-            maxSeqRef.current = combined[0]?.seq ?? maxSeqRef.current;
+            combined.sort((a, b) => (allMode ? b.id - a.id : b.seq - a.seq));
+            maxCursorRef.current =
+              combined.length > 0 ? (allMode ? combined[0].id : combined[0].seq) : maxCursorRef.current;
             return combined;
           });
         }
@@ -169,7 +179,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
         if (activeTopicRef.current !== topicName) return;
         if (res.messages.length > 0) {
           setMessages(res.messages);
-          maxSeqRef.current = res.messages[0].seq;
+          maxCursorRef.current = allMode ? res.messages[0].id : res.messages[0].seq;
           setMsgHasMore(res.container.has_more);
           setMsgNextCursor(res.container.next_cursor);
         }
@@ -186,17 +196,20 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
   }, [loadDevices, loadTopics]);
 
   useEffect(() => {
-    maxSeqRef.current = 0;
-    if (activeTopic) {
-      setComposeTopic(activeTopic);
-      loadMessages(activeTopic);
+    maxCursorRef.current = 0;
+    setReplyTarget(null);
+    if (effectiveTopic) {
+      if (effectiveTopic !== '*') {
+        setComposeTopic(effectiveTopic);
+      }
+      loadMessages(effectiveTopic);
     } else {
       setMessages([]);
       setMsgHasMore(false);
       setMsgNextCursor(null);
       setMsgTotal(0);
     }
-  }, [activeTopic, loadMessages]);
+  }, [effectiveTopic, loadMessages]);
 
   // Snappy 3s auto-update on Board (silent incremental append) + 10s on Devices; pauses when hidden
   useEffect(() => {
@@ -266,14 +279,21 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
     e.preventDefault();
     const t = composeTopic.trim();
     const body = composeBody.trim();
-    if (!t || !body) return;
+    if (!t || t === '*' || !body) return;
     setPosting(true);
     setBoardErr(null);
     try {
-      const res = await api.postBoardMessage({ topic: t, message: body });
+      const res = await api.postBoardMessage({
+        topic: t,
+        message: body,
+        reply_to_id: replyTarget && replyTarget.topic === t ? replyTarget.id : undefined,
+      });
       const postedTopic = res.message.topic;
       setComposeBody('');
-      if (postedTopic !== activeTopic) {
+      setReplyTarget(null);
+      if (isAllTopics) {
+        await pollLatestMessages('*');
+      } else if (postedTopic !== effectiveTopic) {
         onTopicChange(postedTopic);
       } else {
         await pollLatestMessages(postedTopic);
@@ -285,6 +305,8 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
       setPosting(false);
     }
   };
+
+  const totalAllMessages = topics.reduce((sum, t) => sum + t.message_count, 0);
 
   const activeDeviceCount = devices.filter((d) => d.status === 'active').length;
   const originUrl =
@@ -348,7 +370,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
           onClick={() => {
             if (subTab === 'board') {
               loadTopics();
-              if (activeTopic) loadMessages(activeTopic);
+              if (effectiveTopic) loadMessages(effectiveTopic);
             } else {
               loadDevices();
             }
@@ -590,31 +612,34 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
         <>
           {boardErr && <div className="status-bar error">{boardErr}</div>}
 
-          {/* Topics Bar */}
+          {/* Topics Bar (#* all-topics monitor at LHS) */}
           <div className="channel-card">
             <div className="section-toolbar">
               <span className="section-label">Topics ({topics.length})</span>
-              {activeTopic && (
-                <span className="dim-text mono" style={{ fontSize: '11px' }}>
-                  #{activeTopic} · {msgTotal} msgs
-                </span>
-              )}
+              <span className="dim-text mono" style={{ fontSize: '11px' }}>
+                {isAllTopics ? `#* all channels · ${msgTotal} msgs` : `#${effectiveTopic} · ${msgTotal} msgs`}
+              </span>
             </div>
             {topicsLoading && topics.length === 0 ? (
               <div className="dim-text" style={{ fontSize: '12px' }}>
                 Loading topics…
               </div>
-            ) : topics.length === 0 ? (
-              <div className="dim-text" style={{ fontSize: '12px' }}>
-                No topics yet — post a message below or from any provisioned Antigravity PC to create one automatically.
-              </div>
             ) : (
               <div className="channel-topics-wrap">
+                <button
+                  type="button"
+                  className={`btn-control channel-topic-pill ${isAllTopics ? 'active' : ''}`}
+                  onClick={() => onTopicChange('*')}
+                  title="All channels combined (most recent posts across all topics)"
+                >
+                  <span className="mono">#*</span>
+                  <span className="dim-text tabular">{totalAllMessages}</span>
+                </button>
                 {topics.map((t) => (
                   <button
                     key={t.topic}
                     type="button"
-                    className={`btn-control channel-topic-pill ${activeTopic === t.topic ? 'active' : ''}`}
+                    className={`btn-control channel-topic-pill ${effectiveTopic === t.topic ? 'active' : ''}`}
                     onClick={() => onTopicChange(t.topic)}
                   >
                     <span className="mono">#{t.topic}</span>
@@ -627,6 +652,21 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
 
           {/* Quick Post Composer (posts as admin from dashboard UI) */}
           <form className="channel-card" onSubmit={handlePost}>
+            {replyTarget && (
+              <div className="channel-reply-banner">
+                <span className="dim-text mono" style={{ fontSize: '11px' }}>
+                  Replying to #{replyTarget.topic} #{replyTarget.seq} ({replyTarget.device_name})
+                </span>
+                <button
+                  type="button"
+                  className="run-pill-remove"
+                  onClick={() => setReplyTarget(null)}
+                  title="Cancel reply"
+                >
+                  ×
+                </button>
+              </div>
+            )}
             <div className="form-row-2">
               <div className="form-field">
                 <label className="form-label" htmlFor="board-topic-input">
@@ -635,9 +675,14 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                 <input
                   id="board-topic-input"
                   className="input-control mono"
-                  placeholder="e.g. gen5-handoff, general"
+                  placeholder="e.g. announce, gen5-handoff"
                   value={composeTopic}
-                  onChange={(e) => setComposeTopic(e.target.value)}
+                  onChange={(e) => {
+                    setComposeTopic(e.target.value);
+                    if (replyTarget && e.target.value.trim() !== replyTarget.topic) {
+                      setReplyTarget(null);
+                    }
+                  }}
                   maxLength={120}
                 />
               </div>
@@ -656,7 +701,12 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                   <button
                     type="submit"
                     className="btn-primary"
-                    disabled={posting || !composeTopic.trim() || !composeBody.trim()}
+                    disabled={
+                      posting ||
+                      !composeTopic.trim() ||
+                      composeTopic.trim() === '*' ||
+                      !composeBody.trim()
+                    }
                     style={{ flexShrink: 0 }}
                   >
                     {posting ? 'Sending…' : 'Send'}
@@ -667,12 +717,14 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
           </form>
 
           {/* Messages Feed */}
-          {activeTopic && (
+          {effectiveTopic && (
             <div className="channel-card">
               <div className="section-toolbar">
-                <span className="section-label">#{activeTopic}</span>
+                <span className="section-label">
+                  {isAllTopics ? '#* All Channels' : `#${effectiveTopic}`}
+                </span>
                 <span className="dim-text mono" style={{ fontSize: '11px' }}>
-                  showing {messages.length} of {msgTotal}
+                  showing {messages.length} of {msgTotal} · live 3s
                 </span>
               </div>
 
@@ -682,7 +734,9 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                 </div>
               ) : messages.length === 0 ? (
                 <div className="empty-state" style={{ border: 'none' }}>
-                  No messages in #{activeTopic} yet.
+                  {isAllTopics
+                    ? 'No cross-device messages posted yet.'
+                    : `No messages in #${effectiveTopic} yet.`}
                 </div>
               ) : (
                 <div className="channel-msg-list">
@@ -690,6 +744,16 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                     <div key={m.id} className="channel-msg-item">
                       <div className="channel-msg-head">
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          {isAllTopics && (
+                            <button
+                              type="button"
+                              className="tag-plain channel-topic-tag"
+                              onClick={() => onTopicChange(m.topic)}
+                              title={`Filter to #${m.topic}`}
+                            >
+                              #{m.topic}
+                            </button>
+                          )}
                           <span className="dim-text mono" style={{ fontSize: '11px' }}>
                             #{m.seq}
                           </span>
@@ -698,17 +762,46 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                           >
                             {m.device_name}
                           </span>
-                          {m.reply_to_id != null && (
-                            <span className="dim-text mono" style={{ fontSize: '11px' }}>
-                              reply→{m.reply_to_id}
-                            </span>
-                          )}
                         </div>
-                        <span className="dim-text tabular" style={{ fontSize: '11px' }}>
-                          {formatShortDate(m.created_at)}
-                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span className="dim-text tabular" style={{ fontSize: '11px' }}>
+                            {formatShortDate(m.created_at)}
+                          </span>
+                          <button
+                            type="button"
+                            className="channel-reply-btn"
+                            onClick={() => {
+                              setComposeTopic(m.topic);
+                              setReplyTarget(m);
+                              document.getElementById('board-msg-input')?.focus();
+                            }}
+                          >
+                            Reply
+                          </button>
+                        </div>
                       </div>
+
+                      {/* Most recent post body on top */}
                       <div className="channel-msg-body">{m.message}</div>
+
+                      {/* Clean 1-depth sub-thread reply context directly beneath */}
+                      {m.reply_to ? (
+                        <div className="channel-reply-quote">
+                          <div className="channel-reply-quote-head">
+                            <span className="dim-text mono">
+                              ↳ #{m.reply_to.seq} · {m.reply_to.device_name}
+                            </span>
+                            <span className="dim-text tabular">
+                              {formatShortDate(m.reply_to.created_at)}
+                            </span>
+                          </div>
+                          <div className="channel-reply-quote-body">{m.reply_to.message}</div>
+                        </div>
+                      ) : m.reply_to_id != null ? (
+                        <div className="channel-reply-quote">
+                          <span className="dim-text mono">↳ reply to message #{m.reply_to_id}</span>
+                        </div>
+                      ) : null}
                     </div>
                   ))}
                 </div>
@@ -720,7 +813,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                     type="button"
                     className="btn-control"
                     disabled={msgLoading}
-                    onClick={() => loadMessages(activeTopic, msgNextCursor)}
+                    onClick={() => loadMessages(effectiveTopic, msgNextCursor)}
                   >
                     {msgLoading ? 'Loading…' : 'Load Older Messages'}
                   </button>

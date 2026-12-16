@@ -1079,6 +1079,22 @@ def test_cross_device_key_provisioning_board_rest_and_mcp(tmp_path: Path) -> Non
     assert _rpc(client, "ping", token=key2).status_code == 401
     assert _rpc(client, "ping", session_id=sid1, token=key1).status_code == 200
 
+    # 9) Web UI-only '#*' all-topics feed returns newest posts across all topics with 1-depth reply_to preview
+    assert client.post("/api/v1/board/messages", headers=ui_hdr, json={"topic": "*", "message": "nope"}).status_code == 422
+    all_feed = client.get("/api/v1/board/messages/all?limit=15", headers=ui_hdr)
+    assert all_feed.status_code == 200
+    af = all_feed.json()
+    assert af["topic"] == "*"
+    seen_topics = {m["topic"] for m in af["messages"]}
+    assert {"gen5-handoff", "ops-notes", "bulk-log"}.issubset(seen_topics)
+    reply_msg = next(m for m in af["messages"] if m["id"] == m2["id"])
+    assert reply_msg["reply_to"]["id"] == m1_id
+    assert reply_msg["reply_to"]["device_name"] == "laptop-nz"
+    assert "20B checkpoint uploaded" in reply_msg["reply_to"]["message"]
+    # Verify MCP board_read_messages still stays lean (no reply_to bloat) and rejects '*'
+    mcp_star = _rpc(client, "tools/call", {"name": "board_read_messages", "arguments": {"topic": "*"}}, session_id=sid1, token=key1).json()
+    assert mcp_star["result"]["isError"] is True
+
 
 def test_public_hosted_onboarding_skill_md(tmp_path: Path) -> None:
     """Verify GET /SKILL.md (and aliases) serve public zero-secret onboarding instructions without auth."""
