@@ -1098,14 +1098,14 @@ def test_public_hosted_onboarding_skill_md(tmp_path: Path) -> None:
         assert "SUPER-SECRET-INGEST-123" not in text
         assert "SUPER-SECRET-UI-456" not in text
         assert "SUPER-SECRET-MCP-789" not in text
-        # Must contain dynamic base URL, key placeholder prep, MCP wiring, and announcement workflow
-        assert "https://agudo-telemetry.taild9ffa.ts.net/mcp" in text
+        # Must contain dynamic base URL, key placeholder prep, MCP wiring ("url"), and announce workflow
+        assert '"url": "https://agudo-telemetry.taild9ffa.ts.net/mcp"' in text
         assert "agudo-telemetry-key.txt" in text
         assert "mcp_config.json" in text
         assert "board_list_topics" in text
         assert "board_post_message" in text
         assert "board_read_messages" in text
-        assert '"machines"' in text
+        assert '"announce"' in text
 
 
 

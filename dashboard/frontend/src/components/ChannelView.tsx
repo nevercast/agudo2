@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { formatSyncClock } from '../format';
 import type {
@@ -12,6 +12,8 @@ import type {
 interface ChannelViewProps {
   subTab: ChannelSubTab;
   onSubTabChange: (sub: ChannelSubTab) => void;
+  activeTopic: string;
+  onTopicChange: (topic: string) => void;
 }
 
 function formatShortDate(iso: string | null | undefined): string {
@@ -23,7 +25,12 @@ function formatShortDate(iso: string | null | undefined): string {
   return `${mon} ${day}, ${formatSyncClock(iso)}`;
 }
 
-export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange }) => {
+export const ChannelView: React.FC<ChannelViewProps> = ({
+  subTab,
+  onSubTabChange,
+  activeTopic,
+  onTopicChange,
+}) => {
   // Devices state
   const [devices, setDevices] = useState<DeviceKeyItem[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(false);
@@ -37,46 +44,51 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
   // Board state
   const [topics, setTopics] = useState<BoardTopicItem[]>([]);
   const [topicsLoading, setTopicsLoading] = useState(false);
-  const [activeTopic, setActiveTopic] = useState<string>('');
   const [messages, setMessages] = useState<BoardMessageItem[]>([]);
   const [msgHasMore, setMsgHasMore] = useState(false);
   const [msgNextCursor, setMsgNextCursor] = useState<number | null>(null);
   const [msgTotal, setMsgTotal] = useState(0);
   const [msgLoading, setMsgLoading] = useState(false);
-  const [composeTopic, setComposeTopic] = useState('');
+  const [composeTopic, setComposeTopic] = useState(activeTopic);
   const [composeBody, setComposeBody] = useState('');
   const [posting, setPosting] = useState(false);
   const [boardErr, setBoardErr] = useState<string | null>(null);
 
-  const loadDevices = useCallback(async () => {
-    setDevicesLoading(true);
+  const activeTopicRef = useRef(activeTopic);
+  activeTopicRef.current = activeTopic;
+  const maxSeqRef = useRef<number>(0);
+
+  const loadDevices = useCallback(async (silent = false) => {
+    if (!silent) setDevicesLoading(true);
     try {
       const res = await api.listDevices(true);
       setDevices(res.devices);
       setDeviceErr(null);
     } catch (err) {
-      setDeviceErr(err instanceof Error ? err.message : String(err));
+      if (!silent) setDeviceErr(err instanceof Error ? err.message : String(err));
     } finally {
-      setDevicesLoading(false);
+      if (!silent) setDevicesLoading(false);
     }
   }, []);
 
-  const loadTopics = useCallback(async () => {
-    setTopicsLoading(true);
-    try {
-      const res = await api.listBoardTopics({ limit: 50 });
-      setTopics(res.topics);
-      setBoardErr(null);
-      setActiveTopic((prev) => {
-        if (prev) return prev;
-        return res.topics.length > 0 ? res.topics[0].topic : '';
-      });
-    } catch (err) {
-      setBoardErr(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTopicsLoading(false);
-    }
-  }, []);
+  const loadTopics = useCallback(
+    async (silent = false) => {
+      if (!silent) setTopicsLoading(true);
+      try {
+        const res = await api.listBoardTopics({ limit: 50 });
+        setTopics(res.topics);
+        setBoardErr(null);
+        if (!activeTopicRef.current && res.topics.length > 0) {
+          onTopicChange(res.topics[0].topic);
+        }
+      } catch (err) {
+        if (!silent) setBoardErr(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!silent) setTopicsLoading(false);
+      }
+    },
+    [onTopicChange]
+  );
 
   const loadMessages = useCallback(async (topicName: string, beforeSeq?: number) => {
     if (!topicName) {
@@ -84,6 +96,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
       setMsgHasMore(false);
       setMsgNextCursor(null);
       setMsgTotal(0);
+      maxSeqRef.current = 0;
       return;
     }
     setMsgLoading(true);
@@ -94,15 +107,76 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
         limit: 25,
         order: 'desc',
       });
-      setMessages((prev) => (beforeSeq ? [...prev, ...res.messages] : res.messages));
+      if (activeTopicRef.current !== topicName) return;
+      setMessages((prev) => {
+        const merged = beforeSeq ? [...prev, ...res.messages] : res.messages;
+        const seen = new Set<number>();
+        const deduped = merged.filter((m) => {
+          if (seen.has(m.id)) return false;
+          seen.add(m.id);
+          return true;
+        });
+        deduped.sort((a, b) => b.seq - a.seq);
+        maxSeqRef.current = deduped.length > 0 ? deduped[0].seq : 0;
+        return deduped;
+      });
       setMsgHasMore(res.container.has_more);
       setMsgNextCursor(res.container.next_cursor);
       setMsgTotal(res.container.total_count);
       setBoardErr(null);
     } catch (err) {
-      setBoardErr(err instanceof Error ? err.message : String(err));
+      if (activeTopicRef.current === topicName) {
+        setBoardErr(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setMsgLoading(false);
+      if (activeTopicRef.current === topicName) {
+        setMsgLoading(false);
+      }
+    }
+  }, []);
+
+  // Incremental silent poll: prepends newly posted messages without clobbering older loaded pages
+  const pollLatestMessages = useCallback(async (topicName: string) => {
+    if (!topicName) return;
+    try {
+      const sinceSeq = maxSeqRef.current;
+      if (sinceSeq > 0) {
+        const res = await api.readBoardMessages({
+          topic: topicName,
+          afterSeq: sinceSeq,
+          limit: 50,
+          order: 'asc',
+        });
+        if (activeTopicRef.current !== topicName) return;
+        setMsgTotal(res.container.total_count);
+        if (res.messages.length > 0) {
+          setMessages((prev) => {
+            const seen = new Set(prev.map((m) => m.id));
+            const fresh = res.messages.filter((m) => !seen.has(m.id));
+            if (fresh.length === 0) return prev;
+            const combined = [...fresh.reverse(), ...prev];
+            combined.sort((a, b) => b.seq - a.seq);
+            maxSeqRef.current = combined[0]?.seq ?? maxSeqRef.current;
+            return combined;
+          });
+        }
+      } else {
+        const res = await api.readBoardMessages({
+          topic: topicName,
+          limit: 25,
+          order: 'desc',
+        });
+        if (activeTopicRef.current !== topicName) return;
+        if (res.messages.length > 0) {
+          setMessages(res.messages);
+          maxSeqRef.current = res.messages[0].seq;
+          setMsgHasMore(res.container.has_more);
+          setMsgNextCursor(res.container.next_cursor);
+        }
+        setMsgTotal(res.container.total_count);
+      }
+    } catch {
+      // Non-blocking background poll
     }
   }, []);
 
@@ -112,24 +186,40 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
   }, [loadDevices, loadTopics]);
 
   useEffect(() => {
+    maxSeqRef.current = 0;
     if (activeTopic) {
       setComposeTopic(activeTopic);
       loadMessages(activeTopic);
+    } else {
+      setMessages([]);
+      setMsgHasMore(false);
+      setMsgNextCursor(null);
+      setMsgTotal(0);
     }
   }, [activeTopic, loadMessages]);
 
-  // Light background refresh while Channel tab is open
+  // Snappy 3s auto-update on Board (silent incremental append) + 10s on Devices; pauses when hidden
   useEffect(() => {
-    const timer = window.setInterval(() => {
+    const intervalMs = subTab === 'board' ? 3000 : 10000;
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (subTab === 'board') {
-        loadTopics();
-        if (activeTopic) loadMessages(activeTopic);
+        loadTopics(true);
+        if (activeTopicRef.current) pollLatestMessages(activeTopicRef.current);
       } else {
-        loadDevices();
+        loadDevices(true);
       }
-    }, 10000);
-    return () => window.clearInterval(timer);
-  }, [subTab, activeTopic, loadTopics, loadMessages, loadDevices]);
+    };
+    const timer = window.setInterval(tick, intervalMs);
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden) tick();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [subTab, loadTopics, pollLatestMessages, loadDevices]);
 
   const handleCopy = async (text: string, tag: string) => {
     try {
@@ -183,9 +273,12 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
       const res = await api.postBoardMessage({ topic: t, message: body });
       const postedTopic = res.message.topic;
       setComposeBody('');
-      setActiveTopic(postedTopic);
-      await loadTopics();
-      await loadMessages(postedTopic);
+      if (postedTopic !== activeTopic) {
+        onTopicChange(postedTopic);
+      } else {
+        await pollLatestMessages(postedTopic);
+      }
+      await loadTopics(true);
     } catch (err) {
       setBoardErr(err instanceof Error ? err.message : String(err));
     } finally {
@@ -207,7 +300,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
         {
           mcpServers: {
             'agudo-telemetry': {
-              serverUrl: mcpUrl,
+              url: mcpUrl,
               headers: {
                 Authorization: `Bearer ${provisionedSecret.api_key}`,
               },
@@ -289,7 +382,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
             <div className="dim-text" style={{ fontSize: '12px' }}>
               Paste this prompt into Antigravity on a new PC. It pulls the hosted onboarding skill,
               prepares a local key file outside git, waits for your provisioned key below, wires MCP,
-              and announces the machine in <span className="mono">#machines</span>.
+              and announces the machine in <span className="mono">#announce</span>.
             </div>
             <div className="channel-code-block">
               <code className="mono channel-code-text" style={{ color: '#D8DCE3' }}>
@@ -366,7 +459,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
               </div>
 
               <div className="form-label" style={{ marginTop: '4px' }}>
-                Antigravity MCP Config Snippet (~/.gemini/antigravity/mcp_config.json)
+                Antigravity MCP Config Snippet (~/.gemini/config/mcp_config.json)
               </div>
               <div className="channel-code-block stack">
                 <pre className="mono channel-pre">{mcpSnippet}</pre>
@@ -522,7 +615,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
                     key={t.topic}
                     type="button"
                     className={`btn-control channel-topic-pill ${activeTopic === t.topic ? 'active' : ''}`}
-                    onClick={() => setActiveTopic(t.topic)}
+                    onClick={() => onTopicChange(t.topic)}
                   >
                     <span className="mono">#{t.topic}</span>
                     <span className="dim-text tabular">{t.message_count}</span>

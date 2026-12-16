@@ -24,11 +24,83 @@ import type {
   TabId,
 } from './types';
 
+interface ParsedRoute {
+  tab: TabId;
+  strengthSubTab: StrengthSubTab;
+  channelSubTab: ChannelSubTab;
+  channelTopic: string;
+}
+
+function parseRouteFromLocation(): ParsedRoute {
+  if (typeof window === 'undefined') {
+    return { tab: 'training', strengthSubTab: 'gauntlet', channelSubTab: 'board', channelTopic: '' };
+  }
+  const parts = window.location.pathname
+    .replace(/^\/+|\/+$/g, '')
+    .toLowerCase()
+    .split('/')
+    .filter(Boolean);
+  const sp = new URLSearchParams(window.location.search);
+  const topicParam = (sp.get('topic') || '').trim();
+
+  const first = parts[0] || '';
+  const second = parts[1] || '';
+
+  if (first === 'strength' || first === 'benchmarks' || first === 'league') {
+    let sub: StrengthSubTab = 'gauntlet';
+    if (first === 'league' || second === 'zoo' || second === 'league') sub = 'zoo';
+    else if (second === 'mechanics' || second === 'diag') sub = 'mechanics';
+    return { tab: 'strength', strengthSubTab: sub, channelSubTab: 'board', channelTopic: '' };
+  }
+  if (first === 'lineage') {
+    return { tab: 'lineage', strengthSubTab: 'gauntlet', channelSubTab: 'board', channelTopic: '' };
+  }
+  if (first === 'channel' || first === 'board' || first === 'devices') {
+    const sub: ChannelSubTab =
+      first === 'devices' || second === 'devices' ? 'devices' : 'board';
+    return { tab: 'channel', strengthSubTab: 'gauntlet', channelSubTab: sub, channelTopic: topicParam };
+  }
+  return { tab: 'training', strengthSubTab: 'gauntlet', channelSubTab: 'board', channelTopic: '' };
+}
+
+function buildRouteUrl(
+  tab: TabId,
+  strengthSubTab: StrengthSubTab,
+  channelSubTab: ChannelSubTab,
+  channelTopic: string
+): string {
+  if (tab === 'strength') {
+    return `/strength/${strengthSubTab}`;
+  }
+  if (tab === 'lineage') {
+    return '/lineage';
+  }
+  if (tab === 'channel') {
+    const base = `/channel/${channelSubTab}`;
+    if (channelSubTab === 'board' && channelTopic.trim()) {
+      return `${base}?topic=${encodeURIComponent(channelTopic.trim())}`;
+    }
+    return base;
+  }
+  return '/training';
+}
+
 export const App: React.FC = () => {
+  const initialRoute = useRef<ParsedRoute | null>(null);
+  if (initialRoute.current === null) {
+    initialRoute.current = parseRouteFromLocation();
+  }
+
   const [auth, setAuth] = useState<AuthStatus | null>(null);
-  const [tab, setTab] = useState<TabId>('training');
-  const [strengthSubTab, setStrengthSubTab] = useState<StrengthSubTab>('gauntlet');
-  const [channelSubTab, setChannelSubTab] = useState<ChannelSubTab>('board');
+  const [tab, setTab] = useState<TabId>(initialRoute.current.tab);
+  const [strengthSubTab, setStrengthSubTab] = useState<StrengthSubTab>(
+    initialRoute.current.strengthSubTab
+  );
+  const [channelSubTab, setChannelSubTab] = useState<ChannelSubTab>(
+    initialRoute.current.channelSubTab
+  );
+  const [channelTopic, setChannelTopic] = useState<string>(initialRoute.current.channelTopic);
+  const syncingPopstateRef = useRef(false);
   const [includeScratch, setIncludeScratch] = useState(false);
   const [runs, setRuns] = useState<RunListItem[]>([]);
   const [runsLoaded, setRunsLoaded] = useState(false);
@@ -70,6 +142,41 @@ export const App: React.FC = () => {
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
+
+  // Keep browser URL in sync with active tab / sub-tab / channel topic so page refresh restores exact view
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (syncingPopstateRef.current) {
+      syncingPopstateRef.current = false;
+      return;
+    }
+    const nextUrl = buildRouteUrl(tab, strengthSubTab, channelSubTab, channelTopic);
+    const curUrl = `${window.location.pathname}${window.location.search}`;
+    if (curUrl !== nextUrl) {
+      // Replace on initial root '/' normalization or topic query tweak; push on deliberate view navigation
+      if (window.location.pathname === '/' || window.location.pathname === nextUrl.split('?')[0]) {
+        window.history.replaceState(null, '', nextUrl);
+      } else {
+        window.history.pushState(null, '', nextUrl);
+      }
+    }
+  }, [tab, strengthSubTab, channelSubTab, channelTopic]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      syncingPopstateRef.current = true;
+      const parsed = parseRouteFromLocation();
+      setTab(parsed.tab);
+      setStrengthSubTab(parsed.strengthSubTab);
+      setChannelSubTab(parsed.channelSubTab);
+      if (parsed.channelTopic) {
+        setChannelTopic(parsed.channelTopic);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const loadSettings = useCallback(async () => {
     if (!auth?.authenticated) return;
@@ -430,6 +537,8 @@ export const App: React.FC = () => {
           <ChannelView
             subTab={channelSubTab}
             onSubTabChange={setChannelSubTab}
+            activeTopic={channelTopic}
+            onTopicChange={setChannelTopic}
           />
         )}
       </main>
