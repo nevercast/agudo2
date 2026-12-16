@@ -21,12 +21,17 @@ interface TrainingViewProps {
   compareData: CompareRunsResponse | null;
   leagueCompare?: LeagueCompareResponse | null;
   selectedRunIds: string[];
+  runsLoaded?: boolean;
+  totalRunCount?: number;
+  primaryRunName?: string;
+  errorBanner?: string | null;
   focusedAlert: AlertEvent | null;
   unreadAlerts?: number;
   onClearFocusedAlert: () => void;
   onRemoveRun: (runId: string) => void;
   onOpenPicker: () => void;
   onOpenAlerts?: () => void;
+  onRetry?: () => void;
   loading: boolean;
 }
 
@@ -182,12 +187,17 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
   compareData,
   leagueCompare,
   selectedRunIds,
+  runsLoaded = true,
+  totalRunCount = 0,
+  primaryRunName = '',
+  errorBanner = null,
   focusedAlert,
   unreadAlerts = 0,
   onClearFocusedAlert,
   onRemoveRun,
   onOpenPicker,
   onOpenAlerts,
+  onRetry,
   loading,
 }) => {
   const [xMode, setXMode] = useState<'steps' | 'wall'>('steps');
@@ -235,11 +245,44 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
     return sections;
   }, [primary, isMulti]);
 
-  if (!compareData && loading) {
-    return <div className="empty-state">Loading telemetry…</div>;
+  if (!runsLoaded) {
+    return <div className="empty-state">Loading runs…</div>;
   }
 
   if (runs.length === 0) {
+    if (selectedRunIds.length > 0) {
+      if (errorBanner && !loading) {
+        return (
+          <div className="empty-state" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+            <div>
+              Unable to load telemetry for <span className="mono">{primaryRunName || selectedRunIds[0]}</span>.
+            </div>
+            {onRetry && (
+              <button type="button" className="btn-control" onClick={onRetry}>
+                Retry
+              </button>
+            )}
+          </div>
+        );
+      }
+      return (
+        <div className="empty-state">
+          Loading telemetry for <span className="mono">{primaryRunName || selectedRunIds[0]}</span>…
+        </div>
+      );
+    }
+
+    if (totalRunCount > 0) {
+      return (
+        <div className="empty-state" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+          <div>Select a run from the picker to view training telemetry.</div>
+          <button type="button" className="btn-control" onClick={onOpenPicker}>
+            Open Run Picker
+          </button>
+        </div>
+      );
+    }
+
     return (
       <div className="empty-state">
         No training runs ingested yet. Push metrics to <span className="mono">/api/v1/ingest/runs/start</span> or select a run from the picker.

@@ -744,3 +744,51 @@ def test_mcp_stratified_pagination_and_time_slicing(tmp_path: Path) -> None:
     assert ev_page["container"]["has_more"] is True
     assert ev_page["container"]["time_range"] is not None
 
+    # 9) Universal inline_budget_bytes guard trims wide/multi-run series, league, and full fleet cleanly
+    wide_rows = [
+        {
+            "iteration": 10 + i,
+            "timesteps": 1000 + i * 100,
+            "wall_s": 100.0 + i * 5.0,
+            **{f"ppo/extra_metric_{k}": 0.123456789 + k * 0.01 for k in range(45)},
+        }
+        for i in range(20)
+    ]
+    client.post(
+        "/api/v1/ingest/runs/run-alpha/metrics",
+        headers=ingest_hdr,
+        json={"rows": wide_rows, "dispatch_webhooks": False},
+    )
+    ms_wide = _call_tool(
+        client,
+        "get_metric_series",
+        {"run_ids": ["run-alpha"], "metrics": ["*"], "max_points": 20, "inline_budget_bytes": 4500},
+        session_id=sid,
+    )
+    assert len(json.dumps(ms_wide, separators=(",", ":"))) <= 4500
+    assert ms_wide["container"]["budget_applied"] is True
+    assert ms_wide["container"]["auto_capped_points"] < 20
+
+    # Explicit inline_budget_bytes=0 opts out of budget trimming
+    ms_uncapped = _call_tool(
+        client,
+        "get_metric_series",
+        {"run_ids": ["run-alpha"], "metrics": ["*"], "max_points": 20, "inline_budget_bytes": 0},
+        session_id=sid,
+    )
+    assert ms_uncapped["container"]["budget_applied"] is False
+    assert len(ms_uncapped["runs"]["run-alpha"]["rows"]) == 20
+
+    # detail='full' on fleet respects inline_budget_bytes and updates pagination metadata accurately
+    fl_tight = _call_tool(
+        client,
+        "get_fleet_status",
+        {"detail": "full", "limit": 10, "inline_budget_bytes": 2200},
+        session_id=sid,
+    )
+    assert len(fl_tight["runs"]) < 3
+    assert fl_tight["container"]["returned_count"] == len(fl_tight["runs"])
+    assert fl_tight["container"]["has_more"] is True
+    assert fl_tight["container"]["budget_applied"] is True
+
+

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -78,6 +79,20 @@ def create_app(
         redoc_url=None,
         lifespan=lifespan,
     )
+
+    # Compress large JSON/asset payloads (10x smaller compareRuns on mobile) while bypassing /mcp SSE
+    class _SelectiveGZipMiddleware:
+        def __init__(self, asgi_app: Any, minimum_size: int = 1024) -> None:
+            self.raw_app = asgi_app
+            self.gzip_app = GZipMiddleware(asgi_app, minimum_size=minimum_size)
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            if scope.get("type") == "http" and not str(scope.get("path", "")).startswith("/mcp"):
+                await self.gzip_app(scope, receive, send)
+                return
+            await self.raw_app(scope, receive, send)
+
+    app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024)
     app.state.config = cfg
     app.state.db = database
     app.state.alert_bus = alert_bus

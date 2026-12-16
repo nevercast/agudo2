@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { AlertsDrawer } from './components/AlertsDrawer';
 import { LineageView } from './components/LineageView';
@@ -28,8 +28,10 @@ export const App: React.FC = () => {
   const [strengthSubTab, setStrengthSubTab] = useState<StrengthSubTab>('gauntlet');
   const [includeScratch, setIncludeScratch] = useState(false);
   const [runs, setRuns] = useState<RunListItem[]>([]);
+  const [runsLoaded, setRunsLoaded] = useState(false);
   const [scratchHiddenCount, setScratchHiddenCount] = useState(0);
   const [selectedRunIds, setSelectedRunIds] = useState<string[]>([]);
+  const tabReqSeqRef = useRef(0);
 
   const [compareData, setCompareData] = useState<CompareRunsResponse | null>(null);
   const [leagueCompare, setLeagueCompare] = useState<LeagueCompareResponse | null>(null);
@@ -107,6 +109,7 @@ export const App: React.FC = () => {
     if (runsRes.status === 'fulfilled') {
       const data = runsRes.value;
       setRuns(data.runs);
+      setRunsLoaded(true);
       setScratchHiddenCount(data.scratch_hidden_count);
       setLastSyncedAt(data.synced_at);
       setErrorBanner(null);
@@ -117,6 +120,7 @@ export const App: React.FC = () => {
         return data.runs.length > 0 ? [data.runs[0].run_id] : [];
       });
     } else {
+      setRunsLoaded(true);
       const msg = runsRes.reason instanceof Error ? runsRes.reason.message : String(runsRes.reason);
       setErrorBanner(msg);
     }
@@ -136,6 +140,7 @@ export const App: React.FC = () => {
 
   const loadActiveTab = useCallback(async () => {
     if (!auth?.authenticated) return;
+    const reqSeq = ++tabReqSeqRef.current;
     setLoading(true);
     try {
       if (tab === 'training') {
@@ -143,19 +148,21 @@ export const App: React.FC = () => {
           setCompareData(null);
           return;
         }
-        const [cmpRes, lgRes] = await Promise.allSettled([
-          api.compareRuns(selectedRunIds, 1200),
-          api.compareLeague(selectedRunIds),
-        ]);
-        if (cmpRes.status === 'fulfilled') {
-          setCompareData(cmpRes.value);
-          setLastSyncedAt(cmpRes.value.synced_at);
-        } else {
-          throw cmpRes.reason;
-        }
-        if (lgRes.status === 'fulfilled') {
-          setLeagueCompare(lgRes.value);
-        }
+        // Keep mobile payloads fast (400 pts > 1px/pt on 330px mobile charts) and never block on league fetch
+        const maxPts = typeof window !== 'undefined' && window.innerWidth <= 680 ? 400 : 1200;
+        const leaguePromise = api.compareLeague(selectedRunIds);
+        const cmpData = await api.compareRuns(selectedRunIds, maxPts);
+        if (tabReqSeqRef.current !== reqSeq) return;
+        setCompareData(cmpData);
+        setLastSyncedAt(cmpData.synced_at);
+        setErrorBanner(null);
+        leaguePromise
+          .then((lgData) => {
+            if (tabReqSeqRef.current === reqSeq) setLeagueCompare(lgData);
+          })
+          .catch(() => {
+            // Non-blocking: Training view renders cleanly even if Zoo snapshot lookup is slow/unavailable
+          });
       } else if (tab === 'strength') {
         const effScope = selectedRunIds.length > 0 ? bmScope : 'all';
         const [bmRes, lgRes] = await Promise.allSettled([
@@ -166,9 +173,11 @@ export const App: React.FC = () => {
           }),
           selectedRunIds.length > 0 ? api.compareLeague(selectedRunIds) : Promise.resolve(null),
         ]);
+        if (tabReqSeqRef.current !== reqSeq) return;
         if (bmRes.status === 'fulfilled') {
           setBenchmarks(bmRes.value);
           setLastSyncedAt(bmRes.value.synced_at);
+          setErrorBanner(null);
         } else {
           throw bmRes.reason;
         }
@@ -177,13 +186,19 @@ export const App: React.FC = () => {
         }
       } else if (tab === 'lineage') {
         const res = await api.getLineage(includeScratch, bmMode);
+        if (tabReqSeqRef.current !== reqSeq) return;
         setLineage(res);
         setLastSyncedAt(res.synced_at);
+        setErrorBanner(null);
       }
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      if (tabReqSeqRef.current === reqSeq) {
+        setErrorBanner(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (tabReqSeqRef.current === reqSeq) {
+        setLoading(false);
+      }
     }
   }, [auth?.authenticated, tab, selectedRunIds, bmMode, bmSuiteId, bmScope, includeScratch]);
 
@@ -340,6 +355,10 @@ export const App: React.FC = () => {
             compareData={compareData}
             leagueCompare={leagueCompare}
             selectedRunIds={selectedRunIds}
+            runsLoaded={runsLoaded}
+            totalRunCount={runs.length}
+            primaryRunName={primaryRun?.display_name ?? selectedRunIds[0] ?? ''}
+            errorBanner={errorBanner}
             focusedAlert={focusedAlert}
             unreadAlerts={unreadAlerts}
             onClearFocusedAlert={() => setFocusedAlert(null)}
@@ -350,6 +369,7 @@ export const App: React.FC = () => {
             }
             onOpenPicker={() => setPickerOpen(true)}
             onOpenAlerts={() => setAlertsOpen(true)}
+            onRetry={loadActiveTab}
             loading={loading}
           />
         )}

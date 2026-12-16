@@ -41,6 +41,7 @@ SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 SESSION_TTL_SECONDS = 2 * 3600
 SSE_KEEPALIVE_SECONDS = 25.0
+DEFAULT_INLINE_BUDGET_BYTES = 9000
 
 CORE_METRIC_PRESET: tuple[str, ...] = (
     "perf/overall_sps",
@@ -68,6 +69,131 @@ def _compact_num(key: str, val: Any) -> Any:
 
 def _compact_row(row: dict[str, Any]) -> dict[str, Any]:
     return {k: _compact_num(k, v) for k, v in row.items() if v is not None}
+
+
+def _json_len(data: Any) -> int:
+    return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _resolve_budget(args: dict[str, Any], default: int = DEFAULT_INLINE_BUDGET_BYTES) -> int:
+    raw = args.get("inline_budget_bytes")
+    if raw is None:
+        return default
+    val = int(raw)
+    if val <= 0:
+        return 0
+    return max(2048, min(500_000, val))
+
+
+def _apply_page_byte_budget(
+    data: dict[str, Any],
+    items_key: str,
+    *,
+    budget_bytes: int,
+    total_filtered: int,
+    offset: int,
+    limit: int,
+) -> None:
+    """Trim a paginated list in-place so total serialized JSON fits within budget_bytes."""
+    if budget_bytes <= 0:
+        return
+    items = data.get(items_key)
+    if not isinstance(items, list) or len(items) <= 1:
+        return
+    if _json_len(data) <= budget_bytes:
+        return
+
+    # Binary search largest prefix length >= 1 that fits under budget_bytes
+    lo, hi = 1, len(items)
+    best = 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        data[items_key] = items[:mid]
+        if _json_len(data) <= budget_bytes:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    data[items_key] = items[:best]
+    cont = data.get("container")
+    if isinstance(cont, dict):
+        has_more = (offset + best) < total_filtered
+        cont["returned_count"] = best
+        cont["has_more"] = has_more
+        cont["next_offset"] = (offset + best) if has_more else None
+        cont["budget_applied"] = True
+        cont["inline_budget_bytes"] = budget_bytes
+
+
+def _apply_series_byte_budget(data: dict[str, Any], *, budget_bytes: int) -> None:
+    """Adaptively downsample rows across 1-6 runs (and metrics=['*']) so payload fits under budget_bytes."""
+    if budget_bytes <= 0 or _json_len(data) <= budget_bytes:
+        return
+
+    runs_map = data.get("runs") or {}
+    if not isinstance(runs_map, dict) or not runs_map:
+        return
+    cont = data.get("container") or {}
+    run_conts = cont.get("runs") or {}
+
+    # Step 1: Drop optional exit_phases if present and over budget
+    dropped_exit = False
+    for r in runs_map.values():
+        if r.get("exit_phases"):
+            r["exit_phases"] = []
+            dropped_exit = True
+    if dropped_exit and _json_len(data) <= budget_bytes:
+        cont["budget_applied"] = True
+        cont["inline_budget_bytes"] = budget_bytes
+        cont["exit_phases_trimmed"] = True
+        return
+
+    # Step 2: Binary-search uniform per-run row cap down to 1 row/run
+    orig_rows = {rid: list(r.get("rows") or []) for rid, r in runs_map.items()}
+    max_len = max((len(v) for v in orig_rows.values()), default=0)
+    if max_len > 1:
+        lo, hi = 1, max_len
+        best = 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            for rid, r in runs_map.items():
+                src = orig_rows[rid]
+                if len(src) > mid:
+                    idxs = downsample_indices(len(src), mid)
+                    r["rows"] = [src[i] for i in idxs]
+                else:
+                    r["rows"] = src
+            if _json_len(data) <= budget_bytes:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        for rid, r in runs_map.items():
+            src = orig_rows[rid]
+            if len(src) > best:
+                idxs = downsample_indices(len(src), best)
+                r["rows"] = [src[i] for i in idxs]
+            else:
+                r["rows"] = src
+            r["returned_rows"] = len(r["rows"])
+            if rid in run_conts:
+                run_conts[rid]["returned_rows"] = len(r["rows"])
+        cont["budget_applied"] = True
+        cont["inline_budget_bytes"] = budget_bytes
+        cont["auto_capped_points"] = best
+
+    # Step 3: If STILL over budget (e.g. 6 runs x metrics=['*']), strip duplicate summary.latest
+    if _json_len(data) > budget_bytes:
+        for r in runs_map.values():
+            summ = r.get("summary")
+            if isinstance(summ, dict):
+                summ.pop("latest", None)
+                summ.pop("plasticity", None)
+                summ.pop("hardware", None)
+        cont["budget_applied"] = True
+        cont["inline_budget_bytes"] = budget_bytes
+        cont["summary_trimmed"] = True
 
 _LOG_LEVEL_RANK = {
     "debug": 10,
@@ -498,6 +624,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "detail": {"type": "string", "enum": ["summary", "full"], "default": "summary"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 8},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "inline_budget_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 500000,
+                    "default": DEFAULT_INLINE_BUDGET_BYTES,
+                    "description": "Soft byte budget to stay inline (default 9000; pass 0 to disable).",
+                },
             },
             "additionalProperties": False,
         },
@@ -544,13 +677,20 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Metric keys to retain (defaults to core-5 preset; pass ['*'] for all metrics).",
                 },
-                "max_points": {"type": "integer", "minimum": 10, "maximum": 1200, "default": 30},
+                "max_points": {"type": "integer", "minimum": 2, "maximum": 1200, "default": 30},
                 "last_n": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "Keep only the last N rows before downsampling."},
                 "start_step": {"type": "number", "description": "Filter rows with timesteps >= start_step."},
                 "end_step": {"type": "number", "description": "Filter rows with timesteps <= end_step."},
                 "include_config": {"type": "boolean", "default": False},
                 "include_alert_markers": {"type": "boolean", "default": False},
                 "include_exit_phases": {"type": "boolean", "default": True},
+                "inline_budget_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 500000,
+                    "default": DEFAULT_INLINE_BUDGET_BYTES,
+                    "description": "Adaptive byte budget to stay inline even for multi-run or metrics=['*'] calls (default 9000; pass 0 to disable).",
+                },
             },
             "required": ["run_ids"],
             "additionalProperties": False,
@@ -599,6 +739,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
                 "last_n": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Keep last N history points for entry_id before downsampling."},
                 "max_history_points": {"type": "integer", "minimum": 10, "maximum": 500, "default": 40},
+                "inline_budget_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 500000,
+                    "default": DEFAULT_INLINE_BUDGET_BYTES,
+                    "description": "Soft byte budget to stay inline across multi-run league matrices (default 9000; pass 0 to disable).",
+                },
             },
             "required": ["run_ids"],
             "additionalProperties": False,
@@ -880,6 +1027,14 @@ def build_mcp_router(
                     limit=int(args.get("limit", 8) or 8),
                     offset=int(args.get("offset", 0) or 0),
                 )
+                _apply_page_byte_budget(
+                    data,
+                    "runs",
+                    budget_bytes=_resolve_budget(args),
+                    total_filtered=data["container"]["total_count"],
+                    offset=data["container"]["offset"],
+                    limit=data["container"]["limit"],
+                )
                 return _tool_result(data)
 
             if name == "inspect_run":
@@ -926,10 +1081,11 @@ def build_mcp_router(
                     metrics_filter = list(CORE_METRIC_PRESET)
 
                 if args.get("max_points") is not None:
-                    max_pts = max(10, min(1200, int(args["max_points"])))
+                    max_pts = max(2, min(1200, int(args["max_points"])))
                 else:
-                    # Keep multi-run default series under the ~9.5 KB inline MCP ceiling
-                    max_pts = max(12, 30 // max(1, len(raw_ids)))
+                    # Adaptive initial point count scaled by run count and metric breadth
+                    per_run_base = 8 if all_metrics_requested else 30
+                    max_pts = max(2, per_run_base // max(1, len(raw_ids)))
                 last_n = int(args["last_n"]) if args.get("last_n") is not None else None
                 start_step = float(args["start_step"]) if args.get("start_step") is not None else None
                 end_step = float(args["end_step"]) if args.get("end_step") is not None else None
@@ -988,6 +1144,13 @@ def build_mcp_router(
                         ):
                             if not r.get(drop_k) or drop_k in ("parent_policy_hash", "started_at", "last_heartbeat_at"):
                                 r.pop(drop_k, None)
+                    else:
+                        # Still round IEEE-754 floats on metrics=['*'] rows so 60-key snapshots stay compact
+                        r["rows"] = [_compact_row(row) for row in (r.get("rows") or [])]
+                        if isinstance(lat, dict):
+                            r["summary"]["latest"] = {
+                                k: _compact_num(k, v) for k, v in lat.items() if v is not None
+                            }
                     if not include_cfg:
                         r.pop("config", None)
                     if not include_markers:
@@ -1040,7 +1203,9 @@ def build_mcp_router(
                     "last_n": last_n,
                     "start_step": start_step,
                     "end_step": end_step,
+                    "budget_applied": False,
                 }
+                _apply_series_byte_budget(data, budget_bytes=_resolve_budget(args))
                 return _tool_result(data)
 
             if name == "update_run_meta":
@@ -1128,6 +1293,14 @@ def build_mcp_router(
                         hist["points"] = sampled_pts
                         hist["container"] = h_meta
                         data["history"] = hist
+                    _apply_page_byte_budget(
+                        data,
+                        "entries",
+                        budget_bytes=_resolve_budget(args),
+                        total_filtered=data["container"]["total_count"],
+                        offset=data["container"]["offset"],
+                        limit=data["container"]["limit"],
+                    )
                 else:
                     data = await asyncio.to_thread(get_league_compare_data, db, ids)
                     all_opps = data.get("opponents", [])
@@ -1200,6 +1373,14 @@ def build_mcp_router(
                             h_meta_by_run[rid] = hm
                         hist["container"] = h_meta_by_run
                         data["history"] = hist
+                    _apply_page_byte_budget(
+                        data,
+                        "opponents",
+                        budget_bytes=_resolve_budget(args),
+                        total_filtered=data["container"]["total_count"],
+                        offset=data["container"]["offset"],
+                        limit=data["container"]["limit"],
+                    )
                 return _tool_result(data)
 
             if name == "get_benchmarks":

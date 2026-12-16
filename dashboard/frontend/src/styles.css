@@ -1400,47 +1400,68 @@ select:focus-visible {
   }
 
   .topbar {
-    padding: 6px 12px;
+    width: 100%;
+    max-width: 100%;
+    padding: 6px max(14px, env(safe-area-inset-right, 0px)) 6px max(14px, env(safe-area-inset-left, 0px));
     gap: 8px;
     min-height: 48px;
     flex-wrap: nowrap;
+    overflow: hidden;
   }
 
   .topbar-left {
-    gap: 8px;
+    gap: 6px;
     flex-shrink: 0;
   }
 
+  .brand-mark {
+    gap: 6px;
+  }
+
   .brand-wordmark {
-    font-size: 13px;
-    letter-spacing: 0.2em;
-    padding-left: 0.2em;
+    font-size: 12px;
+    letter-spacing: 0.14em;
+    padding-left: 0.14em;
   }
 
   .topbar-right {
-    flex: 1;
+    flex: 1 1 0%;
     min-width: 0;
     gap: 6px;
     flex-wrap: nowrap;
     justify-content: flex-end;
-    flex-shrink: 1;
+    overflow: hidden;
   }
 
   .run-picker-btn {
-    flex: 1 1 auto;
+    flex: 1 1 0%;
+    width: 0;
     min-width: 0;
     max-width: none;
     justify-content: space-between;
     padding: 0 8px;
+    overflow: hidden;
+  }
+
+  .run-picker-label {
+    flex: 1 1 0%;
+    min-width: 0;
+    text-align: left;
   }
 
   .sync-stamp-btn {
     display: none;
   }
 
-  .topbar-alerts-btn,
+  .topbar-alerts-btn {
+    padding: 0 8px;
+    flex-shrink: 0;
+  }
+
   .topbar-settings-btn {
-    padding: 0 9px;
+    min-width: 38px;
+    padding: 0 8px;
+    justify-content: center;
     flex-shrink: 0;
   }
 
