@@ -155,7 +155,7 @@ ppo:
   async_learner: true
   appo_rho_clip: 1.0
   plasticity_log_interval: 100
-  min_steady_sps: 165000.0
+  min_steady_sps: 150000.0
   init_from_bundle: runs/tier2_ablations/checkpoints/gen5_19b
   init_load_train_state: true
   critic_warmup_steps: 0
