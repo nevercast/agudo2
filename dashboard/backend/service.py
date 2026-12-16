@@ -654,6 +654,9 @@ def compare_runs_data(
     *,
     max_points: int = 1000,
     metrics_filter: list[str] | None = None,
+    start_step: float | None = None,
+    end_step: float | None = None,
+    last_n: int | None = None,
 ) -> dict[str, Any]:
     ids = [r.strip() for r in run_ids if r and r.strip()][:6]
     if not ids:
@@ -677,17 +680,62 @@ def compare_runs_data(
                 cfg_obj = {}
             configs_by_run[rid] = cfg_obj
 
+            bounds = conn.execute(
+                """
+                SELECT COUNT(*) AS c, MIN(timesteps) AS min_ts, MAX(timesteps) AS max_ts,
+                       MIN(wall_s) AS min_w, MAX(wall_s) AS max_w
+                FROM metric_points
+                WHERE run_id = ?
+                """,
+                (rid,),
+            ).fetchone()
+            total_rows = int(bounds["c"] or 0) if bounds else 0
+            step_range = (
+                [float(bounds["min_ts"]), float(bounds["max_ts"])]
+                if (bounds and bounds["min_ts"] is not None and bounds["max_ts"] is not None)
+                else None
+            )
+            wall_range = (
+                [float(bounds["min_w"]), float(bounds["max_w"])]
+                if (bounds and bounds["min_w"] is not None and bounds["max_w"] is not None)
+                else None
+            )
+
+            clauses = ["run_id = ?"]
+            qparams: list[Any] = [rid]
+            if start_step is not None:
+                clauses.append("timesteps >= ?")
+                qparams.append(float(start_step))
+            if end_step is not None:
+                clauses.append("timesteps <= ?")
+                qparams.append(float(end_step))
+            where_mp = " AND ".join(clauses)
+
             iter_rows = conn.execute(
+                f"""
+                SELECT iteration
+                FROM metric_points
+                WHERE {where_mp}
+                ORDER BY iteration ASC
+                """,
+                qparams,
+            ).fetchall()
+            filtered_iters = [int(r["iteration"]) for r in iter_rows]
+            if last_n is not None and last_n > 0 and len(filtered_iters) > last_n:
+                filtered_iters = filtered_iters[-int(last_n) :]
+            filtered_count = len(filtered_iters)
+
+            tail_iter_rows = conn.execute(
                 """
                 SELECT iteration
                 FROM metric_points
                 WHERE run_id = ?
-                ORDER BY iteration ASC
+                ORDER BY iteration DESC
+                LIMIT 13
                 """,
                 (rid,),
             ).fetchall()
-            all_iters = [int(r["iteration"]) for r in iter_rows]
-            total_rows = len(all_iters)
+            tail_sps_iters = [int(r["iteration"]) for r in reversed(tail_iter_rows)]
 
             sampled: list[dict[str, Any]] = []
             tail_rows: list[dict[str, Any]] = []
@@ -718,9 +766,10 @@ def compare_runs_data(
                         }
                     )
 
-                sampled_idx = downsample_indices(total_rows, max_points)
-                sampled_iters = sorted({all_iters[i] for i in sampled_idx} | set(exit_iters))
-                tail_sps_iters = all_iters[-13:]
+                sampled_idx = downsample_indices(filtered_count, max_points)
+                filtered_set = set(filtered_iters)
+                pinned_exits = {it for it in exit_iters if it in filtered_set} if (start_step is not None or end_step is not None or last_n is not None) else set(exit_iters)
+                sampled_iters = sorted({filtered_iters[i] for i in sampled_idx} | pinned_exits)
                 needed_iters = sorted(set(sampled_iters) | set(tail_sps_iters))
 
                 by_iter: dict[int, dict[str, Any]] = {}
@@ -854,7 +903,10 @@ def compare_runs_data(
                 "lineage_step_offset": lineage_step_offset,
                 "lineage_wall_offset": lineage_wall_offset,
                 "total_rows": total_rows,
+                "filtered_rows": filtered_count,
                 "returned_rows": len(sampled),
+                "step_range": step_range,
+                "wall_range": wall_range,
                 "summary": summary,
                 "config": cfg_obj,
                 "rows": sampled,
@@ -1892,7 +1944,11 @@ def list_alert_events_data(
     *,
     unacknowledged_only: bool = False,
     run_id: str | None = None,
+    rule_id: int | None = None,
+    since: str | None = None,
+    until: str | None = None,
     limit: int = 100,
+    offset: int = 0,
 ) -> dict[str, Any]:
     clauses = []
     params: list[Any] = []
@@ -1901,10 +1957,34 @@ def list_alert_events_data(
     if run_id:
         clauses.append("ae.run_id = ?")
         params.append(run_id)
+    if rule_id is not None:
+        clauses.append("ae.rule_id = ?")
+        params.append(int(rule_id))
+    if since:
+        clauses.append("ae.triggered_at >= ?")
+        params.append(since)
+    if until:
+        clauses.append("ae.triggered_at <= ?")
+        params.append(until)
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    params.append(max(1, min(500, int(limit))))
+    safe_limit = max(1, min(500, int(limit)))
+    safe_offset = max(0, int(offset))
 
     with db.read_conn() as conn:
+        meta = conn.execute(
+            f"""
+            SELECT COUNT(*) AS c, MIN(ae.triggered_at) AS min_t, MAX(ae.triggered_at) AS max_t
+            FROM alert_events ae
+            {where_sql}
+            """,
+            params,
+        ).fetchone()
+        total_matching = int(meta["c"] or 0) if meta else 0
+        time_range = (
+            [meta["min_t"], meta["max_t"]]
+            if (meta and meta["min_t"] is not None and meta["max_t"] is not None)
+            else None
+        )
         rows = conn.execute(
             f"""
             SELECT ae.*, ar.name AS rule_name, ar.condition_type, ar.threshold,
@@ -1914,9 +1994,9 @@ def list_alert_events_data(
             LEFT JOIN runs r ON r.run_id = ae.run_id
             {where_sql}
             ORDER BY ae.id DESC
-            LIMIT ?
+            LIMIT ? OFFSET ?
             """,
-            params,
+            [*params, safe_limit, safe_offset],
         ).fetchall()
         unread = int(
             conn.execute("SELECT COUNT(*) AS c FROM alert_events WHERE acknowledged = 0").fetchone()["c"]
@@ -1927,7 +2007,12 @@ def list_alert_events_data(
         d = dict(r)
         d["acknowledged"] = bool(d["acknowledged"])
         events.append(d)
-    return {"unread_count": unread, "events": events}
+    return {
+        "unread_count": unread,
+        "total_count": total_matching,
+        "time_range": time_range,
+        "events": events,
+    }
 
 
 def ack_alert_event_data(db: TelemetryDB, event_id: int) -> dict[str, Any]:

@@ -22,6 +22,7 @@ interface LeagueViewProps {
   onRemoveRun: (runId: string) => void;
   onOpenPicker: () => void;
   loading: boolean;
+  hideRunPills?: boolean;
 }
 
 type PoolSortKey =
@@ -41,6 +42,7 @@ export const LeagueView: React.FC<LeagueViewProps> = ({
   onRemoveRun,
   onOpenPicker,
   loading,
+  hideRunPills = false,
 }) => {
   const [kindFilter, setKindFilter] = useState<string>('all');
   const [sharedOnly, setSharedOnly] = useState<boolean>(false);
@@ -370,7 +372,7 @@ export const LeagueView: React.FC<LeagueViewProps> = ({
   return (
     <>
       {/* Multi-run selected strip */}
-      {isMulti && (
+      {isMulti && !hideRunPills && (
         <div className="section-toolbar">
           <div className="run-pills-bar">
             {activeRunIds.map((rid, idx) => {

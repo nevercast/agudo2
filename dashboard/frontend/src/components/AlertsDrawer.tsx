@@ -419,7 +419,7 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                       </div>
                     )}
                     <div className="form-field">
-                      <label className="form-label" htmlFor="rule-hits">Consecutive Hits</label>
+                      <label className="form-label" htmlFor="rule-hits">Consec. Hits</label>
                       <input
                         id="rule-hits"
                         type="number"

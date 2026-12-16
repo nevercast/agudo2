@@ -116,17 +116,21 @@ export const RunPickerDrawer: React.FC<RunPickerDrawerProps> = ({
                         onClose();
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-                        <input
-                          type="checkbox"
-                          checked={isSel}
+                      <div className="picker-row-main">
+                        <label
+                          className="picker-check-wrap"
                           onClick={(e) => e.stopPropagation()}
-                          onChange={() => onToggleMulti(r.run_id)}
-                          aria-label={`Compare ${r.display_name}`}
-                        />
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            <span className="mono" style={{ fontWeight: 600 }}>
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSel}
+                            onChange={() => onToggleMulti(r.run_id)}
+                            aria-label={`Compare ${r.display_name}`}
+                          />
+                        </label>
+                        <div className="picker-row-text">
+                          <div className="picker-row-head">
+                            <span className="mono picker-run-name">
                               {r.display_name}
                             </span>
                             <span className={`status-chip ${r.effective_status}`}>
@@ -136,18 +140,27 @@ export const RunPickerDrawer: React.FC<RunPickerDrawerProps> = ({
                               <span className="alert-count-chip">{r.unread_alerts}</span>
                             )}
                           </div>
-                          <div className="dim-text tabular" style={{ fontSize: '11px', marginTop: '2px' }}>
-                            {formatSteps(r.latest_metrics.timesteps)} · EV{' '}
-                            {formatFixed(r.latest_metrics.ev_sparse, 3)} · WR{' '}
-                            {formatPct(r.latest_metrics.zoo_winrate, 1, true)} ·{' '}
-                            {formatAge(r.heartbeat_age_s)}
+                          <div className="dim-text tabular picker-row-meta">
+                            <span>
+                              {formatSteps(r.latest_metrics.timesteps)} · EV{' '}
+                              {formatFixed(r.latest_metrics.ev_sparse, 3)} · WR{' '}
+                              {formatPct(r.latest_metrics.zoo_winrate, 1, true)} ·{' '}
+                              {formatAge(r.heartbeat_age_s)}
+                            </span>
+                            {r.gpu_name && (
+                              <span className="mono picker-gpu-inline">
+                                {r.gpu_name.replace('NVIDIA ', '')}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
 
-                      <span className="dim-text mono" style={{ fontSize: '11px', flexShrink: 0 }}>
-                        {r.gpu_name ? r.gpu_name.replace('NVIDIA ', '') : ''}
-                      </span>
+                      {r.gpu_name && (
+                        <span className="dim-text mono picker-gpu-side">
+                          {r.gpu_name.replace('NVIDIA ', '')}
+                        </span>
+                      )}
                     </div>
                   );
                 })}

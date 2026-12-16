@@ -1,4 +1,4 @@
-"""Authenticated MCP Streamable HTTP endpoint (/mcp) with real-time SSE alert push."""
+"""Authenticated MCP Streamable HTTP endpoint (/mcp) with stratified pagination & SSE alert push."""
 from __future__ import annotations
 
 import asyncio
@@ -22,6 +22,7 @@ from dashboard.backend.service import (
     compare_runs_data,
     create_alert_rule_data,
     delete_alert_rule_data,
+    downsample_indices,
     get_benchmarks_data,
     get_fleet_status_data,
     get_league_compare_data,
@@ -41,6 +42,15 @@ DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 SESSION_TTL_SECONDS = 2 * 3600
 SSE_KEEPALIVE_SECONDS = 25.0
 
+CORE_METRIC_PRESET: tuple[str, ...] = (
+    "perf/overall_sps",
+    "ppo/ev_sparse",
+    "ppo/entropy",
+    "ppo/approx_kl",
+    "league/main_winrate_vs_zoo",
+    "ppo/goals_per_min",
+)
+
 _LOG_LEVEL_RANK = {
     "debug": 10,
     "info": 20,
@@ -53,14 +63,11 @@ _LOG_LEVEL_RANK = {
 }
 
 MCP_SERVER_INSTRUCTIONS = (
-    "Agudo RL Telemetry MCP server. Use get_fleet_status and inspect_run to check active, "
-    "stale, or failed training runs (last heartbeat, steady SPS, ETA, hardware TDP/clocks/temp, "
-    "and synthesized failure/health diagnosis). Use get_metric_series for training curves and "
-    "MuZero (ExIt) refinement phases; get_league, get_benchmarks, and get_lineage for Zoo "
-    "standings, Bradley-Terry Elo, H2H, mechanics diagnostics, and model family trees; and "
-    "list_alert_rules / upsert_alert_rule / delete_alert_rule / list_alert_events / ack_alerts / "
-    "wait_for_alert to manage alerts. Live alerts are also pushed over GET /mcp SSE as "
-    "notifications/message and notifications/resources/updated."
+    "Agudo RL Telemetry MCP server. All list, graph, and time-series tools return compact, "
+    "stratified responses by default with a top-level `container` summary envelope "
+    "(total_count, returned_count, has_more, step_range/time_range, status/kind counts). "
+    "Pass `detail='full'`, `limit`/`offset`, `last_n`/`start_step`/`end_step`, or `metrics=['*']` "
+    "when you need deeper slices. Live alerts are also pushed over GET /mcp SSE."
 )
 
 
@@ -87,14 +94,12 @@ def _jsonrpc_error(req_id: Any, code: int, message: str, data: Any = None) -> di
 
 
 def _tool_result(data: Any, *, is_error: bool = False) -> dict[str, Any]:
+    # Serialize once in content[0].text (avoiding 2x wire duplication with structuredContent)
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    res: dict[str, Any] = {
+    return {
         "content": [{"type": "text", "text": text}],
         "isError": is_error,
     }
-    if isinstance(data, dict) and not is_error:
-        res["structuredContent"] = data
-    return res
 
 
 def _sse_frame(payload: dict[str, Any], *, event_id: int | None = None) -> str:
@@ -106,19 +111,349 @@ def _sse_frame(payload: dict[str, Any], *, event_id: int | None = None) -> str:
     return "\n".join(lines) + "\n\n"
 
 
+def _page_meta(total: int, returned: int, offset: int, limit: int, **extra: Any) -> dict[str, Any]:
+    has_more = (offset + returned) < total
+    out: dict[str, Any] = {
+        "total_count": total,
+        "returned_count": returned,
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
+        "next_offset": (offset + returned) if has_more else None,
+    }
+    out.update(extra)
+    return out
+
+
+def _stratify_fleet(
+    raw: dict[str, Any],
+    *,
+    status: str | None = None,
+    experiment_group: str | None = None,
+    search: str | None = None,
+    detail: str = "summary",
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    all_runs = raw.get("runs", [])
+    groups = sorted({str(r.get("experiment_group") or "") for r in all_runs if r.get("experiment_group")})
+
+    filtered = all_runs
+    if status:
+        st = status.strip().lower()
+        if st == "active":
+            filtered = [r for r in filtered if r.get("effective_status") in {"running", "stale", "failed"}]
+        else:
+            filtered = [r for r in filtered if str(r.get("effective_status") or "").lower() == st]
+    if experiment_group:
+        eg = experiment_group.strip().lower()
+        filtered = [r for r in filtered if str(r.get("experiment_group") or "").lower() == eg]
+    if search:
+        q = search.strip().lower()
+        filtered = [
+            r
+            for r in filtered
+            if q in str(r.get("run_id") or "").lower()
+            or q in str(r.get("display_name") or "").lower()
+            or q in str(r.get("experiment_group") or "").lower()
+        ]
+
+    safe_limit = max(1, min(200, int(limit)))
+    safe_offset = max(0, int(offset))
+    page = filtered[safe_offset : safe_offset + safe_limit]
+
+    if detail != "full":
+        compact_runs: list[dict[str, Any]] = []
+        for r in page:
+            eff = r.get("effective_status")
+            lm = r.get("latest_metrics") or {}
+            slim_lm = {
+                k: lm[k]
+                for k in ("timesteps", "wall_s", "overall_sps", "ev_sparse", "zoo_winrate", "approx_kl", "entropy")
+                if lm.get(k) is not None
+            }
+            item: dict[str, Any] = {
+                "run_id": r["run_id"],
+                "display_name": r["display_name"],
+                "experiment_group": r.get("experiment_group", ""),
+                "effective_status": eff,
+                "heartbeat_age_s": r.get("heartbeat_age_s"),
+                "heartbeat_age_human": r.get("heartbeat_age_human"),
+                "steady_sps": r.get("steady_sps"),
+                "eta_seconds": r.get("eta_seconds"),
+                "eta_human": r.get("eta_human"),
+                "progress_pct": r.get("progress_pct"),
+                "total_timesteps": r.get("total_timesteps"),
+                "gpu_name": r.get("gpu_name", ""),
+                "unread_alerts": r.get("unread_alerts", 0),
+                "latest_metrics": slim_lm,
+            }
+            if r.get("finish_reason"):
+                item["finish_reason"] = r["finish_reason"]
+            if eff in {"running", "stale"} and r.get("hardware"):
+                item["hardware"] = r["hardware"]
+            compact_runs.append(item)
+        out_runs = compact_runs
+    else:
+        out_runs = page
+
+    return {
+        "synced_at": raw["synced_at"],
+        "stale_threshold_seconds": raw["stale_threshold_seconds"],
+        "unread_alerts_total": raw["unread_alerts_total"],
+        "counts_by_status": raw["counts_by_status"],
+        "container": _page_meta(
+            len(filtered),
+            len(out_runs),
+            safe_offset,
+            safe_limit,
+            total_unfiltered=len(all_runs),
+            counts_by_status=raw["counts_by_status"],
+            groups=groups,
+            unread_alerts_total=raw["unread_alerts_total"],
+            detail=detail,
+        ),
+        "runs": out_runs,
+    }
+
+
+def _stratify_benchmarks(
+    raw: dict[str, Any],
+    *,
+    detail: str = "summary",
+    include_h2h: bool = False,
+    include_diag: bool = False,
+    include_diag_probes: bool = False,
+    exclude_anchors: bool = False,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    all_lb = raw.get("leaderboard", [])
+    lb_pool = [r for r in all_lb if not r.get("is_anchor")] if exclude_anchors else all_lb
+    safe_limit = max(1, min(200, int(limit)))
+    safe_offset = max(0, int(offset))
+    lb_page = lb_pool[safe_offset : safe_offset + safe_limit]
+
+    if detail != "full":
+        out_lb: list[dict[str, Any]] = []
+        for row in lb_page:
+            slim = {k: v for k, v in row.items() if k != "anchor_winrates"}
+            slim["anchor_count"] = len(row.get("anchor_winrates") or {})
+            out_lb.append(slim)
+    else:
+        out_lb = lb_page
+
+    all_h2h = raw.get("h2h", [])
+    out_h2h = all_h2h[safe_offset : safe_offset + safe_limit] if include_h2h else []
+    all_diag_s = raw.get("diag_summaries", [])
+    all_diag_p = raw.get("diag_probes", [])
+    out_diag_s = all_diag_s[:safe_limit] if include_diag else []
+    out_diag_p = all_diag_p[:safe_limit] if (include_diag_probes or (include_diag and detail == "full")) else []
+
+    non_anchor_elos = [r["elo"] for r in all_lb if not r.get("is_anchor") and r.get("elo") is not None]
+    top_elo = round(max(non_anchor_elos), 2) if non_anchor_elos else None
+
+    return {
+        "synced_at": raw["synced_at"],
+        "mode": raw["mode"],
+        "modes": raw.get("modes", []),
+        "suite_id": raw.get("suite_id", ""),
+        "suites": raw.get("suites", []),
+        "elo_anchor": raw.get("elo_anchor"),
+        "elo_anchor_rating": raw.get("elo_anchor_rating"),
+        "anchors": raw.get("anchors", []),
+        "container": _page_meta(
+            len(lb_pool),
+            len(out_lb),
+            safe_offset,
+            safe_limit,
+            total_policies=len(all_lb),
+            total_h2h=len(all_h2h),
+            returned_h2h=len(out_h2h),
+            total_diag_summaries=len(all_diag_s),
+            total_diag_probes=len(all_diag_p),
+            top_elo=top_elo,
+            detail=detail,
+        ),
+        "leaderboard": out_lb,
+        "h2h": out_h2h,
+        "diag_summaries": out_diag_s,
+        "diag_probes": out_diag_p,
+    }
+
+
+def _stratify_lineage(
+    raw: dict[str, Any],
+    *,
+    root_id: str | None = None,
+    ancestor_of: str | None = None,
+    experiment_group: str | None = None,
+    max_depth: int | None = None,
+    active_only: bool = False,
+    compact: bool = True,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    all_nodes = raw.get("nodes", [])
+    all_edges = raw.get("edges", [])
+    groups = sorted({str(n.get("experiment_group") or "") for n in all_nodes if n.get("experiment_group")})
+
+    by_id = {n["id"]: n for n in all_nodes}
+    children: dict[str, list[str]] = {}
+    parents: dict[str, list[str]] = {}
+    for e in all_edges:
+        children.setdefault(e["source"], []).append(e["target"])
+        parents.setdefault(e["target"], []).append(e["source"])
+
+    def _resolve_nid(raw_ref: str) -> str | None:
+        ref = raw_ref.strip()
+        if ref in by_id:
+            return ref
+        if f"run:{ref}" in by_id:
+            return f"run:{ref}"
+        if f"cp:{ref}" in by_id:
+            return f"cp:{ref}"
+        for nid, n in by_id.items():
+            if n.get("label") == ref or n.get("run_id") == ref:
+                return nid
+        return None
+
+    selected_ids: set[str] | None = None
+
+    if root_id:
+        start = _resolve_nid(root_id)
+        keep: set[str] = set()
+        if start:
+            frontier: list[tuple[str, int]] = [(start, 0)]
+            while frontier:
+                cur, dep = frontier.pop(0)
+                if cur in keep:
+                    continue
+                keep.add(cur)
+                if max_depth is None or dep < max_depth:
+                    for cid in children.get(cur, []):
+                        frontier.append((cid, dep + 1))
+        selected_ids = keep
+
+    if ancestor_of:
+        start = _resolve_nid(ancestor_of)
+        keep_anc: set[str] = set()
+        if start:
+            frontier = [(start, 0)]
+            while frontier:
+                cur, dep = frontier.pop(0)
+                if cur in keep_anc:
+                    continue
+                keep_anc.add(cur)
+                if max_depth is None or dep < max_depth:
+                    for pid in parents.get(cur, []):
+                        frontier.append((pid, dep + 1))
+        selected_ids = keep_anc if selected_ids is None else (selected_ids & keep_anc)
+
+    if experiment_group:
+        eg = experiment_group.strip().lower()
+        eg_ids = {n["id"] for n in all_nodes if str(n.get("experiment_group") or "").lower() == eg}
+        # Include immediate parent anchors so branch edges remain connected
+        for nid in list(eg_ids):
+            for pid in parents.get(nid, []):
+                eg_ids.add(pid)
+        selected_ids = eg_ids if selected_ids is None else (selected_ids & eg_ids)
+
+    if active_only:
+        act_ids = {n["id"] for n in all_nodes if n.get("status") in {"running", "stale", "failed"}}
+        # Walk up ancestors for active runs so lineage context is preserved
+        q = list(act_ids)
+        while q:
+            cur = q.pop(0)
+            for pid in parents.get(cur, []):
+                if pid not in act_ids:
+                    act_ids.add(pid)
+                    q.append(pid)
+        selected_ids = act_ids if selected_ids is None else (selected_ids & act_ids)
+
+    filtered_nodes = [n for n in all_nodes if selected_ids is None or n["id"] in selected_ids]
+    # Order newest-first for pagination consistency
+    filtered_nodes.sort(key=lambda n: str(n.get("created_at") or ""), reverse=True)
+
+    safe_limit = max(1, min(500, int(limit)))
+    safe_offset = max(0, int(offset))
+    page_nodes = filtered_nodes[safe_offset : safe_offset + safe_limit]
+    page_node_ids = {n["id"] for n in page_nodes}
+    page_edges = [e for e in all_edges if e["source"] in page_node_ids and e["target"] in page_node_ids]
+
+    if compact:
+        out_nodes: list[dict[str, Any]] = []
+        for n in page_nodes:
+            item: dict[str, Any] = {
+                "id": n["id"],
+                "label": n["label"],
+                "kind": n["kind"],
+                "status": n["status"],
+                "step": n["step"],
+                "cumulative_step": n.get("cumulative_step", n["step"]),
+            }
+            if n.get("run_id"):
+                item["run_id"] = n["run_id"]
+            if n.get("policy_hash"):
+                item["policy_hash"] = str(n["policy_hash"])[:12]
+            if n.get("experiment_group"):
+                item["experiment_group"] = n["experiment_group"]
+            if n.get("created_at"):
+                item["created_at"] = n["created_at"]
+            if n.get("elo") is not None:
+                item["elo"] = round(float(n["elo"]), 1)
+            if n.get("ev_sparse") is not None:
+                item["ev_sparse"] = round(float(n["ev_sparse"]), 3)
+            if n.get("zoo_winrate") is not None:
+                item["zoo_winrate"] = round(float(n["zoo_winrate"]), 3)
+            if n.get("parent_node_id"):
+                item["parent_node_id"] = n["parent_node_id"]
+            out_nodes.append(item)
+    else:
+        out_nodes = page_nodes
+
+    return {
+        "synced_at": raw["synced_at"],
+        "mode": raw["mode"],
+        "container": _page_meta(
+            len(filtered_nodes),
+            len(out_nodes),
+            safe_offset,
+            safe_limit,
+            total_nodes=len(all_nodes),
+            total_edges=len(all_edges),
+            returned_edges=len(page_edges),
+            groups=groups,
+            compact=compact,
+        ),
+        "nodes": out_nodes,
+        "edges": page_edges,
+    }
+
+
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_fleet_status",
         "description": (
-            "Return an operational overview of all training runs (running, stale, failed, completed), "
-            "including last check-in timestamp and age, current steady SPS, remaining ETA, progress %, "
-            "latest RL metrics, hardware TDP/clock/temp/CPU snapshot, unread alert count, and failure reason."
+            "Return an operational overview of training runs (running/stale/failed sorted first) "
+            "with a `container` summary envelope (total_count, counts_by_status, groups, pagination). "
+            "Defaults to compact summary (`limit=20, detail='summary'`); pass `status='active'`, "
+            "`experiment_group`, `search`, `offset`, or `detail='full'` as needed."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "include_scratch": {"type": "boolean", "default": False},
                 "include_archived": {"type": "boolean", "default": False},
+                "status": {
+                    "type": "string",
+                    "description": "Filter by status: 'active' (running/stale/failed), 'running', 'stale', 'failed', 'completed', or 'stopped'.",
+                },
+                "experiment_group": {"type": "string"},
+                "search": {"type": "string", "description": "Substring match against run_id, display_name, or experiment_group."},
+                "detail": {"type": "string", "enum": ["summary", "full"], "default": "summary"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
             "additionalProperties": False,
         },
@@ -126,15 +461,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "inspect_run",
         "description": (
-            "Deep diagnostic dossier for a single training run: exact status, last heartbeat age, "
-            "steady SPS, step & wall ETA breakdown, finish_reason, auto-synthesized health/failure diagnosis, "
-            "latest RL metrics, hardware telemetry, plasticity, MuZero (ExIt) phases, recent alerts, and config."
+            "Deep diagnostic dossier for a single training run: status, heartbeat age, steady SPS, "
+            "step & wall ETA, finish_reason, synthesized diagnosis, latest metrics, hardware, plasticity, "
+            "MuZero (ExIt) summary, recent alerts, and optional full config (`include_config=false` by default)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {"type": "string", "description": "Exact run_id to inspect."},
-                "include_config": {"type": "boolean", "default": True},
+                "include_config": {"type": "boolean", "default": False},
+                "max_alerts": {"type": "integer", "minimum": 0, "maximum": 100, "default": 10},
+                "max_exit_phases": {"type": "integer", "minimum": 0, "maximum": 200, "default": 20},
             },
             "required": ["run_id"],
             "additionalProperties": False,
@@ -143,9 +480,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_metric_series",
         "description": (
-            "Query downsampled training graph series for 1 to 6 runs, including summary stats, "
-            "pinned MuZero (ExIt) refinement phases, alert markers, and hyperparameter config_diff "
-            "when comparing multiple runs. Optionally filter to specific metric keys for compact output."
+            "Query downsampled training graph series for 1 to 6 runs with full `container` stats "
+            "(total_rows, step_range, wall_range, available_metric_groups). Defaults to curated core-6 "
+            "metrics (`max_points=80`, `include_config=false`, `include_alert_markers=false`). Pass "
+            "`metrics=['*']` for all keys, or slice with `last_n`, `start_step`, and `end_step`."
         ),
         "inputSchema": {
             "type": "object",
@@ -160,9 +498,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "metrics": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional list of metric keys to retain per point (e.g. ['ppo/ev_sparse', 'ppo/entropy', 'perf/overall_sps', 'hw/gpu_power_w']).",
+                    "description": "Metric keys to retain (defaults to core-6 preset; pass ['*'] for all metrics).",
                 },
-                "max_points": {"type": "integer", "minimum": 10, "maximum": 1200, "default": 200},
+                "max_points": {"type": "integer", "minimum": 10, "maximum": 1200, "default": 80},
+                "last_n": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "Keep only the last N rows before downsampling."},
+                "start_step": {"type": "number", "description": "Filter rows with timesteps >= start_step."},
+                "end_step": {"type": "number", "description": "Filter rows with timesteps <= end_step."},
+                "include_config": {"type": "boolean", "default": False},
+                "include_alert_markers": {"type": "boolean", "default": False},
                 "include_exit_phases": {"type": "boolean", "default": True},
             },
             "required": ["run_ids"],
@@ -189,8 +532,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_league",
         "description": (
-            "Fetch League Zoo opponent standings, PFSP weights, and Agudo winrates for one or more runs "
-            "(sorted hardest challenger first), plus optional winrate-over-time history for a specific entry_id."
+            "Fetch League Zoo opponent standings, PFSP weights, and Agudo winrates for 1-6 runs "
+            "(sorted hardest challenger first) with `container` summary & pagination, plus optional "
+            "downsampled winrate-over-time history for a specific `entry_id`."
         ),
         "inputSchema": {
             "type": "object",
@@ -205,6 +549,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional opponent entry_id to also return winrate progression history.",
                 },
+                "detail": {"type": "string", "enum": ["summary", "full"], "default": "summary"},
+                "kind": {"type": "string", "description": "Filter opponents by kind (e.g. 'exploiter', 'seed', 'historical', 'external')."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 25},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "last_n": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Keep last N history points for entry_id before downsampling."},
+                "max_history_points": {"type": "integer", "minimum": 10, "maximum": 500, "default": 80},
             },
             "required": ["run_ids"],
             "additionalProperties": False,
@@ -213,8 +563,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_benchmarks",
         "description": (
-            "Fetch Regularized Bradley-Terry Elo leaderboard (with 95% CIs and per-anchor KO vs Open-Play splits), "
-            "direct H2H matches, and mechanics/speed/action-similarity diagnostic probes."
+            "Fetch Regularized Bradley-Terry Elo leaderboard, optional direct H2H matches, and optional "
+            "mechanics diagnostics with a `container` summary envelope. Defaults to compact leaderboard "
+            "(`detail='summary', limit=20, include_h2h=false, include_diag=false`); pass `detail='full'` "
+            "for full per-anchor KO/Open matrices or `include_h2h=true` / `include_diag=true`."
         ),
         "inputSchema": {
             "type": "object",
@@ -222,30 +574,48 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "mode": {"type": "string", "default": "1v1"},
                 "suite_id": {"type": "string"},
                 "run_ids": {"type": "array", "items": {"type": "string"}},
-                "include_h2h": {"type": "boolean", "default": True},
-                "include_diag": {"type": "boolean", "default": True},
+                "detail": {"type": "string", "enum": ["summary", "full"], "default": "summary"},
+                "include_h2h": {"type": "boolean", "default": False},
+                "include_diag": {"type": "boolean", "default": False},
+                "include_diag_probes": {"type": "boolean", "default": False},
+                "exclude_anchors": {"type": "boolean", "default": False},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "get_lineage",
-        "description": "Fetch the full model family tree DAG (nodes and parent->child edges with branch_step, Elo, EV, and Zoo winrate).",
+        "description": (
+            "Fetch model family tree DAG (nodes & edges with cumulative step, Elo, EV, Zoo WR) "
+            "with `container` summary, compact mode, subtree/ancestor/group filters, and pagination."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "mode": {"type": "string", "default": "1v1"},
                 "include_scratch": {"type": "boolean", "default": False},
+                "root_id": {"type": "string", "description": "Start subtree from this node id, run_id, or label."},
+                "ancestor_of": {"type": "string", "description": "Return ancestor chain leading to this node id, run_id, or label."},
+                "experiment_group": {"type": "string"},
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 20},
+                "active_only": {"type": "boolean", "default": False},
+                "compact": {"type": "boolean", "default": True},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "list_alert_rules",
-        "description": "List all configured telemetry alert rules (metric thresholds, per-minute rates, run state_change, and run/eta_seconds).",
+        "description": "List configured telemetry alert rules (optional `enabled_only` filter).",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "enabled_only": {"type": "boolean", "default": False},
+            },
             "additionalProperties": False,
         },
     },
@@ -294,13 +664,21 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "list_alert_events",
-        "description": "List recent or unacknowledged alert events across all runs or for a specific run_id.",
+        "description": (
+            "List recent or unacknowledged alert events with `container` summary (total_count, unread_count, "
+            "time_range, has_more) and pagination/time slicing (`limit=20`, `offset`, `last_n`, `rule_id`, `since`, `until`)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "unacknowledged_only": {"type": "boolean", "default": False},
                 "run_id": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+                "rule_id": {"type": "integer"},
+                "since": {"type": "string", "description": "ISO-8601 lower bound on triggered_at."},
+                "until": {"type": "string", "description": "ISO-8601 upper bound on triggered_at."},
+                "last_n": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Alias for limit (most recent N events)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 20},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
             "additionalProperties": False,
         },
@@ -338,7 +716,7 @@ MCP_RESOURCES: list[dict[str, Any]] = [
     {
         "uri": "agudo://fleet/status",
         "name": "Fleet Status",
-        "description": "Live operational status of all training runs (status, heartbeat age, SPS, ETA, hardware, unread alerts).",
+        "description": "Compact live operational summary of training runs (status, heartbeat age, SPS, ETA, hardware, unread alerts).",
         "mimeType": "application/json",
     },
     {
@@ -356,13 +734,13 @@ MCP_RESOURCES: list[dict[str, Any]] = [
     {
         "uri": "agudo://benchmarks/1v1",
         "name": "1v1 Elo Benchmarks",
-        "description": "Regularized Bradley-Terry 1v1 Elo leaderboard, H2H, and mechanics diagnostics.",
+        "description": "Compact Regularized Bradley-Terry 1v1 Elo leaderboard summary.",
         "mimeType": "application/json",
     },
     {
         "uri": "agudo://lineage",
         "name": "Model Lineage DAG",
-        "description": "Model family tree across SL warmstarts, critic warmups, and RL runs.",
+        "description": "Compact model family tree across SL warmstarts, critic warmups, and RL runs.",
         "mimeType": "application/json",
     },
 ]
@@ -404,15 +782,29 @@ def build_mcp_router(
 
     def _read_resource(uri: str) -> dict[str, Any]:
         if uri == "agudo://fleet/status":
-            data = get_fleet_status_data(db, cfg)
+            raw = get_fleet_status_data(db, cfg)
+            data = _stratify_fleet(raw, detail="summary", limit=25, offset=0)
         elif uri == "agudo://alerts/unread":
-            data = list_alert_events_data(db, unacknowledged_only=True, limit=100)
+            raw = list_alert_events_data(db, unacknowledged_only=True, limit=50, offset=0)
+            data = {
+                **raw,
+                "container": _page_meta(
+                    raw["total_count"],
+                    len(raw["events"]),
+                    0,
+                    50,
+                    unread_count=raw["unread_count"],
+                    time_range=raw["time_range"],
+                ),
+            }
         elif uri == "agudo://alerts/rules":
             data = list_alert_rules_data(db)
         elif uri == "agudo://benchmarks/1v1":
-            data = get_benchmarks_data(db, mode="1v1")
+            raw = get_benchmarks_data(db, mode="1v1")
+            data = _stratify_benchmarks(raw, detail="summary", limit=25, offset=0)
         elif uri == "agudo://lineage":
-            data = get_lineage_data(db, cfg, mode="1v1")
+            raw = get_lineage_data(db, cfg, mode="1v1")
+            data = _stratify_lineage(raw, compact=True, limit=50, offset=0)
         else:
             raise KeyError(f"Unknown resource URI: {uri}")
         return {
@@ -428,12 +820,21 @@ def build_mcp_router(
     async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
             if name == "get_fleet_status":
-                data = await asyncio.to_thread(
+                raw = await asyncio.to_thread(
                     get_fleet_status_data,
                     db,
                     cfg,
                     include_scratch=bool(args.get("include_scratch", False)),
                     include_archived=bool(args.get("include_archived", False)),
+                )
+                data = _stratify_fleet(
+                    raw,
+                    status=args.get("status"),
+                    experiment_group=args.get("experiment_group"),
+                    search=args.get("search"),
+                    detail=str(args.get("detail") or "summary").lower(),
+                    limit=int(args.get("limit", 20) or 20),
+                    offset=int(args.get("offset", 0) or 0),
                 )
                 return _tool_result(data)
 
@@ -441,13 +842,27 @@ def build_mcp_router(
                 run_id = str(args.get("run_id") or "").strip()
                 if not run_id:
                     return _tool_result({"error": "run_id is required"}, is_error=True)
+                include_cfg = bool(args.get("include_config", False))
+                max_alerts = max(0, min(100, int(args.get("max_alerts", 10) if args.get("max_alerts") is not None else 10)))
+                max_exit = max(0, min(200, int(args.get("max_exit_phases", 20) if args.get("max_exit_phases") is not None else 20)))
                 data = await asyncio.to_thread(
                     inspect_run_dossier,
                     db,
                     cfg,
                     run_id,
-                    include_config=bool(args.get("include_config", True)),
+                    include_config=include_cfg,
                 )
+                all_alerts = data.get("recent_alerts") or []
+                all_exit = data.get("exit_phases") or []
+                data["recent_alerts"] = all_alerts[:max_alerts]
+                data["exit_phases"] = all_exit[-max_exit:] if max_exit > 0 else []
+                data["container"] = {
+                    "total_alerts": len(all_alerts),
+                    "returned_alerts": len(data["recent_alerts"]),
+                    "total_exit_phases": len(all_exit),
+                    "returned_exit_phases": len(data["exit_phases"]),
+                    "config_included": include_cfg,
+                }
                 return _tool_result(data)
 
             if name == "get_metric_series":
@@ -455,12 +870,25 @@ def build_mcp_router(
                 if not isinstance(raw_ids, list) or not raw_ids:
                     return _tool_result({"error": "run_ids must be a non-empty list"}, is_error=True)
                 metrics_raw = args.get("metrics")
-                metrics_filter = (
-                    [str(m) for m in metrics_raw if str(m).strip()]
-                    if isinstance(metrics_raw, list) and metrics_raw
-                    else None
-                )
-                max_pts = max(10, min(1200, int(args.get("max_points", 200) or 200)))
+                all_metrics_requested = False
+                if isinstance(metrics_raw, list) and metrics_raw:
+                    cleaned = [str(m).strip() for m in metrics_raw if str(m).strip()]
+                    if "*" in cleaned:
+                        all_metrics_requested = True
+                        metrics_filter = None
+                    else:
+                        metrics_filter = cleaned
+                else:
+                    metrics_filter = list(CORE_METRIC_PRESET)
+
+                max_pts = max(10, min(1200, int(args.get("max_points", 80) or 80)))
+                last_n = int(args["last_n"]) if args.get("last_n") is not None else None
+                start_step = float(args["start_step"]) if args.get("start_step") is not None else None
+                end_step = float(args["end_step"]) if args.get("end_step") is not None else None
+                include_cfg = bool(args.get("include_config", False))
+                include_markers = bool(args.get("include_alert_markers", False))
+                include_exit = bool(args.get("include_exit_phases", True))
+
                 data = await asyncio.to_thread(
                     compare_runs_data,
                     db,
@@ -468,10 +896,58 @@ def build_mcp_router(
                     [str(r) for r in raw_ids],
                     max_points=max_pts,
                     metrics_filter=metrics_filter,
+                    start_step=start_step,
+                    end_step=end_step,
+                    last_n=last_n,
                 )
-                if not bool(args.get("include_exit_phases", True)):
-                    for r in data["runs"].values():
+
+                run_containers: dict[str, Any] = {}
+                for rid, r in data["runs"].items():
+                    lat = (r.get("summary") or {}).get("latest") or {}
+                    groups = sorted({k.split("/", 1)[0] for k in lat.keys() if "/" in k})
+                    if not all_metrics_requested and metrics_filter is not None and isinstance(lat, dict):
+                        keep_lat = set(metrics_filter) | {"iteration", "timesteps", "wall_s"}
+                        r["summary"]["latest"] = {k: v for k, v in lat.items() if k in keep_lat}
+                    if not include_cfg:
+                        r.pop("config", None)
+                    if not include_markers:
+                        r.pop("alert_markers", None)
+                    raw_exit = r.get("exit_phases") or []
+                    if not include_exit:
                         r.pop("exit_phases", None)
+                    elif not all_metrics_requested and raw_exit:
+                        # Keep only exit/* keys + x-axis coords on phase rows to avoid 60-key bloat
+                        r["exit_phases"] = [
+                            {
+                                k: v
+                                for k, v in row.items()
+                                if k in ("iteration", "timesteps", "wall_s", "event") or k.startswith("exit/")
+                            }
+                            for row in raw_exit[-20:]
+                        ]
+                    run_containers[rid] = {
+                        "total_rows": r.get("total_rows", 0),
+                        "filtered_rows": r.get("filtered_rows", r.get("total_rows", 0)),
+                        "returned_rows": r.get("returned_rows", len(r.get("rows", []))),
+                        "total_exit_phases": len(raw_exit),
+                        "step_range": r.get("step_range"),
+                        "wall_range": r.get("wall_range"),
+                        "available_metric_groups": groups,
+                    }
+                cfg_diff_count = len(data.get("config_diff") or [])
+                if not include_cfg:
+                    data.pop("config_diff", None)
+                data["container"] = {
+                    "runs": run_containers,
+                    "config_diff_count": cfg_diff_count,
+                    "config_included": include_cfg,
+                    "metrics_mode": "all" if all_metrics_requested else "filtered",
+                    "metrics_requested": ["*"] if all_metrics_requested else metrics_filter,
+                    "max_points": max_pts,
+                    "last_n": last_n,
+                    "start_step": start_step,
+                    "end_step": end_step,
+                }
                 return _tool_result(data)
 
             if name == "update_run_meta":
@@ -488,18 +964,110 @@ def build_mcp_router(
                     return _tool_result({"error": "run_ids must be a non-empty list"}, is_error=True)
                 ids = [str(r).strip() for r in raw_ids if str(r).strip()][:6]
                 entry_id = str(args.get("entry_id") or "").strip()
+                detail = str(args.get("detail") or "summary").lower()
+                kind_filter = str(args.get("kind") or "").strip().lower() or None
+                limit = max(1, min(200, int(args.get("limit", 25) or 25)))
+                offset = max(0, int(args.get("offset", 0) or 0))
+                last_n = int(args["last_n"]) if args.get("last_n") is not None else None
+                max_hist = max(10, min(500, int(args.get("max_history_points", 80) or 80)))
+
+                def _slice_hist_points(pts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                    tot = len(pts)
+                    s_range = (
+                        [float(pts[0].get("run_timesteps", 0.0)), float(pts[-1].get("run_timesteps", 0.0))]
+                        if pts
+                        else None
+                    )
+                    w_range = (
+                        [float(pts[0].get("wall_s", 0.0)), float(pts[-1].get("wall_s", 0.0))]
+                        if pts
+                        else None
+                    )
+                    sub = pts[-last_n:] if (last_n is not None and last_n > 0 and len(pts) > last_n) else pts
+                    idxs = downsample_indices(len(sub), max_hist)
+                    sampled = [sub[i] for i in idxs]
+                    return sampled, {
+                        "total_points": tot,
+                        "returned_points": len(sampled),
+                        "step_range": s_range,
+                        "wall_range": w_range,
+                    }
+
                 if len(ids) == 1:
                     data = await asyncio.to_thread(get_run_league_data, db, ids[0])
+                    all_entries = data.get("entries", [])
+                    counts_by_kind: dict[str, int] = {}
+                    for e in all_entries:
+                        k = str(e.get("kind") or "unknown")
+                        counts_by_kind[k] = counts_by_kind.get(k, 0) + 1
+                    filt = (
+                        [e for e in all_entries if str(e.get("kind") or "").lower() == kind_filter]
+                        if kind_filter
+                        else all_entries
+                    )
+                    page = filt[offset : offset + limit]
+                    data["entries"] = page
+                    data["container"] = _page_meta(
+                        len(filt),
+                        len(page),
+                        offset,
+                        limit,
+                        total_entries=len(all_entries),
+                        counts_by_kind=counts_by_kind,
+                        pfsp=data.get("pfsp"),
+                    )
                     if entry_id:
-                        data["history"] = await asyncio.to_thread(
-                            get_run_league_history_data, db, ids[0], entry_id
-                        )
+                        hist = await asyncio.to_thread(get_run_league_history_data, db, ids[0], entry_id)
+                        sampled_pts, h_meta = _slice_hist_points(hist.get("points", []))
+                        hist["points"] = sampled_pts
+                        hist["container"] = h_meta
+                        data["history"] = hist
                 else:
                     data = await asyncio.to_thread(get_league_compare_data, db, ids)
+                    all_opps = data.get("opponents", [])
+                    counts_by_kind = {}
+                    for o in all_opps:
+                        k = str(o.get("kind") or "unknown")
+                        counts_by_kind[k] = counts_by_kind.get(k, 0) + 1
+                    filt_opps = (
+                        [o for o in all_opps if str(o.get("kind") or "").lower() == kind_filter]
+                        if kind_filter
+                        else all_opps
+                    )
+                    page_opps = filt_opps[offset : offset + limit]
+                    data["opponents"] = page_opps
+                    if detail != "full":
+                        # Avoid duplicating full per-run entries inside `runs` when `opponents` matrix already carries them
+                        data["runs"] = {
+                            rid: {
+                                "run_id": r["run_id"],
+                                "display_name": r.get("display_name"),
+                                "latest_iteration": r.get("latest_iteration"),
+                                "snapshot_count": r.get("snapshot_count"),
+                                "pfsp": r.get("pfsp"),
+                                "summary": r.get("summary"),
+                            }
+                            for rid, r in data.get("runs", {}).items()
+                        }
+                    data["container"] = _page_meta(
+                        len(filt_opps),
+                        len(page_opps),
+                        offset,
+                        limit,
+                        total_opponents=len(all_opps),
+                        shared_opponents=sum(1 for o in all_opps if o.get("shared_count", 0) >= 2),
+                        counts_by_kind=counts_by_kind,
+                        detail=detail,
+                    )
                     if entry_id:
-                        data["history"] = await asyncio.to_thread(
-                            get_league_history_compare_data, db, ids, entry_id
-                        )
+                        hist = await asyncio.to_thread(get_league_history_compare_data, db, ids, entry_id)
+                        h_meta_by_run: dict[str, Any] = {}
+                        for rid, pts in list(hist.get("series", {}).items()):
+                            sampled_pts, hm = _slice_hist_points(pts)
+                            hist["series"][rid] = sampled_pts
+                            h_meta_by_run[rid] = hm
+                        hist["container"] = h_meta_by_run
+                        data["history"] = hist
                 return _tool_result(data)
 
             if name == "get_benchmarks":
@@ -507,32 +1075,57 @@ def build_mcp_router(
                 suite_id = str(args["suite_id"]).strip() if args.get("suite_id") else None
                 raw_ids = args.get("run_ids")
                 rids = [str(r) for r in raw_ids] if isinstance(raw_ids, list) else None
-                data = await asyncio.to_thread(
+                raw = await asyncio.to_thread(
                     get_benchmarks_data,
                     db,
                     mode=mode,
                     suite_id=suite_id,
                     run_ids=rids,
                 )
-                if not bool(args.get("include_h2h", True)):
-                    data["h2h"] = []
-                if not bool(args.get("include_diag", True)):
-                    data["diag_summaries"] = []
-                    data["diag_probes"] = []
+                data = _stratify_benchmarks(
+                    raw,
+                    detail=str(args.get("detail") or "summary").lower(),
+                    include_h2h=bool(args.get("include_h2h", False)),
+                    include_diag=bool(args.get("include_diag", False)),
+                    include_diag_probes=bool(args.get("include_diag_probes", False)),
+                    exclude_anchors=bool(args.get("exclude_anchors", False)),
+                    limit=int(args.get("limit", 20) or 20),
+                    offset=int(args.get("offset", 0) or 0),
+                )
                 return _tool_result(data)
 
             if name == "get_lineage":
-                data = await asyncio.to_thread(
+                raw = await asyncio.to_thread(
                     get_lineage_data,
                     db,
                     cfg,
                     include_scratch=bool(args.get("include_scratch", False)),
                     mode=str(args.get("mode") or "1v1"),
                 )
+                data = _stratify_lineage(
+                    raw,
+                    root_id=args.get("root_id"),
+                    ancestor_of=args.get("ancestor_of"),
+                    experiment_group=args.get("experiment_group"),
+                    max_depth=int(args["max_depth"]) if args.get("max_depth") is not None else None,
+                    active_only=bool(args.get("active_only", False)),
+                    compact=bool(args.get("compact", True)),
+                    limit=int(args.get("limit", 50) or 50),
+                    offset=int(args.get("offset", 0) or 0),
+                )
                 return _tool_result(data)
 
             if name == "list_alert_rules":
                 data = await asyncio.to_thread(list_alert_rules_data, db)
+                all_rules = data.get("rules", [])
+                enabled_only = bool(args.get("enabled_only", False))
+                rules_out = [r for r in all_rules if r.get("enabled")] if enabled_only else all_rules
+                data["rules"] = rules_out
+                data["container"] = {
+                    "total_count": len(all_rules),
+                    "enabled_count": sum(1 for r in all_rules if r.get("enabled")),
+                    "returned_count": len(rules_out),
+                }
                 return _tool_result(data)
 
             if name == "upsert_alert_rule":
@@ -551,14 +1144,33 @@ def build_mcp_router(
                 return _tool_result(data)
 
             if name == "list_alert_events":
-                data = await asyncio.to_thread(
+                eff_limit = int(
+                    args["last_n"]
+                    if args.get("last_n") is not None
+                    else (args.get("limit", 20) or 20)
+                )
+                eff_limit = max(1, min(500, eff_limit))
+                eff_offset = max(0, int(args.get("offset", 0) or 0))
+                raw = await asyncio.to_thread(
                     list_alert_events_data,
                     db,
                     unacknowledged_only=bool(args.get("unacknowledged_only", False)),
                     run_id=str(args["run_id"]).strip() if args.get("run_id") else None,
-                    limit=int(args.get("limit", 50) or 50),
+                    rule_id=int(args["rule_id"]) if args.get("rule_id") is not None else None,
+                    since=str(args["since"]).strip() if args.get("since") else None,
+                    until=str(args["until"]).strip() if args.get("until") else None,
+                    limit=eff_limit,
+                    offset=eff_offset,
                 )
-                return _tool_result(data)
+                raw["container"] = _page_meta(
+                    raw["total_count"],
+                    len(raw["events"]),
+                    eff_offset,
+                    eff_limit,
+                    unread_count=raw["unread_count"],
+                    time_range=raw["time_range"],
+                )
+                return _tool_result(raw)
 
             if name == "ack_alerts":
                 if bool(args.get("ack_all", False)):
@@ -648,7 +1260,7 @@ def build_mcp_router(
                         },
                         "serverInfo": {
                             "name": "agudo-telemetry",
-                            "version": "2.0.0",
+                            "version": "2.1.0",
                         },
                         "instructions": MCP_SERVER_INSTRUCTIONS,
                     },
@@ -795,7 +1407,6 @@ def build_mcp_router(
 
         async def _event_gen() -> AsyncIterator[str]:
             try:
-                # Initial SSE comment confirms stream establishment immediately
                 yield f": connected session={sess.session_id}\n\n"
                 for ev in missed:
                     for frame in _format_alert_notifications(ev):

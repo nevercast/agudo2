@@ -1,12 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from './api';
 import { AlertsDrawer } from './components/AlertsDrawer';
-import { BenchmarksView } from './components/BenchmarksView';
-import { LeagueView } from './components/LeagueView';
 import { LineageView } from './components/LineageView';
 import { LoginGate } from './components/LoginGate';
 import { RunPickerDrawer } from './components/RunPickerDrawer';
 import { SettingsDrawer } from './components/SettingsDrawer';
+import { StrengthView } from './components/StrengthView';
 import { TrainingView } from './components/TrainingView';
 import { formatSyncClock } from './format';
 import type {
@@ -19,12 +18,14 @@ import type {
   LineageResponse,
   RunListItem,
   ServerSettings,
+  StrengthSubTab,
   TabId,
 } from './types';
 
 export const App: React.FC = () => {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [tab, setTab] = useState<TabId>('training');
+  const [strengthSubTab, setStrengthSubTab] = useState<StrengthSubTab>('gauntlet');
   const [includeScratch, setIncludeScratch] = useState(false);
   const [runs, setRuns] = useState<RunListItem[]>([]);
   const [scratchHiddenCount, setScratchHiddenCount] = useState(0);
@@ -38,7 +39,7 @@ export const App: React.FC = () => {
 
   const [bmMode, setBmMode] = useState('1v1');
   const [bmSuiteId, setBmSuiteId] = useState('');
-  const [bmScope, setBmScope] = useState<'selected' | 'all'>('all');
+  const [bmScope, setBmScope] = useState<'selected' | 'all'>('selected');
 
   const [alertEvents, setAlertEvents] = useState<AlertEvent[]>([]);
   const [alertRules, setAlertRules] = useState<AlertRule[]>([]);
@@ -142,25 +143,38 @@ export const App: React.FC = () => {
           setCompareData(null);
           return;
         }
-        const res = await api.compareRuns(selectedRunIds, 1200);
-        setCompareData(res);
-        setLastSyncedAt(res.synced_at);
-      } else if (tab === 'league') {
-        if (selectedRunIds.length === 0) {
-          setLeagueCompare(null);
-          return;
+        const [cmpRes, lgRes] = await Promise.allSettled([
+          api.compareRuns(selectedRunIds, 1200),
+          api.compareLeague(selectedRunIds),
+        ]);
+        if (cmpRes.status === 'fulfilled') {
+          setCompareData(cmpRes.value);
+          setLastSyncedAt(cmpRes.value.synced_at);
+        } else {
+          throw cmpRes.reason;
         }
-        const res = await api.compareLeague(selectedRunIds);
-        setLeagueCompare(res);
-        setLastSyncedAt(res.synced_at);
-      } else if (tab === 'benchmarks') {
-        const res = await api.getBenchmarks({
-          mode: bmMode,
-          suiteId: bmSuiteId,
-          runIds: bmScope === 'selected' ? selectedRunIds : undefined,
-        });
-        setBenchmarks(res);
-        setLastSyncedAt(res.synced_at);
+        if (lgRes.status === 'fulfilled') {
+          setLeagueCompare(lgRes.value);
+        }
+      } else if (tab === 'strength') {
+        const effScope = selectedRunIds.length > 0 ? bmScope : 'all';
+        const [bmRes, lgRes] = await Promise.allSettled([
+          api.getBenchmarks({
+            mode: bmMode,
+            suiteId: bmSuiteId,
+            runIds: effScope === 'selected' ? selectedRunIds : undefined,
+          }),
+          selectedRunIds.length > 0 ? api.compareLeague(selectedRunIds) : Promise.resolve(null),
+        ]);
+        if (bmRes.status === 'fulfilled') {
+          setBenchmarks(bmRes.value);
+          setLastSyncedAt(bmRes.value.synced_at);
+        } else {
+          throw bmRes.reason;
+        }
+        if (lgRes.status === 'fulfilled') {
+          setLeagueCompare(lgRes.value);
+        }
       } else if (tab === 'lineage') {
         const res = await api.getLineage(includeScratch, bmMode);
         setLineage(res);
@@ -226,7 +240,7 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          <nav className="nav-tabs" aria-label="Views">
+          <nav className="nav-tabs desktop-only-nav" aria-label="Views">
             <button
               type="button"
               className={`nav-tab ${tab === 'training' ? 'active' : ''}`}
@@ -236,17 +250,10 @@ export const App: React.FC = () => {
             </button>
             <button
               type="button"
-              className={`nav-tab ${tab === 'league' ? 'active' : ''}`}
-              onClick={() => setTab('league')}
+              className={`nav-tab ${tab === 'strength' ? 'active' : ''}`}
+              onClick={() => setTab('strength')}
             >
-              League
-            </button>
-            <button
-              type="button"
-              className={`nav-tab ${tab === 'benchmarks' ? 'active' : ''}`}
-              onClick={() => setTab('benchmarks')}
-            >
-              Benchmarks
+              Strength
             </button>
             <button
               type="button"
@@ -261,21 +268,32 @@ export const App: React.FC = () => {
         <div className="topbar-right">
           <button
             type="button"
-            className={`btn-control ${selectedRunIds.length > 1 ? 'active' : ''}`}
+            className={`btn-control run-picker-btn ${selectedRunIds.length > 1 ? 'active' : ''}`}
             onClick={() => setPickerOpen(true)}
             aria-label="Open run selector"
+            title={pickerLabel}
           >
-            <span className="mono">{pickerLabel}</span>
-            <span className="dim-text">▾</span>
+            <span className="mono run-picker-label">{pickerLabel}</span>
+            <span className="dim-text" style={{ flexShrink: 0 }}>▾</span>
           </button>
-
-          <span className="sync-stamp" title="Last completed sync">
-            Synced {formatSyncClock(lastSyncedAt)}
-          </span>
 
           <button
             type="button"
-            className="btn-control"
+            className="sync-stamp sync-stamp-btn"
+            title="Tap to refresh telemetry"
+            onClick={() => {
+              loadRunsAndAlerts();
+              loadActiveTab();
+            }}
+            disabled={loading}
+          >
+            <span className="desktop-only-inline">Synced </span>
+            {formatSyncClock(lastSyncedAt)}
+          </button>
+
+          <button
+            type="button"
+            className="btn-control desktop-only-btn"
             onClick={() => {
               loadRunsAndAlerts();
               loadActiveTab();
@@ -287,20 +305,22 @@ export const App: React.FC = () => {
 
           <button
             type="button"
-            className={`btn-control ${unreadAlerts > 0 ? 'active' : ''}`}
+            className={`btn-control topbar-alerts-btn ${unreadAlerts > 0 ? 'active' : ''}`}
             onClick={() => setAlertsOpen(true)}
             aria-label="Alerts"
           >
-            <span>Alerts</span>
+            <span className="topbar-btn-text">Alerts</span>
             {unreadAlerts > 0 && <span className="alert-count-chip">{unreadAlerts}</span>}
           </button>
 
           <button
             type="button"
-            className="btn-control"
+            className="btn-control topbar-settings-btn"
             onClick={() => setSettingsOpen(true)}
+            aria-label="Settings"
           >
-            Settings
+            <span className="desktop-only-inline">Settings</span>
+            <span className="mobile-only-inline" aria-hidden="true">⚙</span>
           </button>
         </div>
       </header>
@@ -318,8 +338,10 @@ export const App: React.FC = () => {
         {tab === 'training' && (
           <TrainingView
             compareData={compareData}
+            leagueCompare={leagueCompare}
             selectedRunIds={selectedRunIds}
             focusedAlert={focusedAlert}
+            unreadAlerts={unreadAlerts}
             onClearFocusedAlert={() => setFocusedAlert(null)}
             onRemoveRun={(rid) =>
               setSelectedRunIds((prev) =>
@@ -327,27 +349,19 @@ export const App: React.FC = () => {
               )
             }
             onOpenPicker={() => setPickerOpen(true)}
+            onOpenAlerts={() => setAlertsOpen(true)}
             loading={loading}
           />
         )}
 
-        {tab === 'league' && (
-          <LeagueView
-            leagueCompare={leagueCompare}
-            selectedRunIds={selectedRunIds}
-            onRemoveRun={(rid) =>
-              setSelectedRunIds((prev) =>
-                prev.length > 1 ? prev.filter((x) => x !== rid) : prev
-              )
-            }
-            onOpenPicker={() => setPickerOpen(true)}
-            loading={loading}
-          />
-        )}
-
-        {tab === 'benchmarks' && (
-          <BenchmarksView
+        {tab === 'strength' && (
+          <StrengthView
+            subTab={strengthSubTab}
+            onSubTabChange={setStrengthSubTab}
             benchmarks={benchmarks}
+            leagueCompare={leagueCompare}
+            runs={runs}
+            selectedRunIds={selectedRunIds}
             mode={bmMode}
             onModeChange={(m) => {
               setBmMode(m);
@@ -357,7 +371,12 @@ export const App: React.FC = () => {
             onSuiteChange={setBmSuiteId}
             scope={bmScope}
             onScopeChange={setBmScope}
-            selectedRunIds={selectedRunIds}
+            onRemoveRun={(rid) =>
+              setSelectedRunIds((prev) =>
+                prev.length > 1 ? prev.filter((x) => x !== rid) : prev
+              )
+            }
+            onOpenPicker={() => setPickerOpen(true)}
             loading={loading}
           />
         )}
@@ -370,12 +389,51 @@ export const App: React.FC = () => {
             onCompareInTraining={() => setTab('training')}
             onCompareInBenchmarks={() => {
               setBmScope('selected');
-              setTab('benchmarks');
+              setStrengthSubTab('gauntlet');
+              setTab('strength');
             }}
             loading={loading}
           />
         )}
       </main>
+
+      {/* Mobile Fixed Bottom Navigation (<= 680px) */}
+      <nav className="mobile-bottom-nav" aria-label="Mobile Navigation">
+        <button
+          type="button"
+          className={`mobile-nav-item ${tab === 'training' ? 'active' : ''}`}
+          onClick={() => setTab('training')}
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+            <polyline points="2,14 6.5,9 10.5,11.5 18,4.5" />
+            <line x1="2" y1="17" x2="18" y2="17" />
+          </svg>
+          <span>Training</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-item ${tab === 'strength' ? 'active' : ''}`}
+          onClick={() => setTab('strength')}
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+            <path d="M10 2.5L16.5 5.5V10.5C16.5 14.3 13.7 16.9 10 18C6.3 16.9 3.5 14.3 3.5 10.5V5.5L10 2.5Z" />
+          </svg>
+          <span>Strength</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-item ${tab === 'lineage' ? 'active' : ''}`}
+          onClick={() => setTab('lineage')}
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+            <circle cx="4.5" cy="10" r="2.2" />
+            <circle cx="15.5" cy="5" r="2.2" />
+            <circle cx="15.5" cy="15" r="2.2" />
+            <path d="M6.7 10H10.5C11.8 10 11.8 5 13.3 5M10.5 10C11.8 10 11.8 15 13.3 15" />
+          </svg>
+          <span>Lineage</span>
+        </button>
+      </nav>
 
       <RunPickerDrawer
         open={pickerOpen}

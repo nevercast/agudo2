@@ -516,7 +516,7 @@ class TelemetryDB:
                     cached_at, vals = self._counts_cache
                     cached_vals = dict(vals)
                     is_stale = (now - cached_at) >= self._counts_ttl_s
-            if cached_vals is not None:
+            if cached_vals is not None and cached_vals.get("metric_points", 0) >= 5000:
                 if is_stale:
                     self.warm_counts_async()
                 return cached_vals

@@ -511,3 +511,236 @@ def test_mcp_live_sse_push_notifications_and_replay(tmp_path: Path) -> None:
     finally:
         server.should_exit = True
         t.join(timeout=3.0)
+
+
+def test_mcp_stratified_pagination_and_time_slicing(tmp_path: Path) -> None:
+    """Verify compact stratified defaults, container envelopes, pagination, slicing, and single serialization."""
+    client = _make_client(tmp_path, seed_default_rules=True, stale_seconds=120)
+    ingest_hdr = {"Authorization": "Bearer tok-ingest"}
+
+    init_r = _rpc(client, "initialize", {"protocolVersion": "2025-03-26"})
+    sid = init_r.headers["mcp-session-id"]
+
+    # Seed parent checkpoint + 3 runs (1 running, 1 completed, 1 failed) across 2 groups
+    parent_hash = "aa" * 32
+    anchor_hash = "bb" * 32
+    child1_hash = "cc" * 32
+    child2_hash = "dd" * 32
+    client.post(
+        "/api/v1/ingest/checkpoints",
+        headers=ingest_hdr,
+        json={
+            "checkpoints": [
+                {"policy_hash": parent_hash, "name": "sl-root@0m", "kind": "sl_warmstart", "step": 0},
+                {"policy_hash": anchor_hash, "name": "external_nexto", "kind": "external", "step": 0},
+            ]
+        },
+    )
+
+    for rid, grp, status, steps in [
+        ("run-alpha", "grp-a", "running", [100, 200, 300, 400, 500]),
+        ("run-beta", "grp-a", "completed", [100, 200, 300]),
+        ("run-gamma", "grp-b", "failed", [100]),
+    ]:
+        client.post(
+            "/api/v1/ingest/runs/start",
+            headers=ingest_hdr,
+            json={
+                "run_id": rid,
+                "experiment_group": grp,
+                "gpu_name": "RTX 5080",
+                "total_timesteps": 1000,
+                "parent_policy_hash": parent_hash,
+                "parent_relation": "init_from_bundle",
+                "config": {"ppo": {"epochs": 2, "lr": 1e-4}, "big_blob": "x" * 200},
+                "dispatch_webhooks": False,
+            },
+        )
+        rows = [
+            {
+                "iteration": idx + 1,
+                "timesteps": s,
+                "wall_s": float((idx + 1) * 10),
+                "perf/overall_sps": 180_000.0,
+                "ppo/ev_sparse": 0.8 + idx * 0.01,
+                "ppo/entropy": 2.0 - idx * 0.05,
+                "ppo/approx_kl": 0.002,
+                "hw/gpu_temp_c": 68.0 + idx,
+            }
+            for idx, s in enumerate(steps)
+        ]
+        client.post(
+            f"/api/v1/ingest/runs/{rid}/metrics",
+            headers=ingest_hdr,
+            json={"rows": rows, "dispatch_webhooks": False},
+        )
+        for idx, s in enumerate(steps):
+            client.post(
+                f"/api/v1/ingest/runs/{rid}/zoo",
+                headers=ingest_hdr,
+                json={
+                    "iteration": idx + 1,
+                    "wall_s": float((idx + 1) * 10),
+                    "entries": [
+                        {
+                            "entry_id": "exp_hard",
+                            "kind": "exploiter",
+                            "games": 10,
+                            "wins": 3,
+                            "losses": 7,
+                            "goals_for": 10,
+                            "goals_against": 20,
+                            "ema_winrate": 0.30 + idx * 0.02,
+                        },
+                        {
+                            "entry_id": "seed_easy",
+                            "kind": "seed",
+                            "games": 10,
+                            "wins": 8,
+                            "losses": 2,
+                            "goals_for": 25,
+                            "goals_against": 8,
+                            "ema_winrate": 0.80,
+                        },
+                    ],
+                    "dispatch_webhooks": False,
+                },
+            )
+        if status != "running":
+            client.post(
+                f"/api/v1/ingest/runs/{rid}/finish",
+                headers=ingest_hdr,
+                json={"status": status, "reason": "done" if status == "completed" else "boom", "dispatch_webhooks": False},
+            )
+
+    client.post(
+        "/api/v1/ingest/evals/matches",
+        headers=ingest_hdr,
+        json={
+            "checkpoints": [
+                {"policy_hash": child1_hash, "name": "run-alpha@500", "run_id": "run-alpha", "step": 500},
+                {"policy_hash": child2_hash, "name": "run-beta@300", "run_id": "run-beta", "step": 300},
+            ],
+            "matches": [
+                {"policy_a_hash": child1_hash, "policy_b_hash": anchor_hash, "mode": "1v1", "games": 16, "a_points": 11.0, "a_goals": 40, "b_goals": 25},
+                {"policy_a_hash": child2_hash, "policy_b_hash": anchor_hash, "mode": "1v1", "games": 16, "a_points": 9.0, "a_goals": 32, "b_goals": 28},
+                {"policy_a_hash": child1_hash, "policy_b_hash": child2_hash, "mode": "1v1", "games": 16, "a_points": 10.0, "a_goals": 35, "b_goals": 26},
+            ],
+        },
+    )
+
+    # 1) Single serialization: no duplicate structuredContent on wire
+    raw_rpc = _rpc(client, "tools/call", {"name": "get_fleet_status", "arguments": {}}, session_id=sid).json()
+    assert "structuredContent" not in raw_rpc["result"]
+
+    # 2) get_fleet_status pagination, filters, and container
+    fl_p1 = _call_tool(client, "get_fleet_status", {"limit": 2, "offset": 0}, session_id=sid)
+    assert fl_p1["container"]["total_count"] == 3
+    assert fl_p1["container"]["returned_count"] == 2
+    assert fl_p1["container"]["has_more"] is True
+    assert fl_p1["container"]["next_offset"] == 2
+    assert set(fl_p1["container"]["groups"]) == {"grp-a", "grp-b"}
+
+    fl_active = _call_tool(client, "get_fleet_status", {"status": "active"}, session_id=sid)
+    assert fl_active["container"]["total_count"] == 2
+    assert {r["run_id"] for r in fl_active["runs"]} == {"run-alpha", "run-gamma"}
+
+    fl_grp = _call_tool(client, "get_fleet_status", {"experiment_group": "grp-b"}, session_id=sid)
+    assert [r["run_id"] for r in fl_grp["runs"]] == ["run-gamma"]
+
+    # 3) inspect_run defaults include_config=False
+    insp_default = _call_tool(client, "inspect_run", {"run_id": "run-alpha"}, session_id=sid)
+    assert "config" not in insp_default
+    assert insp_default["container"]["config_included"] is False
+    insp_cfg = _call_tool(client, "inspect_run", {"run_id": "run-alpha", "include_config": True}, session_id=sid)
+    assert insp_cfg["config"]["ppo"]["epochs"] == 2
+    assert insp_cfg["container"]["config_included"] is True
+
+    # 4) get_metric_series core-6 preset, metrics=['*'], last_n, start_step/end_step
+    ms_default = _call_tool(client, "get_metric_series", {"run_ids": ["run-alpha"]}, session_id=sid)
+    r_alpha = ms_default["runs"]["run-alpha"]
+    assert "config" not in r_alpha
+    assert "alert_markers" not in r_alpha
+    assert "ppo/ev_sparse" in r_alpha["rows"][0]
+    assert "hw/gpu_temp_c" not in r_alpha["rows"][0]
+    assert ms_default["container"]["runs"]["run-alpha"]["total_rows"] == 5
+    assert ms_default["container"]["runs"]["run-alpha"]["step_range"] == [100.0, 500.0]
+    assert "hw" in ms_default["container"]["runs"]["run-alpha"]["available_metric_groups"]
+
+    ms_slice = _call_tool(
+        client,
+        "get_metric_series",
+        {"run_ids": ["run-alpha"], "metrics": ["*"], "start_step": 200, "end_step": 400},
+        session_id=sid,
+    )
+    steps_got = [row["timesteps"] for row in ms_slice["runs"]["run-alpha"]["rows"]]
+    assert steps_got == [200, 300, 400]
+    assert "hw/gpu_temp_c" in ms_slice["runs"]["run-alpha"]["rows"][0]
+
+    ms_last = _call_tool(
+        client,
+        "get_metric_series",
+        {"run_ids": ["run-alpha"], "last_n": 2},
+        session_id=sid,
+    )
+    assert [row["timesteps"] for row in ms_last["runs"]["run-alpha"]["rows"]] == [400, 500]
+
+    # 5) get_league stratification, kind filter, compare deduplication, history last_n
+    lg_one = _call_tool(
+        client,
+        "get_league",
+        {"run_ids": ["run-alpha"], "kind": "exploiter", "entry_id": "exp_hard", "last_n": 2},
+        session_id=sid,
+    )
+    assert lg_one["container"]["total_entries"] == 2
+    assert lg_one["container"]["returned_count"] == 1
+    assert lg_one["entries"][0]["entry_id"] == "exp_hard"
+    assert lg_one["history"]["container"]["total_points"] == 5
+    assert lg_one["history"]["container"]["returned_points"] == 2
+
+    lg_cmp = _call_tool(
+        client,
+        "get_league",
+        {"run_ids": ["run-alpha", "run-beta"], "limit": 1},
+        session_id=sid,
+    )
+    assert "entries" not in lg_cmp["runs"]["run-alpha"]
+    assert lg_cmp["container"]["has_more"] is True
+    assert lg_cmp["container"]["shared_opponents"] == 2
+
+    # 6) get_benchmarks compact defaults vs detail='full' & include_h2h
+    bm_sum = _call_tool(client, "get_benchmarks", {"mode": "1v1", "exclude_anchors": True, "limit": 1}, session_id=sid)
+    assert bm_sum["container"]["total_count"] == 2
+    assert bm_sum["container"]["has_more"] is True
+    assert bm_sum["container"]["total_h2h"] >= 1
+    assert bm_sum["h2h"] == []
+    assert "anchor_winrates" not in bm_sum["leaderboard"][0]
+    assert "anchor_count" in bm_sum["leaderboard"][0]
+
+    bm_full = _call_tool(
+        client, "get_benchmarks", {"mode": "1v1", "detail": "full", "include_h2h": True}, session_id=sid
+    )
+    assert "anchor_winrates" in bm_full["leaderboard"][0]
+    assert len(bm_full["h2h"]) >= 1
+
+    # 7) get_lineage compact + ancestor_of + active_only
+    lin_anc = _call_tool(client, "get_lineage", {"ancestor_of": "run-alpha", "compact": True}, session_id=sid)
+    node_ids = {n["id"] for n in lin_anc["nodes"]}
+    assert "run:run-alpha" in node_ids
+    assert "run:run-beta" not in node_ids
+    for n in lin_anc["nodes"]:
+        if n.get("policy_hash"):
+            assert len(n["policy_hash"]) == 12
+
+    lin_act = _call_tool(client, "get_lineage", {"active_only": True}, session_id=sid)
+    act_nids = {n["id"] for n in lin_act["nodes"]}
+    assert "run:run-alpha" in act_nids and "run:run-gamma" in act_nids
+    assert "run:run-beta" not in act_nids
+
+    # 8) list_alert_events pagination & time_range
+    ev_page = _call_tool(client, "list_alert_events", {"last_n": 2, "offset": 0}, session_id=sid)
+    assert ev_page["container"]["total_count"] >= 3
+    assert ev_page["container"]["returned_count"] == 2
+    assert ev_page["container"]["has_more"] is True
+    assert ev_page["container"]["time_range"] is not None
+

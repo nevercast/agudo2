@@ -7,17 +7,26 @@ import {
   formatInteger,
   formatPct,
   formatSteps,
+  shortOpponentName,
 } from '../format';
-import type { AlertEvent, CompareRunsResponse, RunCompareEntry } from '../types';
+import type {
+  AlertEvent,
+  CompareRunsResponse,
+  LeagueCompareResponse,
+  RunCompareEntry,
+} from '../types';
 import { TelemetryChart, type ChartMarker, type MultiSeriesSpec } from './TelemetryChart';
 
 interface TrainingViewProps {
   compareData: CompareRunsResponse | null;
+  leagueCompare?: LeagueCompareResponse | null;
   selectedRunIds: string[];
   focusedAlert: AlertEvent | null;
+  unreadAlerts?: number;
   onClearFocusedAlert: () => void;
   onRemoveRun: (runId: string) => void;
   onOpenPicker: () => void;
+  onOpenAlerts?: () => void;
   loading: boolean;
 }
 
@@ -171,11 +180,14 @@ function stripCommonRunPrefix(names: string[]): string[] {
 
 export const TrainingView: React.FC<TrainingViewProps> = ({
   compareData,
+  leagueCompare,
   selectedRunIds,
   focusedAlert,
+  unreadAlerts = 0,
   onClearFocusedAlert,
   onRemoveRun,
   onOpenPicker,
+  onOpenAlerts,
   loading,
 }) => {
   const [xMode, setXMode] = useState<'steps' | 'wall'>('steps');
@@ -708,17 +720,66 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
         </div>
       )}
 
-      {/* Single-Run 5-Card KPI Strip OR Multi-Run Comparison Table */}
-      {!isMulti ? (
+      {/* Single-Run Hero + 2x2 Vitals Strip (5-col on desktop) OR Multi-Run Comparison */}
+      {!isMulti ? (() => {
+        const ppoCfg = (primary.config as Record<string, unknown> | undefined)?.ppo as
+          | Record<string, unknown>
+          | undefined;
+        const minSteadyFloor =
+          typeof ppoCfg?.min_steady_sps === 'number' && ppoCfg.min_steady_sps > 0
+            ? ppoCfg.min_steady_sps
+            : null;
+        const curSps = primary.summary.steady_sps ?? primary.summary.latest['perf/overall_sps'];
+        const floorDelta =
+          minSteadyFloor != null && curSps != null ? curSps - minSteadyFloor : null;
+        const floorClass =
+          floorDelta == null
+            ? 'dim-text'
+            : floorDelta < 0
+              ? 'polarity-neg'
+              : floorDelta < minSteadyFloor! * 0.1
+                ? 'accent-text'
+                : 'polarity-pos';
+
+        const primaryLeague = leagueCompare?.runs[primary.run_id];
+        let hardestOpp: { id: string; wr: number } | null = null;
+        for (const e of primaryLeague?.entries ?? []) {
+          if (e.status === 'untested' || e.ema_winrate == null) continue;
+          if (!hardestOpp || e.ema_winrate < hardestOpp.wr) {
+            hardestOpp = { id: e.entry_id, wr: e.ema_winrate };
+          }
+        }
+
+        const runUnread = (primary.alert_markers ?? []).filter((m) => !m.acknowledged).length;
+        const effAlerts = runUnread > 0 ? runUnread : unreadAlerts;
+        const gpuUtil = primaryHw['hw/gpu_util_pct'];
+        const gpuTemp = primaryHw['hw/gpu_temp_c'];
+        const hasGpuQuick = typeof gpuUtil === 'number' || typeof gpuTemp === 'number';
+
+        return (
         <div className="summary-strip">
-          <div className="kpi-card">
+          <div className="kpi-card hero">
             <div className="kpi-label">
               <span>{primary.summary.progress_basis === 'wall' ? 'Wall / Steps' : 'Timesteps'}</span>
-              <span className={`status-chip ${primary.summary.effective_status}`}>
-                {primary.summary.effective_status}
+              <span className="hero-status-group">
+                {primary.summary.heartbeat_age_s != null && (
+                  <span className="dim-text tabular hero-hb">
+                    {formatAge(primary.summary.heartbeat_age_s)}
+                  </span>
+                )}
+                <span className={`status-chip ${primary.summary.effective_status}`}>
+                  {primary.summary.effective_status}
+                </span>
               </span>
             </div>
-            <div className="kpi-value">{formatSteps(primary.summary.timesteps)}</div>
+            <div className="kpi-hero-row">
+              <div className="kpi-value">{formatSteps(primary.summary.timesteps)}</div>
+              {primary.summary.eta_seconds && primary.summary.eta_seconds > 0 ? (
+                <span className="kpi-eta-badge mono">
+                  ETA {formatDuration(primary.summary.eta_seconds)}
+                </span>
+              ) : null}
+            </div>
             {primary.summary.progress_pct != null ? (
               <>
                 <div className="progress-track">
@@ -735,7 +796,7 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
                   </span>
                   <span>
                     {primary.summary.eta_seconds && primary.summary.eta_seconds > 0
-                      ? `ETA ${formatDuration(primary.summary.eta_seconds)}`
+                      ? `Wall ${formatDuration(primary.summary.wall_s)}`
                       : formatAge(primary.summary.heartbeat_age_s)}
                   </span>
                 </div>
@@ -743,19 +804,35 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
             ) : (
               <div className="kpi-meta">
                 <span>Iter {formatInteger(primary.summary.iteration)}</span>
-                <span>{formatAge(primary.summary.heartbeat_age_s)}</span>
+                <span>Wall {formatDuration(primary.summary.wall_s)}</span>
               </div>
             )}
           </div>
 
           <div className="kpi-card">
-            <div className="kpi-label">Throughput</div>
+            <div className="kpi-label">
+              <span>Throughput</span>
+              {floorDelta != null && (
+                <span className={`mono ${floorClass}`} style={{ fontSize: '10px', textTransform: 'none' }}>
+                  {floorDelta >= 0 ? '+' : ''}
+                  {formatSteps(Math.abs(floorDelta))}
+                </span>
+              )}
+            </div>
             <div className="kpi-value">
-              {formatInteger(primary.summary.steady_sps ?? primary.summary.latest['perf/overall_sps'])} SPS
+              {formatInteger(curSps)} <span className="kpi-unit">SPS</span>
             </div>
             <div className="kpi-meta">
-              <span>Col {formatSteps(primary.summary.latest['perf/collect_sps'])}</span>
-              <span>Lrn {formatSteps(primary.summary.latest['perf/consume_sps'])}</span>
+              {minSteadyFloor != null ? (
+                <span>Floor {formatSteps(minSteadyFloor)}</span>
+              ) : (
+                <span>Col {formatSteps(primary.summary.latest['perf/collect_sps'])}</span>
+              )}
+              <span>
+                {minSteadyFloor != null
+                  ? `Col ${formatSteps(primary.summary.latest['perf/collect_sps'])}`
+                  : `Lrn ${formatSteps(primary.summary.latest['perf/consume_sps'])}`}
+              </span>
             </div>
           </div>
 
@@ -769,113 +846,251 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
           </div>
 
           <div className="kpi-card">
-            <div className="kpi-label">Zoo Winrate</div>
+            <div className="kpi-label">
+              <span>Zoo Winrate</span>
+              <span className="dim-text mono" style={{ fontSize: '10px', textTransform: 'none' }}>
+                P{formatInteger(primary.summary.latest['league/zoo_size'])}
+              </span>
+            </div>
             <div className="kpi-value">
               {formatPct(primary.summary.latest['league/main_winrate_vs_zoo'], 1, true)}
             </div>
             <div className="kpi-meta">
-              <span>Pool {formatInteger(primary.summary.latest['league/zoo_size'])}</span>
-              <span>
-                {formatInteger(primary.summary.latest['league/zoo_goals_for'])}–
-                {formatInteger(primary.summary.latest['league/zoo_goals_against'])}
-              </span>
+              {hardestOpp ? (
+                <span className="truncate-inline" title={`Hardest: ${hardestOpp.id}`}>
+                  Min {shortOpponentName(hardestOpp.id)} {formatPct(hardestOpp.wr, 0, true)}
+                </span>
+              ) : (
+                <>
+                  <span>Pool {formatInteger(primary.summary.latest['league/zoo_size'])}</span>
+                  <span>
+                    {formatInteger(primary.summary.latest['league/zoo_goals_for'])}–
+                    {formatInteger(primary.summary.latest['league/zoo_goals_against'])}
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
           <div className="kpi-card">
-            <div className="kpi-label">Entropy / KL</div>
+            <div className="kpi-label">
+              <span>Entropy / KL</span>
+              {effAlerts > 0 && onOpenAlerts ? (
+                <button
+                  type="button"
+                  className="alert-count-chip"
+                  onClick={onOpenAlerts}
+                  style={{ border: 'none', cursor: 'pointer' }}
+                  title={`${effAlerts} unread alerts`}
+                >
+                  {effAlerts}
+                </button>
+              ) : hasGpuQuick ? (
+                <span className="dim-text mono" style={{ fontSize: '10px', textTransform: 'none' }}>
+                  {typeof gpuUtil === 'number' ? `${Math.round(gpuUtil)}%` : ''}
+                  {typeof gpuTemp === 'number' ? ` ${Math.round(gpuTemp)}°` : ''}
+                </span>
+              ) : null}
+            </div>
             <div className="kpi-value">
               {formatFixed(primary.summary.latest['ppo/entropy'], 2)}{' '}
-              <span className="muted-text" style={{ fontSize: '15px', fontWeight: 500 }}>
+              <span className="muted-text" style={{ fontSize: '14px', fontWeight: 500 }}>
                 / {formatFixed(primary.summary.latest['ppo/approx_kl'], 4)}
               </span>
             </div>
             <div className="kpi-meta">
               <span>Clip {formatPct(primary.summary.latest['ppo/clip_fraction'], 1, true)}</span>
-              <span>EntCoef {formatFixed(primary.summary.latest['ppo/ent_coef'], 4)}</span>
+              <span>EntC {formatFixed(primary.summary.latest['ppo/ent_coef'], 4)}</span>
             </div>
           </div>
         </div>
-      ) : (
-        <div className="table-card">
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Run</th>
-                  <th>Status</th>
-                  <th className="num">{effectiveChain ? 'Total Steps' : 'Steps'}</th>
-                  <th className="num">{effectiveChain && xMode === 'wall' ? 'Total Wall' : 'Wall'}</th>
-                  <th className="num">Steady SPS</th>
-                  <th className="num">Value EV</th>
-                  <th className="num">Zoo WR</th>
-                  <th className="num">Entropy</th>
-                  <th className="num">Approx KL</th>
-                </tr>
-              </thead>
-              <tbody>
-                {runs.map((r, idx) => {
-                  const stepOff = lineageStepOffsets.get(r.run_id) ?? 0;
-                  const wallOff = lineageWallOffsets.get(r.run_id) ?? 0;
-                  return (
-                  <tr key={r.run_id}>
-                    <td>
-                      <span
-                        className="run-pill-swatch"
-                        style={{
-                          display: 'inline-block',
-                          marginRight: '8px',
-                          backgroundColor: RUN_PALETTE[idx % RUN_PALETTE.length],
-                        }}
-                      />
-                      <span className="mono">{r.display_name}</span>
-                    </td>
-                    <td>
-                      <span className={`status-chip ${r.summary.effective_status}`}>
-                        {r.summary.effective_status}
-                      </span>
-                    </td>
-                    <td
-                      className="num"
-                      title={
-                        stepOff > 0
-                          ? `Total ${formatSteps(r.summary.timesteps + stepOff)} (Base ${formatSteps(stepOff)} + Run ${formatSteps(r.summary.timesteps)})`
-                          : undefined
+        );
+      })() : (
+        <>
+          <div className="table-card desktop-only-table">
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Run</th>
+                    <th>Status</th>
+                    <th className="num">{effectiveChain ? 'Total Steps' : 'Steps'}</th>
+                    <th className="num">{effectiveChain && xMode === 'wall' ? 'Total Wall' : 'Wall'}</th>
+                    <th className="num">Steady SPS</th>
+                    <th className="num">Value EV</th>
+                    <th className="num">Zoo WR</th>
+                    <th className="num">Entropy</th>
+                    <th className="num">Approx KL</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {runs.map((r, idx) => {
+                    const stepOff = lineageStepOffsets.get(r.run_id) ?? 0;
+                    const wallOff = lineageWallOffsets.get(r.run_id) ?? 0;
+                    return (
+                    <tr key={r.run_id}>
+                      <td>
+                        <span
+                          className="run-pill-swatch"
+                          style={{
+                            display: 'inline-block',
+                            marginRight: '8px',
+                            backgroundColor: RUN_PALETTE[idx % RUN_PALETTE.length],
+                          }}
+                        />
+                        <span className="mono">{r.display_name}</span>
+                      </td>
+                      <td>
+                        <span className={`status-chip ${r.summary.effective_status}`}>
+                          {r.summary.effective_status}
+                        </span>
+                      </td>
+                      <td
+                        className="num"
+                        title={
+                          stepOff > 0
+                            ? `Total ${formatSteps(r.summary.timesteps + stepOff)} (Base ${formatSteps(stepOff)} + Run ${formatSteps(r.summary.timesteps)})`
+                            : undefined
+                        }
+                      >
+                        {effectiveChain && stepOff > 0 ? (
+                          <>
+                            {formatSteps(r.summary.timesteps + stepOff)}{' '}
+                            <span className="dim-text">(+{formatSteps(r.summary.timesteps)})</span>
+                          </>
+                        ) : (
+                          formatSteps(r.summary.timesteps)
+                        )}
+                      </td>
+                      <td className="num muted-text">
+                        {effectiveChain && xMode === 'wall' && wallOff > 0 ? (
+                          <>
+                            {formatDuration(r.summary.wall_s + wallOff)}{' '}
+                            <span className="dim-text">(+{formatDuration(r.summary.wall_s)})</span>
+                          </>
+                        ) : (
+                          formatDuration(r.summary.wall_s)
+                        )}
+                      </td>
+                      <td className="num">{formatInteger(r.summary.steady_sps)}</td>
+                      <td className="num">{formatFixed(r.summary.latest['ppo/ev_sparse'], 3)}</td>
+                      <td className="num">
+                        {formatPct(r.summary.latest['league/main_winrate_vs_zoo'], 1, true)}
+                      </td>
+                      <td className="num">{formatFixed(r.summary.latest['ppo/entropy'], 2)}</td>
+                      <td className="num">{formatFixed(r.summary.latest['ppo/approx_kl'], 4)}</td>
+                    </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Mobile Stacked Per-Metric Delta Scorecards (<= 680px, zero horizontal scroll) */}
+          <div className="mobile-delta-cards">
+            {(() => {
+              const base = runs[0];
+              const diffCount = (compareData?.config_diff ?? []).length;
+              const fmtSigned = (delta: number, dec = 3, suffix = '') =>
+                `${delta > 0 ? '+' : ''}${delta.toFixed(dec)}${suffix}`;
+
+              const metricCards: Array<{
+                title: string;
+                renderRun: (r: RunCompareEntry, idx: number) => { val: string; delta?: string; deltaClass?: string };
+              }> = [
+                {
+                  title: 'Steps & Steady SPS',
+                  renderRun: (r, idx) => {
+                    const sps = r.summary.steady_sps;
+                    const bSps = base.summary.steady_sps;
+                    const d = idx > 0 && sps != null && bSps != null ? sps - bSps : null;
+                    return {
+                      val: `${formatSteps(r.summary.timesteps)} · ${formatInteger(sps)} SPS`,
+                      delta: d != null ? `${d >= 0 ? '+' : '−'}${formatSteps(Math.abs(d))}` : undefined,
+                      deltaClass: d == null ? undefined : d >= 0 ? 'polarity-pos' : 'polarity-neg',
+                    };
+                  },
+                },
+                {
+                  title: 'Value EV & Zoo WR',
+                  renderRun: (r, idx) => {
+                    const ev = r.summary.latest['ppo/ev_sparse'];
+                    const bEv = base.summary.latest['ppo/ev_sparse'];
+                    const wr = r.summary.latest['league/main_winrate_vs_zoo'];
+                    const dEv = idx > 0 && ev != null && bEv != null ? ev - bEv : null;
+                    return {
+                      val: `EV ${formatFixed(ev, 3)} · WR ${formatPct(wr, 1, true)}`,
+                      delta: dEv != null ? fmtSigned(dEv, 3) : undefined,
+                      deltaClass: dEv == null ? undefined : dEv >= 0 ? 'polarity-pos' : 'polarity-neg',
+                    };
+                  },
+                },
+                {
+                  title: 'Entropy & Approx KL',
+                  renderRun: (r, idx) => {
+                    const ent = r.summary.latest['ppo/entropy'];
+                    const bEnt = base.summary.latest['ppo/entropy'];
+                    const kl = r.summary.latest['ppo/approx_kl'];
+                    const dEnt = idx > 0 && ent != null && bEnt != null ? ent - bEnt : null;
+                    return {
+                      val: `Ent ${formatFixed(ent, 2)} · KL ${formatFixed(kl, 4)}`,
+                      delta: dEnt != null ? fmtSigned(dEnt, 2) : undefined,
+                      deltaClass: 'dim-text',
+                    };
+                  },
+                },
+              ];
+
+              return (
+                <>
+                  {metricCards.map((mc) => (
+                    <div key={mc.title} className="delta-card">
+                      <div className="delta-card-title">{mc.title}</div>
+                      {runs.map((r, idx) => {
+                        const res = mc.renderRun(r, idx);
+                        return (
+                          <div key={r.run_id} className="delta-row">
+                            <div className="delta-run-label">
+                              <span
+                                className="run-pill-swatch"
+                                style={{ backgroundColor: RUN_PALETTE[idx % RUN_PALETTE.length] }}
+                              />
+                              <span className="mono delta-run-name">{shortRunNames[idx]}</span>
+                            </div>
+                            <div className="delta-val-group tabular">
+                              <span className="mono">{res.val}</span>
+                              {res.delta && (
+                                <span className={`mono ${res.deltaClass ?? 'dim-text'}`}>
+                                  {res.delta}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))}
+                  {diffCount > 0 && (
+                    <button
+                      type="button"
+                      className="btn-control"
+                      style={{ justifyContent: 'space-between', width: '100%' }}
+                      onClick={() =>
+                        document
+                          .getElementById('config-diff-section')
+                          ?.scrollIntoView({ behavior: 'smooth' })
                       }
                     >
-                      {effectiveChain && stepOff > 0 ? (
-                        <>
-                          {formatSteps(r.summary.timesteps + stepOff)}{' '}
-                          <span className="dim-text">(+{formatSteps(r.summary.timesteps)})</span>
-                        </>
-                      ) : (
-                        formatSteps(r.summary.timesteps)
-                      )}
-                    </td>
-                    <td className="num muted-text">
-                      {effectiveChain && xMode === 'wall' && wallOff > 0 ? (
-                        <>
-                          {formatDuration(r.summary.wall_s + wallOff)}{' '}
-                          <span className="dim-text">(+{formatDuration(r.summary.wall_s)})</span>
-                        </>
-                      ) : (
-                        formatDuration(r.summary.wall_s)
-                      )}
-                    </td>
-                    <td className="num">{formatInteger(r.summary.steady_sps)}</td>
-                    <td className="num">{formatFixed(r.summary.latest['ppo/ev_sparse'], 3)}</td>
-                    <td className="num">
-                      {formatPct(r.summary.latest['league/main_winrate_vs_zoo'], 1, true)}
-                    </td>
-                    <td className="num">{formatFixed(r.summary.latest['ppo/entropy'], 2)}</td>
-                    <td className="num">{formatFixed(r.summary.latest['ppo/approx_kl'], 4)}</td>
-                  </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      <span>Config Differences</span>
+                      <span className="mono accent-text">{diffCount} differing keys ↓</span>
+                    </button>
+                  )}
+                </>
+              );
+            })()}
           </div>
-        </div>
+        </>
       )}
 
       {/* Chart Controls */}
@@ -1732,7 +1947,7 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
 
       {/* Multi-Run Config Diff OR Single-Run Collapsible Config */}
       {isMulti ? (
-        <div className="table-card">
+        <div id="config-diff-section" className="table-card">
           <div className="table-card-head">
             <span className="section-label">Config Differences</span>
             <span className="dim-text">

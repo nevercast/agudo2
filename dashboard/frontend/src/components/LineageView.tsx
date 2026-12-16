@@ -88,10 +88,87 @@ export const LineageView: React.FC<LineageViewProps> = ({
   const suppressClickRef = useRef(false);
   const [isDragging, setIsDragging] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const [treeScope, setTreeScope] = useState<'recent' | 'selected' | 'all'>(() =>
+    typeof window !== 'undefined' && window.innerWidth <= 680 ? 'recent' : 'all'
+  );
+  const [groupFilter, setGroupFilter] = useState<string>('all');
+
+  const availableGroups = useMemo(() => {
+    const s = new Set<string>();
+    for (const n of lineage?.nodes ?? []) {
+      if (n.experiment_group) s.add(n.experiment_group);
+    }
+    return Array.from(s).sort();
+  }, [lineage]);
+
+  const filteredLineage = useMemo(() => {
+    const allNodes = lineage?.nodes ?? [];
+    const allEdges = lineage?.edges ?? [];
+    if (allNodes.length === 0) return { nodes: allNodes, edges: allEdges };
+
+    const parents = new Map<string, string[]>();
+    const children = new Map<string, string[]>();
+    for (const e of allEdges) {
+      const pList = parents.get(e.target) ?? [];
+      pList.push(e.source);
+      parents.set(e.target, pList);
+      const cList = children.get(e.source) ?? [];
+      cList.push(e.target);
+      children.set(e.source, cList);
+    }
+
+    const addAncestors = (seedIds: Set<string>) => {
+      const q = Array.from(seedIds);
+      while (q.length > 0) {
+        const cur = q.shift()!;
+        for (const pid of parents.get(cur) ?? []) {
+          if (!seedIds.has(pid)) {
+            seedIds.add(pid);
+            q.push(pid);
+          }
+        }
+      }
+    };
+
+    let keepIds: Set<string> | null = null;
+    if (groupFilter !== 'all') {
+      keepIds = new Set(
+        allNodes.filter((n) => n.experiment_group === groupFilter).map((n) => n.id)
+      );
+      addAncestors(keepIds);
+    } else if (treeScope === 'selected' && selectedRunIds.length > 0) {
+      keepIds = new Set(
+        allNodes
+          .filter((n) => n.run_id && selectedRunIds.includes(n.run_id))
+          .map((n) => n.id)
+      );
+      // Include immediate children + full ancestor lineage
+      for (const id of Array.from(keepIds)) {
+        for (const cid of children.get(id) ?? []) keepIds.add(cid);
+      }
+      addAncestors(keepIds);
+    } else if (treeScope === 'recent' && allNodes.length > 18) {
+      const activeIds = allNodes
+        .filter((n) => n.status === 'running' || n.status === 'stale' || (n.run_id && selectedRunIds.includes(n.run_id)))
+        .map((n) => n.id);
+      const newestRuns = [...allNodes]
+        .filter((n) => n.node_type === 'run')
+        .sort((a, b) => (Date.parse(b.created_at ?? '') || 0) - (Date.parse(a.created_at ?? '') || 0))
+        .slice(0, 10)
+        .map((n) => n.id);
+      keepIds = new Set([...activeIds, ...newestRuns]);
+      addAncestors(keepIds);
+    }
+
+    if (!keepIds || keepIds.size === 0) return { nodes: allNodes, edges: allEdges };
+    const nodes = allNodes.filter((n) => keepIds!.has(n.id));
+    const edges = allEdges.filter((e) => keepIds!.has(e.source) && keepIds!.has(e.target));
+    return { nodes, edges };
+  }, [lineage, treeScope, groupFilter, selectedRunIds]);
 
   const layout = useMemo(() => {
-    const nodes = lineage?.nodes ?? [];
-    const edges = lineage?.edges ?? [];
+    const nodes = filteredLineage.nodes;
+    const edges = filteredLineage.edges;
     if (nodes.length === 0) {
       return {
         placed: [] as PositionedNode[],
@@ -213,7 +290,7 @@ export const LineageView: React.FC<LineageViewProps> = ({
     const width = Math.max(720, 48 + maxCol * (NODE_W + COL_GAP) + NODE_W);
     const height = Math.max(360, cursorY + 24);
     return { placed, edges: edgeLines, width, height };
-  }, [lineage]);
+  }, [filteredLineage]);
 
   // Mouse-only click-and-drag panning on desktop; touch uses native browser
   // horizontal scroll + vertical page scroll + pinch-zoom untouched.
@@ -302,6 +379,23 @@ export const LineageView: React.FC<LineageViewProps> = ({
     setZoom((prev) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round((prev + delta) * 100) / 100)));
   }, []);
 
+  const handleFocusLatest = useCallback(() => {
+    const el = canvasRef.current;
+    if (!el || layout.placed.length === 0) return;
+    const target =
+      layout.placed.find((p) => p.node.run_id && selectedRunIds.includes(p.node.run_id)) ??
+      layout.placed.find((p) => p.node.status === 'running') ??
+      layout.placed.reduce((best, cur) => (cur.x > best.x ? cur : best), layout.placed[0]);
+    const nextZoom = Math.max(0.85, zoom);
+    setZoom(nextZoom);
+    requestAnimationFrame(() => {
+      const targetLeft = Math.max(0, target.x * nextZoom - el.clientWidth / 2 + (NODE_W * nextZoom) / 2);
+      el.scrollTo({ left: targetLeft, behavior: 'smooth' });
+    });
+  }, [layout.placed, selectedRunIds, zoom]);
+
+  const totalNodeCount = lineage?.nodes.length ?? 0;
+
   if (!lineage && loading) {
     return <div className="empty-state">Loading lineage tree…</div>;
   }
@@ -315,10 +409,59 @@ export const LineageView: React.FC<LineageViewProps> = ({
         <div className="toolbar-group">
           <div className="section-label">Model Lineage Tree</div>
           <span className="muted-text" style={{ fontSize: '12px' }}>
-            Drag to pan · click nodes to select ({selectedRunIds.length} selected)
+            {layout.placed.length}
+            {totalNodeCount > layout.placed.length ? ` / ${totalNodeCount}` : ''} nodes · {selectedRunIds.length} sel
           </span>
         </div>
         <div className="toolbar-group">
+          <div className="segmented" role="group" aria-label="Lineage filter">
+            <button
+              type="button"
+              className={`seg-btn ${treeScope === 'recent' && groupFilter === 'all' ? 'active' : ''}`}
+              onClick={() => {
+                setGroupFilter('all');
+                setTreeScope('recent');
+              }}
+            >
+              Active
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${treeScope === 'selected' && groupFilter === 'all' ? 'active' : ''}`}
+              disabled={selectedRunIds.length === 0}
+              onClick={() => {
+                setGroupFilter('all');
+                setTreeScope('selected');
+              }}
+            >
+              Selected
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${treeScope === 'all' && groupFilter === 'all' ? 'active' : ''}`}
+              onClick={() => {
+                setGroupFilter('all');
+                setTreeScope('all');
+              }}
+            >
+              All ({totalNodeCount})
+            </button>
+          </div>
+          {availableGroups.length > 1 && (
+            <select
+              className="select-control"
+              value={groupFilter}
+              onChange={(e) => setGroupFilter(e.target.value)}
+              aria-label="Filter lineage by experiment group"
+            >
+              <option value="all">All Groups</option>
+              {availableGroups.map((g) => (
+                <option key={g} value={g}>
+                  {g}
+                </option>
+              ))}
+            </select>
+          )}
           <div className="segmented" role="group" aria-label="Lineage scale">
             <button
               type="button"
@@ -350,9 +493,17 @@ export const LineageView: React.FC<LineageViewProps> = ({
               type="button"
               className="seg-btn"
               onClick={handleFitWidth}
-              title="Fit full lineage width in view"
+              title="Fit visible lineage width in view"
             >
               Fit
+            </button>
+            <button
+              type="button"
+              className="seg-btn"
+              onClick={handleFocusLatest}
+              title="Pan to selected or latest branch tip"
+            >
+              Focus
             </button>
           </div>
           <button
@@ -361,7 +512,7 @@ export const LineageView: React.FC<LineageViewProps> = ({
             disabled={selectedRunIds.length === 0}
             onClick={onCompareInTraining}
           >
-            Compare in Training
+            Training
           </button>
           <button
             type="button"
@@ -370,7 +521,7 @@ export const LineageView: React.FC<LineageViewProps> = ({
             disabled={selectedRunIds.length === 0}
             onClick={onCompareInBenchmarks}
           >
-            Compare in Benchmarks
+            Compare in Strength
           </button>
         </div>
       </div>

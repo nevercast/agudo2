@@ -14,6 +14,8 @@ interface BenchmarksViewProps {
   onScopeChange: (s: 'selected' | 'all') => void;
   selectedRunIds: string[];
   loading: boolean;
+  section?: 'all' | 'gauntlet' | 'mechanics';
+  hideControls?: boolean;
 }
 
 type AnchorSortKey = 'elo' | 'winrate' | 'name';
@@ -28,6 +30,8 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
   onScopeChange,
   selectedRunIds,
   loading,
+  section = 'all',
+  hideControls = false,
 }) => {
   const [focusedPolicyHash, setFocusedPolicyHash] = useState<string>('');
   const [anchorSortKey, setAnchorSortKey] = useState<AnchorSortKey>('elo');
@@ -177,9 +181,14 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
     return <div className="empty-state">Loading benchmarks…</div>;
   }
 
+  const showGauntlet = section === 'all' || section === 'gauntlet';
+  const showMechanics = section === 'all' || section === 'mechanics';
+  const rippleAnchor = anchors.find((a) => a.name.toLowerCase().includes('ripple'));
+
   return (
     <>
       {/* Mode / Scope / Suite Controls */}
+      {!hideControls && (
       <div className="section-toolbar">
         <div className="toolbar-group">
           <div className="segmented" role="group" aria-label="Game Mode">
@@ -230,57 +239,99 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
           </select>
         )}
       </div>
+      )}
 
+      {showGauntlet && (
+      <>
       {/* Side-by-Side Model Comparison Strip when >= 2 selected runs have evaluations */}
       {comparedModels.length >= 2 && (
-        <div className="table-card">
-          <div className="table-card-head">
-            <span className="section-label">Selected Model Comparison ({mode})</span>
-            <span className="dim-text">Best evaluated checkpoint per selected run</span>
+        <>
+          <div className="table-card desktop-only-table">
+            <div className="table-card-head">
+              <span className="section-label">Selected Model Comparison ({mode})</span>
+              <span className="dim-text">Best evaluated checkpoint per selected run</span>
+            </div>
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th className="num">B-T Elo (±95% CI)</th>
+                    <th className="num">Mean Anchor WR</th>
+                    {anchors.map((a) => (
+                      <th key={a.policy_hash} className="num">
+                        {a.name.replace(/^external_/, '')}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {comparedModels.map((m) => {
+                    const ciHalf =
+                      m.lower_95 != null && m.upper_95 != null ? (m.upper_95 - m.lower_95) / 2 : null;
+                    return (
+                      <tr key={m.policy_hash}>
+                        <td className="mono">{m.name}</td>
+                        <td className="num">
+                          {m.elo != null ? Math.round(m.elo).toLocaleString() : '—'}
+                          {ciHalf != null && (
+                            <span className="dim-text"> ± {Math.round(ciHalf)}</span>
+                          )}
+                        </td>
+                        <td className="num">{formatPct(m.mean_anchor_winrate, 1, true)}</td>
+                        {anchors.map((a) => {
+                          const cell = m.anchor_winrates[a.policy_hash];
+                          return (
+                            <td key={a.policy_hash} className="num">
+                              {cell?.winrate != null ? formatPct(cell.winrate, 1, true) : '—'}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Model</th>
-                  <th className="num">B-T Elo (±95% CI)</th>
-                  <th className="num">Mean Anchor WR</th>
-                  {anchors.map((a) => (
-                    <th key={a.policy_hash} className="num">
-                      {a.name.replace(/^external_/, '')}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {comparedModels.map((m) => {
-                  const ciHalf =
-                    m.lower_95 != null && m.upper_95 != null ? (m.upper_95 - m.lower_95) / 2 : null;
-                  return (
-                    <tr key={m.policy_hash}>
-                      <td className="mono">{m.name}</td>
-                      <td className="num">
+
+          <div className="mobile-delta-cards">
+            <div className="delta-card">
+              <div className="delta-card-title">Selected Model Elo &amp; Anchors ({mode})</div>
+              {comparedModels.map((m, idx) => {
+                const base = comparedModels[0];
+                const dElo =
+                  idx > 0 && m.elo != null && base.elo != null ? Math.round(m.elo - base.elo) : null;
+                const ripCell = rippleAnchor ? m.anchor_winrates[rippleAnchor.policy_hash] : undefined;
+                return (
+                  <div key={m.policy_hash} className="delta-row">
+                    <div className="delta-run-label">
+                      <span
+                        className="run-pill-swatch"
+                        style={{ backgroundColor: RUN_PALETTE[idx % RUN_PALETTE.length] }}
+                      />
+                      <span className="mono delta-run-name">{m.name}</span>
+                    </div>
+                    <div className="delta-val-group tabular">
+                      <span className="mono" style={{ fontWeight: 600 }}>
                         {m.elo != null ? Math.round(m.elo).toLocaleString() : '—'}
-                        {ciHalf != null && (
-                          <span className="dim-text"> ± {Math.round(ciHalf)}</span>
-                        )}
-                      </td>
-                      <td className="num">{formatPct(m.mean_anchor_winrate, 1, true)}</td>
-                      {anchors.map((a) => {
-                        const cell = m.anchor_winrates[a.policy_hash];
-                        return (
-                          <td key={a.policy_hash} className="num">
-                            {cell?.winrate != null ? formatPct(cell.winrate, 1, true) : '—'}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      </span>
+                      {dElo !== null && (
+                        <span className={dElo > 0 ? 'polarity-pos' : dElo < 0 ? 'polarity-neg' : 'dim-text'}>
+                          {dElo > 0 ? `+${dElo}` : `${dElo}`}
+                        </span>
+                      )}
+                      <span className="dim-text">
+                        WR {formatPct(m.mean_anchor_winrate, 0, true)}
+                        {ripCell?.winrate != null ? ` · Rip ${formatPct(ripCell.winrate, 0, true)}` : ''}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
-        </div>
+        </>
       )}
 
       {/* 1. Unified Checkpoint Leaderboard */}
@@ -553,8 +604,12 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
           </div>
         )}
       </div>
+      </>
+      )}
 
       {/* 4. Mechanics & Speed Progression */}
+      {showMechanics && (
+      <>
       <div className="section-toolbar">
         <div className="section-label">Mechanics & Speed Progression</div>
         <div className="toolbar-group">
@@ -921,6 +976,8 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
           </div>
         )}
       </div>
+      )}
+      </>
       )}
     </>
   );

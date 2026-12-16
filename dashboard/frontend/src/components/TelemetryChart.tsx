@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { computeEma, formatDuration, formatSteps } from '../format';
 
 export interface ChartPoint {
@@ -78,6 +78,22 @@ function defaultFormatAxis(val: number): string {
   return val.toFixed(3);
 }
 
+function formatAxisTickForScale(val: number, ticks: number[]): string {
+  if (!Number.isFinite(val)) return '—';
+  const abs = Math.abs(val);
+  if (abs === 0) return '0';
+  if (abs >= 1000) return defaultFormatAxis(val);
+  let minGap = Infinity;
+  for (let i = 1; i < ticks.length; i++) {
+    const g = Math.abs(ticks[i] - ticks[i - 1]);
+    if (g > 1e-12 && g < minGap) minGap = g;
+  }
+  if (minGap < 0.0005) return val.toFixed(5);
+  if (minGap < 0.005) return val.toFixed(4);
+  if (minGap < 0.05) return val.toFixed(3);
+  return defaultFormatAxis(val);
+}
+
 function filterSpacedTicks(
   ticks: number[],
   toY: (v: number) => number,
@@ -127,10 +143,21 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
   showPoints = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [size, setSize] = useState<{ w: number; h: number }>({ w: 560, h: 228 });
+  const touchHideTimerRef = useRef<number | null>(null);
+  const [size, setSize] = useState<{ w: number; h: number }>({ w: 300, h: 228 });
   const [hoverXVal, setHoverXVal] = useState<number | null>(null);
   const [dragStartPx, setDragStartPx] = useState<number | null>(null);
   const [dragCurrPx, setDragCurrPx] = useState<number | null>(null);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const w = Math.round(el.clientWidth);
+    const h = Math.round(el.clientHeight || 228);
+    if (w > 60) {
+      setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    }
+  }, []);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -138,11 +165,18 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
       if (rect && rect.width > 60) {
-        setSize({ w: Math.round(rect.width), h: Math.round(rect.height || 228) });
+        const w = Math.round(rect.width);
+        const h = Math.round(rect.height || 228);
+        setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
       }
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (touchHideTimerRef.current !== null) {
+        window.clearTimeout(touchHideTimerRef.current);
+      }
+    };
   }, []);
 
   const hasRightAxis = series.some((s) => s.axis === 'right');
@@ -279,7 +313,7 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
 
   const xTicks = useMemo(() => {
     if (!hasAnyPoint) return [];
-    const count = 4;
+    const count = plotW < 280 ? 3 : 4;
     const out: Array<{ x: number; label: string }> = [];
     for (let i = 0; i <= count; i++) {
       const val = xMin + (xSpan * i) / count;
@@ -291,6 +325,34 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
     }
     return out;
   }, [hasAnyPoint, xMin, xSpan, plotW, xMode]);
+
+  const updateHoverFromClientX = (clientX: number) => {
+    const el = containerRef.current;
+    if (!el || !hasAnyPoint) return;
+    const rect = el.getBoundingClientRect();
+    const relX = Math.max(padL, Math.min(padL + plotW, clientX - rect.left));
+    const ratio = (relX - padL) / plotW;
+    setHoverXVal(xMin + ratio * xSpan);
+  };
+
+  const handleTouchStartOrMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!hasAnyPoint || e.touches.length !== 1) return;
+    if (touchHideTimerRef.current !== null) {
+      window.clearTimeout(touchHideTimerRef.current);
+      touchHideTimerRef.current = null;
+    }
+    updateHoverFromClientX(e.touches[0].clientX);
+  };
+
+  const handleTouchEnd = () => {
+    if (touchHideTimerRef.current !== null) {
+      window.clearTimeout(touchHideTimerRef.current);
+    }
+    touchHideTimerRef.current = window.setTimeout(() => {
+      setHoverXVal(null);
+      touchHideTimerRef.current = null;
+    }, 2400);
+  };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const el = containerRef.current;
@@ -401,6 +463,10 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
           setDragStartPx(null);
           setDragCurrPx(null);
         }}
+        onTouchStart={handleTouchStartOrMove}
+        onTouchMove={handleTouchStartOrMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={() => setHoverXVal(null)}
         onDoubleClick={() => onZoomXChange(null)}
         style={{ cursor: 'crosshair' }}
       >
@@ -409,7 +475,12 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
             No samples in range
           </div>
         ) : (
-          <svg width={size.w} height={size.h} style={{ display: 'block' }}>
+          <svg
+            width="100%"
+            height={size.h}
+            viewBox={`0 0 ${size.w} ${size.h}`}
+            style={{ display: 'block', maxWidth: '100%' }}
+          >
             <defs>
               <clipPath id={`clip-${title.replace(/[^a-z0-9]/gi, '')}-${size.w}`}>
                 <rect x={padL} y={padT} width={plotW} height={plotH} />
@@ -437,7 +508,7 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
                     fontSize={10}
                     className="tabular"
                   >
-                    {defaultFormatAxis(t)}
+                    {formatAxisTickForScale(t, leftTicks)}
                   </text>
                 </g>
               );
@@ -456,7 +527,7 @@ export const TelemetryChart: React.FC<TelemetryChartProps> = ({
                   fontSize={10}
                   className="tabular"
                 >
-                  {defaultFormatAxis(t)}
+                  {formatAxisTickForScale(t, rightTicks)}
                 </text>
               );
             })}

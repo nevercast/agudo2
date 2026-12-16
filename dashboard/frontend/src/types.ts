@@ -1,4 +1,5 @@
-export type TabId = 'training' | 'league' | 'benchmarks' | 'lineage';
+export type TabId = 'training' | 'strength' | 'lineage';
+export type StrengthSubTab = 'gauntlet' | 'zoo' | 'mechanics';
 
 export interface AuthStatus {
   ui_auth_enabled: boolean;
