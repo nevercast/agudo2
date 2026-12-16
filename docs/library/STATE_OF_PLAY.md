@@ -1,32 +1,32 @@
 # agudo2 State of Play
 
-**Updated:** 2026-12-16 | **Architecture:** `EntityTx-v2` (`d_model=256, n_heads=4, n_layers=3, ffn_dim=768`, `discrete90`, `hl_gauss`, `equivariant_x_mirror=true`).
+**Updated:** 2026-12-16 | **Cloud Spend:** **`$0.00/hr`** (`vast:66084201` terminated cleanly post-`20B` & evals).
+**Architecture:** `EntityTx-v2` (`d_model=256, n_heads=4, n_layers=3, ffn_dim=768`, `discrete90`, `hl_gauss`, `equivariant_x_mirror=true`).
 
-## Promoted Frontier Trunk (`17.3B`: `t2_contrast_burnin_300m`)
-Branched from `gs_inoc_contrast` (`t2_27_ctrl + 4.075 * e_2`, actor-only) + `300M` PPO burn-in (`configs/gen5_t2_contrast_burnin_300m.yaml`; `critic_warmup_steps=6M`, `actor_lr_warmup_steps=10M`). **Verified on disk (`ledger.sqlite` `seq=52`, `gauntlet_frontier_t2_contrast_burnin_300m.json`, `contrast_300m_multimode_ext_23v_300s.json`, `contrast_300m_h2h_vs_t2_27_inoc_90g.json`):**
-- **`1v1` Ledger Elo:** **`2161.7 ± 74.9`** (surpasses `external_chronos` `2086.7 ± 46.6`):
-  - vs `Chronos`: **`87.5% ± 8.5%`** (`14-0-2`, `260-150`, `KO 260-150`, `OP 0-0`, `39` slowR).
-  - vs `GalactusV2`: `6.2% ± 4.3%` (`0-2-14`, `39-102`, `KO 22-35`, `OP 17-67`, `22` slowR).
-  - vs `Ripple`: `81.2% ± 9.0%` (`12-2-2`, `82-53`, `KO 17-0`, `OP 65-53`, `14` slowR).
-  - vs `t2_27_ctrl` (`30g` ledger): **`81.7% ± 7.0%`** (`24-1-5`, `143-71`, `KO 110-40`, `OP 33-31`, `0` slowR).
-- **`2v2` (`300s`, `16g`/anchor):** **`2284.7 ± 84.9`** BT Elo — **`71.9% ± 11.2%`** vs `Chronos` (`11-1-4`, `KO 17-9`, `OP 61-43`, `5` slowR), **`31.2% ± 11.6%`** vs `GalactusV2` (`4-2-10`, `KO 14-19`, `OP 57-90`, `9` slowR), `56.2% ± 12.4%` vs `Ripple` (`8-2-6`, `KO 1-6`, `OP 58-57`, `5` slowR).
-- **`3v3` (`300s`, `16g`/anchor):** **`2412.8 ± 120.7`** BT Elo (Tier-2 peak) — `68.8% ± 11.6%` vs `Chronos` (`10-2-4`, `KO 11-1`, `OP 59-36`, `3` slowR), `6.2% ± 6.0%` vs `GalactusV2` (`0-2-14`, `KO 1-8`, `OP 18-63`, `4` slowR), **`90.6% ± 7.3%`** vs `Ripple` (`14-1-1`, `KO 71-1`, `OP 41-29`, `1` slowR).
-- **Direct `90g` H2H (`30g`/mode, `300s`/`180s`):**
-  - vs `t2_27_ctrl` (`mean 59.4%`): `1v1` **`83.3% ± 6.8%`** (`23-4-3`, `KO 97-0`, `OP 52-61`), `2v2` `38.3% ± 8.9%` (`8-7-15`, `KO 6-0`, `OP 54-65`), `3v3` `56.7% ± 9.0%` (`14-6-10`, `OP 31-19`).
-  - vs `t2_27_inoc` (`mean 52.2%`): `1v1` `58.3% ± 9.0%` (`16-3-11`, `OP 117-102`), `2v2` `35.0% ± 8.7%` (`9-3-18`, `OP 39-59`), `3v3` `63.3% ± 8.8%` (`13-12-5`, `OP 31-19`).
-- **Remaining Gap:** `2v2` H2H regressed vs both `t2_27_ctrl` (`38.3%`) and `t2_27_inoc` (`35.0%`), and `1v1` vs `Chronos` still conceded `39` slow rollers (`OP 0-0`, `KO 260-150`).
+## Sprint Completion (`17.3B -> 20.0B`: `gen5-t2-sprint-17b3-to-20b`)
+Completed `2,700,096,000` steps (`iter=23520`) on `vast:66084201` (`RTX 4090` + `32c EPYC 9474F Genoa`, `$0.4637/hr`, `~159.8k` steady SPS, `0.00` dormant, `~5h35m` per session report), saving milestones `gen5_18b` (`700.05M`), `gen5_19b` (`1.70B`), and `gen5_20b` (`2.70B`). Checkpoints diverged sharply by mode — **no single raw checkpoint dominates every mode**, while **weight soups** sit at the top of the `1v1` and `2v2`/`3v3` leaderboards (`ledger.sqlite` `seq=61`, `eval_soups_4cand_multimode_300s.json`, `eval_ridge_19b_20b_multimode_300s.json`):
 
-## Prior `17.0B` Trunks & Tier-2 Mode Peaks (`300s` Gauntlets)
-- **`t2_27_ctrl` (`17.0B` promoted):** `1v1` ledger `1882.5 ± 65.4` (`seq=52`; `1895.5 ± 72.1` at `seq=51`), `2v2` `2297.7 ± 73.4`, `3v3` `2094.2 ± 71.2`. Won `90g` H2H vs `t2_27_inoc` (`60.0%` mean: `1v1 88.3%`, `2v2 43.3%`, `3v3 48.3%`).
-- **`t2_27_inoc` (`17.0B` Zoo `@1,2,3`):** `1v1` ledger `1989.6 ± 70.2` (`seq=52`; `2011.6 ± 72.2` at `seq=51`), `2v2` `2220.5 ± 73.1`, `3v3` `2052.7 ± 71.4`.
-- **Earlier Tier-2 Peaks:** `t2_25_inoc` `2v2` `2353.1 ± 76.6` (`eval_25_external_300s.json`); `t2_26_inoc` `3v3` `2328.7 ± 88.0` (`eval_26_external_300s.json`).
-- **External Anchors (`ledger.sqlite` `seq=52`):** `GalactusV2` `2557.7 ± 110.9` (`1v1`), `Chronos` `2086.7 ± 46.6`, `Ripple` `1392.4 ± 25.3`, `Nexto` `1102.0 ± 0.0`, `London` `1059.4 ± 24.6`.
+| Candidate / Checkpoint | `1v1` Ledger (`seq=61`) | `1v1` Highlights (`16g`) | `2v2` BT (`300s`) | `3v3` BT (`300s`) | Key Mode / Handicap Edge |
+|---|---:|---|---:|---:|---|
+| **`soup_19b_20b_50`** (`0.5·19B+0.5·20B`) | **`1925.6 ± 61.8` (`#1`)** | `37.5%` Chronos, `93.8%` Ripple, `78.3%` vs `19B` | `2429.0 ± 71.9` | `2245.6 ± 71.3` | **`73.9%` H2H vs `19B`** (`1s 88.3%, 2s 81.7%`), `21.9%` `2v2 GalactusV2` |
+| **`soup_19b_20b_75`** (`0.25·19B+0.75·20B`) | **`1903.7 ± 61.5` (`#2`)** | **`62.5%` Chronos**, `6.2%` Galactus, `84.4%` Ripple | `2369.0 ± 81.0`* | `2252.4 ± 91.0`* | `90.6%` `3v3 Chronos` (`78.1%` `2v2 Chronos`) |
+| **`gen5_19b`** (`19.0B` raw peak) | `1771.7 ± 44.2` | **`100%` Ripple** (`OP 90-10`), `93.3%` vs `17.3B` | `2275.9 ± 74.8` | `2167.2 ± 74.2` | `63.9%` H2H vs `17.3B`, `84.4%` `3v3 Chronos` |
+| **`soup_18b_19b_50`** (`0.5·18B+0.5·19B`) | `1818.5 ± 60.9` | **`12.5%` GalactusV2**, `100%` Ripple (`279-1`) | `2429.0 ± 71.9` | `2192.6 ± 69.1` | `84.4%` `2v2 Ripple`, `87.5%` `3v3 Ripple` |
+| **`gen5_18b`** (`18.0B`) | `1679.6 ± 61.9` | `18.8%` Ripple, `3.1%` Galactus | **`2482.7 ± 84.0`** | `2196.1 ± 75.2` | **`34.4%` `3v3 GalactusV2`**, `56.2%` `1v3 London` |
+| **`soup_18b_19b_20b`** (`1/3` each) | `1611.3 ± 62.7` | `100%` Ripple, `0%` Chronos/Galactus | `2472.9 ± 74.2` | **`2374.5 ± 79.9`** | **`93.8%` `3v3 Chronos`**, `28.1%` `3v3 Galactus`, **`50.0%` `1v3 Nexto`** |
+| **`soup_19b_20b_25`** (`0.75·19B+0.25·20B`) | `1569.2 ± 63.6` | `62.5%` Ripple, `0%` Chronos/Galactus | `2439.1 ± 86.0`* | `2172.8 ± 84.6`* | **`100%` (`16-0-0`, `0` slowR) `3v3 Chronos`** |
+| **`gen5_20b`** (`20.0B` end) | `1614.0 ± 61.9` | `21.9%` Chronos, `78.1%` Ripple | `2318.6 ± 86.3` | `2250.3 ± 93.5` | **`21.9%` `1v3 Nexto`** (`OP 33-67`), `84.4%` `2v2 Chronos` |
+| **`t2_contrast_burnin_300m`** (`17.3B`) | `1673.5 ± 47.6` | **`87.5%` Chronos** (`KO 260-150`) | `2284.7 ± 84.9` | **`2412.8 ± 120.7`** | `31.2%` `2v2 GalactusV2`, `90.6%` `3v3 Ripple` |
 
-## Held-Out & Governance Rules (`AGENTS.md`)
-- **`Ripple` strictly held-out:** Never distill `Ripple` into warmstarts or place it in any training Zoo (`configs/gen5_t2_*.yaml` enforce zero `Ripple` contact).
-- **Eval Standards:** `>= 16` side-swapped games/anchor (`--seed-pairs 8`), `>= 30` games/mode for H2H, Kickoff vs Open-Play goals reported separately.
+*\*Note: `eval_ridge_19b_20b_multimode_300s.json` evaluated `soup_19b_20b_25/75` against `[ripple, chronos]` only (omitting `GalactusV2`).*
+- **External `1v1` Anchors (`ledger.sqlite` `seq=61`):** `GalactusV2` `2392.8 ± 76.4`, `Chronos` `1988.5 ± 36.4`, `Ripple` `1395.6 ± 24.8`, `Nexto` `1102.0 ± 0.0`, `London` `1056.4 ± 24.5`. (Earlier `t2_27_inoc = 1874.9 ± 63.8`, `t2_27_ctrl = 1644.2 ± 53.5`.)
 
-## Active Sprint & Hardware / Compute Economy
-- **Next Scheduled Run (`17.3B -> 20.0B`):** `configs/gen5_t2_sprint_17b3_to_20b.yaml` (`2.7B` steps, milestones at `18B`/`19B`/`20B`, `8.05%` asymmetric `1v2`/`1v3`/`2v3` vs `London+` Zoo). **Local status:** config exists on disk; **no `t2_sprint_17b3_to_20b` checkpoints or evals exist locally yet.**
-- **Pause Gate:** Strictly terminate all cloud pods (`list_pods == []`, `$0.00/hr`) after `20B` evals before starting any Tier-3 work.
-- **CPU-Bound PPO Economy:** `SimGroup` CPU collection caps steady throughput at `~150k-155k` SPS with async actor+critic overlap. High-IPC Zen 4/5 `RTX 5080` (`>= 32 vCPU`, `$0.322/hr`, `~151-155k SPS`, `~472k SPS/$`, `~$0.59/1B`) beats `RTX 4090` (`$0.4637/hr`, `~153k SPS`, `~330k SPS/$`, `~$0.84/1B`) by `~42%` in `Elo/$`. Enforce `min_steady_sps >= 135000`; reject slow EPYC 7002/7K62 hosts (`100-115k SPS`) within 2 min.
+## Held-Out, Governance & Compute Economy Rules (`AGENTS.md`)
+- **`Ripple` strictly held-out:** Never distill `Ripple` or include it in any Zoo or optimization fitness (`interp/merge_search/fitness.py` asserts zero `Ripple` keys/opponents).
+- **Eval Standards:** `>= 16` side-swapped games/anchor (`--seed-pairs 8`), `>= 30` games/mode H2H, Kickoff vs Open-Play goals reported separately.
+- **Rollout Economy & Host Gate:** Require high-IPC `>= 32 vCPU` Zen 4/5 hosts (`min_steady_sps >= 135000`; reject slow EPYC 7002/7K62 & Threadripper 5975WX `< 130k`). `Test A/B/C` profiling showed `ext=0.125` consumes **`518.8 ms` (`72.3%`)** of rollout time (`ext=0.0` `+27.6%` SPS), while `2x` arenas (`696`) adds `+12.9%` SPS (`180.4k`).
+
+## Active Local & Committed Tooling (Zero Cloud Spend)
+- **Tier-2 Pause Gate Reached (`20.0B`):** Cloud pods terminated (`$0.00/hr`) prior to Tier-3 decisions.
+- **`500M` Periodic Gauntlet + H2H Hook (`582d1eb`):** Committed & pushed (`rl/eval/periodic_hook.py`, `rl/config.py`, `rl/ppo/runner.py` with `torch.cuda.empty_cache()`).
+- **Manifold Merge Optimizer (`interp/merge_search/`, uncommitted):** Phase 1 CMA-ES + block-wise DARE-TIES harness implemented (`20/20` tests passing across `test_manifold_merge_search.py`, `test_devlog_extractor.py`, `test_interp_prototype.py`); **no search optimization runs executed yet**.
