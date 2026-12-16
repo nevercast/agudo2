@@ -1,0 +1,1372 @@
+{
+  "wall_seconds": 2314.71,
+  "recipe_kind": "block_linear_soup",
+  "partition_preset": "5group",
+  "warm_start": "soup_19b_20b_50",
+  "init_dare_p": 0.05,
+  "init_trim_keep": 0.9,
+  "generations": 14,
+  "pop_size": 12,
+  "dim": 20,
+  "task_names": [
+    "gen5_18b",
+    "gen5_19b",
+    "gen5_20b",
+    "u3_noripple"
+  ],
+  "block_names": [
+    "embed_pads",
+    "block0",
+    "block1",
+    "block2",
+    "readout_head"
+  ],
+  "history": [
+    {
+      "generation": 0,
+      "gen_wall_seconds": 198.53,
+      "sigma": 0.226466,
+      "gen_best_fitness": -0.590121,
+      "gen_mean_fitness": -2.982106,
+      "overall_best_fitness": -0.590121,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.125,
+          "ko": "0-37",
+          "op": "31-44"
+        },
+        "1v1_chronos": {
+          "wr": 0.25,
+          "ko": "20-54",
+          "op": "19-18"
+        },
+        "2v2_galactus": {
+          "wr": 0.0,
+          "ko": "2-11",
+          "op": "12-37"
+        },
+        "2v2_chronos": {
+          "wr": 0.8333,
+          "ko": "23-6",
+          "op": "28-15"
+        }
+      }
+    },
+    {
+      "generation": 1,
+      "gen_wall_seconds": 151.51,
+      "sigma": 0.219463,
+      "gen_best_fitness": -0.555617,
+      "gen_mean_fitness": -2.761227,
+      "overall_best_fitness": -0.555617,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.0,
+          "ko": "0-39",
+          "op": "23-37"
+        },
+        "1v1_chronos": {
+          "wr": 0.5625,
+          "ko": "47-25",
+          "op": "12-23"
+        },
+        "2v2_galactus": {
+          "wr": 0.0,
+          "ko": "6-20",
+          "op": "14-34"
+        },
+        "2v2_chronos": {
+          "wr": 0.5,
+          "ko": "3-11",
+          "op": "30-31"
+        }
+      }
+    },
+    {
+      "generation": 2,
+      "gen_wall_seconds": 148.67,
+      "sigma": 0.210344,
+      "gen_best_fitness": -0.729585,
+      "gen_mean_fitness": -3.263594,
+      "overall_best_fitness": -0.555617,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.1875,
+          "ko": "0-51",
+          "op": "17-31"
+        },
+        "1v1_chronos": {
+          "wr": 0.25,
+          "ko": "7-68",
+          "op": "35-7"
+        },
+        "2v2_galactus": {
+          "wr": 0.0,
+          "ko": "3-16",
+          "op": "15-29"
+        },
+        "2v2_chronos": {
+          "wr": 0.5833,
+          "ko": "19-11",
+          "op": "35-28"
+        }
+      }
+    },
+    {
+      "generation": 3,
+      "gen_wall_seconds": 187.86,
+      "sigma": 0.202991,
+      "gen_best_fitness": -0.60178,
+      "gen_mean_fitness": -2.525081,
+      "overall_best_fitness": -0.555617,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.0,
+          "ko": "0-32",
+          "op": "7-54"
+        },
+        "1v1_chronos": {
+          "wr": 0.375,
+          "ko": "16-20",
+          "op": "16-30"
+        },
+        "2v2_galactus": {
+          "wr": 0.0833,
+          "ko": "1-21",
+          "op": "10-35"
+        },
+        "2v2_chronos": {
+          "wr": 0.8333,
+          "ko": "3-7",
+          "op": "31-12"
+        }
+      }
+    },
+    {
+      "generation": 4,
+      "gen_wall_seconds": 187.58,
+      "sigma": 0.198559,
+      "gen_best_fitness": -0.149804,
+      "gen_mean_fitness": -2.846271,
+      "overall_best_fitness": -0.149804,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.0,
+          "ko": "0-45",
+          "op": "15-33"
+        },
+        "1v1_chronos": {
+          "wr": 0.8125,
+          "ko": "11-13",
+          "op": "34-24"
+        },
+        "2v2_galactus": {
+          "wr": 0.1667,
+          "ko": "1-22",
+          "op": "17-26"
+        },
+        "2v2_chronos": {
+          "wr": 0.9167,
+          "ko": "15-1",
+          "op": "29-18"
+        }
+      }
+    },
+    {
+      "generation": 5,
+      "gen_wall_seconds": 215.17,
+      "sigma": 0.194632,
+      "gen_best_fitness": 0.112624,
+      "gen_mean_fitness": -1.167086,
+      "overall_best_fitness": 0.112624,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.5,
+          "ko": "11-10",
+          "op": "34-31"
+        },
+        "1v1_chronos": {
+          "wr": 0.5625,
+          "ko": "48-37",
+          "op": "16-20"
+        },
+        "2v2_galactus": {
+          "wr": 0.1667,
+          "ko": "1-11",
+          "op": "16-40"
+        },
+        "2v2_chronos": {
+          "wr": 0.4167,
+          "ko": "2-8",
+          "op": "24-22"
+        }
+      }
+    },
+    {
+      "generation": 6,
+      "gen_wall_seconds": 150.14,
+      "sigma": 0.190793,
+      "gen_best_fitness": -0.395047,
+      "gen_mean_fitness": -2.974469,
+      "overall_best_fitness": 0.112624,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.0,
+          "ko": "0-34",
+          "op": "12-37"
+        },
+        "1v1_chronos": {
+          "wr": 0.75,
+          "ko": "48-44",
+          "op": "24-17"
+        },
+        "2v2_galactus": {
+          "wr": 0.0,
+          "ko": "0-16",
+          "op": "10-34"
+        },
+        "2v2_chronos": {
+          "wr": 0.9167,
+          "ko": "12-2",
+          "op": "16-18"
+        }
+      }
+    },
+    {
+      "generation": 7,
+      "gen_wall_seconds": 211.76,
+      "sigma": 0.185613,
+      "gen_best_fitness": -0.308331,
+      "gen_mean_fitness": -1.840179,
+      "overall_best_fitness": 0.112624,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.125,
+          "ko": "0-12",
+          "op": "17-34"
+        },
+        "1v1_chronos": {
+          "wr": 0.4375,
+          "ko": "28-28",
+          "op": "19-37"
+        },
+        "2v2_galactus": {
+          "wr": 0.0,
+          "ko": "2-14",
+          "op": "15-34"
+        },
+        "2v2_chronos": {
+          "wr": 0.5,
+          "ko": "15-7",
+          "op": "15-24"
+        }
+      }
+    },
+    {
+      "generation": 8,
+      "gen_wall_seconds": 153.85,
+      "sigma": 0.181635,
+      "gen_best_fitness": -0.162509,
+      "gen_mean_fitness": -2.282374,
+      "overall_best_fitness": 0.112624,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.125,
+          "ko": "3-21",
+          "op": "11-23"
+        },
+        "1v1_chronos": {
+          "wr": 0.5,
+          "ko": "52-36",
+          "op": "30-24"
+        },
+        "2v2_galactus": {
+          "wr": 0.0,
+          "ko": "9-26",
+          "op": "13-33"
+        },
+        "2v2_chronos": {
+          "wr": 0.6667,
+          "ko": "24-14",
+          "op": "18-24"
+        }
+      }
+    },
+    {
+      "generation": 9,
+      "gen_wall_seconds": 150.56,
+      "sigma": 0.18398,
+      "gen_best_fitness": -0.512885,
+      "gen_mean_fitness": -2.968095,
+      "overall_best_fitness": 0.112624,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.0,
+          "ko": "0-45",
+          "op": "19-31"
+        },
+        "1v1_chronos": {
+          "wr": 0.5,
+          "ko": "13-20",
+          "op": "25-23"
+        },
+        "2v2_galactus": {
+          "wr": 0.0,
+          "ko": "3-31",
+          "op": "13-26"
+        },
+        "2v2_chronos": {
+          "wr": 0.6667,
+          "ko": "13-2",
+          "op": "16-23"
+        }
+      }
+    },
+    {
+      "generation": 10,
+      "gen_wall_seconds": 129.22,
+      "sigma": 0.190564,
+      "gen_best_fitness": -0.325697,
+      "gen_mean_fitness": -3.145305,
+      "overall_best_fitness": 0.112624,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.3125,
+          "ko": "11-14",
+          "op": "15-40"
+        },
+        "1v1_chronos": {
+          "wr": 0.375,
+          "ko": "24-38",
+          "op": "19-24"
+        },
+        "2v2_galactus": {
+          "wr": 0.1667,
+          "ko": "1-18",
+          "op": "14-35"
+        },
+        "2v2_chronos": {
+          "wr": 0.3333,
+          "ko": "18-1",
+          "op": "14-26"
+        }
+      }
+    },
+    {
+      "generation": 11,
+      "gen_wall_seconds": 151.02,
+      "sigma": 0.195791,
+      "gen_best_fitness": -0.602925,
+      "gen_mean_fitness": -3.303241,
+      "overall_best_fitness": 0.112624,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.0,
+          "ko": "0-7",
+          "op": "22-40"
+        },
+        "1v1_chronos": {
+          "wr": 0.5,
+          "ko": "10-13",
+          "op": "23-22"
+        },
+        "2v2_galactus": {
+          "wr": 0.0,
+          "ko": "0-18",
+          "op": "10-33"
+        },
+        "2v2_chronos": {
+          "wr": 0.3333,
+          "ko": "9-12",
+          "op": "21-15"
+        }
+      }
+    },
+    {
+      "generation": 12,
+      "gen_wall_seconds": 90.5,
+      "sigma": 0.196711,
+      "gen_best_fitness": -3.162472,
+      "gen_mean_fitness": -3.594939,
+      "overall_best_fitness": 0.112624,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.0625,
+          "ko": "0-17",
+          "op": "15-35"
+        },
+        "1v1_chronos": {
+          "wr": 0.1875,
+          "ko": "0-9",
+          "op": "8-27"
+        }
+      }
+    },
+    {
+      "generation": 13,
+      "gen_wall_seconds": 187.07,
+      "sigma": 0.191691,
+      "gen_best_fitness": 0.178638,
+      "gen_mean_fitness": -2.786458,
+      "overall_best_fitness": 0.178638,
+      "gen_best_matchups": {
+        "1v1_galactus": {
+          "wr": 0.1875,
+          "ko": "0-11",
+          "op": "30-36"
+        },
+        "1v1_chronos": {
+          "wr": 0.875,
+          "ko": "46-39",
+          "op": "26-3"
+        },
+        "2v2_galactus": {
+          "wr": 0.1667,
+          "ko": "3-6",
+          "op": "8-42"
+        },
+        "2v2_chronos": {
+          "wr": 0.6667,
+          "ko": "20-5",
+          "op": "21-29"
+        }
+      }
+    }
+  ],
+  "pareto_front": [
+    {
+      "gen": 2,
+      "idx": 4,
+      "fitness": -0.871635,
+      "genome": [
+        0.309438,
+        0.791265,
+        0.181831,
+        -0.188039,
+        0.327065,
+        0.897595,
+        0.454487,
+        0.195903,
+        -0.096952,
+        0.359692,
+        0.380569,
+        -0.278581,
+        -0.336078,
+        0.770879,
+        0.522923,
+        -0.252588,
+        -0.031577,
+        0.446964,
+        0.408274,
+        -0.461339
+      ],
+      "matchups": {
+        "1v1_galactus": {
+          "key": "1v1_galactus",
+          "games": 8,
+          "wins": 0,
+          "draws": 0,
+          "losses": 8,
+          "winrate": 0.0,
+          "se": 0.0035,
+          "ko_for": 19,
+          "ko_against": 74,
+          "op_for": 12,
+          "op_against": 25,
+          "slow_roller_goals_conceded": 0
+        },
+        "1v1_chronos": {
+          "key": "1v1_chronos",
+          "games": 8,
+          "wins": 7,
+          "draws": 1,
+          "losses": 0,
+          "winrate": 0.9375,
+          "se": 0.0856,
+          "ko_for": 39,
+          "ko_against": 15,
+          "op_for": 28,
+          "op_against": 19,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_galactus": {
+          "key": "2v2_galactus",
+          "games": 6,
+          "wins": 0,
+          "draws": 0,
+          "losses": 6,
+          "winrate": 0.0,
+          "se": 0.0041,
+          "ko_for": 3,
+          "ko_against": 28,
+          "op_for": 10,
+          "op_against": 29,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_chronos": {
+          "key": "2v2_chronos",
+          "games": 6,
+          "wins": 2,
+          "draws": 0,
+          "losses": 4,
+          "winrate": 0.3333,
+          "se": 0.1925,
+          "ko_for": 10,
+          "ko_against": 10,
+          "op_for": 14,
+          "op_against": 20,
+          "slow_roller_goals_conceded": 0
+        }
+      },
+      "fitness_breakdown": {
+        "fitness": -0.8716354575994185,
+        "normalized_matchup_score": -0.37159545759941853,
+        "parity_penalty": 0.50004,
+        "gate_skip_penalty": 0.0,
+        "skipped_matchups": [],
+        "galactus_50_bonus": 0.0,
+        "per_matchup_scores": {
+          "1v1_galactus": -0.868863,
+          "1v1_chronos": 1.133045,
+          "2v2_galactus": -0.660547,
+          "2v2_chronos": 0.27207
+        }
+      }
+    },
+    {
+      "gen": 2,
+      "idx": 10,
+      "fitness": -3.408207,
+      "genome": [
+        -0.125795,
+        0.82871,
+        0.261984,
+        -0.247348,
+        0.267636,
+        0.747747,
+        0.411167,
+        -0.157393,
+        -0.242268,
+        0.490429,
+        0.608873,
+        0.110512,
+        -0.093316,
+        0.733261,
+        0.234234,
+        0.321416,
+        0.132409,
+        0.228946,
+        0.301759,
+        -0.080934
+      ],
+      "matchups": {
+        "1v1_galactus": {
+          "key": "1v1_galactus",
+          "games": 8,
+          "wins": 0,
+          "draws": 0,
+          "losses": 8,
+          "winrate": 0.0,
+          "se": 0.0035,
+          "ko_for": 0,
+          "ko_against": 44,
+          "op_for": 31,
+          "op_against": 12,
+          "slow_roller_goals_conceded": 0
+        },
+        "1v1_chronos": {
+          "key": "1v1_chronos",
+          "games": 8,
+          "wins": 1,
+          "draws": 0,
+          "losses": 7,
+          "winrate": 0.125,
+          "se": 0.1169,
+          "ko_for": 22,
+          "ko_against": 49,
+          "op_for": 17,
+          "op_against": 24,
+          "slow_roller_goals_conceded": 0
+        }
+      },
+      "fitness_breakdown": {
+        "fitness": -3.408207219851774,
+        "normalized_matchup_score": -0.678207219851774,
+        "parity_penalty": 1.23,
+        "gate_skip_penalty": 1.5,
+        "skipped_matchups": [
+          "2v2_galactus",
+          "2v2_chronos"
+        ],
+        "galactus_50_bonus": 0.0,
+        "per_matchup_scores": {
+          "1v1_galactus": -0.462819,
+          "1v1_chronos": -0.23139,
+          "2v2_galactus": -1.175944,
+          "2v2_chronos": -1.175944
+        }
+      }
+    },
+    {
+      "gen": 5,
+      "idx": 9,
+      "fitness": 0.018596,
+      "genome": [
+        0.127513,
+        0.197342,
+        0.174096,
+        -0.394559,
+        0.339682,
+        0.428987,
+        0.406005,
+        -0.202281,
+        -0.096748,
+        0.288748,
+        0.642463,
+        -0.284613,
+        -0.085426,
+        0.889294,
+        0.22086,
+        0.450218,
+        -0.311045,
+        0.792461,
+        0.675401,
+        -0.278302
+      ],
+      "matchups": {
+        "1v1_galactus": {
+          "key": "1v1_galactus",
+          "games": 8,
+          "wins": 3,
+          "draws": 0,
+          "losses": 5,
+          "winrate": 0.375,
+          "se": 0.1712,
+          "ko_for": 0,
+          "ko_against": 24,
+          "op_for": 42,
+          "op_against": 24,
+          "slow_roller_goals_conceded": 0
+        },
+        "1v1_chronos": {
+          "key": "1v1_chronos",
+          "games": 8,
+          "wins": 3,
+          "draws": 2,
+          "losses": 3,
+          "winrate": 0.5,
+          "se": 0.1768,
+          "ko_for": 10,
+          "ko_against": 18,
+          "op_for": 25,
+          "op_against": 13,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_galactus": {
+          "key": "2v2_galactus",
+          "games": 6,
+          "wins": 0,
+          "draws": 0,
+          "losses": 6,
+          "winrate": 0.0,
+          "se": 0.0041,
+          "ko_for": 7,
+          "ko_against": 34,
+          "op_for": 17,
+          "op_against": 34,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_chronos": {
+          "key": "2v2_chronos",
+          "games": 6,
+          "wins": 6,
+          "draws": 0,
+          "losses": 0,
+          "winrate": 1.0,
+          "se": 0.0041,
+          "ko_for": 21,
+          "ko_against": 4,
+          "op_for": 24,
+          "op_against": 15,
+          "slow_roller_goals_conceded": 0
+        }
+      },
+      "fitness_breakdown": {
+        "fitness": 0.01859638974620173,
+        "normalized_matchup_score": 0.19859638974620172,
+        "parity_penalty": 0.18,
+        "gate_skip_penalty": 0.0,
+        "skipped_matchups": [],
+        "galactus_50_bonus": 0.0,
+        "per_matchup_scores": {
+          "1v1_galactus": 0.255428,
+          "1v1_chronos": 0.540606,
+          "2v2_galactus": -0.654268,
+          "2v2_chronos": 1.211515
+        }
+      }
+    },
+    {
+      "gen": 5,
+      "idx": 10,
+      "fitness": 0.112624,
+      "genome": [
+        0.094997,
+        0.628451,
+        0.279112,
+        0.014088,
+        0.395467,
+        0.575501,
+        0.361145,
+        -0.26357,
+        -0.15716,
+        0.378141,
+        0.307459,
+        0.043417,
+        0.240196,
+        0.722983,
+        0.220983,
+        0.732174,
+        -0.126752,
+        0.487261,
+        0.711562,
+        -0.001262
+      ],
+      "matchups": {
+        "1v1_galactus": {
+          "key": "1v1_galactus",
+          "games": 8,
+          "wins": 4,
+          "draws": 0,
+          "losses": 4,
+          "winrate": 0.5,
+          "se": 0.1768,
+          "ko_for": 11,
+          "ko_against": 10,
+          "op_for": 34,
+          "op_against": 31,
+          "slow_roller_goals_conceded": 0
+        },
+        "1v1_chronos": {
+          "key": "1v1_chronos",
+          "games": 8,
+          "wins": 4,
+          "draws": 1,
+          "losses": 3,
+          "winrate": 0.5625,
+          "se": 0.1754,
+          "ko_for": 48,
+          "ko_against": 37,
+          "op_for": 16,
+          "op_against": 20,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_galactus": {
+          "key": "2v2_galactus",
+          "games": 6,
+          "wins": 1,
+          "draws": 0,
+          "losses": 5,
+          "winrate": 0.1667,
+          "se": 0.1521,
+          "ko_for": 1,
+          "ko_against": 11,
+          "op_for": 16,
+          "op_against": 40,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_chronos": {
+          "key": "2v2_chronos",
+          "games": 6,
+          "wins": 2,
+          "draws": 1,
+          "losses": 3,
+          "winrate": 0.4167,
+          "se": 0.2013,
+          "ko_for": 2,
+          "ko_against": 8,
+          "op_for": 24,
+          "op_against": 22,
+          "slow_roller_goals_conceded": 0
+        }
+      },
+      "fitness_breakdown": {
+        "fitness": 0.11262384049704208,
+        "normalized_matchup_score": 0.33258384049704204,
+        "parity_penalty": 0.21995999999999996,
+        "gate_skip_penalty": 0.0,
+        "skipped_matchups": [],
+        "galactus_50_bonus": 0.0,
+        "per_matchup_scores": {
+          "1v1_galactus": 0.529617,
+          "1v1_chronos": 0.597576,
+          "2v2_galactus": -0.282522,
+          "2v2_chronos": 0.388502
+        }
+      }
+    },
+    {
+      "gen": 7,
+      "idx": 5,
+      "fitness": -0.366712,
+      "genome": [
+        0.277504,
+        1.030066,
+        0.264596,
+        -0.458885,
+        0.264277,
+        0.833608,
+        0.619263,
+        -0.378705,
+        -0.11078,
+        0.280507,
+        0.353354,
+        0.004873,
+        0.128057,
+        1.5,
+        -0.305768,
+        -0.061678,
+        -0.100306,
+        0.372698,
+        0.696776,
+        0.019032
+      ],
+      "matchups": {
+        "1v1_galactus": {
+          "key": "1v1_galactus",
+          "games": 8,
+          "wins": 2,
+          "draws": 0,
+          "losses": 6,
+          "winrate": 0.25,
+          "se": 0.1531,
+          "ko_for": 0,
+          "ko_against": 44,
+          "op_for": 41,
+          "op_against": 26,
+          "slow_roller_goals_conceded": 0
+        },
+        "1v1_chronos": {
+          "key": "1v1_chronos",
+          "games": 8,
+          "wins": 4,
+          "draws": 0,
+          "losses": 4,
+          "winrate": 0.5,
+          "se": 0.1768,
+          "ko_for": 9,
+          "ko_against": 1,
+          "op_for": 20,
+          "op_against": 26,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_galactus": {
+          "key": "2v2_galactus",
+          "games": 6,
+          "wins": 0,
+          "draws": 1,
+          "losses": 5,
+          "winrate": 0.0833,
+          "se": 0.1128,
+          "ko_for": 5,
+          "ko_against": 16,
+          "op_for": 15,
+          "op_against": 37,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_chronos": {
+          "key": "2v2_chronos",
+          "games": 6,
+          "wins": 2,
+          "draws": 1,
+          "losses": 3,
+          "winrate": 0.4167,
+          "se": 0.2013,
+          "ko_for": 12,
+          "ko_against": 12,
+          "op_for": 18,
+          "op_against": 20,
+          "slow_roller_goals_conceded": 0
+        }
+      },
+      "fitness_breakdown": {
+        "fitness": -0.3667117902061258,
+        "normalized_matchup_score": -0.06671179020612589,
+        "parity_penalty": 0.29999999999999993,
+        "gate_skip_penalty": 0.0,
+        "skipped_matchups": [],
+        "galactus_50_bonus": 0.0,
+        "per_matchup_scores": {
+          "1v1_galactus": -0.236668,
+          "1v1_chronos": 0.50265,
+          "2v2_galactus": -0.323524,
+          "2v2_chronos": 0.395915
+        }
+      }
+    },
+    {
+      "gen": 7,
+      "idx": 7,
+      "fitness": -0.595025,
+      "genome": [
+        0.041786,
+        0.94141,
+        0.31761,
+        -0.049399,
+        0.396806,
+        0.912498,
+        0.615846,
+        -0.52556,
+        -0.166294,
+        0.358208,
+        0.597679,
+        -0.215885,
+        0.093573,
+        0.922088,
+        -0.01485,
+        0.514992,
+        0.014498,
+        0.646516,
+        0.678609,
+        0.123743
+      ],
+      "matchups": {
+        "1v1_galactus": {
+          "key": "1v1_galactus",
+          "games": 8,
+          "wins": 0,
+          "draws": 0,
+          "losses": 8,
+          "winrate": 0.0,
+          "se": 0.0035,
+          "ko_for": 8,
+          "ko_against": 12,
+          "op_for": 5,
+          "op_against": 58,
+          "slow_roller_goals_conceded": 0
+        },
+        "1v1_chronos": {
+          "key": "1v1_chronos",
+          "games": 8,
+          "wins": 5,
+          "draws": 1,
+          "losses": 2,
+          "winrate": 0.6875,
+          "se": 0.1639,
+          "ko_for": 19,
+          "ko_against": 34,
+          "op_for": 48,
+          "op_against": 12,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_galactus": {
+          "key": "2v2_galactus",
+          "games": 6,
+          "wins": 0,
+          "draws": 0,
+          "losses": 6,
+          "winrate": 0.0,
+          "se": 0.0041,
+          "ko_for": 4,
+          "ko_against": 34,
+          "op_for": 9,
+          "op_against": 49,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_chronos": {
+          "key": "2v2_chronos",
+          "games": 6,
+          "wins": 5,
+          "draws": 0,
+          "losses": 1,
+          "winrate": 0.8333,
+          "se": 0.1521,
+          "ko_for": 18,
+          "ko_against": 4,
+          "op_for": 33,
+          "op_against": 20,
+          "slow_roller_goals_conceded": 0
+        }
+      },
+      "fitness_breakdown": {
+        "fitness": -0.5950253014271639,
+        "normalized_matchup_score": -0.41502530142716393,
+        "parity_penalty": 0.18,
+        "gate_skip_penalty": 0.0,
+        "skipped_matchups": [],
+        "galactus_50_bonus": 0.0,
+        "per_matchup_scores": {
+          "1v1_galactus": -0.752298,
+          "1v1_chronos": 0.802388,
+          "2v2_galactus": -1.262434,
+          "2v2_chronos": 1.061879
+        }
+      }
+    },
+    {
+      "gen": 8,
+      "idx": 10,
+      "fitness": -3.13639,
+      "genome": [
+        0.255251,
+        0.660783,
+        0.648453,
+        -0.206351,
+        0.31217,
+        0.875767,
+        0.530413,
+        -0.501318,
+        0.382837,
+        0.203503,
+        0.316478,
+        -0.092015,
+        0.17258,
+        0.800109,
+        0.422506,
+        0.467353,
+        -0.290916,
+        0.266078,
+        0.443858,
+        -0.358753
+      ],
+      "matchups": {
+        "1v1_galactus": {
+          "key": "1v1_galactus",
+          "games": 8,
+          "wins": 2,
+          "draws": 1,
+          "losses": 5,
+          "winrate": 0.3125,
+          "se": 0.1639,
+          "ko_for": 8,
+          "ko_against": 1,
+          "op_for": 21,
+          "op_against": 48,
+          "slow_roller_goals_conceded": 0
+        },
+        "1v1_chronos": {
+          "key": "1v1_chronos",
+          "games": 8,
+          "wins": 1,
+          "draws": 0,
+          "losses": 7,
+          "winrate": 0.125,
+          "se": 0.1169,
+          "ko_for": 15,
+          "ko_against": 39,
+          "op_for": 16,
+          "op_against": 25,
+          "slow_roller_goals_conceded": 0
+        }
+      },
+      "fitness_breakdown": {
+        "fitness": -3.1363903300116274,
+        "normalized_matchup_score": -0.4063903300116275,
+        "parity_penalty": 1.23,
+        "gate_skip_penalty": 1.5,
+        "skipped_matchups": [
+          "2v2_galactus",
+          "2v2_chronos"
+        ],
+        "galactus_50_bonus": 0.0,
+        "per_matchup_scores": {
+          "1v1_galactus": 0.078618,
+          "1v1_chronos": -0.190545,
+          "2v2_galactus": -1.175944,
+          "2v2_chronos": -1.175944
+        }
+      }
+    },
+    {
+      "gen": 9,
+      "idx": 8,
+      "fitness": -4.022407,
+      "genome": [
+        0.353224,
+        0.83015,
+        0.291339,
+        -0.52138,
+        0.76139,
+        0.570998,
+        0.704336,
+        -0.481394,
+        0.193905,
+        0.347269,
+        0.380659,
+        -0.061574,
+        0.324907,
+        0.611723,
+        0.197313,
+        0.06728,
+        -0.238888,
+        0.227797,
+        0.650803,
+        0.116298
+      ],
+      "matchups": {
+        "1v1_galactus": {
+          "key": "1v1_galactus",
+          "games": 8,
+          "wins": 0,
+          "draws": 0,
+          "losses": 8,
+          "winrate": 0.0,
+          "se": 0.0035,
+          "ko_for": 0,
+          "ko_against": 95,
+          "op_for": 30,
+          "op_against": 10,
+          "slow_roller_goals_conceded": 0
+        },
+        "1v1_chronos": {
+          "key": "1v1_chronos",
+          "games": 8,
+          "wins": 0,
+          "draws": 0,
+          "losses": 8,
+          "winrate": 0.0,
+          "se": 0.0035,
+          "ko_for": 24,
+          "ko_against": 54,
+          "op_for": 1,
+          "op_against": 34,
+          "slow_roller_goals_conceded": 0
+        }
+      },
+      "fitness_breakdown": {
+        "fitness": -4.022406981314742,
+        "normalized_matchup_score": -1.1424069813147417,
+        "parity_penalty": 1.38,
+        "gate_skip_penalty": 1.5,
+        "skipped_matchups": [
+          "2v2_galactus",
+          "2v2_chronos"
+        ],
+        "galactus_50_bonus": 0.0,
+        "per_matchup_scores": {
+          "1v1_galactus": -1.245297,
+          "1v1_chronos": -0.745417,
+          "2v2_galactus": -1.175944,
+          "2v2_chronos": -1.175944
+        }
+      }
+    },
+    {
+      "gen": 12,
+      "idx": 0,
+      "fitness": -3.322628,
+      "genome": [
+        -0.076467,
+        1.5,
+        0.350066,
+        -0.568479,
+        0.444422,
+        0.535644,
+        0.667072,
+        -0.202692,
+        0.265593,
+        0.506107,
+        0.349277,
+        0.05257,
+        -0.017235,
+        0.522625,
+        -0.4475,
+        0.051855,
+        -0.75,
+        0.457344,
+        0.418436,
+        -0.218956
+      ],
+      "matchups": {
+        "1v1_galactus": {
+          "key": "1v1_galactus",
+          "games": 8,
+          "wins": 4,
+          "draws": 0,
+          "losses": 4,
+          "winrate": 0.5,
+          "se": 0.1768,
+          "ko_for": 26,
+          "ko_against": 50,
+          "op_for": 28,
+          "op_against": 23,
+          "slow_roller_goals_conceded": 0
+        },
+        "1v1_chronos": {
+          "key": "1v1_chronos",
+          "games": 8,
+          "wins": 0,
+          "draws": 0,
+          "losses": 8,
+          "winrate": 0.0,
+          "se": 0.0035,
+          "ko_for": 0,
+          "ko_against": 32,
+          "op_for": 6,
+          "op_against": 57,
+          "slow_roller_goals_conceded": 0
+        }
+      },
+      "fitness_breakdown": {
+        "fitness": -3.322628161480158,
+        "normalized_matchup_score": -0.44262816148015843,
+        "parity_penalty": 1.38,
+        "gate_skip_penalty": 1.5,
+        "skipped_matchups": [
+          "2v2_galactus",
+          "2v2_chronos"
+        ],
+        "galactus_50_bonus": 0.0,
+        "per_matchup_scores": {
+          "1v1_galactus": 0.291718,
+          "1v1_chronos": -1.087499,
+          "2v2_galactus": -1.175944,
+          "2v2_chronos": -1.175944
+        }
+      }
+    },
+    {
+      "gen": 13,
+      "idx": 10,
+      "fitness": 0.178638,
+      "genome": [
+        0.079806,
+        1.455973,
+        0.603612,
+        -0.257775,
+        0.66904,
+        0.291954,
+        0.677574,
+        -0.525847,
+        0.108885,
+        0.216583,
+        0.617037,
+        0.183173,
+        0.267413,
+        0.852621,
+        -0.010101,
+        -0.073604,
+        -0.351715,
+        0.055319,
+        0.406211,
+        0.038249
+      ],
+      "matchups": {
+        "1v1_galactus": {
+          "key": "1v1_galactus",
+          "games": 8,
+          "wins": 1,
+          "draws": 1,
+          "losses": 6,
+          "winrate": 0.1875,
+          "se": 0.138,
+          "ko_for": 0,
+          "ko_against": 11,
+          "op_for": 30,
+          "op_against": 36,
+          "slow_roller_goals_conceded": 0
+        },
+        "1v1_chronos": {
+          "key": "1v1_chronos",
+          "games": 8,
+          "wins": 7,
+          "draws": 0,
+          "losses": 1,
+          "winrate": 0.875,
+          "se": 0.1169,
+          "ko_for": 46,
+          "ko_against": 39,
+          "op_for": 26,
+          "op_against": 3,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_galactus": {
+          "key": "2v2_galactus",
+          "games": 6,
+          "wins": 1,
+          "draws": 0,
+          "losses": 5,
+          "winrate": 0.1667,
+          "se": 0.1521,
+          "ko_for": 3,
+          "ko_against": 6,
+          "op_for": 8,
+          "op_against": 42,
+          "slow_roller_goals_conceded": 0
+        },
+        "2v2_chronos": {
+          "key": "2v2_chronos",
+          "games": 6,
+          "wins": 4,
+          "draws": 0,
+          "losses": 2,
+          "winrate": 0.6667,
+          "se": 0.1925,
+          "ko_for": 20,
+          "ko_against": 5,
+          "op_for": 21,
+          "op_against": 29,
+          "slow_roller_goals_conceded": 0
+        }
+      },
+      "fitness_breakdown": {
+        "fitness": 0.17863827113721456,
+        "normalized_matchup_score": 0.17863827113721456,
+        "parity_penalty": 0.0,
+        "gate_skip_penalty": 0.0,
+        "skipped_matchups": [],
+        "galactus_50_bonus": 0.0,
+        "per_matchup_scores": {
+          "1v1_galactus": 0.075002,
+          "1v1_chronos": 1.072099,
+          "2v2_galactus": -0.460396,
+          "2v2_chronos": 0.697242
+        }
+      }
+    }
+  ],
+  "top_candidates": [
+    {
+      "name": "cand_rank1_g13_i10",
+      "bundle_dir": "/workspace/agudo2/interp/outputs/merge_search_run1_linear_5g/bundles/cand_rank1_g13_i10",
+      "policy_hash": "5bf6516071b890f0fd0ced84b232b4bf71cc5bc7e9b3fd8a0f04864c666a2f50",
+      "fitness": 0.178638,
+      "per_block_delta_l2": {
+        "embed_pads": 2.373488,
+        "block0": 4.861224,
+        "block1": 6.184559,
+        "block2": 5.648793,
+        "readout_head": 2.184142,
+        "total_actor_l2": 10.2075
+      }
+    },
+    {
+      "name": "cand_rank2_g5_i10",
+      "bundle_dir": "/workspace/agudo2/interp/outputs/merge_search_run1_linear_5g/bundles/cand_rank2_g5_i10",
+      "policy_hash": "307683e54cfc526f850512035ca6c32565a69b055880ac81a7c02c9d23ba526a",
+      "fitness": 0.112624,
+      "per_block_delta_l2": {
+        "embed_pads": 1.141326,
+        "block0": 4.267531,
+        "block1": 3.885088,
+        "block2": 9.161641,
+        "readout_head": 5.615498,
+        "total_actor_l2": 12.250626
+      }
+    },
+    {
+      "name": "cand_rank3_g5_i9",
+      "bundle_dir": "/workspace/agudo2/interp/outputs/merge_search_run1_linear_5g/bundles/cand_rank3_g5_i9",
+      "policy_hash": "cbe65b40183fb9791df3cdd2be1b7bdc361690635cae061ff1d93d234758e0df",
+      "fitness": 0.018596,
+      "per_block_delta_l2": {
+        "embed_pads": 0.402992,
+        "block0": 3.894046,
+        "block1": 4.98749,
+        "block2": 8.190281,
+        "readout_head": 5.785448,
+        "total_actor_l2": 11.863944
+      }
+    }
+  ]
+}

@@ -1,0 +1,1367 @@
+{
+  "wall_seconds": 925.66,
+  "step_magnitude_l2": 4.075,
+  "max_ortho_error": 1.865174681370263e-14,
+  "axes": [
+    {
+      "index": 1,
+      "name": "trunk_10B_to_17B",
+      "parent": "t2_21d_ctrl",
+      "child": "t2_27_ctrl",
+      "raw_norm": 22.529342,
+      "perp_norm": 22.529342,
+      "retained_frac": 1.0
+    },
+    {
+      "index": 2,
+      "name": "inoc_vs_ctrl_17B",
+      "parent": "t2_27_ctrl",
+      "child": "t2_27_inoc",
+      "raw_norm": 10.554,
+      "perp_norm": 10.256764,
+      "retained_frac": 0.971837
+    },
+    {
+      "index": 3,
+      "name": "exp_highair_boost_17B",
+      "parent": "t2_26_inoc",
+      "child": "t2_27_exp_highair_boost_m123",
+      "raw_norm": 4.615839,
+      "perp_norm": 4.615342,
+      "retained_frac": 0.999892
+    },
+    {
+      "index": 4,
+      "name": "exp_delayed_ko_dunk_17B",
+      "parent": "t2_26_inoc",
+      "child": "t2_27_exp_delayed_ko_dunk_m123",
+      "raw_norm": 4.587744,
+      "perp_norm": 4.540914,
+      "retained_frac": 0.989792
+    },
+    {
+      "index": 5,
+      "name": "exp_speedflip_16B",
+      "parent": "t2_25_inoc",
+      "child": "t2_26_exp_speedflip_m123",
+      "raw_norm": 4.808217,
+      "perp_norm": 4.800692,
+      "retained_frac": 0.998435
+    },
+    {
+      "index": 6,
+      "name": "exp_demo_23v_15B",
+      "parent": "t2_24b_ctrl",
+      "child": "t2_25_exp_demo_23v",
+      "raw_norm": 4.386126,
+      "perp_norm": 4.372348,
+      "retained_frac": 0.996859
+    },
+    {
+      "index": 7,
+      "name": "exit_14B",
+      "parent": "t2_24b_ctrl",
+      "child": "t2_24b_exit",
+      "raw_norm": 10.473786,
+      "perp_norm": 10.29872,
+      "retained_frac": 0.983285
+    },
+    {
+      "index": 8,
+      "name": "ppg_13B",
+      "parent": "t2_24a_ctrl",
+      "child": "t2_24a_ppg",
+      "raw_norm": 29.093643,
+      "perp_norm": 29.037954,
+      "retained_frac": 0.998086
+    }
+  ],
+  "rl_lineage_projections": {
+    "gen5_sl_d90_0m": {
+      "cumulative_step": 0,
+      "elo_1v1": 775.5289800380863,
+      "elo_2v2": null,
+      "coords": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "gen5_sl_d90_warm_hlgauss_0m": {
+      "cumulative_step": 6105600,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "gen5_sl_d90_warm_scalar_0m": {
+      "cumulative_step": 6105600,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "gen5_core_1b": {
+      "cumulative_step": 1006156800,
+      "elo_1v1": 967.4847798342948,
+      "elo_2v2": null,
+      "coords": [
+        0.76121,
+        0.16984,
+        0.03733,
+        0.13227,
+        0.0629,
+        0.10446,
+        0.14919,
+        -0.26051
+      ]
+    },
+    "gen5_core_2b": {
+      "cumulative_step": 2006208000,
+      "elo_1v1": 950.0463496744635,
+      "elo_2v2": null,
+      "coords": [
+        1.4382,
+        0.31231,
+        0.11426,
+        0.19836,
+        0.0814,
+        0.14103,
+        0.2466,
+        -0.44343
+      ]
+    },
+    "gen5_core_3b": {
+      "cumulative_step": 3006144000,
+      "elo_1v1": 1114.0484505070121,
+      "elo_2v2": null,
+      "coords": [
+        2.14051,
+        0.46871,
+        0.15783,
+        0.26658,
+        0.11185,
+        0.15507,
+        0.37957,
+        -0.60293
+      ]
+    },
+    "gen5_core_4b": {
+      "cumulative_step": 4006195200,
+      "elo_1v1": 1217.774203062594,
+      "elo_2v2": null,
+      "coords": [
+        2.75661,
+        0.63795,
+        0.21025,
+        0.31704,
+        0.12964,
+        0.18689,
+        0.50798,
+        -0.74274
+      ]
+    },
+    "t2_21a_mmd_001": {
+      "cumulative_step": 5006246400,
+      "elo_1v1": 1321.2632570684889,
+      "elo_2v2": null,
+      "coords": [
+        3.69871,
+        0.87446,
+        0.17568,
+        0.3416,
+        0.13554,
+        0.21413,
+        0.66023,
+        -0.76062
+      ]
+    },
+    "t2_21a_mmd_003": {
+      "cumulative_step": 5006246400,
+      "elo_1v1": 1389.1599373229778,
+      "elo_2v2": null,
+      "coords": [
+        3.47087,
+        0.82539,
+        0.16281,
+        0.32393,
+        0.13502,
+        0.20859,
+        0.62822,
+        -0.86503
+      ]
+    },
+    "t2_21a_ctrl": {
+      "cumulative_step": 5006246400,
+      "elo_1v1": 1209.6071719892357,
+      "elo_2v2": null,
+      "coords": [
+        3.59441,
+        0.82455,
+        0.25676,
+        0.32698,
+        0.18194,
+        0.2433,
+        0.67708,
+        -0.74831
+      ]
+    },
+    "cycle_1": {
+      "cumulative_step": 5126284800,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        3.54951,
+        0.84127,
+        0.21189,
+        0.36084,
+        0.15727,
+        0.2274,
+        0.63029,
+        -0.8647
+      ]
+    },
+    "t2_21b_exp": {
+      "cumulative_step": 5766336000,
+      "elo_1v1": 1368.9564014508137,
+      "elo_2v2": null,
+      "coords": [
+        4.02166,
+        0.9989,
+        0.1676,
+        0.35433,
+        0.13177,
+        0.20735,
+        0.75207,
+        -0.90821
+      ]
+    },
+    "t2_21b_ctrl": {
+      "cumulative_step": 6006297600,
+      "elo_1v1": 1129.8149821607378,
+      "elo_2v2": null,
+      "coords": [
+        4.42499,
+        1.09652,
+        0.15948,
+        0.3167,
+        0.16119,
+        0.25372,
+        0.83003,
+        -0.86249
+      ]
+    },
+    "t2_23a_sfl": {
+      "cumulative_step": 6766387200,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        4.98785,
+        1.26442,
+        0.19366,
+        0.39857,
+        0.18567,
+        0.24125,
+        0.89835,
+        -0.88716
+      ]
+    },
+    "t2_23b_sfl": {
+      "cumulative_step": 6766387200,
+      "elo_1v1": 1254.9855275615191,
+      "elo_2v2": 1989.1,
+      "coords": [
+        5.0072,
+        1.23643,
+        0.18421,
+        0.38836,
+        0.13071,
+        0.22541,
+        0.93051,
+        -0.90336
+      ]
+    },
+    "t2_23c_lr3e5": {
+      "cumulative_step": 6766387200,
+      "elo_1v1": 1371.1239149693715,
+      "elo_2v2": 1907.6,
+      "coords": [
+        4.71025,
+        1.1556,
+        0.18572,
+        0.35975,
+        0.1573,
+        0.23211,
+        0.87005,
+        -1.00761
+      ]
+    },
+    "t2_26_lr6e5": {
+      "cumulative_step": 6766387200,
+      "elo_1v1": 1327.873443285505,
+      "elo_2v2": 1796.3,
+      "coords": [
+        6.47927,
+        1.55855,
+        0.18519,
+        0.4228,
+        0.20104,
+        0.26768,
+        1.19017,
+        -0.99383
+      ]
+    },
+    "t2_23a_ctrl": {
+      "cumulative_step": 6766387200,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        4.99207,
+        1.24666,
+        0.17321,
+        0.39804,
+        0.17169,
+        0.23474,
+        0.90928,
+        -0.91154
+      ]
+    },
+    "t2_v2_ctrl": {
+      "cumulative_step": 6766387200,
+      "elo_1v1": 1213.923041129161,
+      "elo_2v2": 1902.4,
+      "coords": [
+        4.98553,
+        1.22523,
+        0.17105,
+        0.38609,
+        0.16841,
+        0.24979,
+        0.92193,
+        -0.89822
+      ]
+    },
+    "exp21c_exploiter_7b": {
+      "cumulative_step": 6966489600,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        4.81755,
+        1.19049,
+        0.32647,
+        0.48517,
+        0.19141,
+        0.35553,
+        0.86372,
+        -0.9943
+      ]
+    },
+    "t2_21c_exp": {
+      "cumulative_step": 7766438400,
+      "elo_1v1": 1364.0830920227722,
+      "elo_2v2": 1959.3,
+      "coords": [
+        5.40581,
+        1.31991,
+        0.17905,
+        0.37216,
+        0.22011,
+        0.21909,
+        1.02485,
+        -1.11393
+      ]
+    },
+    "t2_21c_ctrl": {
+      "cumulative_step": 7766438400,
+      "elo_1v1": 1335.4847229256598,
+      "elo_2v2": 2068.2,
+      "coords": [
+        5.84724,
+        1.42429,
+        0.172,
+        0.37845,
+        0.23472,
+        0.28587,
+        1.07688,
+        -0.99298
+      ]
+    },
+    "t2_22_aux": {
+      "cumulative_step": 8766489600,
+      "elo_1v1": 1427.2772449504891,
+      "elo_2v2": 2103.0,
+      "coords": [
+        6.18993,
+        1.52012,
+        0.20714,
+        0.35244,
+        0.22886,
+        0.22277,
+        1.14326,
+        -1.19501
+      ]
+    },
+    "t2_22_ctrl": {
+      "cumulative_step": 8766489600,
+      "elo_1v1": 1554.477745014923,
+      "elo_2v2": 2195.5,
+      "coords": [
+        6.76327,
+        1.6216,
+        0.18718,
+        0.37919,
+        0.29534,
+        0.2331,
+        1.22978,
+        -1.03596
+      ]
+    },
+    "exp21d_speedflip_ko_9b": {
+      "cumulative_step": 8916505600,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        6.33752,
+        1.55866,
+        0.2788,
+        0.42155,
+        0.43251,
+        0.23567,
+        1.15298,
+        -1.19265
+      ]
+    },
+    "exp21d_demo_hunter_9b": {
+      "cumulative_step": 8986521600,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        6.42453,
+        1.55881,
+        0.41085,
+        0.48136,
+        0.37645,
+        0.42235,
+        1.1687,
+        -1.18075
+      ]
+    },
+    "t2_21d_exp": {
+      "cumulative_step": 9766540800,
+      "elo_1v1": 1435.7159559693673,
+      "elo_2v2": 2172.0,
+      "coords": [
+        7.7491,
+        1.92549,
+        0.24769,
+        0.36372,
+        0.29194,
+        0.26908,
+        1.4432,
+        -1.08626
+      ]
+    },
+    "t2_21d_ctrl": {
+      "cumulative_step": 9766540800,
+      "elo_1v1": 1427.8928715085744,
+      "elo_2v2": 2182.7,
+      "coords": [
+        6.86784,
+        1.72084,
+        0.2227,
+        0.3676,
+        0.22415,
+        0.24705,
+        1.29172,
+        -1.26548
+      ]
+    },
+    "t2_22b_cur": {
+      "cumulative_step": 10766592000,
+      "elo_1v1": 1645.8360057845698,
+      "elo_2v2": 2035.9,
+      "coords": [
+        10.34876,
+        2.58019,
+        0.22883,
+        0.38491,
+        0.23543,
+        0.18996,
+        1.91435,
+        -1.16723
+      ]
+    },
+    "t2_22b_ctrl": {
+      "cumulative_step": 10766592000,
+      "elo_1v1": 1535.481642394079,
+      "elo_2v2": 2093.1,
+      "coords": [
+        8.76398,
+        2.19391,
+        0.30072,
+        0.42968,
+        0.29433,
+        0.27682,
+        1.62918,
+        -1.11911
+      ]
+    },
+    "t2_23d_zpd": {
+      "cumulative_step": 11766643200,
+      "elo_1v1": 1531.4146554333863,
+      "elo_2v2": 2231.6,
+      "coords": [
+        12.02431,
+        2.98726,
+        0.36421,
+        0.42773,
+        0.26428,
+        0.21298,
+        2.2058,
+        -1.03034
+      ]
+    },
+    "t2_23d_ctrl": {
+      "cumulative_step": 11766643200,
+      "elo_1v1": 1601.021613767782,
+      "elo_2v2": 2099.3,
+      "coords": [
+        13.57746,
+        3.34749,
+        0.24372,
+        0.37832,
+        0.181,
+        0.12015,
+        2.50787,
+        -1.11248
+      ]
+    },
+    "t2_24a_ppg": {
+      "cumulative_step": 12766694400,
+      "elo_1v1": 1651.0739239677073,
+      "elo_2v2": 2108.0,
+      "coords": [
+        15.09692,
+        3.68058,
+        0.61715,
+        0.52698,
+        0.4468,
+        0.31223,
+        2.72248,
+        26.2531
+      ]
+    },
+    "t2_24a_ctrl": {
+      "cumulative_step": 12766694400,
+      "elo_1v1": 1641.879468138398,
+      "elo_2v2": 2118.8,
+      "coords": [
+        16.70849,
+        4.0938,
+        0.21084,
+        0.40768,
+        0.15093,
+        0.0628,
+        3.09706,
+        -2.78485
+      ]
+    },
+    "t2_24b_exit": {
+      "cumulative_step": 13766745600,
+      "elo_1v1": 1710.6985434223773,
+      "elo_2v2": 2237.0,
+      "coords": [
+        18.02,
+        4.3979,
+        0.32265,
+        0.4549,
+        0.22928,
+        0.14646,
+        8.6431,
+        -2.32416
+      ]
+    },
+    "t2_24b_ctrl": {
+      "cumulative_step": 13766745600,
+      "elo_1v1": 1695.2570566820932,
+      "elo_2v2": 2128.3,
+      "coords": [
+        19.82346,
+        4.84896,
+        0.15894,
+        0.36897,
+        0.05035,
+        -0.19188,
+        -1.65562,
+        -2.32416
+      ]
+    },
+    "t2_25_exp_aerial_m123": {
+      "cumulative_step": 13986777600,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        19.96997,
+        4.89391,
+        0.52161,
+        0.64895,
+        0.17662,
+        0.23544,
+        -1.43654,
+        -2.27777
+      ]
+    },
+    "t2_25_exp_demo_23v": {
+      "cumulative_step": 13986777600,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        19.90904,
+        4.85121,
+        0.38516,
+        0.59045,
+        0.16491,
+        4.18047,
+        -1.65562,
+        -2.32416
+      ]
+    },
+    "t2_25_ctrl": {
+      "cumulative_step": 14766796800,
+      "elo_1v1": 1857.7902997829667,
+      "elo_2v2": 2246.1,
+      "coords": [
+        21.01774,
+        5.12212,
+        0.28199,
+        0.48025,
+        0.16012,
+        0.07421,
+        -0.67455,
+        -2.02945
+      ]
+    },
+    "t2_25_inoc": {
+      "cumulative_step": 14766796800,
+      "elo_1v1": 1626.5773463540047,
+      "elo_2v2": 2353.1,
+      "coords": [
+        22.95316,
+        5.59112,
+        0.10301,
+        0.30589,
+        -0.19558,
+        0.09714,
+        -0.2835,
+        -1.893
+      ]
+    },
+    "t2_26_exp_highair_boost_m123": {
+      "cumulative_step": 14986828800,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        23.05795,
+        5.61195,
+        0.61833,
+        0.71187,
+        0.10486,
+        0.32843,
+        -0.20006,
+        -1.83692
+      ]
+    },
+    "t2_26_exp_speedflip_m123": {
+      "cumulative_step": 14986828800,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        23.04179,
+        5.61194,
+        0.2896,
+        0.47678,
+        4.60511,
+        0.09714,
+        -0.2835,
+        -1.893
+      ]
+    },
+    "t2_26_ctrl": {
+      "cumulative_step": 15766848000,
+      "elo_1v1": 1742.4355888705898,
+      "elo_2v2": 2323.9,
+      "coords": [
+        24.02263,
+        5.79869,
+        0.24024,
+        0.42439,
+        0.1289,
+        0.23568,
+        0.25608,
+        -1.67959
+      ]
+    },
+    "t2_26_inoc": {
+      "cumulative_step": 15766848000,
+      "elo_1v1": 1855.2367812159275,
+      "elo_2v2": 2124.2,
+      "coords": [
+        26.12117,
+        6.3556,
+        -0.17334,
+        0.09243,
+        0.11444,
+        0.18955,
+        0.65113,
+        -1.5358
+      ]
+    },
+    "t2_27_exp_delayed_ko_dunk_m123": {
+      "cumulative_step": 15986880000,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        26.18789,
+        6.36243,
+        0.47705,
+        4.63334,
+        0.11444,
+        0.18955,
+        0.65113,
+        -1.5358
+      ]
+    },
+    "t2_27_exp_highair_boost_m123": {
+      "cumulative_step": 15986880000,
+      "elo_1v1": null,
+      "elo_2v2": null,
+      "coords": [
+        26.18813,
+        6.36595,
+        4.44201,
+        0.09243,
+        0.11444,
+        0.18955,
+        0.65113,
+        -1.5358
+      ]
+    },
+    "t2_27_ctrl": {
+      "cumulative_step": 16766899200,
+      "elo_1v1": 1895.4646005111667,
+      "elo_2v2": 2297.7,
+      "coords": [
+        29.39718,
+        1.72084,
+        0.2227,
+        0.3676,
+        0.22415,
+        0.24705,
+        1.29172,
+        -1.26548
+      ]
+    },
+    "t2_27_inoc": {
+      "cumulative_step": 16766899200,
+      "elo_1v1": 2011.5618306074248,
+      "elo_2v2": 2220.5,
+      "coords": [
+        26.91008,
+        11.97761,
+        0.2227,
+        0.3676,
+        0.22415,
+        0.24705,
+        1.29172,
+        -1.26548
+      ]
+    }
+  },
+  "gs_basis_trait_ridge": {
+    "high_air_pct": {
+      "n_samples": 19,
+      "alpha": 100.0,
+      "r2_in_sample": 0.068465,
+      "r2_loo_cv": -0.642339,
+      "pearson_r_loo": -0.045768,
+      "unit_weights": [
+        -0.014224,
+        0.017075,
+        0.579915,
+        0.679972,
+        0.39326,
+        0.21186,
+        -0.035988,
+        0.002965
+      ]
+    },
+    "aerial_touch_pct": {
+      "n_samples": 19,
+      "alpha": 100.0,
+      "r2_in_sample": 0.05514,
+      "r2_loo_cv": -0.2913,
+      "pearson_r_loo": -0.060724,
+      "unit_weights": [
+        -0.007931,
+        -0.010004,
+        0.66531,
+        0.733836,
+        -0.104892,
+        -0.087136,
+        -0.00899,
+        0.003015
+      ]
+    },
+    "ko_first_touch_pct": {
+      "n_samples": 19,
+      "alpha": 100.0,
+      "r2_in_sample": 0.376127,
+      "r2_loo_cv": -0.527169,
+      "pearson_r_loo": 0.239272,
+      "unit_weights": [
+        0.025411,
+        0.062147,
+        -0.312674,
+        -0.088223,
+        -0.732981,
+        -0.593832,
+        0.005796,
+        -0.003636
+      ]
+    },
+    "mean_boost": {
+      "n_samples": 19,
+      "alpha": 100.0,
+      "r2_in_sample": 0.175506,
+      "r2_loo_cv": -0.333026,
+      "pearson_r_loo": -0.262025,
+      "unit_weights": [
+        -0.029488,
+        -0.085091,
+        -0.334165,
+        -0.822213,
+        -0.386631,
+        -0.222332,
+        -0.071464,
+        -0.012948
+      ]
+    },
+    "demos_for_per_game": {
+      "n_samples": 19,
+      "alpha": 100.0,
+      "r2_in_sample": 0.174548,
+      "r2_loo_cv": -1.914665,
+      "pearson_r_loo": -0.209585,
+      "unit_weights": [
+        0.014605,
+        0.005999,
+        -0.146434,
+        -0.319993,
+        0.046951,
+        -0.931627,
+        0.075712,
+        0.00679
+      ]
+    },
+    "slow_roller_goals_conceded": {
+      "n_samples": 19,
+      "alpha": 100.0,
+      "r2_in_sample": 0.209839,
+      "r2_loo_cv": -1.205902,
+      "pearson_r_loo": -0.442051,
+      "unit_weights": [
+        -0.005686,
+        -0.007677,
+        0.551311,
+        0.78822,
+        0.144631,
+        -0.224145,
+        0.057969,
+        0.012432
+      ]
+    },
+    "1v1_chronos_wr": {
+      "n_samples": 29,
+      "alpha": 100.0,
+      "r2_in_sample": 0.187289,
+      "r2_loo_cv": -0.307998,
+      "pearson_r_loo": 0.088668,
+      "unit_weights": [
+        0.014144,
+        0.02362,
+        0.150798,
+        0.454183,
+        -0.218694,
+        -0.84978,
+        -0.016135,
+        -0.002668
+      ]
+    },
+    "1v1_ripple_wr": {
+      "n_samples": 28,
+      "alpha": 100.0,
+      "r2_in_sample": 0.354422,
+      "r2_loo_cv": -0.685809,
+      "pearson_r_loo": 0.028491,
+      "unit_weights": [
+        0.021096,
+        0.056112,
+        0.467222,
+        0.729928,
+        0.424411,
+        -0.253064,
+        0.033866,
+        0.00156
+      ]
+    },
+    "1v1_elo": {
+      "n_samples": 34,
+      "alpha": 0.5,
+      "r2_in_sample": 0.935988,
+      "r2_loo_cv": 0.225045,
+      "pearson_r_loo": 0.688795,
+      "unit_weights": [
+        0.017067,
+        0.014757,
+        -0.393797,
+        0.734954,
+        0.543043,
+        -0.096729,
+        -0.001524,
+        -0.001812
+      ]
+    },
+    "2v2_elo": {
+      "n_samples": 24,
+      "alpha": 100.0,
+      "r2_in_sample": 0.231941,
+      "r2_loo_cv": -0.31466,
+      "pearson_r_loo": 0.11359,
+      "unit_weights": [
+        0.035311,
+        0.073885,
+        0.555648,
+        0.114562,
+        -0.566998,
+        -0.591305,
+        0.016543,
+        -0.004806
+      ]
+    },
+    "3v3_elo": {
+      "n_samples": 24,
+      "alpha": 100.0,
+      "r2_in_sample": 0.277972,
+      "r2_loo_cv": -0.024161,
+      "pearson_r_loo": 0.336126,
+      "unit_weights": [
+        0.01094,
+        0.024344,
+        -0.304713,
+        -0.84523,
+        -0.229603,
+        -0.373197,
+        0.000179,
+        -0.005505
+      ]
+    }
+  },
+  "evaluations": {
+    "ctrl_baselines": {
+      "1v1_ripple": {
+        "mode": "1v1",
+        "opp": "external_ripple",
+        "games": 16,
+        "wins": 15,
+        "draws": 0,
+        "losses": 1,
+        "winrate": 0.9375,
+        "se": 0.0605,
+        "ci95": [
+          0.8189,
+          1.0
+        ],
+        "p_value_one_sided": 0.000233,
+        "goals_for": 239,
+        "goals_against": 78,
+        "ko_for": 0,
+        "ko_against": 72,
+        "open_for": 239,
+        "open_against": 6,
+        "open_play_gd_per_game": 14.5625,
+        "pair_op_gd_mean": 29.125,
+        "pair_op_gd_se": 1.6737,
+        "slow_roller_goals_conceded": 1,
+        "behavioral_cand": {
+          "air_time_pct": 7.01,
+          "high_air_pct": 2.0,
+          "aerial_touch_pct": 6.46,
+          "mean_boost": 26.59,
+          "zero_boost_pct": 28.98,
+          "boost_burned_per_min": 620.2,
+          "demos_for_per_game": 0.0,
+          "demos_against_per_game": 2.0,
+          "goals_conceded_within_5s_of_demo": 4,
+          "mean_shot_speed_kph": 101.3,
+          "p90_shot_speed_kph": 116.3,
+          "shots_on_target_per_game": 16.25,
+          "slow_roller_goals_conceded": 1,
+          "ko_first_touch_pct": 77.7,
+          "ko_time_to_ball_s": 2.428,
+          "supersonic_pct": 20.34,
+          "double_commit_pct": 0.0
+        }
+      },
+      "2v2_chronos": {
+        "mode": "2v2",
+        "opp": "external_chronos",
+        "games": 16,
+        "wins": 5,
+        "draws": 4,
+        "losses": 7,
+        "winrate": 0.4375,
+        "se": 0.124,
+        "ci95": [
+          0.1944,
+          0.6806
+        ],
+        "p_value_one_sided": 0.691462,
+        "goals_for": 44,
+        "goals_against": 52,
+        "ko_for": 0,
+        "ko_against": 0,
+        "open_for": 44,
+        "open_against": 52,
+        "open_play_gd_per_game": -0.5,
+        "pair_op_gd_mean": -1.0,
+        "pair_op_gd_se": 0.866,
+        "slow_roller_goals_conceded": 2,
+        "behavioral_cand": {
+          "air_time_pct": 11.61,
+          "high_air_pct": 5.2,
+          "aerial_touch_pct": 42.88,
+          "mean_boost": 44.34,
+          "zero_boost_pct": 10.51,
+          "boost_burned_per_min": 382.6,
+          "demos_for_per_game": 1.625,
+          "demos_against_per_game": 1.25,
+          "goals_conceded_within_5s_of_demo": 4,
+          "mean_shot_speed_kph": 81.2,
+          "p90_shot_speed_kph": 102.7,
+          "shots_on_target_per_game": 9.44,
+          "slow_roller_goals_conceded": 2,
+          "ko_first_touch_pct": 0.0,
+          "ko_time_to_ball_s": 0.0,
+          "supersonic_pct": 11.31,
+          "double_commit_pct": 2.14
+        }
+      }
+    },
+    "jump_6b_050_evals": {
+      "1v1_ripple": {
+        "mode": "1v1",
+        "opp": "external_ripple",
+        "games": 16,
+        "wins": 7,
+        "draws": 2,
+        "losses": 7,
+        "winrate": 0.5,
+        "se": 0.125,
+        "ci95": [
+          0.255,
+          0.745
+        ],
+        "p_value_one_sided": 0.5,
+        "goals_for": 87,
+        "goals_against": 89,
+        "ko_for": 0,
+        "ko_against": 50,
+        "open_for": 87,
+        "open_against": 39,
+        "open_play_gd_per_game": 3.0,
+        "pair_op_gd_mean": 6.0,
+        "pair_op_gd_se": 1.2392,
+        "slow_roller_goals_conceded": 1,
+        "behavioral_cand": {
+          "air_time_pct": 11.97,
+          "high_air_pct": 3.57,
+          "aerial_touch_pct": 19.86,
+          "mean_boost": 36.89,
+          "zero_boost_pct": 25.82,
+          "boost_burned_per_min": 493.1,
+          "demos_for_per_game": 0.0,
+          "demos_against_per_game": 5.25,
+          "goals_conceded_within_5s_of_demo": 9,
+          "mean_shot_speed_kph": 92.5,
+          "p90_shot_speed_kph": 118.8,
+          "shots_on_target_per_game": 8.31,
+          "slow_roller_goals_conceded": 1,
+          "ko_first_touch_pct": 73.8,
+          "ko_time_to_ball_s": 2.441,
+          "supersonic_pct": 13.94,
+          "double_commit_pct": 0.0
+        }
+      },
+      "2v2_chronos": {
+        "mode": "2v2",
+        "opp": "external_chronos",
+        "games": 16,
+        "wins": 5,
+        "draws": 3,
+        "losses": 8,
+        "winrate": 0.4062,
+        "se": 0.1228,
+        "ci95": [
+          0.1656,
+          0.6469
+        ],
+        "p_value_one_sided": 0.773373,
+        "goals_for": 36,
+        "goals_against": 41,
+        "ko_for": 7,
+        "ko_against": 0,
+        "open_for": 29,
+        "open_against": 41,
+        "open_play_gd_per_game": -0.75,
+        "pair_op_gd_mean": -1.5,
+        "pair_op_gd_se": 0.9449,
+        "slow_roller_goals_conceded": 9,
+        "behavioral_cand": {
+          "air_time_pct": 12.74,
+          "high_air_pct": 5.51,
+          "aerial_touch_pct": 38.33,
+          "mean_boost": 39.35,
+          "zero_boost_pct": 16.48,
+          "boost_burned_per_min": 362.3,
+          "demos_for_per_game": 1.875,
+          "demos_against_per_game": 0.25,
+          "goals_conceded_within_5s_of_demo": 0,
+          "mean_shot_speed_kph": 82.8,
+          "p90_shot_speed_kph": 105.6,
+          "shots_on_target_per_game": 9.06,
+          "slow_roller_goals_conceded": 9,
+          "ko_first_touch_pct": 0.0,
+          "ko_time_to_ball_s": 0.0,
+          "supersonic_pct": 11.36,
+          "double_commit_pct": 3.0
+        }
+      },
+      "2v2_h2h_vs_ctrl": {
+        "mode": "2v2",
+        "temp": 0.0,
+        "opp": "t2_27_ctrl",
+        "games": 30,
+        "wins": 15,
+        "draws": 7,
+        "losses": 8,
+        "points": 18.5,
+        "winrate": 0.6167,
+        "win_rate": 0.6167,
+        "se": 0.0888,
+        "ci95_lo": 0.4427,
+        "ci95_hi": 0.7907,
+        "ci95": [
+          0.4427,
+          0.7907
+        ],
+        "p_value_one_sided": 0.100621,
+        "goals_for": 60,
+        "goals_against": 48,
+        "goals_a": 60,
+        "goals_b": 48,
+        "ko_for": 0,
+        "open_for": 60,
+        "ko_against": 0,
+        "open_against": 48,
+        "ko_goals_a": 0,
+        "ko_goals_b": 0,
+        "open_goals_a": 60,
+        "open_goals_b": 48,
+        "kickoff_goals_for": 0,
+        "open_play_goals_for": 60,
+        "kickoff_goals_against": 0,
+        "open_play_goals_against": 48,
+        "pair_op_gd_list": [
+          1,
+          1,
+          4,
+          0,
+          3,
+          -2,
+          3,
+          0,
+          3,
+          3,
+          0,
+          2,
+          -1,
+          1,
+          -6
+        ],
+        "pair_op_gd_mean": 0.8,
+        "pair_op_gd_se": 0.6561,
+        "pair_op_gd_ci95_lo": -0.486,
+        "pair_op_gd_ci95_hi": 2.086
+      }
+    },
+    "gs_1v1_chronos": {
+      "gs_highair": {
+        "mode": "1v1",
+        "opp": "external_chronos",
+        "games": 16,
+        "wins": 0,
+        "draws": 0,
+        "losses": 16,
+        "winrate": 0.0,
+        "se": 0.0025,
+        "ci95": [
+          0.0,
+          0.0049
+        ],
+        "p_value_one_sided": 0.999968,
+        "goals_for": 0,
+        "goals_against": 206,
+        "ko_for": 0,
+        "ko_against": 0,
+        "open_for": 0,
+        "open_against": 206,
+        "open_play_gd_per_game": -12.875,
+        "pair_op_gd_mean": -25.75,
+        "pair_op_gd_se": 1.3595,
+        "slow_roller_goals_conceded": 21,
+        "behavioral_cand": {
+          "air_time_pct": 9.5,
+          "high_air_pct": 5.6,
+          "aerial_touch_pct": 41.83,
+          "mean_boost": 24.37,
+          "zero_boost_pct": 14.11,
+          "boost_burned_per_min": 420.0,
+          "demos_for_per_game": 0.0,
+          "demos_against_per_game": 1.438,
+          "goals_conceded_within_5s_of_demo": 23,
+          "mean_shot_speed_kph": 0.0,
+          "p90_shot_speed_kph": 0.0,
+          "shots_on_target_per_game": 0.0,
+          "slow_roller_goals_conceded": 21,
+          "ko_first_touch_pct": 19.2,
+          "ko_time_to_ball_s": 2.933,
+          "supersonic_pct": 1.06,
+          "double_commit_pct": 0.0
+        }
+      },
+      "gs_speedflip": {
+        "mode": "1v1",
+        "opp": "external_chronos",
+        "games": 16,
+        "wins": 0,
+        "draws": 0,
+        "losses": 16,
+        "winrate": 0.0,
+        "se": 0.0025,
+        "ci95": [
+          0.0,
+          0.0049
+        ],
+        "p_value_one_sided": 0.999968,
+        "goals_for": 30,
+        "goals_against": 189,
+        "ko_for": 0,
+        "ko_against": 0,
+        "open_for": 30,
+        "open_against": 189,
+        "open_play_gd_per_game": -9.9375,
+        "pair_op_gd_mean": -19.875,
+        "pair_op_gd_se": 1.2598,
+        "slow_roller_goals_conceded": 0,
+        "behavioral_cand": {
+          "air_time_pct": 13.71,
+          "high_air_pct": 3.73,
+          "aerial_touch_pct": 19.43,
+          "mean_boost": 16.59,
+          "zero_boost_pct": 50.73,
+          "boost_burned_per_min": 394.4,
+          "demos_for_per_game": 0.0,
+          "demos_against_per_game": 0.0,
+          "goals_conceded_within_5s_of_demo": 0,
+          "mean_shot_speed_kph": 58.7,
+          "p90_shot_speed_kph": 80.5,
+          "shots_on_target_per_game": 5.0,
+          "slow_roller_goals_conceded": 0,
+          "ko_first_touch_pct": 36.9,
+          "ko_time_to_ball_s": 2.133,
+          "supersonic_pct": 5.86,
+          "double_commit_pct": 0.0
+        }
+      },
+      "gs_inoc_contrast": {
+        "mode": "1v1",
+        "opp": "external_chronos",
+        "games": 16,
+        "wins": 8,
+        "draws": 1,
+        "losses": 7,
+        "winrate": 0.5312,
+        "se": 0.1248,
+        "ci95": [
+          0.2867,
+          0.7758
+        ],
+        "p_value_one_sided": 0.401294,
+        "goals_for": 75,
+        "goals_against": 76,
+        "ko_for": 0,
+        "ko_against": 0,
+        "open_for": 75,
+        "open_against": 76,
+        "open_play_gd_per_game": -0.0625,
+        "pair_op_gd_mean": -0.125,
+        "pair_op_gd_se": 1.5748,
+        "slow_roller_goals_conceded": 20,
+        "behavioral_cand": {
+          "air_time_pct": 13.45,
+          "high_air_pct": 4.34,
+          "aerial_touch_pct": 17.86,
+          "mean_boost": 46.75,
+          "zero_boost_pct": 11.4,
+          "boost_burned_per_min": 571.3,
+          "demos_for_per_game": 1.938,
+          "demos_against_per_game": 0.0,
+          "goals_conceded_within_5s_of_demo": 0,
+          "mean_shot_speed_kph": 85.4,
+          "p90_shot_speed_kph": 109.5,
+          "shots_on_target_per_game": 9.94,
+          "slow_roller_goals_conceded": 20,
+          "ko_first_touch_pct": 38.0,
+          "ko_time_to_ball_s": 2.133,
+          "supersonic_pct": 16.24,
+          "double_commit_pct": 0.0
+        }
+      }
+    }
+  },
+  "outputs": {
+    "plot": "C:\\Users\\jneve\\Desktop\\Projects\\agudo2\\interp\\outputs\\07_gram_schmidt_orthogonal_basis.png",
+    "gs_ckpts_dir": "C:\\Users\\jneve\\Desktop\\Projects\\agudo2\\interp\\outputs\\gs_ckpts"
+  }
+}

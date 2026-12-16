@@ -1,0 +1,2260 @@
+{
+  "model_names": [
+    "t2_27_ctrl",
+    "t2_26_inoc",
+    "gen5_core_1b"
+  ],
+  "n_states": 1800,
+  "n_1v1": 900,
+  "n_2v2": 900,
+  "positive_rates": {
+    "first_to_ball": 0.388333,
+    "aerial_ball": 0.411111,
+    "ego_airborne": 0.060556,
+    "ball_moving_to_own_goal": 0.348889,
+    "slow_roller_danger": 0.004444,
+    "demo_risk": 0.035
+  },
+  "results_by_model": {
+    "t2_27_ctrl": {
+      "blocks.0": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.979642,
+            "pearson_r": 0.989769,
+            "alpha": 10.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.950398,
+            "pearson_r": 0.975045,
+            "alpha": 10.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.989107,
+            "pearson_r": 0.994549,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.758684,
+            "pearson_r": 0.872955,
+            "alpha": 10.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.97791,
+            "pearson_r": 0.988898,
+            "alpha": 10.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.727872,
+            "pearson_r": 0.85335,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.976691,
+            "pearson_r": 0.988277,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.828357,
+            "balanced_acc": 0.747163,
+            "accuracy": 0.755556,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.993942,
+            "balanced_acc": 0.955444,
+            "accuracy": 0.958333,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.988981,
+            "balanced_acc": 0.931648,
+            "accuracy": 0.968333,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.987753,
+            "balanced_acc": 0.94355,
+            "accuracy": 0.943333,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.957171,
+            "balanced_acc": 0.559431,
+            "accuracy": 0.99,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.924263,
+            "balanced_acc": 0.82478,
+            "accuracy": 0.912778,
+            "pos_rate": 0.035,
+            "alpha": 100.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.997079,
+            "pearson_r": 0.998539,
+            "alpha": 1.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.996135,
+            "pearson_r": 0.998067,
+            "alpha": 10.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.995453,
+            "pearson_r": 0.997728,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.846718,
+            "pearson_r": 0.920173,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.989823,
+            "pearson_r": 0.994901,
+            "alpha": 10.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.906839,
+            "pearson_r": 0.952596,
+            "alpha": 10.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.997209,
+            "pearson_r": 0.998604,
+            "alpha": 1.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.86993,
+            "balanced_acc": 0.78495,
+            "accuracy": 0.783889,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.998463,
+            "balanced_acc": 0.976504,
+            "accuracy": 0.978333,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.995844,
+            "balanced_acc": 0.921283,
+            "accuracy": 0.981111,
+            "pos_rate": 0.060556,
+            "alpha": 100.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.999207,
+            "balanced_acc": 0.985639,
+            "accuracy": 0.986111,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.981585,
+            "balanced_acc": 0.562221,
+            "accuracy": 0.995556,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.886833,
+            "balanced_acc": 0.771239,
+            "accuracy": 0.912778,
+            "pos_rate": 0.035,
+            "alpha": 1000.0
+          }
+        }
+      },
+      "blocks.1": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.932246,
+            "pearson_r": 0.965568,
+            "alpha": 100.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.93149,
+            "pearson_r": 0.965153,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.956373,
+            "pearson_r": 0.978039,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.708739,
+            "pearson_r": 0.842116,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.951613,
+            "pearson_r": 0.975555,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.740791,
+            "pearson_r": 0.862566,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.936844,
+            "pearson_r": 0.96807,
+            "alpha": 100.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.854624,
+            "balanced_acc": 0.758973,
+            "accuracy": 0.757222,
+            "pos_rate": 0.388333,
+            "alpha": 1000.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.989361,
+            "balanced_acc": 0.940999,
+            "accuracy": 0.944444,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.990055,
+            "balanced_acc": 0.929874,
+            "accuracy": 0.965,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.983087,
+            "balanced_acc": 0.925947,
+            "accuracy": 0.926667,
+            "pos_rate": 0.348889,
+            "alpha": 1000.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.982561,
+            "balanced_acc": 0.499721,
+            "accuracy": 0.995,
+            "pos_rate": 0.004444,
+            "alpha": 10.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.937477,
+            "balanced_acc": 0.718357,
+            "accuracy": 0.958333,
+            "pos_rate": 0.035,
+            "alpha": 100.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.977606,
+            "pearson_r": 0.988749,
+            "alpha": 10.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.988077,
+            "pearson_r": 0.994024,
+            "alpha": 10.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.983661,
+            "pearson_r": 0.991809,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.828007,
+            "pearson_r": 0.910164,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.957155,
+            "pearson_r": 0.978389,
+            "alpha": 10.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.923308,
+            "pearson_r": 0.960902,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.990309,
+            "pearson_r": 0.995145,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.907001,
+            "balanced_acc": 0.808701,
+            "accuracy": 0.811667,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.996577,
+            "balanced_acc": 0.967874,
+            "accuracy": 0.968889,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.987576,
+            "balanced_acc": 0.912852,
+            "accuracy": 0.973333,
+            "pos_rate": 0.060556,
+            "alpha": 100.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.998226,
+            "balanced_acc": 0.977875,
+            "accuracy": 0.978889,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.976911,
+            "balanced_acc": 0.562221,
+            "accuracy": 0.995556,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.912392,
+            "balanced_acc": 0.780451,
+            "accuracy": 0.930556,
+            "pos_rate": 0.035,
+            "alpha": 1000.0
+          }
+        }
+      },
+      "blocks.2": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.857011,
+            "pearson_r": 0.925752,
+            "alpha": 100.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.904104,
+            "pearson_r": 0.950926,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.907899,
+            "pearson_r": 0.952859,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.613324,
+            "pearson_r": 0.785693,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.905214,
+            "pearson_r": 0.951446,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.712805,
+            "pearson_r": 0.846833,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.850212,
+            "pearson_r": 0.922149,
+            "alpha": 100.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.849085,
+            "balanced_acc": 0.758744,
+            "accuracy": 0.763333,
+            "pos_rate": 0.388333,
+            "alpha": 1000.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.973893,
+            "balanced_acc": 0.916101,
+            "accuracy": 0.919444,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.983843,
+            "balanced_acc": 0.908425,
+            "accuracy": 0.948889,
+            "pos_rate": 0.060556,
+            "alpha": 10000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.975517,
+            "balanced_acc": 0.917787,
+            "accuracy": 0.922778,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.955008,
+            "balanced_acc": 0.5,
+            "accuracy": 0.995556,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.912109,
+            "balanced_acc": 0.654289,
+            "accuracy": 0.952778,
+            "pos_rate": 0.035,
+            "alpha": 100.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.920605,
+            "pearson_r": 0.959855,
+            "alpha": 10.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.968659,
+            "pearson_r": 0.984248,
+            "alpha": 10.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.949654,
+            "pearson_r": 0.974597,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.803624,
+            "pearson_r": 0.896774,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.890595,
+            "pearson_r": 0.943856,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.908412,
+            "pearson_r": 0.95315,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.98119,
+            "pearson_r": 0.990551,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.8984,
+            "balanced_acc": 0.813901,
+            "accuracy": 0.816111,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.989867,
+            "balanced_acc": 0.953965,
+            "accuracy": 0.956111,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.970074,
+            "balanced_acc": 0.904877,
+            "accuracy": 0.942222,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.996863,
+            "balanced_acc": 0.974577,
+            "accuracy": 0.975556,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.975028,
+            "balanced_acc": 0.499163,
+            "accuracy": 0.993889,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.917117,
+            "balanced_acc": 0.8145,
+            "accuracy": 0.937222,
+            "pos_rate": 0.035,
+            "alpha": 10000.0
+          }
+        }
+      },
+      "pool_norm": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.307942,
+            "pearson_r": 0.5597,
+            "alpha": 1000.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.600644,
+            "pearson_r": 0.776668,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.494454,
+            "pearson_r": 0.707271,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.210077,
+            "pearson_r": 0.4612,
+            "alpha": 1000.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.503229,
+            "pearson_r": 0.711719,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.444828,
+            "pearson_r": 0.670869,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.125405,
+            "pearson_r": 0.354195,
+            "alpha": 1000.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.744189,
+            "balanced_acc": 0.676601,
+            "accuracy": 0.677222,
+            "pos_rate": 0.388333,
+            "alpha": 1000.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.850572,
+            "balanced_acc": 0.778863,
+            "accuracy": 0.772222,
+            "pos_rate": 0.411111,
+            "alpha": 1000.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.96588,
+            "balanced_acc": 0.90371,
+            "accuracy": 0.907778,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.862907,
+            "balanced_acc": 0.794507,
+            "accuracy": 0.798333,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.669294,
+            "balanced_acc": 0.541016,
+            "accuracy": 0.953333,
+            "pos_rate": 0.004444,
+            "alpha": 100.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.753964,
+            "balanced_acc": 0.690065,
+            "accuracy": 0.859444,
+            "pos_rate": 0.035,
+            "alpha": 1000.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.848536,
+            "pearson_r": 0.921516,
+            "alpha": 100.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.824815,
+            "pearson_r": 0.908241,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.441112,
+            "pearson_r": 0.665158,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.380454,
+            "pearson_r": 0.618683,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.538079,
+            "pearson_r": 0.733543,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.690904,
+            "pearson_r": 0.831219,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.964826,
+            "pearson_r": 0.982256,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.764761,
+            "balanced_acc": 0.693359,
+            "accuracy": 0.693889,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.969388,
+            "balanced_acc": 0.912086,
+            "accuracy": 0.911111,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.883626,
+            "balanced_acc": 0.787738,
+            "accuracy": 0.818889,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.983231,
+            "balanced_acc": 0.931208,
+            "accuracy": 0.931111,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.944196,
+            "balanced_acc": 0.683315,
+            "accuracy": 0.988889,
+            "pos_rate": 0.004444,
+            "alpha": 100.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.824922,
+            "balanced_acc": 0.710132,
+            "accuracy": 0.853889,
+            "pos_rate": 0.035,
+            "alpha": 1000.0
+          }
+        }
+      }
+    },
+    "t2_26_inoc": {
+      "blocks.0": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.979607,
+            "pearson_r": 0.989752,
+            "alpha": 10.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.951347,
+            "pearson_r": 0.975518,
+            "alpha": 10.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.989437,
+            "pearson_r": 0.994719,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.766271,
+            "pearson_r": 0.877111,
+            "alpha": 10.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.977238,
+            "pearson_r": 0.988558,
+            "alpha": 10.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.724897,
+            "pearson_r": 0.851625,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.977675,
+            "pearson_r": 0.988775,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.827037,
+            "balanced_acc": 0.73288,
+            "accuracy": 0.74,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.993644,
+            "balanced_acc": 0.954972,
+            "accuracy": 0.957778,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.988683,
+            "balanced_acc": 0.928987,
+            "accuracy": 0.963333,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.987192,
+            "balanced_acc": 0.944944,
+            "accuracy": 0.946111,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.956194,
+            "balanced_acc": 0.558873,
+            "accuracy": 0.988889,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.926237,
+            "balanced_acc": 0.805453,
+            "accuracy": 0.905,
+            "pos_rate": 0.035,
+            "alpha": 100.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.996897,
+            "pearson_r": 0.998447,
+            "alpha": 1.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.996177,
+            "pearson_r": 0.998094,
+            "alpha": 1.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.995511,
+            "pearson_r": 0.997756,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.846566,
+            "pearson_r": 0.920091,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.989259,
+            "pearson_r": 0.994619,
+            "alpha": 10.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.906516,
+            "pearson_r": 0.952395,
+            "alpha": 10.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.997194,
+            "pearson_r": 0.998596,
+            "alpha": 1.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.872352,
+            "balanced_acc": 0.780839,
+            "accuracy": 0.783333,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.998335,
+            "balanced_acc": 0.974006,
+            "accuracy": 0.976111,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.995361,
+            "balanced_acc": 0.930458,
+            "accuracy": 0.982222,
+            "pos_rate": 0.060556,
+            "alpha": 100.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.99923,
+            "balanced_acc": 0.986378,
+            "accuracy": 0.986111,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.982213,
+            "balanced_acc": 0.624442,
+            "accuracy": 0.995556,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.895194,
+            "balanced_acc": 0.761576,
+            "accuracy": 0.908889,
+            "pos_rate": 0.035,
+            "alpha": 1000.0
+          }
+        }
+      },
+      "blocks.1": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.932864,
+            "pearson_r": 0.965925,
+            "alpha": 100.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.931404,
+            "pearson_r": 0.965113,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.957306,
+            "pearson_r": 0.978513,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.709292,
+            "pearson_r": 0.842384,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.948424,
+            "pearson_r": 0.973919,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.754648,
+            "pearson_r": 0.870036,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.936704,
+            "pearson_r": 0.967986,
+            "alpha": 100.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.850703,
+            "balanced_acc": 0.75702,
+            "accuracy": 0.756111,
+            "pos_rate": 0.388333,
+            "alpha": 1000.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.987629,
+            "balanced_acc": 0.935199,
+            "accuracy": 0.938333,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.990782,
+            "balanced_acc": 0.927357,
+            "accuracy": 0.968333,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.98372,
+            "balanced_acc": 0.927798,
+            "accuracy": 0.933889,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.961217,
+            "balanced_acc": 0.5,
+            "accuracy": 0.995556,
+            "pos_rate": 0.004444,
+            "alpha": 100.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.92408,
+            "balanced_acc": 0.686323,
+            "accuracy": 0.955556,
+            "pos_rate": 0.035,
+            "alpha": 100.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.976714,
+            "pearson_r": 0.988297,
+            "alpha": 10.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.988535,
+            "pearson_r": 0.994257,
+            "alpha": 10.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.985101,
+            "pearson_r": 0.992533,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.830127,
+            "pearson_r": 0.911313,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.958781,
+            "pearson_r": 0.979234,
+            "alpha": 10.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.921375,
+            "pearson_r": 0.959896,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.98904,
+            "pearson_r": 0.994512,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.907586,
+            "balanced_acc": 0.816671,
+            "accuracy": 0.823333,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.996178,
+            "balanced_acc": 0.964431,
+            "accuracy": 0.965556,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.984435,
+            "balanced_acc": 0.915521,
+            "accuracy": 0.962222,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.998423,
+            "balanced_acc": 0.976767,
+            "accuracy": 0.978889,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.975307,
+            "balanced_acc": 0.562221,
+            "accuracy": 0.995556,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.916148,
+            "balanced_acc": 0.762563,
+            "accuracy": 0.925556,
+            "pos_rate": 0.035,
+            "alpha": 1000.0
+          }
+        }
+      },
+      "blocks.2": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.852333,
+            "pearson_r": 0.923233,
+            "alpha": 100.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.905417,
+            "pearson_r": 0.95163,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.909757,
+            "pearson_r": 0.953819,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.613632,
+            "pearson_r": 0.785743,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.902647,
+            "pearson_r": 0.950088,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.715311,
+            "pearson_r": 0.848405,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.860259,
+            "pearson_r": 0.927715,
+            "alpha": 100.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.845881,
+            "balanced_acc": 0.751796,
+            "accuracy": 0.756111,
+            "pos_rate": 0.388333,
+            "alpha": 1000.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.970521,
+            "balanced_acc": 0.904972,
+            "accuracy": 0.907778,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.986914,
+            "balanced_acc": 0.906195,
+            "accuracy": 0.968889,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.974339,
+            "balanced_acc": 0.908032,
+            "accuracy": 0.910556,
+            "pos_rate": 0.348889,
+            "alpha": 1000.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.967076,
+            "balanced_acc": 0.5,
+            "accuracy": 0.995556,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.909221,
+            "balanced_acc": 0.626285,
+            "accuracy": 0.957778,
+            "pos_rate": 0.035,
+            "alpha": 100.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.926501,
+            "pearson_r": 0.962984,
+            "alpha": 10.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.969025,
+            "pearson_r": 0.984429,
+            "alpha": 10.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.944908,
+            "pearson_r": 0.972199,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.802404,
+            "pearson_r": 0.896196,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.882404,
+            "pearson_r": 0.939444,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.907933,
+            "pearson_r": 0.9529,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.982534,
+            "pearson_r": 0.99123,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.89523,
+            "balanced_acc": 0.79519,
+            "accuracy": 0.798333,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.990975,
+            "balanced_acc": 0.949643,
+            "accuracy": 0.952222,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.973074,
+            "balanced_acc": 0.896294,
+            "accuracy": 0.942222,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.997572,
+            "balanced_acc": 0.97327,
+            "accuracy": 0.977222,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.977051,
+            "balanced_acc": 0.499442,
+            "accuracy": 0.994444,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.911451,
+            "balanced_acc": 0.802698,
+            "accuracy": 0.914444,
+            "pos_rate": 0.035,
+            "alpha": 10000.0
+          }
+        }
+      },
+      "pool_norm": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.30892,
+            "pearson_r": 0.559585,
+            "alpha": 1000.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.602268,
+            "pearson_r": 0.777614,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.533904,
+            "pearson_r": 0.732961,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.22281,
+            "pearson_r": 0.477198,
+            "alpha": 1000.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.46912,
+            "pearson_r": 0.688408,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.462889,
+            "pearson_r": 0.684312,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.137203,
+            "pearson_r": 0.370463,
+            "alpha": 1000.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.747128,
+            "balanced_acc": 0.684844,
+            "accuracy": 0.686667,
+            "pos_rate": 0.388333,
+            "alpha": 1000.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.856276,
+            "balanced_acc": 0.788361,
+            "accuracy": 0.783889,
+            "pos_rate": 0.411111,
+            "alpha": 1000.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.964187,
+            "balanced_acc": 0.914955,
+            "accuracy": 0.912778,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.869012,
+            "balanced_acc": 0.789412,
+            "accuracy": 0.781111,
+            "pos_rate": 0.348889,
+            "alpha": 1000.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.649623,
+            "balanced_acc": 0.7274,
+            "accuracy": 0.952778,
+            "pos_rate": 0.004444,
+            "alpha": 1.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.777604,
+            "balanced_acc": 0.690065,
+            "accuracy": 0.859444,
+            "pos_rate": 0.035,
+            "alpha": 1000.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.824277,
+            "pearson_r": 0.908143,
+            "alpha": 100.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.817124,
+            "pearson_r": 0.903966,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.434399,
+            "pearson_r": 0.660829,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.346135,
+            "pearson_r": 0.59189,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.516672,
+            "pearson_r": 0.718823,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.667548,
+            "pearson_r": 0.81704,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.960413,
+            "pearson_r": 0.980027,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.76105,
+            "balanced_acc": 0.689486,
+            "accuracy": 0.697778,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.96246,
+            "balanced_acc": 0.895742,
+            "accuracy": 0.896667,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.884987,
+            "balanced_acc": 0.788777,
+            "accuracy": 0.812778,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.982826,
+            "balanced_acc": 0.930754,
+            "accuracy": 0.933889,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.907227,
+            "balanced_acc": 0.672991,
+            "accuracy": 0.968333,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.824456,
+            "balanced_acc": 0.73168,
+            "accuracy": 0.821667,
+            "pos_rate": 0.035,
+            "alpha": 1000.0
+          }
+        }
+      }
+    },
+    "gen5_core_1b": {
+      "blocks.0": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.986121,
+            "pearson_r": 0.993061,
+            "alpha": 1.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.951206,
+            "pearson_r": 0.975413,
+            "alpha": 10.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.993025,
+            "pearson_r": 0.996513,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.770486,
+            "pearson_r": 0.879063,
+            "alpha": 10.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.977113,
+            "pearson_r": 0.988498,
+            "alpha": 10.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.715506,
+            "pearson_r": 0.846038,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.976235,
+            "pearson_r": 0.988046,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.820889,
+            "balanced_acc": 0.733845,
+            "accuracy": 0.742778,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.9947,
+            "balanced_acc": 0.962213,
+            "accuracy": 0.962222,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.986578,
+            "balanced_acc": 0.914483,
+            "accuracy": 0.968333,
+            "pos_rate": 0.060556,
+            "alpha": 100.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.989541,
+            "balanced_acc": 0.941219,
+            "accuracy": 0.942222,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.956752,
+            "balanced_acc": 0.49721,
+            "accuracy": 0.99,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.914074,
+            "balanced_acc": 0.759232,
+            "accuracy": 0.933889,
+            "pos_rate": 0.035,
+            "alpha": 100.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.995745,
+            "pearson_r": 0.997873,
+            "alpha": 1.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.990284,
+            "pearson_r": 0.99515,
+            "alpha": 1.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.994228,
+            "pearson_r": 0.997113,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.830962,
+            "pearson_r": 0.911591,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.976277,
+            "pearson_r": 0.988083,
+            "alpha": 1.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.874983,
+            "pearson_r": 0.935729,
+            "alpha": 10.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.99573,
+            "pearson_r": 0.997866,
+            "alpha": 1.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.856462,
+            "balanced_acc": 0.767227,
+            "accuracy": 0.764444,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.998633,
+            "balanced_acc": 0.980291,
+            "accuracy": 0.981111,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.992236,
+            "balanced_acc": 0.934605,
+            "accuracy": 0.973889,
+            "pos_rate": 0.060556,
+            "alpha": 100.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.998465,
+            "balanced_acc": 0.979582,
+            "accuracy": 0.981111,
+            "pos_rate": 0.348889,
+            "alpha": 10.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.994141,
+            "balanced_acc": 0.5625,
+            "accuracy": 0.996111,
+            "pos_rate": 0.004444,
+            "alpha": 1.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.899224,
+            "balanced_acc": 0.77091,
+            "accuracy": 0.941667,
+            "pos_rate": 0.035,
+            "alpha": 1.0
+          }
+        }
+      },
+      "blocks.1": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.940172,
+            "pearson_r": 0.969737,
+            "alpha": 100.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.932011,
+            "pearson_r": 0.965434,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.971446,
+            "pearson_r": 0.985761,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.725623,
+            "pearson_r": 0.851917,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.950299,
+            "pearson_r": 0.974857,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.761371,
+            "pearson_r": 0.87333,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.937719,
+            "pearson_r": 0.968494,
+            "alpha": 100.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.838303,
+            "balanced_acc": 0.760528,
+            "accuracy": 0.759444,
+            "pos_rate": 0.388333,
+            "alpha": 1000.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.988245,
+            "balanced_acc": 0.940604,
+            "accuracy": 0.942778,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.985937,
+            "balanced_acc": 0.901169,
+            "accuracy": 0.959444,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.985127,
+            "balanced_acc": 0.932061,
+            "accuracy": 0.932222,
+            "pos_rate": 0.348889,
+            "alpha": 1000.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.96024,
+            "balanced_acc": 0.5,
+            "accuracy": 0.995556,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.893613,
+            "balanced_acc": 0.711284,
+            "accuracy": 0.959444,
+            "pos_rate": 0.035,
+            "alpha": 100.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.973868,
+            "pearson_r": 0.986866,
+            "alpha": 10.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.985657,
+            "pearson_r": 0.992817,
+            "alpha": 10.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.986959,
+            "pearson_r": 0.993463,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.823379,
+            "pearson_r": 0.90746,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.954369,
+            "pearson_r": 0.976959,
+            "alpha": 10.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.897059,
+            "pearson_r": 0.947601,
+            "alpha": 10.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.985435,
+            "pearson_r": 0.992695,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.889801,
+            "balanced_acc": 0.797541,
+            "accuracy": 0.798333,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.997802,
+            "balanced_acc": 0.975561,
+            "accuracy": 0.977222,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.989377,
+            "balanced_acc": 0.910335,
+            "accuracy": 0.976667,
+            "pos_rate": 0.060556,
+            "alpha": 100.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.998637,
+            "balanced_acc": 0.982454,
+            "accuracy": 0.983889,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.992676,
+            "balanced_acc": 0.624721,
+            "accuracy": 0.996111,
+            "pos_rate": 0.004444,
+            "alpha": 1.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.884265,
+            "balanced_acc": 0.800025,
+            "accuracy": 0.865,
+            "pos_rate": 0.035,
+            "alpha": 10000.0
+          }
+        }
+      },
+      "blocks.2": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.848526,
+            "pearson_r": 0.921166,
+            "alpha": 100.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.899228,
+            "pearson_r": 0.948466,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.909991,
+            "pearson_r": 0.953948,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.628386,
+            "pearson_r": 0.794478,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.911522,
+            "pearson_r": 0.954739,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.715731,
+            "pearson_r": 0.848605,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.869292,
+            "pearson_r": 0.932407,
+            "alpha": 100.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.832645,
+            "balanced_acc": 0.746267,
+            "accuracy": 0.752222,
+            "pos_rate": 0.388333,
+            "alpha": 1000.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.96921,
+            "balanced_acc": 0.902422,
+            "accuracy": 0.903333,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.981641,
+            "balanced_acc": 0.88489,
+            "accuracy": 0.961111,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.976684,
+            "balanced_acc": 0.911727,
+            "accuracy": 0.910556,
+            "pos_rate": 0.348889,
+            "alpha": 1000.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.982422,
+            "balanced_acc": 0.5,
+            "accuracy": 0.995556,
+            "pos_rate": 0.004444,
+            "alpha": 100.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.869553,
+            "balanced_acc": 0.686035,
+            "accuracy": 0.955,
+            "pos_rate": 0.035,
+            "alpha": 100.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.944125,
+            "pearson_r": 0.971734,
+            "alpha": 10.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.972533,
+            "pearson_r": 0.986188,
+            "alpha": 10.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.973235,
+            "pearson_r": 0.986542,
+            "alpha": 10.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.802759,
+            "pearson_r": 0.896153,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.930109,
+            "pearson_r": 0.964538,
+            "alpha": 10.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.903449,
+            "pearson_r": 0.950945,
+            "alpha": 10.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.969469,
+            "pearson_r": 0.984657,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.898751,
+            "balanced_acc": 0.813424,
+            "accuracy": 0.82,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.994661,
+            "balanced_acc": 0.965375,
+            "accuracy": 0.966667,
+            "pos_rate": 0.411111,
+            "alpha": 10.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.981923,
+            "balanced_acc": 0.914483,
+            "accuracy": 0.968333,
+            "pos_rate": 0.060556,
+            "alpha": 100.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.997056,
+            "balanced_acc": 0.974832,
+            "accuracy": 0.974444,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.978864,
+            "balanced_acc": 0.5625,
+            "accuracy": 0.996111,
+            "pos_rate": 0.004444,
+            "alpha": 10.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.90309,
+            "balanced_acc": 0.77198,
+            "accuracy": 0.899444,
+            "pos_rate": 0.035,
+            "alpha": 10000.0
+          }
+        }
+      },
+      "pool_norm": {
+        "actor": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.412109,
+            "pearson_r": 0.646034,
+            "alpha": 100.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.693499,
+            "pearson_r": 0.833374,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.610607,
+            "pearson_r": 0.782312,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.259243,
+            "pearson_r": 0.513228,
+            "alpha": 1000.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.52606,
+            "pearson_r": 0.72729,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.484742,
+            "pearson_r": 0.699863,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.281656,
+            "pearson_r": 0.546039,
+            "alpha": 100.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.757313,
+            "balanced_acc": 0.689204,
+            "accuracy": 0.689444,
+            "pos_rate": 0.388333,
+            "alpha": 1000.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.873804,
+            "balanced_acc": 0.80399,
+            "accuracy": 0.802778,
+            "pos_rate": 0.411111,
+            "alpha": 100.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.954893,
+            "balanced_acc": 0.874118,
+            "accuracy": 0.900556,
+            "pos_rate": 0.060556,
+            "alpha": 10000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.885356,
+            "balanced_acc": 0.809746,
+            "accuracy": 0.802778,
+            "pos_rate": 0.348889,
+            "alpha": 1000.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.495884,
+            "balanced_acc": 0.489676,
+            "accuracy": 0.975,
+            "pos_rate": 0.004444,
+            "alpha": 1.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.718252,
+            "balanced_acc": 0.654001,
+            "accuracy": 0.848889,
+            "pos_rate": 0.035,
+            "alpha": 1000.0
+          }
+        },
+        "critic": {
+          "ball_height_z": {
+            "kind": "regression",
+            "r2_cv": 0.576545,
+            "pearson_r": 0.759886,
+            "alpha": 100.0
+          },
+          "ball_speed": {
+            "kind": "regression",
+            "r2_cv": 0.816947,
+            "pearson_r": 0.903852,
+            "alpha": 100.0
+          },
+          "ego_boost": {
+            "kind": "regression",
+            "r2_cv": 0.470146,
+            "pearson_r": 0.686297,
+            "alpha": 100.0
+          },
+          "boost_diff": {
+            "kind": "regression",
+            "r2_cv": 0.388222,
+            "pearson_r": 0.62521,
+            "alpha": 100.0
+          },
+          "ego_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.545134,
+            "pearson_r": 0.738599,
+            "alpha": 100.0
+          },
+          "opp_dist_to_ball": {
+            "kind": "regression",
+            "r2_cv": 0.663248,
+            "pearson_r": 0.814644,
+            "alpha": 100.0
+          },
+          "ball_dist_to_own_goal": {
+            "kind": "regression",
+            "r2_cv": 0.715442,
+            "pearson_r": 0.848658,
+            "alpha": 10.0
+          },
+          "first_to_ball": {
+            "kind": "binary",
+            "auroc": 0.77642,
+            "balanced_acc": 0.704746,
+            "accuracy": 0.713889,
+            "pos_rate": 0.388333,
+            "alpha": 100.0
+          },
+          "aerial_ball": {
+            "kind": "binary",
+            "auroc": 0.946479,
+            "balanced_acc": 0.883593,
+            "accuracy": 0.885,
+            "pos_rate": 0.411111,
+            "alpha": 10.0
+          },
+          "ego_airborne": {
+            "kind": "binary",
+            "auroc": 0.882828,
+            "balanced_acc": 0.758264,
+            "accuracy": 0.868333,
+            "pos_rate": 0.060556,
+            "alpha": 1000.0
+          },
+          "ball_moving_to_own_goal": {
+            "kind": "binary",
+            "auroc": 0.977427,
+            "balanced_acc": 0.922021,
+            "accuracy": 0.917222,
+            "pos_rate": 0.348889,
+            "alpha": 100.0
+          },
+          "slow_roller_danger": {
+            "kind": "binary",
+            "auroc": 0.96024,
+            "balanced_acc": 0.794085,
+            "accuracy": 0.961667,
+            "pos_rate": 0.004444,
+            "alpha": 1000.0
+          },
+          "demo_risk": {
+            "kind": "binary",
+            "auroc": 0.883104,
+            "balanced_acc": 0.790238,
+            "accuracy": 0.846111,
+            "pos_rate": 0.035,
+            "alpha": 1000.0
+          }
+        }
+      }
+    }
+  },
+  "wall_seconds": 82.25,
+  "plot": "C:\\Users\\jneve\\Desktop\\Projects\\agudo2\\interp\\outputs\\05_actor_vs_critic_probes.png"
+}

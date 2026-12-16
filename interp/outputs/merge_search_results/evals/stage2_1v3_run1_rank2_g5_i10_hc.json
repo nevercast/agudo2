@@ -1,0 +1,71 @@
+{
+  "bundle": "interp/outputs/merge_search_run1_linear_5g/bundles/cand_rank2_g5_i10",
+  "match_seconds": 180.0,
+  "seed_pairs": 8,
+  "nexto_hardcoded_kickoffs": true,
+  "matchups": {
+    "1v3_vs_nexto": {
+      "games": 16,
+      "wins": 0,
+      "draws": 1,
+      "losses": 15,
+      "winrate": 0.03125,
+      "winrate_se": 0.04349815908460954,
+      "winrate_ci95": [
+        0.0,
+        0.1165063918058347
+      ],
+      "agudo_goals": 11,
+      "opp_goals": 74,
+      "agudo_ko_goals": 0,
+      "opp_ko_goals": 21,
+      "agudo_op_goals": 11,
+      "opp_op_goals": 53,
+      "pair_op_gd_mean": -5.25,
+      "pair_op_gd_ci95": 1.9157505056765611,
+      "behavioral": {
+        "games": 16,
+        "team_size": 3,
+        "cand": {
+          "air_time_pct": 11.33,
+          "high_air_pct": 3.68,
+          "aerial_touch_pct": 33.12,
+          "mean_boost": 30.71,
+          "zero_boost_pct": 32.27,
+          "boost_burned_per_min": 110.1,
+          "demos_for_per_game": 1.562,
+          "demos_against_per_game": 0.688,
+          "goals_conceded_within_5s_of_demo": 3,
+          "mean_shot_speed_kph": 66.4,
+          "p90_shot_speed_kph": 80.4,
+          "shots_on_target_per_game": 3.5,
+          "slow_roller_goals_conceded": 3,
+          "ko_first_touch_pct": 0.0,
+          "ko_time_to_ball_s": 0.0,
+          "supersonic_pct": 5.29,
+          "double_commit_pct": 0.0
+        },
+        "opp": {
+          "air_time_pct": 9.85,
+          "high_air_pct": 4.4,
+          "aerial_touch_pct": 31.84,
+          "mean_boost": 48.98,
+          "zero_boost_pct": 17.2,
+          "boost_burned_per_min": 475.5,
+          "demos_for_per_game": 0.688,
+          "demos_against_per_game": 1.562,
+          "goals_conceded_within_5s_of_demo": 0,
+          "mean_shot_speed_kph": 82.0,
+          "p90_shot_speed_kph": 110.7,
+          "shots_on_target_per_game": 11.12,
+          "slow_roller_goals_conceded": 7,
+          "ko_first_touch_pct": 100.0,
+          "ko_time_to_ball_s": 2.039,
+          "supersonic_pct": 10.65,
+          "double_commit_pct": 7.97
+        }
+      }
+    }
+  },
+  "elapsed_seconds": 19.03
+}

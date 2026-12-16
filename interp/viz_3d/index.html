@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EntityTx-v2 3D Mechanistic Visualizer</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="canvas-container"></div>
+  <div id="labels-layer"></div>
+  <div id="tooltip"></div>
+
+  <header id="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <div class="brand-title">EntityTx-v2 3D</div>
+        <div class="brand-sub" id="arch-summary">d=256 · h=4 · L=3 · ffn=768</div>
+      </div>
+    </div>
+
+    <div class="ctrl-group" id="source-mode-group" style="display:none;">
+      <span class="ctrl-label">Source</span>
+      <button id="mode-match-btn" class="pill-btn active">Live 300s</button>
+      <button id="mode-snap-btn" class="pill-btn">Snapshots</button>
+    </div>
+
+    <div class="ctrl-group" id="frame-group">
+      <span class="ctrl-label">Frame</span>
+      <select id="frame-select"></select>
+    </div>
+
+    <div class="ctrl-group">
+      <span class="ctrl-label">Model</span>
+      <select id="ckpt-select"></select>
+    </div>
+
+    <div class="ctrl-group">
+      <span class="ctrl-label">Track</span>
+      <div class="track-pills" id="track-pills"></div>
+    </div>
+
+    <div class="ctrl-group">
+      <span class="ctrl-label">Z-Spacing</span>
+      <input type="range" id="explode-slider" min="0.20" max="2.00" step="0.05" value="0.85" />
+      <span class="val-readout" id="explode-val">0.85x</span>
+    </div>
+
+    <div class="ctrl-group">
+      <button id="cam-mode-btn" class="active" title="Toggle Free-Look Fly vs Orbit camera">Cam: Fly</button>
+      <button id="reset-cam-btn" title="Reset camera to default view">Reset Cam</button>
+    </div>
+  </header>
+
+  <aside id="inspector">
+    <div class="panel-header">
+      <span class="panel-title">Frame &amp; Neuron Inspector</span>
+      <button id="clear-sel-btn" style="display:none; padding: 3px 7px; font-size: 11px;">Clear</button>
+    </div>
+
+    <div class="section">
+      <div class="section-title">Snapshot Context</div>
+      <div class="kv-grid" id="frame-meta-grid"></div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">Top-5 Policy Actions (90)</div>
+      <div class="action-bars" id="top-actions-bars"></div>
+    </div>
+
+    <div id="selection-empty" class="hint-box">
+      Click any opaque neuron cube to trace its <strong>Top-16</strong> upstream inputs, downstream targets, and Geva action bias.
+      <br /><br />
+      Click any <strong>residual rail</strong>, <strong>3D track label</strong>, or <strong>car/ball on the pitch</strong> to switch entity track focus.
+      <br /><br />
+      Middle-drag: look around (or orbit) · Left/Right-drag: pan · Scroll: dolly/zoom · <strong>WASD</strong> + <strong>Space / Ctrl</strong> (+Shift): fly
+    </div>
+
+    <div id="selection-details" style="display:none; flex-direction:column; gap:10px;">
+      <div class="section">
+        <div class="section-header-row">
+          <div class="section-title">Selected Node</div>
+          <div class="circuit-toggle">
+            <button id="circuit-hop1-btn" class="pill-btn active" title="Show direct 1-hop Top-16 inputs/outputs">1-Hop</button>
+            <button id="circuit-full-btn" class="pill-btn" title="Trace normalized Top-K path-attribution cascade">Full Circuit</button>
+            <select id="beam-k-select" title="Circuit beam width K per layer" style="padding:2px 5px;font-size:11px;">
+              <option value="4">K=4</option>
+              <option value="5" selected>K=5</option>
+              <option value="6">K=6</option>
+            </select>
+          </div>
+        </div>
+        <div class="kv-grid" id="sel-meta-grid"></div>
+      </div>
+
+      <div class="section" id="circuit-summary-section" style="display:none;">
+        <div class="section-title">Cascade Circuit Impact</div>
+        <div class="link-list" id="circuit-impact-list"></div>
+      </div>
+
+      <div class="section" id="geva-section" style="display:none;">
+        <div class="section-title">Geva Action Bias (fc2 → Logits)</div>
+        <div class="link-list" id="geva-list"></div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Top-16 Upstream Inputs (aᵢ · Wᵢⱼ)</div>
+        <div class="link-list" id="upstream-list"></div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Top-16 Downstream Targets (aᵢ · Wᵢⱼ)</div>
+        <div class="link-list" id="downstream-list"></div>
+      </div>
+    </div>
+  </aside>
+
+  <div id="bottom-stack">
+    <section id="transport-bar" style="display:none;">
+      <div class="transport-row">
+        <div class="transport-controls">
+          <button id="play-pause-btn" class="transport-btn active">▶ Play</button>
+          <button id="step-back-btn" class="transport-btn" title="Step -1 frame (15 Hz)">◀</button>
+          <button id="step-fwd-btn" class="transport-btn" title="Step +1 frame (15 Hz)">▶</button>
+          <select id="speed-select" title="Playback speed">
+            <option value="0.25">0.25x</option>
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x (15Hz)</option>
+            <option value="2">2x (30Hz)</option>
+          </select>
+        </div>
+
+        <div class="scoreboard">
+          <span class="sb-team sb-blue" id="sb-blue-name">Blue</span>
+          <span class="sb-score" id="sb-score">0 - 0</span>
+          <span class="sb-team sb-orange" id="sb-orange-name">Orange</span>
+          <span class="sb-clock" id="sb-clock">05:00.0</span>
+          <span class="sb-tick" id="sb-tick">#0 / 0</span>
+        </div>
+      </div>
+
+      <div class="scrub-wrap">
+        <div id="goal-markers"></div>
+        <input type="range" id="scrub-slider" min="0" max="0" step="1" value="0" />
+      </div>
+    </section>
+
+    <footer id="bottom-hud">
+      <div class="legend-row">
+        <span><span class="swatch" style="background:#1c2536;"></span>Inactive</span>
+        <span><span class="swatch" style="background:#00e5ff;"></span>Positive Act / +Δ</span>
+        <span><span class="swatch" style="background:#ff7b29;"></span>Negative Act / −Δ</span>
+        <span><span class="swatch" style="background:#38bdf8;"></span>Upstream Ray</span>
+        <span><span class="swatch" style="background:#fb923c;"></span>Downstream Ray</span>
+        <span><span class="swatch" style="background:#facc15;"></span>Active Boost Pad</span>
+      </div>
+      <div class="layer-toggles" id="layer-toggles">
+        <label class="toggle-chip"><input type="checkbox" data-layer="pitch" checked />Z=0 Pitch</label>
+        <label class="toggle-chip"><input type="checkbox" data-layer="rails" checked />8 Residual Rails</label>
+        <label class="toggle-chip"><input type="checkbox" data-layer="attn" checked />Attn Arcs</label>
+        <label class="toggle-chip"><input type="checkbox" data-layer="mlp" checked />MLP (2,304)</label>
+        <label class="toggle-chip"><input type="checkbox" data-layer="resid" checked />Resid Slabs</label>
+        <label class="toggle-chip"><input type="checkbox" data-layer="labels" checked />Stage Labels</label>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -59,6 +59,18 @@ dashboard/frontend/node_modules/
 dashboard/frontend/dist/
 *.tsbuildinfo
 
+# Visualization & large local binary artifacts
+interp/viz_3d/match_replay.npz
+agudo2_*.agudo.json.gz
+rlbot_bots/
+interp/outputs/candidates/
+interp/outputs/extrap_ckpts/
+interp/outputs/gs_ckpts/
+interp/outputs/merge_search_run*/
+interp/outputs/merge_search_results/bundles/
+interp/outputs/**/*.pt
+interp/outputs/**/*.pt.sha256
+
 # IDE / OS
 .vscode/
 .idea/
