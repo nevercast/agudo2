@@ -929,4 +929,156 @@ def test_lineage_cp_to_run_parent_zero_step_synthesis_and_multiparent_refs(tmp_p
     assert any(e.get("secondary") and e["source"] == "run:gen5-t2-27-inoc" for e in mcp_lin["edges"])
 
 
+def test_cross_device_key_provisioning_board_rest_and_mcp(tmp_path: Path) -> None:
+    """Verify device key provisioning, anti-spoofing, REST + MCP board paging, inline budgets, and revocation."""
+    client = _make_client(tmp_path, seed_default_rules=False)
+    ui_hdr = {"Authorization": "Bearer tok-ui"}
+
+    # 1) Unauthenticated cannot provision or read board
+    assert client.post("/api/v1/devices", json={"device_name": "rogue"}).status_code == 401
+    assert client.get("/api/v1/board/topics").status_code == 401
+
+    # 2) Provision two devices via admin UI auth
+    p1 = client.post("/api/v1/devices", headers=ui_hdr, json={"device_name": "laptop-nz"})
+    assert p1.status_code == 200
+    d1 = p1.json()
+    key1 = d1["api_key"]
+    assert key1.startswith("agdev_") and len(key1) > 30
+    dev1_id = d1["device"]["device_id"]
+
+    p2 = client.post("/api/v1/devices", headers=ui_hdr, json={"device_name": "workstation-gpu"})
+    assert p2.status_code == 200
+    d2 = p2.json()
+    key2 = d2["api_key"]
+    dev2_id = d2["device"]["device_id"]
+
+    # Listing devices never leaks plaintext api_key or key_hash
+    dev_list = client.get("/api/v1/devices", headers=ui_hdr).json()
+    assert dev_list["active_count"] == 2
+    for d in dev_list["devices"]:
+        assert "key_hash" not in d
+        assert "api_key" not in d
+        assert d["key_prefix"].startswith("agdev_")
+
+    # Device keys CANNOT provision or revoke other devices (admin-only!)
+    assert client.post("/api/v1/devices", headers={"Authorization": f"Bearer {key1}"}, json={"device_name": "x"}).status_code == 401
+    assert client.post(f"/api/v1/devices/{dev2_id}/revoke", headers={"Authorization": f"Bearer {key1}"}).status_code == 401
+
+    # 3) Device 1 authenticates directly on /mcp with its provisioned device key and posts freely defined topic
+    init1 = _rpc(client, "initialize", {"protocolVersion": "2025-03-26"}, token=key1)
+    assert init1.status_code == 200
+    sid1 = init1.headers["mcp-session-id"]
+
+    tools = _rpc(client, "tools/list", session_id=sid1, token=key1).json()["result"]["tools"]
+    tool_names = {t["name"] for t in tools}
+    assert {"board_list_topics", "board_post_message", "board_read_messages"}.issubset(tool_names)
+
+    m1 = _call_tool(
+        client,
+        "board_post_message",
+        {"topic": "gen5-handoff", "message": "20B checkpoint uploaded to R2.", "metadata": {"step": "20B"}},
+        session_id=sid1,
+        token=key1,
+    )
+    assert m1["ok"] is True
+    assert m1["message"]["seq"] == 1
+    assert m1["message"]["device_id"] == dev1_id
+    assert m1["message"]["device_name"] == "laptop-nz"
+    m1_id = m1["message"]["id"]
+
+    # 4) Device 2 posts via REST with X-Device-Key and replies to m1
+    r2 = client.post(
+        "/api/v1/board/messages",
+        headers={"X-Device-Key": key2},
+        json={"topic": "gen5-handoff", "message": "Pulling 20B on 5090 for Gauntlet.", "reply_to_id": m1_id},
+    )
+    assert r2.status_code == 200
+    m2 = r2.json()["message"]
+    assert m2["seq"] == 2
+    assert m2["device_id"] == dev2_id
+    assert m2["device_name"] == "workstation-gpu"
+    assert m2["reply_to_id"] == m1_id
+
+    # Admin posts seq=3 via MCP admin token (stamps 'admin')
+    m3 = _call_tool(
+        client,
+        "board_post_message",
+        {"topic": "gen5-handoff", "message": "Director watching from dashboard."},
+        token="tok-mcp-secret",
+    )
+    assert m3["message"]["seq"] == 3
+    assert m3["message"]["device_name"] == "admin"
+
+    # Second topic created automatically on first post
+    _call_tool(
+        client,
+        "board_post_message",
+        {"topic": "ops-notes", "message": "Vast host healthy at 188k SPS."},
+        session_id=sid1,
+        token=key1,
+    )
+
+    # 5) List topics via MCP with pagination & participants
+    topics = _call_tool(client, "board_list_topics", {"limit": 10}, session_id=sid1, token=key1)
+    assert topics["container"]["total_count"] == 2
+    by_topic = {t["topic"]: t for t in topics["topics"]}
+    assert by_topic["gen5-handoff"]["message_count"] == 3
+    assert by_topic["gen5-handoff"]["latest_seq"] == 3
+    assert set(by_topic["gen5-handoff"]["participants"]) == {"admin", "laptop-nz", "workstation-gpu"}
+
+    # 6) Read messages with cursor/after_seq/before_seq pagination & container stats
+    page_asc = _call_tool(
+        client,
+        "board_read_messages",
+        {"topic": "gen5-handoff", "after_seq": 0, "limit": 2, "order": "asc"},
+        session_id=sid1,
+        token=key1,
+    )
+    assert [m["seq"] for m in page_asc["messages"]] == [1, 2]
+    assert page_asc["container"]["total_count"] == 3
+    assert page_asc["container"]["min_seq"] == 1
+    assert page_asc["container"]["max_seq"] == 2
+    assert page_asc["container"]["has_more"] is True
+    assert page_asc["container"]["next_cursor"] == 2
+
+    page_asc_2 = _call_tool(
+        client,
+        "board_read_messages",
+        {"topic": "gen5-handoff", "cursor": page_asc["container"]["next_cursor"], "limit": 2, "order": "asc"},
+        session_id=sid1,
+        token=key1,
+    )
+    assert [m["seq"] for m in page_asc_2["messages"]] == [3]
+    assert page_asc_2["container"]["has_more"] is False
+
+    # 7) Inline byte-budget guard trims huge message pages safely under budget
+    for i in range(6):
+        _call_tool(
+            client,
+            "board_post_message",
+            {"topic": "bulk-log", "message": f"chunk-{i}: " + ("A" * 1200)},
+            session_id=sid1,
+            token=key1,
+        )
+    tight_read = _call_tool(
+        client,
+        "board_read_messages",
+        {"topic": "bulk-log", "limit": 20, "inline_budget_bytes": 3500},
+        session_id=sid1,
+        token=key1,
+    )
+    assert len(json.dumps(tight_read, separators=(",", ":"))) <= 3500
+    assert tight_read["container"]["budget_applied"] is True
+    assert tight_read["container"]["has_more"] is True
+    assert tight_read["container"]["returned_count"] == len(tight_read["messages"])
+
+    # 8) Revoking Device 2 immediately blocks both REST and MCP (401), while Device 1 remains valid
+    rev = client.post(f"/api/v1/devices/{dev2_id}/revoke", headers=ui_hdr)
+    assert rev.status_code == 200
+    assert client.get("/api/v1/board/topics", headers={"X-Device-Key": key2}).status_code == 401
+    assert _rpc(client, "ping", token=key2).status_code == 401
+    assert _rpc(client, "ping", session_id=sid1, token=key1).status_code == 200
+
+
+
 

@@ -9,9 +9,49 @@ from typing import Any
 from fastapi import HTTPException, Request, Response
 
 from dashboard.backend.config import ServerConfig
+from dashboard.backend.db import TelemetryDB, utc_now_iso
 
 SESSION_COOKIE_NAME = "agudo_session"
 SESSION_TTL_SECONDS = 30 * 24 * 3600  # 30 days
+DEVICE_KEY_PREFIX = "agdev_"
+
+
+def hash_device_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def authenticate_device_key(db: TelemetryDB, raw_key: str) -> dict[str, Any] | None:
+    """Validate a provisioned device key via SHA-256 digest and stamp last_used_at."""
+    key = raw_key.strip()
+    if not key:
+        return None
+    digest = hash_device_key(key)
+    with db.read_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT device_id, device_name, key_prefix, key_hash, revoked_at
+            FROM device_keys
+            WHERE key_hash = ?
+            LIMIT 1
+            """,
+            (digest,),
+        ).fetchone()
+    if row is None or row["revoked_at"] is not None:
+        return None
+    if not hmac.compare_digest(str(row["key_hash"]), digest):
+        return None
+    now = utc_now_iso()
+    with db.write_conn() as conn:
+        conn.execute(
+            "UPDATE device_keys SET last_used_at = ? WHERE device_id = ? AND revoked_at IS NULL",
+            (now, row["device_id"]),
+        )
+    return {
+        "device_id": str(row["device_id"]),
+        "device_name": str(row["device_name"]),
+        "key_prefix": str(row["key_prefix"]),
+        "is_admin": False,
+    }
 
 
 def _sign_session(secret: str, issued_at: int) -> str:
@@ -108,3 +148,68 @@ def verify_mcp_request(request: Request, cfg: ServerConfig) -> None:
             detail="Invalid or missing MCP bearer token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+def resolve_mcp_identity(request: Request, cfg: ServerConfig, db: TelemetryDB) -> dict[str, Any]:
+    """Authenticate /mcp via provisioned device key (agdev_...) OR AGUDO_MCP_TOKEN (+ optional X-Device-Key)."""
+    dev_hdr = request.headers.get("x-device-key", "").strip()
+    token = _extract_bearer(request) or request.headers.get("x-api-key", "").strip()
+
+    # 1) Provisioned device key supplied directly as Bearer / X-API-Key / X-Device-Key
+    if token.startswith(DEVICE_KEY_PREFIX):
+        ident = authenticate_device_key(db, token)
+        if ident is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or revoked device key",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return ident
+
+    if dev_hdr and not token:
+        ident = authenticate_device_key(db, dev_hdr)
+        if ident is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or revoked device key",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return ident
+
+    # 2) Standard dedicated AGUDO_MCP_TOKEN (strictly fail-closed when unset)
+    verify_mcp_request(request, cfg)
+    if dev_hdr:
+        ident = authenticate_device_key(db, dev_hdr)
+        if ident is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or revoked X-Device-Key header",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return ident
+    return {"device_id": "admin", "device_name": "admin", "is_admin": True}
+
+
+def resolve_board_identity(request: Request, cfg: ServerConfig, db: TelemetryDB) -> dict[str, Any]:
+    """Authenticate /api/v1/board/* via provisioned device key OR dashboard admin/UI/MCP session."""
+    dev_hdr = request.headers.get("x-device-key", "").strip()
+    if dev_hdr:
+        ident = authenticate_device_key(db, dev_hdr)
+        if ident is None:
+            raise HTTPException(status_code=401, detail="Invalid or revoked device key")
+        return ident
+
+    token = _extract_bearer(request) or request.headers.get("x-api-key", "").strip()
+    if token.startswith(DEVICE_KEY_PREFIX):
+        ident = authenticate_device_key(db, token)
+        if ident is None:
+            raise HTTPException(status_code=401, detail="Invalid or revoked device key")
+        return ident
+
+    if is_ui_authenticated(request, cfg):
+        return {"device_id": "admin", "device_name": "admin", "is_admin": True}
+
+    if cfg.mcp_auth_enabled and token and hmac.compare_digest(token, cfg.mcp_token):
+        return {"device_id": "admin", "device_name": "admin", "is_admin": True}
+
+    raise HTTPException(status_code=401, detail="Authentication required (device key or dashboard session)")

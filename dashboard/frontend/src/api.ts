@@ -3,12 +3,16 @@ import type {
   AlertRule,
   AuthStatus,
   BenchmarksResponse,
+  BoardMessagesResponse,
+  BoardTopicsResponse,
   CompareRunsResponse,
+  DevicesResponse,
   LeagueCompareResponse,
   LeagueHistoryCompareResponse,
   LeagueHistoryResponse,
   LeagueResponse,
   LineageResponse,
+  ProvisionDeviceResponse,
   RunsResponse,
   ServerSettings,
 } from './types';
@@ -151,6 +155,56 @@ export const api = {
   },
   saveSettings(payload: Record<string, unknown>): Promise<ServerSettings> {
     return requestJson('/api/v1/settings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  listDevices(includeRevoked = true): Promise<DevicesResponse> {
+    return requestJson(`/api/v1/devices${qs({ include_revoked: includeRevoked })}`);
+  },
+  provisionDevice(deviceName: string): Promise<ProvisionDeviceResponse> {
+    return requestJson('/api/v1/devices', {
+      method: 'POST',
+      body: JSON.stringify({ device_name: deviceName }),
+    });
+  },
+  revokeDevice(deviceId: string): Promise<{ ok: boolean; device_id: string; revoked_at: string }> {
+    return requestJson(`/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
+      method: 'POST',
+    });
+  },
+  listBoardTopics(params?: { search?: string; limit?: number; offset?: number }): Promise<BoardTopicsResponse> {
+    return requestJson(
+      `/api/v1/board/topics${qs({
+        search: params?.search,
+        limit: params?.limit ?? 50,
+        offset: params?.offset ?? 0,
+      })}`
+    );
+  },
+  readBoardMessages(params: {
+    topic: string;
+    beforeSeq?: number;
+    afterSeq?: number;
+    limit?: number;
+    order?: 'asc' | 'desc';
+  }): Promise<BoardMessagesResponse> {
+    return requestJson(
+      `/api/v1/board/messages${qs({
+        topic: params.topic,
+        before_seq: params.beforeSeq,
+        after_seq: params.afterSeq,
+        limit: params.limit ?? 25,
+        order: params.order ?? 'desc',
+      })}`
+    );
+  },
+  postBoardMessage(payload: {
+    topic: string;
+    message: string;
+    reply_to_id?: number;
+  }): Promise<{ ok: boolean; message: BoardMessagesResponse['messages'][number] }> {
+    return requestJson('/api/v1/board/messages', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

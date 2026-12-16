@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+import secrets
 import statistics
 from datetime import datetime, timezone
 from typing import Any
@@ -9,6 +11,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from dashboard.backend.alerts import VALID_CONDITIONS, VALID_SCOPES, _fmt_duration
+from dashboard.backend.auth import DEVICE_KEY_PREFIX, hash_device_key
 from dashboard.backend.config import ServerConfig
 from dashboard.backend.db import TelemetryDB, utc_now_iso
 from dashboard.backend.elo import (
@@ -2154,3 +2157,356 @@ def ack_all_alerts_data(db: TelemetryDB) -> dict[str, Any]:
     with db.write_conn() as conn:
         conn.execute("UPDATE alert_events SET acknowledged = 1 WHERE acknowledged = 0")
     return {"ok": True}
+
+
+# --- Cross-Device Provisioning & Topic Message Board ---
+_TOPIC_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _normalize_topic(raw: str) -> str:
+    topic = _TOPIC_WHITESPACE_RE.sub("-", str(raw or "").strip())
+    if not topic:
+        raise HTTPException(status_code=422, detail="topic must be a non-empty string")
+    if len(topic) > 120:
+        raise HTTPException(status_code=422, detail="topic must be <= 120 characters")
+    return topic
+
+
+def _normalize_device_name(raw: str) -> str:
+    name = str(raw or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="device_name is required")
+    if len(name) > 64:
+        raise HTTPException(status_code=422, detail="device_name must be <= 64 characters")
+    return name
+
+
+def list_device_keys_data(db: TelemetryDB, *, include_revoked: bool = True) -> dict[str, Any]:
+    where = "" if include_revoked else "WHERE revoked_at IS NULL"
+    with db.read_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT device_id, device_name, key_prefix, created_at, last_used_at, revoked_at
+            FROM device_keys
+            {where}
+            ORDER BY CASE WHEN revoked_at IS NULL THEN 0 ELSE 1 END, created_at DESC
+            """
+        ).fetchall()
+    devices = []
+    for r in rows:
+        d = dict(r)
+        d["status"] = "revoked" if d["revoked_at"] else "active"
+        devices.append(d)
+    return {
+        "synced_at": utc_now_iso(),
+        "active_count": sum(1 for d in devices if d["status"] == "active"),
+        "devices": devices,
+    }
+
+
+def provision_device_key_data(db: TelemetryDB, device_name: str) -> dict[str, Any]:
+    clean_name = _normalize_device_name(device_name)
+    device_id = f"dev_{secrets.token_hex(6)}"
+    raw_key = f"{DEVICE_KEY_PREFIX}{secrets.token_urlsafe(32)}"
+    key_prefix = raw_key[:14]
+    key_hash = hash_device_key(raw_key)
+    now = utc_now_iso()
+    with db.write_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO device_keys (
+                device_id, device_name, key_prefix, key_hash, created_at, last_used_at, revoked_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, NULL)
+            """,
+            (device_id, clean_name, key_prefix, key_hash, now),
+        )
+    return {
+        "ok": True,
+        "api_key": raw_key,
+        "device": {
+            "device_id": device_id,
+            "device_name": clean_name,
+            "key_prefix": key_prefix,
+            "created_at": now,
+            "last_used_at": None,
+            "revoked_at": None,
+            "status": "active",
+        },
+    }
+
+
+def revoke_device_key_data(db: TelemetryDB, device_id: str) -> dict[str, Any]:
+    did = str(device_id or "").strip()
+    if not did:
+        raise HTTPException(status_code=422, detail="device_id is required")
+    now = utc_now_iso()
+    with db.write_conn() as conn:
+        existing = conn.execute(
+            "SELECT device_id, device_name, revoked_at FROM device_keys WHERE device_id = ? LIMIT 1",
+            (did,),
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Unknown device_id: {did}")
+        rev_at = existing["revoked_at"] or now
+        if existing["revoked_at"] is None:
+            conn.execute(
+                "UPDATE device_keys SET revoked_at = ? WHERE device_id = ?",
+                (rev_at, did),
+            )
+    return {
+        "ok": True,
+        "device_id": did,
+        "device_name": existing["device_name"],
+        "revoked_at": rev_at,
+    }
+
+
+def list_board_topics_data(
+    db: TelemetryDB,
+    *,
+    search: str | None = None,
+    limit: int = 25,
+    offset: int = 0,
+) -> dict[str, Any]:
+    safe_limit = max(1, min(100, int(limit)))
+    safe_offset = max(0, int(offset))
+    q = str(search or "").strip().lower()
+
+    with db.read_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT topic,
+                   COUNT(*) AS message_count,
+                   MAX(seq) AS latest_seq,
+                   MAX(created_at) AS latest_at
+            FROM board_messages
+            GROUP BY topic
+            ORDER BY latest_at DESC, topic ASC
+            """
+        ).fetchall()
+        part_rows = conn.execute(
+            """
+            SELECT DISTINCT topic, device_name
+            FROM board_messages
+            ORDER BY topic ASC, device_name ASC
+            """
+        ).fetchall()
+
+    participants_by_topic: dict[str, list[str]] = {}
+    for pr in part_rows:
+        participants_by_topic.setdefault(str(pr["topic"]), []).append(str(pr["device_name"]))
+
+    all_topics: list[dict[str, Any]] = []
+    for r in rows:
+        tname = str(r["topic"])
+        if q and q not in tname.lower():
+            continue
+        all_topics.append(
+            {
+                "topic": tname,
+                "message_count": int(r["message_count"] or 0),
+                "latest_seq": int(r["latest_seq"] or 0),
+                "latest_at": r["latest_at"],
+                "participants": participants_by_topic.get(tname, []),
+            }
+        )
+
+    total = len(all_topics)
+    page = all_topics[safe_offset : safe_offset + safe_limit]
+    has_more = (safe_offset + len(page)) < total
+    return {
+        "synced_at": utc_now_iso(),
+        "container": {
+            "total_count": total,
+            "returned_count": len(page),
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "has_more": has_more,
+            "next_offset": (safe_offset + len(page)) if has_more else None,
+        },
+        "topics": page,
+    }
+
+
+def post_board_message_data(
+    db: TelemetryDB,
+    *,
+    topic: str,
+    message: str,
+    device_id: str,
+    device_name: str,
+    reply_to_id: int | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    clean_topic = _normalize_topic(topic)
+    body = str(message or "").strip()
+    if not body:
+        raise HTTPException(status_code=422, detail="message must be a non-empty string")
+    if len(body) > 16_000:
+        raise HTTPException(status_code=422, detail="message must be <= 16000 characters")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise HTTPException(status_code=422, detail="metadata must be a JSON object")
+    meta_dict = metadata if isinstance(metadata, dict) else {}
+    meta_json = json.dumps(meta_dict, ensure_ascii=False, separators=(",", ":"))
+    if len(meta_json) > 8_000:
+        raise HTTPException(status_code=422, detail="metadata must be <= 8000 bytes")
+
+    reply_id = int(reply_to_id) if reply_to_id is not None else None
+    now = utc_now_iso()
+
+    with db.write_conn() as conn:
+        if reply_id is not None:
+            exists = conn.execute(
+                "SELECT 1 FROM board_messages WHERE id = ? AND topic = ? LIMIT 1",
+                (reply_id, clean_topic),
+            ).fetchone()
+            if exists is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"reply_to_id {reply_id} not found in topic '{clean_topic}'",
+                )
+        row_seq = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS mx FROM board_messages WHERE topic = ?",
+            (clean_topic,),
+        ).fetchone()
+        next_seq = int(row_seq["mx"] or 0) + 1
+        cur = conn.execute(
+            """
+            INSERT INTO board_messages (
+                topic, seq, device_id, device_name, message, reply_to_id, metadata_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (clean_topic, next_seq, device_id, device_name, body, reply_id, meta_json, now),
+        )
+        msg_id = int(cur.lastrowid)
+
+    msg_out: dict[str, Any] = {
+        "id": msg_id,
+        "topic": clean_topic,
+        "seq": next_seq,
+        "device_id": device_id,
+        "device_name": device_name,
+        "message": body,
+        "created_at": now,
+    }
+    if reply_id is not None:
+        msg_out["reply_to_id"] = reply_id
+    if meta_dict:
+        msg_out["metadata"] = meta_dict
+    return {"ok": True, "message": msg_out}
+
+
+def read_board_messages_data(
+    db: TelemetryDB,
+    *,
+    topic: str,
+    after_seq: int | None = None,
+    before_seq: int | None = None,
+    cursor: int | None = None,
+    offset: int = 0,
+    limit: int = 20,
+    order: str | None = None,
+) -> dict[str, Any]:
+    clean_topic = _normalize_topic(topic)
+    safe_limit = max(1, min(100, int(limit)))
+    safe_offset = max(0, int(offset))
+
+    eff_order = str(order or "").strip().lower()
+    if eff_order not in {"asc", "desc"}:
+        eff_order = "asc" if after_seq is not None else "desc"
+
+    eff_after = int(after_seq) if after_seq is not None else None
+    eff_before = int(before_seq) if before_seq is not None else None
+    if cursor is not None:
+        c_val = int(cursor)
+        if eff_order == "asc" and eff_after is None:
+            eff_after = c_val
+        elif eff_order == "desc" and eff_before is None:
+            eff_before = c_val
+
+    clauses = ["topic = ?"]
+    params: list[Any] = [clean_topic]
+    if eff_after is not None:
+        clauses.append("seq > ?")
+        params.append(eff_after)
+    if eff_before is not None:
+        clauses.append("seq < ?")
+        params.append(eff_before)
+    where_sql = "WHERE " + " AND ".join(clauses)
+    order_sql = "ASC" if eff_order == "asc" else "DESC"
+
+    with db.read_conn() as conn:
+        topic_stats = conn.execute(
+            "SELECT COUNT(*) AS c, MIN(seq) AS mn, MAX(seq) AS mx FROM board_messages WHERE topic = ?",
+            (clean_topic,),
+        ).fetchone()
+        filt_stats = conn.execute(
+            f"SELECT COUNT(*) AS c FROM board_messages {where_sql}",
+            params,
+        ).fetchone()
+        rows = conn.execute(
+            f"""
+            SELECT id, topic, seq, device_id, device_name, message, reply_to_id, metadata_json, created_at
+            FROM board_messages
+            {where_sql}
+            ORDER BY seq {order_sql}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, safe_limit, safe_offset],
+        ).fetchall()
+
+    total_topic = int(topic_stats["c"] or 0) if topic_stats else 0
+    topic_min_seq = int(topic_stats["mn"]) if (topic_stats and topic_stats["mn"] is not None) else None
+    topic_max_seq = int(topic_stats["mx"]) if (topic_stats and topic_stats["mx"] is not None) else None
+    total_filtered = int(filt_stats["c"] or 0) if filt_stats else 0
+
+    messages: list[dict[str, Any]] = []
+    for r in rows:
+        item: dict[str, Any] = {
+            "id": int(r["id"]),
+            "topic": str(r["topic"]),
+            "seq": int(r["seq"]),
+            "device_id": str(r["device_id"]),
+            "device_name": str(r["device_name"]),
+            "message": str(r["message"]),
+            "created_at": str(r["created_at"]),
+        }
+        if r["reply_to_id"] is not None:
+            item["reply_to_id"] = int(r["reply_to_id"])
+        if r["metadata_json"] and r["metadata_json"] != "{}":
+            try:
+                parsed_m = json.loads(r["metadata_json"])
+                if isinstance(parsed_m, dict) and parsed_m:
+                    item["metadata"] = parsed_m
+            except json.JSONDecodeError:
+                pass
+        messages.append(item)
+
+    seqs = [m["seq"] for m in messages]
+    min_seq = min(seqs) if seqs else None
+    max_seq = max(seqs) if seqs else None
+    has_more = (safe_offset + len(messages)) < total_filtered
+    next_cursor: int | None = None
+    if has_more and messages:
+        next_cursor = messages[-1]["seq"]
+
+    return {
+        "synced_at": utc_now_iso(),
+        "topic": clean_topic,
+        "container": {
+            "topic": clean_topic,
+            "total_count": total_topic,
+            "filtered_count": total_filtered,
+            "returned_count": len(messages),
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "order": eff_order,
+            "min_seq": min_seq,
+            "max_seq": max_seq,
+            "topic_min_seq": topic_min_seq,
+            "topic_max_seq": topic_max_seq,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        },
+        "messages": messages,
+    }

@@ -1,5 +1,6 @@
-export type TabId = 'training' | 'strength' | 'lineage';
+export type TabId = 'training' | 'strength' | 'lineage' | 'channel';
 export type StrengthSubTab = 'gauntlet' | 'zoo' | 'mechanics';
+export type ChannelSubTab = 'board' | 'devices';
 
 export interface AuthStatus {
   ui_auth_enabled: boolean;
@@ -444,4 +445,82 @@ export interface ServerSettings {
   elo_anchor_name: string;
   db_path: string;
   counts: Record<string, number>;
+}
+
+export interface DeviceKeyItem {
+  device_id: string;
+  device_name: string;
+  key_prefix: string;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  status: 'active' | 'revoked' | string;
+}
+
+export interface DevicesResponse {
+  synced_at: string;
+  active_count: number;
+  devices: DeviceKeyItem[];
+}
+
+export interface ProvisionDeviceResponse {
+  ok: boolean;
+  api_key: string;
+  device: DeviceKeyItem;
+}
+
+export interface BoardTopicItem {
+  topic: string;
+  message_count: number;
+  latest_seq: number;
+  latest_at: string;
+  participants: string[];
+}
+
+export interface BoardTopicsResponse {
+  synced_at: string;
+  viewer?: { device_id: string; device_name: string };
+  container: {
+    total_count: number;
+    returned_count: number;
+    offset: number;
+    limit: number;
+    has_more: boolean;
+    next_offset: number | null;
+  };
+  topics: BoardTopicItem[];
+}
+
+export interface BoardMessageItem {
+  id: number;
+  topic: string;
+  seq: number;
+  device_id: string;
+  device_name: string;
+  message: string;
+  reply_to_id?: number;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface BoardMessagesResponse {
+  synced_at: string;
+  topic: string;
+  viewer?: { device_id: string; device_name: string };
+  container: {
+    topic: string;
+    total_count: number;
+    filtered_count: number;
+    returned_count: number;
+    offset: number;
+    limit: number;
+    order: 'asc' | 'desc';
+    min_seq: number | null;
+    max_seq: number | null;
+    topic_min_seq: number | null;
+    topic_max_seq: number | null;
+    has_more: boolean;
+    next_cursor: number | null;
+  };
+  messages: BoardMessageItem[];
 }

@@ -201,6 +201,34 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_run
     ON alert_events(run_id, triggered_at DESC);
 CREATE INDEX IF NOT EXISTS idx_alert_events_ack
     ON alert_events(acknowledged, triggered_at DESC);
+
+CREATE TABLE IF NOT EXISTS device_keys (
+    device_id TEXT PRIMARY KEY,
+    device_name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS board_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    device_name TEXT NOT NULL,
+    message TEXT NOT NULL,
+    reply_to_id INTEGER,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE(topic, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_board_messages_topic_seq
+    ON board_messages(topic, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_board_messages_created
+    ON board_messages(created_at DESC);
 """
 
 
@@ -481,6 +509,8 @@ class TelemetryDB:
             "diag_probes",
             "alert_rules",
             "alert_events",
+            "device_keys",
+            "board_messages",
         )
         out: dict[str, int] = {}
         with self.read_conn() as conn:

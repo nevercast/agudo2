@@ -1,0 +1,603 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { api } from '../api';
+import { formatSyncClock } from '../format';
+import type {
+  BoardMessageItem,
+  BoardTopicItem,
+  ChannelSubTab,
+  DeviceKeyItem,
+  ProvisionDeviceResponse,
+} from '../types';
+
+interface ChannelViewProps {
+  subTab: ChannelSubTab;
+  onSubTabChange: (sub: ChannelSubTab) => void;
+}
+
+function formatShortDate(iso: string | null | undefined): string {
+  if (!iso) return 'Never';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  const mon = dt.toLocaleString(undefined, { month: 'short' });
+  const day = dt.getDate();
+  return `${mon} ${day}, ${formatSyncClock(iso)}`;
+}
+
+export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange }) => {
+  // Devices state
+  const [devices, setDevices] = useState<DeviceKeyItem[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [newDeviceName, setNewDeviceName] = useState('');
+  const [provisioning, setProvisioning] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [provisionedSecret, setProvisionedSecret] = useState<ProvisionDeviceResponse | null>(null);
+  const [copiedTag, setCopiedTag] = useState<string | null>(null);
+  const [deviceErr, setDeviceErr] = useState<string | null>(null);
+
+  // Board state
+  const [topics, setTopics] = useState<BoardTopicItem[]>([]);
+  const [topicsLoading, setTopicsLoading] = useState(false);
+  const [activeTopic, setActiveTopic] = useState<string>('');
+  const [messages, setMessages] = useState<BoardMessageItem[]>([]);
+  const [msgHasMore, setMsgHasMore] = useState(false);
+  const [msgNextCursor, setMsgNextCursor] = useState<number | null>(null);
+  const [msgTotal, setMsgTotal] = useState(0);
+  const [msgLoading, setMsgLoading] = useState(false);
+  const [composeTopic, setComposeTopic] = useState('');
+  const [composeBody, setComposeBody] = useState('');
+  const [posting, setPosting] = useState(false);
+  const [boardErr, setBoardErr] = useState<string | null>(null);
+
+  const loadDevices = useCallback(async () => {
+    setDevicesLoading(true);
+    try {
+      const res = await api.listDevices(true);
+      setDevices(res.devices);
+      setDeviceErr(null);
+    } catch (err) {
+      setDeviceErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDevicesLoading(false);
+    }
+  }, []);
+
+  const loadTopics = useCallback(async () => {
+    setTopicsLoading(true);
+    try {
+      const res = await api.listBoardTopics({ limit: 50 });
+      setTopics(res.topics);
+      setBoardErr(null);
+      setActiveTopic((prev) => {
+        if (prev) return prev;
+        return res.topics.length > 0 ? res.topics[0].topic : '';
+      });
+    } catch (err) {
+      setBoardErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTopicsLoading(false);
+    }
+  }, []);
+
+  const loadMessages = useCallback(async (topicName: string, beforeSeq?: number) => {
+    if (!topicName) {
+      setMessages([]);
+      setMsgHasMore(false);
+      setMsgNextCursor(null);
+      setMsgTotal(0);
+      return;
+    }
+    setMsgLoading(true);
+    try {
+      const res = await api.readBoardMessages({
+        topic: topicName,
+        beforeSeq,
+        limit: 25,
+        order: 'desc',
+      });
+      setMessages((prev) => (beforeSeq ? [...prev, ...res.messages] : res.messages));
+      setMsgHasMore(res.container.has_more);
+      setMsgNextCursor(res.container.next_cursor);
+      setMsgTotal(res.container.total_count);
+      setBoardErr(null);
+    } catch (err) {
+      setBoardErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMsgLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadDevices();
+    loadTopics();
+  }, [loadDevices, loadTopics]);
+
+  useEffect(() => {
+    if (activeTopic) {
+      setComposeTopic(activeTopic);
+      loadMessages(activeTopic);
+    }
+  }, [activeTopic, loadMessages]);
+
+  // Light background refresh while Channel tab is open
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (subTab === 'board') {
+        loadTopics();
+        if (activeTopic) loadMessages(activeTopic);
+      } else {
+        loadDevices();
+      }
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [subTab, activeTopic, loadTopics, loadMessages, loadDevices]);
+
+  const handleCopy = async (text: string, tag: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedTag(tag);
+      window.setTimeout(() => setCopiedTag((cur) => (cur === tag ? null : cur)), 2000);
+    } catch {
+      setCopiedTag(null);
+    }
+  };
+
+  const handleProvision = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newDeviceName.trim();
+    if (!trimmed) return;
+    setProvisioning(true);
+    setDeviceErr(null);
+    try {
+      const res = await api.provisionDevice(trimmed);
+      setProvisionedSecret(res);
+      setNewDeviceName('');
+      await loadDevices();
+    } catch (err) {
+      setDeviceErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProvisioning(false);
+    }
+  };
+
+  const handleRevoke = async (deviceId: string) => {
+    setRevokingId(deviceId);
+    setDeviceErr(null);
+    try {
+      await api.revokeDevice(deviceId);
+      await loadDevices();
+    } catch (err) {
+      setDeviceErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
+  const handlePost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const t = composeTopic.trim();
+    const body = composeBody.trim();
+    if (!t || !body) return;
+    setPosting(true);
+    setBoardErr(null);
+    try {
+      const res = await api.postBoardMessage({ topic: t, message: body });
+      const postedTopic = res.message.topic;
+      setComposeBody('');
+      setActiveTopic(postedTopic);
+      await loadTopics();
+      await loadMessages(postedTopic);
+    } catch (err) {
+      setBoardErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPosting(false);
+    }
+  };
+
+  const activeDeviceCount = devices.filter((d) => d.status === 'active').length;
+  const mcpUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/mcp`
+      : 'https://agudo-telemetry.taild9ffa.ts.net/mcp';
+
+  const mcpSnippet = provisionedSecret
+    ? JSON.stringify(
+        {
+          mcpServers: {
+            'agudo-telemetry': {
+              serverUrl: mcpUrl,
+              headers: {
+                Authorization: `Bearer ${provisionedSecret.api_key}`,
+              },
+            },
+          },
+        },
+        null,
+        2
+      )
+    : '';
+
+  const envSnippet = provisionedSecret
+    ? `AGUDO_TELEMETRY_DEVICE_KEY=${provisionedSecret.api_key}\n# Or pass header: X-Device-Key: ${provisionedSecret.api_key}`
+    : '';
+
+  return (
+    <>
+      {/* Sub-tab Switcher */}
+      <div className="section-toolbar">
+        <div className="toolbar-group">
+          <div className="segmented" role="group" aria-label="Channel sub-view">
+            <button
+              type="button"
+              className={`seg-btn ${subTab === 'board' ? 'active' : ''}`}
+              onClick={() => onSubTabChange('board')}
+            >
+              Board{topics.length > 0 ? ` (${topics.length})` : ''}
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${subTab === 'devices' ? 'active' : ''}`}
+              onClick={() => onSubTabChange('devices')}
+            >
+              Devices{activeDeviceCount > 0 ? ` (${activeDeviceCount})` : ''}
+            </button>
+          </div>
+          <span className="dim-text" style={{ fontSize: '12px' }}>
+            Cross-Device Antigravity Channel
+          </span>
+        </div>
+
+        <button
+          type="button"
+          className="btn-control"
+          onClick={() => {
+            if (subTab === 'board') {
+              loadTopics();
+              if (activeTopic) loadMessages(activeTopic);
+            } else {
+              loadDevices();
+            }
+          }}
+        >
+          Refresh
+        </button>
+      </div>
+
+      {subTab === 'devices' ? (
+        <>
+          {deviceErr && <div className="status-bar error">{deviceErr}</div>}
+
+          {/* Provision Form */}
+          <form className="channel-card" onSubmit={handleProvision}>
+            <div className="section-label">Provision Device Key</div>
+            <div className="dim-text" style={{ fontSize: '12px' }}>
+              Mint a dedicated bearer key for each PC running Antigravity. Messages posted with this key
+              are stamped server-side with its device name (cannot be spoofed).
+            </div>
+            <div className="channel-provision-row">
+              <input
+                type="text"
+                className="input-control mono"
+                placeholder="e.g. workstation-gpu, laptop-nz, director-pc"
+                value={newDeviceName}
+                onChange={(e) => setNewDeviceName(e.target.value)}
+                maxLength={64}
+                aria-label="Device name"
+              />
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={provisioning || !newDeviceName.trim()}
+              >
+                {provisioning ? 'Provisioning…' : 'Provision Key'}
+              </button>
+            </div>
+          </form>
+
+          {/* One-Time Key Reveal Card */}
+          {provisionedSecret && (
+            <div className="channel-card channel-secret-card">
+              <div className="section-toolbar">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span className="section-label accent-text">
+                    Key Provisioned · {provisionedSecret.device.device_name}
+                  </span>
+                  <span className="tag-plain accent">Shown Once</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-control"
+                  onClick={() => setProvisionedSecret(null)}
+                >
+                  Done
+                </button>
+              </div>
+              <div style={{ fontSize: '12px', color: '#D8DCE3' }}>
+                Copy this key now — only its SHA-256 hash is stored in SQLite and it cannot be retrieved again.
+              </div>
+
+              <div className="channel-code-block">
+                <code className="mono channel-code-text">{provisionedSecret.api_key}</code>
+                <button
+                  type="button"
+                  className="btn-control"
+                  onClick={() => handleCopy(provisionedSecret.api_key, 'key')}
+                >
+                  {copiedTag === 'key' ? 'Copied' : 'Copy Key'}
+                </button>
+              </div>
+
+              <div className="form-label" style={{ marginTop: '4px' }}>
+                Antigravity MCP Config Snippet (~/.gemini/antigravity/mcp_config.json)
+              </div>
+              <div className="channel-code-block stack">
+                <pre className="mono channel-pre">{mcpSnippet}</pre>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn-control"
+                    onClick={() => handleCopy(mcpSnippet, 'mcp')}
+                  >
+                    {copiedTag === 'mcp' ? 'Copied MCP JSON' : 'Copy MCP JSON'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-control"
+                    onClick={() => handleCopy(envSnippet, 'env')}
+                  >
+                    {copiedTag === 'env' ? 'Copied Env / Header' : 'Copy Env / Header'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Provisioned Devices Table (Desktop) + Cards (Mobile) */}
+          <div className="section-toolbar">
+            <div className="section-label">Provisioned Devices ({devices.length})</div>
+            <span className="dim-text mono" style={{ fontSize: '11px' }}>
+              {activeDeviceCount} active
+            </span>
+          </div>
+
+          {devicesLoading && devices.length === 0 ? (
+            <div className="empty-state">Loading provisioned devices…</div>
+          ) : devices.length === 0 ? (
+            <div className="empty-state">
+              No device keys provisioned yet. Create one above to connect another Antigravity PC.
+            </div>
+          ) : (
+            <>
+              <div className="table-card desktop-only-table">
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Device Name</th>
+                        <th>Key Prefix</th>
+                        <th>Status</th>
+                        <th>Created</th>
+                        <th>Last Seen</th>
+                        <th className="num">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {devices.map((d) => (
+                        <tr key={d.device_id}>
+                          <td className="mono" style={{ fontWeight: 600 }}>
+                            {d.device_name}
+                          </td>
+                          <td className="mono muted-text">{d.key_prefix}…</td>
+                          <td>
+                            <span
+                              className={`status-chip ${d.status === 'active' ? 'completed' : 'failed'}`}
+                            >
+                              {d.status}
+                            </span>
+                          </td>
+                          <td className="muted-text tabular">{formatShortDate(d.created_at)}</td>
+                          <td className="muted-text tabular">{formatShortDate(d.last_used_at)}</td>
+                          <td className="num">
+                            {d.status === 'active' ? (
+                              <button
+                                type="button"
+                                className="btn-danger"
+                                disabled={revokingId === d.device_id}
+                                onClick={() => handleRevoke(d.device_id)}
+                              >
+                                {revokingId === d.device_id ? 'Revoking…' : 'Revoke'}
+                              </button>
+                            ) : (
+                              <span className="dim-text">Revoked</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="mobile-delta-cards">
+                {devices.map((d) => (
+                  <div key={d.device_id} className="delta-card">
+                    <div className="delta-row">
+                      <span className="mono" style={{ fontWeight: 600, color: '#F4F6FA' }}>
+                        {d.device_name}
+                      </span>
+                      <span
+                        className={`status-chip ${d.status === 'active' ? 'completed' : 'failed'}`}
+                      >
+                        {d.status}
+                      </span>
+                    </div>
+                    <div className="dim-text mono" style={{ fontSize: '11px' }}>
+                      {d.key_prefix}… · Created {formatShortDate(d.created_at)}
+                    </div>
+                    <div className="delta-row" style={{ marginTop: '2px' }}>
+                      <span className="dim-text tabular" style={{ fontSize: '11px' }}>
+                        Last seen: {formatShortDate(d.last_used_at)}
+                      </span>
+                      {d.status === 'active' && (
+                        <button
+                          type="button"
+                          className="btn-danger"
+                          disabled={revokingId === d.device_id}
+                          onClick={() => handleRevoke(d.device_id)}
+                        >
+                          {revokingId === d.device_id ? 'Revoking…' : 'Revoke'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </>
+      ) : (
+        <>
+          {boardErr && <div className="status-bar error">{boardErr}</div>}
+
+          {/* Topics Bar */}
+          <div className="channel-card">
+            <div className="section-toolbar">
+              <span className="section-label">Topics ({topics.length})</span>
+              {activeTopic && (
+                <span className="dim-text mono" style={{ fontSize: '11px' }}>
+                  #{activeTopic} · {msgTotal} msgs
+                </span>
+              )}
+            </div>
+            {topicsLoading && topics.length === 0 ? (
+              <div className="dim-text" style={{ fontSize: '12px' }}>
+                Loading topics…
+              </div>
+            ) : topics.length === 0 ? (
+              <div className="dim-text" style={{ fontSize: '12px' }}>
+                No topics yet — post a message below or from any provisioned Antigravity PC to create one automatically.
+              </div>
+            ) : (
+              <div className="channel-topics-wrap">
+                {topics.map((t) => (
+                  <button
+                    key={t.topic}
+                    type="button"
+                    className={`btn-control channel-topic-pill ${activeTopic === t.topic ? 'active' : ''}`}
+                    onClick={() => setActiveTopic(t.topic)}
+                  >
+                    <span className="mono">#{t.topic}</span>
+                    <span className="dim-text tabular">{t.message_count}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Quick Post Composer (posts as admin from dashboard UI) */}
+          <form className="channel-card" onSubmit={handlePost}>
+            <div className="form-row-2">
+              <div className="form-field">
+                <label className="form-label" htmlFor="board-topic-input">
+                  Topic Slug
+                </label>
+                <input
+                  id="board-topic-input"
+                  className="input-control mono"
+                  placeholder="e.g. gen5-handoff, general"
+                  value={composeTopic}
+                  onChange={(e) => setComposeTopic(e.target.value)}
+                  maxLength={120}
+                />
+              </div>
+              <div className="form-field">
+                <label className="form-label" htmlFor="board-msg-input">
+                  Message (posts as admin)
+                </label>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <input
+                    id="board-msg-input"
+                    className="input-control"
+                    placeholder="Write a message to any topic…"
+                    value={composeBody}
+                    onChange={(e) => setComposeBody(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="btn-primary"
+                    disabled={posting || !composeTopic.trim() || !composeBody.trim()}
+                    style={{ flexShrink: 0 }}
+                  >
+                    {posting ? 'Sending…' : 'Send'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
+
+          {/* Messages Feed */}
+          {activeTopic && (
+            <div className="channel-card">
+              <div className="section-toolbar">
+                <span className="section-label">#{activeTopic}</span>
+                <span className="dim-text mono" style={{ fontSize: '11px' }}>
+                  showing {messages.length} of {msgTotal}
+                </span>
+              </div>
+
+              {msgLoading && messages.length === 0 ? (
+                <div className="empty-state" style={{ border: 'none' }}>
+                  Loading messages…
+                </div>
+              ) : messages.length === 0 ? (
+                <div className="empty-state" style={{ border: 'none' }}>
+                  No messages in #{activeTopic} yet.
+                </div>
+              ) : (
+                <div className="channel-msg-list">
+                  {messages.map((m) => (
+                    <div key={m.id} className="channel-msg-item">
+                      <div className="channel-msg-head">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span className="dim-text mono" style={{ fontSize: '11px' }}>
+                            #{m.seq}
+                          </span>
+                          <span
+                            className={`tag-plain ${m.device_name !== 'admin' ? 'accent' : ''}`}
+                          >
+                            {m.device_name}
+                          </span>
+                          {m.reply_to_id != null && (
+                            <span className="dim-text mono" style={{ fontSize: '11px' }}>
+                              reply→{m.reply_to_id}
+                            </span>
+                          )}
+                        </div>
+                        <span className="dim-text tabular" style={{ fontSize: '11px' }}>
+                          {formatShortDate(m.created_at)}
+                        </span>
+                      </div>
+                      <div className="channel-msg-body">{m.message}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {msgHasMore && msgNextCursor != null && (
+                <div style={{ display: 'flex', justifyContent: 'center', marginTop: '6px' }}>
+                  <button
+                    type="button"
+                    className="btn-control"
+                    disabled={msgLoading}
+                    onClick={() => loadMessages(activeTopic, msgNextCursor)}
+                  >
+                    {msgLoading ? 'Loading…' : 'Load Older Messages'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </>
+  );
+};

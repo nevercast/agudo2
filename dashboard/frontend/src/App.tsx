@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { AlertsDrawer } from './components/AlertsDrawer';
+import { ChannelView } from './components/ChannelView';
 import { LineageView } from './components/LineageView';
 import { LoginGate } from './components/LoginGate';
 import { RunPickerDrawer } from './components/RunPickerDrawer';
@@ -13,6 +14,7 @@ import type {
   AlertRule,
   AuthStatus,
   BenchmarksResponse,
+  ChannelSubTab,
   CompareRunsResponse,
   LeagueCompareResponse,
   LineageResponse,
@@ -26,6 +28,7 @@ export const App: React.FC = () => {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [tab, setTab] = useState<TabId>('training');
   const [strengthSubTab, setStrengthSubTab] = useState<StrengthSubTab>('gauntlet');
+  const [channelSubTab, setChannelSubTab] = useState<ChannelSubTab>('board');
   const [includeScratch, setIncludeScratch] = useState(false);
   const [runs, setRuns] = useState<RunListItem[]>([]);
   const [runsLoaded, setRunsLoaded] = useState(false);
@@ -277,6 +280,13 @@ export const App: React.FC = () => {
             >
               Lineage
             </button>
+            <button
+              type="button"
+              className={`nav-tab ${tab === 'channel' ? 'active' : ''}`}
+              onClick={() => setTab('channel')}
+            >
+              Channel
+            </button>
           </nav>
         </div>
 
@@ -415,6 +425,13 @@ export const App: React.FC = () => {
             loading={loading}
           />
         )}
+
+        {tab === 'channel' && (
+          <ChannelView
+            subTab={channelSubTab}
+            onSubTabChange={setChannelSubTab}
+          />
+        )}
       </main>
 
       {/* Mobile Fixed Bottom Navigation (<= 680px) */}
@@ -452,6 +469,16 @@ export const App: React.FC = () => {
             <path d="M6.7 10H10.5C11.8 10 11.8 5 13.3 5M10.5 10C11.8 10 11.8 15 13.3 15" />
           </svg>
           <span>Lineage</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-item ${tab === 'channel' ? 'active' : ''}`}
+          onClick={() => setTab('channel')}
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+            <path d="M3.5 4.5H16.5V13.5H8.5L4.5 16.5V13.5H3.5V4.5Z" />
+          </svg>
+          <span>Channel</span>
         </button>
       </nav>
 

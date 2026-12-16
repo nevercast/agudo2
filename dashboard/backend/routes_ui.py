@@ -12,6 +12,7 @@ from dashboard.backend.auth import (
     check_ui_passphrase,
     clear_session_cookie,
     is_ui_authenticated,
+    resolve_board_identity,
     set_session_cookie,
     verify_ui_request,
 )
@@ -32,7 +33,13 @@ from dashboard.backend.service import (
     get_run_league_history_data,
     list_alert_events_data,
     list_alert_rules_data,
+    list_board_topics_data,
+    list_device_keys_data,
     list_runs_data,
+    post_board_message_data,
+    provision_device_key_data,
+    read_board_messages_data,
+    revoke_device_key_data,
     update_alert_rule_data,
     update_run_meta_data,
 )
@@ -233,5 +240,69 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
             media_type="application/x-sqlite3",
             filename="agudo_telemetry_backup.sqlite",
         )
+
+    # --- Device Key Provisioning (Dashboard Admin / UI Auth Only) ---
+    @router.get("/devices", dependencies=[Depends(_ui_auth)])
+    def list_devices(include_revoked: bool = Query(default=True)) -> dict[str, Any]:
+        return list_device_keys_data(db, include_revoked=include_revoked)
+
+    @router.post("/devices", dependencies=[Depends(_ui_auth)])
+    def provision_device(payload: dict[str, Any]) -> dict[str, Any]:
+        return provision_device_key_data(db, str(payload.get("device_name") or ""))
+
+    @router.post("/devices/{device_id}/revoke", dependencies=[Depends(_ui_auth)])
+    def revoke_device(device_id: str) -> dict[str, Any]:
+        return revoke_device_key_data(db, device_id)
+
+    # --- Cross-Device Topic Message Board (Device Key OR Dashboard Admin/MCP Auth) ---
+    @router.get("/board/topics")
+    def board_list_topics(
+        request: Request,
+        search: str | None = Query(default=None),
+        limit: int = Query(default=25, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        ident = resolve_board_identity(request, cfg, db)
+        data = list_board_topics_data(db, search=search, limit=limit, offset=offset)
+        data["viewer"] = {"device_id": ident["device_id"], "device_name": ident["device_name"]}
+        return data
+
+    @router.post("/board/messages")
+    def board_post_message(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        ident = resolve_board_identity(request, cfg, db)
+        return post_board_message_data(
+            db,
+            topic=str(payload.get("topic") or ""),
+            message=str(payload.get("message") or ""),
+            device_id=ident["device_id"],
+            device_name=ident["device_name"],
+            reply_to_id=payload.get("reply_to_id"),
+            metadata=payload.get("metadata"),
+        )
+
+    @router.get("/board/messages")
+    def board_read_messages(
+        request: Request,
+        topic: str = Query(...),
+        after_seq: int | None = Query(default=None),
+        before_seq: int | None = Query(default=None),
+        cursor: int | None = Query(default=None),
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=20, ge=1, le=100),
+        order: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        ident = resolve_board_identity(request, cfg, db)
+        data = read_board_messages_data(
+            db,
+            topic=topic,
+            after_seq=after_seq,
+            before_seq=before_seq,
+            cursor=cursor,
+            offset=offset,
+            limit=limit,
+            order=order,
+        )
+        data["viewer"] = {"device_id": ident["device_id"], "device_name": ident["device_name"]}
+        return data
 
     return router

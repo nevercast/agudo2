@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from dashboard.backend.auth import verify_mcp_request
+from dashboard.backend.auth import resolve_mcp_identity
 from dashboard.backend.config import ServerConfig
 from dashboard.backend.db import TelemetryDB
 from dashboard.backend.event_bus import AlertEventBus
@@ -33,6 +33,9 @@ from dashboard.backend.service import (
     inspect_run_dossier,
     list_alert_events_data,
     list_alert_rules_data,
+    list_board_topics_data,
+    post_board_message_data,
+    read_board_messages_data,
     update_alert_rule_data,
     update_run_meta_data,
 )
@@ -916,6 +919,73 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "board_list_topics",
+        "description": (
+            "List cross-device communication board topics (freely created on first post) with message count, "
+            "latest seq/timestamp, participants, and paginated `container` summary."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "search": {"type": "string", "description": "Optional substring filter on topic name."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "inline_budget_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 500000,
+                    "default": DEFAULT_INLINE_BUDGET_BYTES,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "board_post_message",
+        "description": (
+            "Append a message to any freely defined topic on the cross-device communication board. "
+            "Automatically stamps monotonic per-topic `seq`, UTC `created_at`, and authenticated `device_id`/`device_name`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "Topic slug (created automatically if new)."},
+                "message": {"type": "string", "description": "Message body text (<= 16000 chars)."},
+                "reply_to_id": {"type": "integer", "description": "Optional parent message id within the same topic."},
+                "metadata": {"type": "object", "description": "Optional JSON metadata object."},
+            },
+            "required": ["topic", "message"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "board_read_messages",
+        "description": (
+            "Read messages from a cross-device board topic with seq-cursor or offset pagination and `container` "
+            "summary stats (total_count, returned_count, min_seq, max_seq, has_more, next_cursor), capped under 9 KB inline."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "Topic slug to read."},
+                "after_seq": {"type": "integer", "description": "Read messages strictly after this per-topic seq."},
+                "before_seq": {"type": "integer", "description": "Read messages strictly before this per-topic seq."},
+                "cursor": {"type": "integer", "description": "Cursor seq alias (after_seq when order='asc', before_seq when order='desc')."},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "order": {"type": "string", "enum": ["asc", "desc"], "description": "Sort by seq ('asc' default when after_seq is set, else 'desc')."},
+                "inline_budget_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 500000,
+                    "default": DEFAULT_INLINE_BUDGET_BYTES,
+                },
+            },
+            "required": ["topic"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 MCP_RESOURCES: list[dict[str, Any]] = [
@@ -963,7 +1033,7 @@ def build_mcp_router(
     sessions: dict[str, _McpSession] = {}
 
     def _mcp_auth(request: Request) -> None:
-        verify_mcp_request(request, cfg)
+        request.state.mcp_identity = resolve_mcp_identity(request, cfg, db)
 
     def _prune_sessions() -> None:
         now = time.monotonic()
@@ -1023,7 +1093,12 @@ def build_mcp_router(
             ]
         }
 
-    async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    async def _call_tool(
+        name: str,
+        args: dict[str, Any],
+        identity: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        caller = identity or {"device_id": "admin", "device_name": "admin", "is_admin": True}
         try:
             if name == "get_fleet_status":
                 raw = await asyncio.to_thread(
@@ -1565,6 +1640,69 @@ def build_mcp_router(
                 finally:
                     alert_bus.unsubscribe(sub_id)
 
+            if name == "board_list_topics":
+                data = await asyncio.to_thread(
+                    list_board_topics_data,
+                    db,
+                    search=args.get("search"),
+                    limit=int(args.get("limit", 20) or 20),
+                    offset=int(args.get("offset", 0) or 0),
+                )
+                data["viewer"] = {"device_id": caller["device_id"], "device_name": caller["device_name"]}
+                _apply_page_byte_budget(
+                    data,
+                    "topics",
+                    budget_bytes=_resolve_budget(args),
+                    total_filtered=data["container"]["total_count"],
+                    offset=data["container"]["offset"],
+                    limit=data["container"]["limit"],
+                )
+                return _tool_result(data)
+
+            if name == "board_post_message":
+                data = await asyncio.to_thread(
+                    post_board_message_data,
+                    db,
+                    topic=str(args.get("topic") or ""),
+                    message=str(args.get("message") or ""),
+                    device_id=str(caller["device_id"]),
+                    device_name=str(caller["device_name"]),
+                    reply_to_id=int(args["reply_to_id"]) if args.get("reply_to_id") is not None else None,
+                    metadata=args.get("metadata"),
+                )
+                return _tool_result(data)
+
+            if name == "board_read_messages":
+                data = await asyncio.to_thread(
+                    read_board_messages_data,
+                    db,
+                    topic=str(args.get("topic") or ""),
+                    after_seq=int(args["after_seq"]) if args.get("after_seq") is not None else None,
+                    before_seq=int(args["before_seq"]) if args.get("before_seq") is not None else None,
+                    cursor=int(args["cursor"]) if args.get("cursor") is not None else None,
+                    offset=int(args.get("offset", 0) or 0),
+                    limit=int(args.get("limit", 20) or 20),
+                    order=args.get("order"),
+                )
+                data["viewer"] = {"device_id": caller["device_id"], "device_name": caller["device_name"]}
+                budget = _resolve_budget(args)
+                if budget > 0 and _json_len(data) > budget:
+                    cont = data["container"]
+                    _apply_page_byte_budget(
+                        data,
+                        "messages",
+                        budget_bytes=budget,
+                        total_filtered=cont["filtered_count"],
+                        offset=cont["offset"],
+                        limit=cont["limit"],
+                    )
+                    msgs = data["messages"]
+                    seqs = [m["seq"] for m in msgs]
+                    cont["min_seq"] = min(seqs) if seqs else None
+                    cont["max_seq"] = max(seqs) if seqs else None
+                    cont["next_cursor"] = msgs[-1]["seq"] if (cont["has_more"] and msgs) else None
+                return _tool_result(data)
+
             return _tool_result({"error": f"Unknown tool: {name}"}, is_error=True)
         except HTTPException as exc:
             return _tool_result({"error": exc.detail, "status_code": exc.status_code}, is_error=True)
@@ -1572,7 +1710,9 @@ def build_mcp_router(
             return _tool_result({"error": str(exc)}, is_error=True)
 
     async def _handle_rpc(
-        msg: dict[str, Any], session_header: str | None
+        msg: dict[str, Any],
+        session_header: str | None,
+        identity: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         method = msg.get("method")
         req_id = msg.get("id")
@@ -1633,7 +1773,7 @@ def build_mcp_router(
             targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             if not tname:
                 return _jsonrpc_error(req_id, -32602, "tools/call requires params.name"), sess.session_id
-            result = await _call_tool(tname, targs)
+            result = await _call_tool(tname, targs, identity)
             return _jsonrpc_result(req_id, result), sess.session_id
 
         if method == "resources/list":
@@ -1673,6 +1813,7 @@ def build_mcp_router(
             )
 
         session_header = request.headers.get("mcp-session-id")
+        identity = getattr(request.state, "mcp_identity", None)
 
         if isinstance(body, list):
             if not body:
@@ -1686,7 +1827,7 @@ def build_mcp_router(
                 if not isinstance(item, dict):
                     responses.append(_jsonrpc_error(None, -32600, "Invalid Request"))
                     continue
-                resp, sid = await _handle_rpc(item, out_sid)
+                resp, sid = await _handle_rpc(item, out_sid, identity)
                 if sid:
                     out_sid = sid
                 if resp is not None:
@@ -1702,7 +1843,7 @@ def build_mcp_router(
                 content=_jsonrpc_error(None, -32600, "Invalid Request"),
             )
 
-        resp, out_sid = await _handle_rpc(body, session_header)
+        resp, out_sid = await _handle_rpc(body, session_header, identity)
         headers = {"Mcp-Session-Id": out_sid} if out_sid else {}
         if resp is None:
             return Response(status_code=202, headers=headers)
