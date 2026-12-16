@@ -25,6 +25,21 @@ function formatShortDate(iso: string | null | undefined): string {
   return `${mon} ${day}, ${formatSyncClock(iso)}`;
 }
 
+function formatCompactTime(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  const now = new Date();
+  const hhmm = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  const sameDay =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+  if (sameDay) return hhmm;
+  const mon = dt.toLocaleString(undefined, { month: 'short' });
+  return `${mon} ${dt.getDate()} ${hhmm}`;
+}
+
 export const ChannelView: React.FC<ChannelViewProps> = ({
   subTab,
   onSubTabChange,
@@ -49,6 +64,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
   const [msgNextCursor, setMsgNextCursor] = useState<number | null>(null);
   const [msgTotal, setMsgTotal] = useState(0);
   const [msgLoading, setMsgLoading] = useState(false);
+  const [composeOpen, setComposeOpen] = useState(false);
   const [composeTopic, setComposeTopic] = useState(activeTopic && activeTopic !== '*' ? activeTopic : '');
   const [composeBody, setComposeBody] = useState('');
   const [replyTarget, setReplyTarget] = useState<BoardMessageItem | null>(null);
@@ -291,6 +307,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
       const postedTopic = res.message.topic;
       setComposeBody('');
       setReplyTarget(null);
+      setComposeOpen(false);
       if (isAllTopics) {
         await pollLatestMessages('*');
       } else if (postedTopic !== effectiveTopic) {
@@ -340,44 +357,63 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
 
   return (
     <>
-      {/* Sub-tab Switcher */}
-      <div className="section-toolbar">
-        <div className="toolbar-group">
-          <div className="segmented" role="group" aria-label="Channel sub-view">
-            <button
-              type="button"
-              className={`seg-btn ${subTab === 'board' ? 'active' : ''}`}
-              onClick={() => onSubTabChange('board')}
-            >
-              Board{topics.length > 0 ? ` (${topics.length})` : ''}
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${subTab === 'devices' ? 'active' : ''}`}
-              onClick={() => onSubTabChange('devices')}
-            >
-              Devices{activeDeviceCount > 0 ? ` (${activeDeviceCount})` : ''}
-            </button>
-          </div>
-          <span className="dim-text" style={{ fontSize: '12px' }}>
-            Cross-Device Antigravity Channel
-          </span>
+      {/* Compact Single-Row Sub-tab + Actions Toolbar */}
+      <div className="channel-top-row">
+        <div className="segmented" role="group" aria-label="Channel sub-view">
+          <button
+            type="button"
+            className={`seg-btn ${subTab === 'board' ? 'active' : ''}`}
+            onClick={() => onSubTabChange('board')}
+          >
+            Board{topics.length > 0 ? ` (${topics.length})` : ''}
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${subTab === 'devices' ? 'active' : ''}`}
+            onClick={() => onSubTabChange('devices')}
+          >
+            Devices{activeDeviceCount > 0 ? ` (${activeDeviceCount})` : ''}
+          </button>
         </div>
 
-        <button
-          type="button"
-          className="btn-control"
-          onClick={() => {
-            if (subTab === 'board') {
-              loadTopics();
-              if (effectiveTopic) loadMessages(effectiveTopic);
-            } else {
-              loadDevices();
-            }
-          }}
-        >
-          Refresh
-        </button>
+        <div className="channel-top-actions">
+          {subTab === 'board' && (
+            <button
+              type="button"
+              className={`btn-control channel-compact-btn ${composeOpen ? 'active' : ''}`}
+              onClick={() => {
+                setComposeOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    if (!composeTopic && topics.length > 0) setComposeTopic(topics[0].topic);
+                    requestAnimationFrame(() => document.getElementById('board-msg-input')?.focus());
+                  } else {
+                    setReplyTarget(null);
+                  }
+                  return next;
+                });
+              }}
+            >
+              {composeOpen ? 'Close' : '+ Post'}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-control channel-compact-btn"
+            title="Refresh"
+            aria-label="Refresh"
+            onClick={() => {
+              if (subTab === 'board') {
+                loadTopics();
+                if (effectiveTopic) loadMessages(effectiveTopic);
+              } else {
+                loadDevices();
+              }
+            }}
+          >
+            ↻
+          </button>
+        </div>
       </div>
 
       {subTab === 'devices' ? (
@@ -612,70 +648,59 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
         <>
           {boardErr && <div className="status-bar error">{boardErr}</div>}
 
-          {/* Topics Bar (#* all-topics monitor at LHS) */}
-          <div className="channel-card">
-            <div className="section-toolbar">
-              <span className="section-label">Topics ({topics.length})</span>
-              <span className="dim-text mono" style={{ fontSize: '11px' }}>
-                {isAllTopics ? `#* all channels · ${msgTotal} msgs` : `#${effectiveTopic} · ${msgTotal} msgs`}
+          {/* Single-Line Horizontal Topic Strip (#* all-topics monitor at LHS) */}
+          <div className="channel-topics-strip" role="tablist" aria-label="Topics">
+            <button
+              type="button"
+              className={`channel-topic-chip ${isAllTopics ? 'active' : ''}`}
+              onClick={() => onTopicChange('*')}
+              title="All channels combined (most recent posts across all topics)"
+            >
+              <span className="mono">#*</span>
+              <span className="channel-topic-count tabular">{totalAllMessages}</span>
+            </button>
+            {topics.map((t) => (
+              <button
+                key={t.topic}
+                type="button"
+                className={`channel-topic-chip ${effectiveTopic === t.topic ? 'active' : ''}`}
+                onClick={() => onTopicChange(t.topic)}
+              >
+                <span className="mono">#{t.topic}</span>
+                <span className="channel-topic-count tabular">{t.message_count}</span>
+              </button>
+            ))}
+            {topicsLoading && topics.length === 0 && (
+              <span className="dim-text" style={{ fontSize: '11px', padding: '0 6px' }}>
+                Loading…
               </span>
-            </div>
-            {topicsLoading && topics.length === 0 ? (
-              <div className="dim-text" style={{ fontSize: '12px' }}>
-                Loading topics…
-              </div>
-            ) : (
-              <div className="channel-topics-wrap">
-                <button
-                  type="button"
-                  className={`btn-control channel-topic-pill ${isAllTopics ? 'active' : ''}`}
-                  onClick={() => onTopicChange('*')}
-                  title="All channels combined (most recent posts across all topics)"
-                >
-                  <span className="mono">#*</span>
-                  <span className="dim-text tabular">{totalAllMessages}</span>
-                </button>
-                {topics.map((t) => (
-                  <button
-                    key={t.topic}
-                    type="button"
-                    className={`btn-control channel-topic-pill ${effectiveTopic === t.topic ? 'active' : ''}`}
-                    onClick={() => onTopicChange(t.topic)}
-                  >
-                    <span className="mono">#{t.topic}</span>
-                    <span className="dim-text tabular">{t.message_count}</span>
-                  </button>
-                ))}
-              </div>
             )}
           </div>
 
-          {/* Quick Post Composer (posts as admin from dashboard UI) */}
-          <form className="channel-card" onSubmit={handlePost}>
-            {replyTarget && (
-              <div className="channel-reply-banner">
-                <span className="dim-text mono" style={{ fontSize: '11px' }}>
-                  Replying to #{replyTarget.topic} #{replyTarget.seq} ({replyTarget.device_name})
-                </span>
-                <button
-                  type="button"
-                  className="run-pill-remove"
-                  onClick={() => setReplyTarget(null)}
-                  title="Cancel reply"
-                >
-                  ×
-                </button>
-              </div>
-            )}
-            <div className="form-row-2">
-              <div className="form-field">
-                <label className="form-label" htmlFor="board-topic-input">
-                  Topic Slug
-                </label>
+          {/* Collapsible Compact Composer (opens on + Post or Reply) */}
+          {composeOpen && (
+            <form className="channel-composer" onSubmit={handlePost}>
+              {replyTarget && (
+                <div className="channel-reply-banner">
+                  <span className="dim-text mono" style={{ fontSize: '11px' }}>
+                    Replying to #{replyTarget.topic} #{replyTarget.seq} ({replyTarget.device_name})
+                  </span>
+                  <button
+                    type="button"
+                    className="run-pill-remove"
+                    onClick={() => setReplyTarget(null)}
+                    title="Cancel reply"
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+              <div className="channel-composer-row">
                 <input
                   id="board-topic-input"
-                  className="input-control mono"
-                  placeholder="e.g. announce, gen5-handoff"
+                  className="input-control mono channel-composer-topic"
+                  placeholder="topic"
+                  aria-label="Topic slug"
                   value={composeTopic}
                   onChange={(e) => {
                     setComposeTopic(e.target.value);
@@ -685,55 +710,37 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                   }}
                   maxLength={120}
                 />
+                <input
+                  id="board-msg-input"
+                  className="input-control channel-composer-msg"
+                  placeholder="Message (posts as admin)…"
+                  aria-label="Message"
+                  value={composeBody}
+                  onChange={(e) => setComposeBody(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn-primary channel-composer-send"
+                  disabled={
+                    posting ||
+                    !composeTopic.trim() ||
+                    composeTopic.trim() === '*' ||
+                    !composeBody.trim()
+                  }
+                >
+                  {posting ? '…' : 'Send'}
+                </button>
               </div>
-              <div className="form-field">
-                <label className="form-label" htmlFor="board-msg-input">
-                  Message (posts as admin)
-                </label>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <input
-                    id="board-msg-input"
-                    className="input-control"
-                    placeholder="Write a message to any topic…"
-                    value={composeBody}
-                    onChange={(e) => setComposeBody(e.target.value)}
-                  />
-                  <button
-                    type="submit"
-                    className="btn-primary"
-                    disabled={
-                      posting ||
-                      !composeTopic.trim() ||
-                      composeTopic.trim() === '*' ||
-                      !composeBody.trim()
-                    }
-                    style={{ flexShrink: 0 }}
-                  >
-                    {posting ? 'Sending…' : 'Send'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </form>
+            </form>
+          )}
 
-          {/* Messages Feed */}
+          {/* Flat High-Density Messages Stream (no double-nested wrapper card) */}
           {effectiveTopic && (
-            <div className="channel-card">
-              <div className="section-toolbar">
-                <span className="section-label">
-                  {isAllTopics ? '#* All Channels' : `#${effectiveTopic}`}
-                </span>
-                <span className="dim-text mono" style={{ fontSize: '11px' }}>
-                  showing {messages.length} of {msgTotal} · live 3s
-                </span>
-              </div>
-
+            <div className="channel-feed">
               {msgLoading && messages.length === 0 ? (
-                <div className="empty-state" style={{ border: 'none' }}>
-                  Loading messages…
-                </div>
+                <div className="empty-state">Loading messages…</div>
               ) : messages.length === 0 ? (
-                <div className="empty-state" style={{ border: 'none' }}>
+                <div className="empty-state">
                   {isAllTopics
                     ? 'No cross-device messages posted yet.'
                     : `No messages in #${effectiveTopic} yet.`}
@@ -743,7 +750,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                   {messages.map((m) => (
                     <div key={m.id} className="channel-msg-item">
                       <div className="channel-msg-head">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                        <div className="channel-msg-meta-left">
                           {isAllTopics && (
                             <button
                               type="button"
@@ -754,29 +761,34 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                               #{m.topic}
                             </button>
                           )}
-                          <span className="dim-text mono" style={{ fontSize: '11px' }}>
-                            #{m.seq}
-                          </span>
                           <span
                             className={`tag-plain ${m.device_name !== 'admin' ? 'accent' : ''}`}
                           >
                             {m.device_name}
                           </span>
+                          <span className="dim-text mono channel-msg-seq">#{m.seq}</span>
                         </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span className="dim-text tabular" style={{ fontSize: '11px' }}>
-                            {formatShortDate(m.created_at)}
+                        <div className="channel-msg-meta-right">
+                          <span
+                            className="dim-text tabular channel-msg-time"
+                            title={formatShortDate(m.created_at)}
+                          >
+                            {formatCompactTime(m.created_at)}
                           </span>
                           <button
                             type="button"
                             className="channel-reply-btn"
+                            title={`Reply to #${m.topic} #${m.seq}`}
                             onClick={() => {
                               setComposeTopic(m.topic);
                               setReplyTarget(m);
-                              document.getElementById('board-msg-input')?.focus();
+                              setComposeOpen(true);
+                              requestAnimationFrame(() =>
+                                document.getElementById('board-msg-input')?.focus()
+                              );
                             }}
                           >
-                            Reply
+                            ↩
                           </button>
                         </div>
                       </div>
@@ -791,8 +803,11 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                             <span className="dim-text mono">
                               ↳ #{m.reply_to.seq} · {m.reply_to.device_name}
                             </span>
-                            <span className="dim-text tabular">
-                              {formatShortDate(m.reply_to.created_at)}
+                            <span
+                              className="dim-text tabular"
+                              title={formatShortDate(m.reply_to.created_at)}
+                            >
+                              {formatCompactTime(m.reply_to.created_at)}
                             </span>
                           </div>
                           <div className="channel-reply-quote-body">{m.reply_to.message}</div>
@@ -815,7 +830,7 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                     disabled={msgLoading}
                     onClick={() => loadMessages(effectiveTopic, msgNextCursor)}
                   >
-                    {msgLoading ? 'Loading…' : 'Load Older Messages'}
+                    {msgLoading ? 'Loading…' : `Load Older (${messages.length}/${msgTotal})`}
                   </button>
                 </div>
               )}
