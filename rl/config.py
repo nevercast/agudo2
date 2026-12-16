@@ -314,6 +314,22 @@ class TrainConfig:
     probe_interval_steps: int = 0         # Auto-run CPU diag_probe.py (mechanics + action sim) every N steps (0=off)
     probe_seconds: float = 120.0          # Regulation seconds per anchor for automatic periodic diag probes
     probe_include_strong: bool = True     # Include Necto & London in addition to Element & Nexto
+    # Periodic in-training Gauntlet + H2H telemetry eval hook (strictly read-only; 0=off)
+    periodic_eval_interval_steps: int = 0            # e.g. 500_000_000 for every 500M steps (0=disabled)
+    periodic_eval_display_step_offset: int = 0       # Cumulative lineage offset added to step for --display-step
+    periodic_eval_h2h_bundle: str | None = None      # Reference bundle for H2H (defaults to ppo.init_from_bundle)
+    periodic_eval_ledger_dir: str = "runs/gauntlet_8anchor_5b_ledger"
+    periodic_eval_snapshot_out: str | None = None    # Optional WAL-safe ledger snapshot dir
+    periodic_eval_seed_pairs: int = 8                # 8 pairs = 16 side-swapped games per Gauntlet anchor
+    periodic_eval_h2h_pairs: int = 15                # 15 pairs = 30 side-swapped H2H games
+    periodic_eval_regulation_seconds: float = 180.0
+    periodic_eval_workers: int = 16
+    periodic_eval_device: str = "auto"               # 'auto' (cuda if runner is cuda), 'cuda', or 'cpu'
+    periodic_eval_push_telemetry: bool = True
+    periodic_eval_min_h2h_wr: float = 0.0            # Regression alert / early-stop threshold (0=off)
+    periodic_eval_min_bt_elo: float = 0.0            # Optional 1v1 BT Elo floor (0=off)
+    periodic_eval_early_stop_patience: int = 0       # 0=alert-only, >=1 stops cleanly after N consecutive regressions
+    periodic_eval_timeout_seconds: float = 600.0
     log_interval_iters: int = 1
     telemetry_zoo_interval_iters: int = 10  # Push Policy Zoo snapshot to telemetry server every N iters (0=refresh only)
     checkpoint_interval_iters: int = 25

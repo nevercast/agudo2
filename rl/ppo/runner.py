@@ -25,6 +25,12 @@ from rl.models import (
     sample_factored_gumbel_max,
     sample_masked_gumbel_max,
 )
+from rl.eval.periodic_hook import (
+    PeriodicEvalEarlyStopTracker,
+    build_periodic_eval_command,
+    resolve_periodic_eval_device,
+    run_periodic_eval_subprocess,
+)
 from rl.models.entity_tx import NUM_DYNAMIC_TOKENS, PAD_FEATURE_DIM
 from rl.ppo.buffer import RolloutSlot
 from rl.ppo.learner import PPOLearner
@@ -1871,6 +1877,18 @@ class AsyncPPORunner:
         )
         probe_iv = max(0, int(self.cfg.probe_interval_steps))
         next_probe_step = ((self.timesteps // probe_iv) + 1) * probe_iv if probe_iv > 0 else 0
+        periodic_eval_iv = max(0, int(getattr(self.cfg, "periodic_eval_interval_steps", 0) or 0))
+        next_periodic_eval_step = (
+            ((self.timesteps // periodic_eval_iv) + 1) * periodic_eval_iv
+            if periodic_eval_iv > 0
+            else 0
+        )
+        early_stop_tracker = PeriodicEvalEarlyStopTracker(
+            min_h2h_wr=float(getattr(self.cfg, "periodic_eval_min_h2h_wr", 0.0) or 0.0),
+            min_bt_elo=float(getattr(self.cfg, "periodic_eval_min_bt_elo", 0.0) or 0.0),
+            patience=int(getattr(self.cfg, "periodic_eval_early_stop_patience", 0) or 0),
+        )
+        early_stop_requested = False
 
         if self._parent_checkpoint_payload is not None:
             self.telemetry.register_checkpoint(self._parent_checkpoint_payload)
@@ -1925,6 +1943,120 @@ class AsyncPPORunner:
                     launch_probe=True,
                 )
                 print(f"  -> queued periodic probe checkpoint target={probe_target:,} (step={step_now:,})")
+
+        def _maybe_run_periodic_eval(step_now: int, iter_now: int) -> None:
+            nonlocal next_periodic_eval_step, last_finalize_wall, low_sps_streak
+            nonlocal early_stop_requested, run_status, finish_reason
+            if periodic_eval_iv <= 0 or step_now < next_periodic_eval_step:
+                return
+            eval_target = next_periodic_eval_step
+            while step_now >= next_periodic_eval_step:
+                eval_target = next_periodic_eval_step
+                next_periodic_eval_step += periodic_eval_iv
+
+            eval_dev = resolve_periodic_eval_device(
+                self.cfg.periodic_eval_device, runner_is_cuda=self.is_cuda
+            )
+            # Drain in-flight physics & GPU streams so periodic eval runs on an idle GPU
+            for g in range(self.num_groups):
+                if self._second_half_in_flight[g]:
+                    self.groups[g].sync()
+                    self._second_half_in_flight[g] = False
+            if self.is_cuda:
+                if self.infer_stream is not None:
+                    self.infer_stream.synchronize()
+                if self.learn_stream is not None:
+                    self.learn_stream.synchronize()
+                if eval_dev == "cuda":
+                    torch.cuda.empty_cache()
+
+            eval_ckpt_dir = self.checkpoints_dir / f"periodic_eval_{eval_target:012d}"
+            self.save_checkpoint(
+                async_io=False,
+                target_dir=eval_ckpt_dir,
+                prune=False,
+                step_override=step_now,
+                iter_override=iter_now,
+            )
+
+            repo_root = Path(__file__).resolve().parents[2]
+            eval_dir = self.output_dir / "periodic_evals"
+            report_path = eval_dir / f"eval_step_{eval_target:012d}.json"
+            log_path = eval_dir / f"eval_step_{eval_target:012d}.log"
+            display_step = int(self.cfg.periodic_eval_display_step_offset) + int(step_now)
+            h2h_ref = self.cfg.periodic_eval_h2h_bundle or self.cfg.ppo.init_from_bundle
+            if h2h_ref and not Path(h2h_ref).exists():
+                h2h_ref = None
+            push_tel = bool(self.cfg.periodic_eval_push_telemetry and self.telemetry.enabled)
+            cmd = build_periodic_eval_command(
+                repo_root=repo_root,
+                bundle_dir=eval_ckpt_dir,
+                report_out=report_path,
+                ledger_dir=self.cfg.periodic_eval_ledger_dir,
+                display_step=display_step,
+                h2h_bundle=h2h_ref,
+                seed_pairs=self.cfg.periodic_eval_seed_pairs,
+                h2h_pairs=self.cfg.periodic_eval_h2h_pairs,
+                regulation_seconds=self.cfg.periodic_eval_regulation_seconds,
+                workers=self.cfg.periodic_eval_workers,
+                device=eval_dev,
+                snapshot_out=self.cfg.periodic_eval_snapshot_out,
+                push_telemetry=push_tel,
+            )
+            print(
+                f"  -> [PERIODIC EVAL] step={step_now:,} (display_step={display_step:,}) "
+                f"device={eval_dev} h2h={'yes' if h2h_ref else 'no'} ...",
+                flush=True,
+            )
+            ok, eval_metrics, err = run_periodic_eval_subprocess(
+                cmd,
+                cwd=repo_root,
+                log_path=log_path,
+                report_path=report_path,
+                timeout_s=float(self.cfg.periodic_eval_timeout_seconds),
+            )
+            if ok:
+                eval_row: dict[str, float] = {
+                    "iteration": float(iter_now),
+                    "timesteps": float(step_now),
+                    "wall_s": prior_wall_s + (time.perf_counter() - start_wall),
+                    **eval_metrics,
+                }
+                self._record_metrics(eval_row)
+                elo_s = (
+                    f"1v1_elo={eval_metrics['eval/1v1_bt_elo']:.1f}"
+                    if "eval/1v1_bt_elo" in eval_metrics
+                    else "1v1_elo=n/a"
+                )
+                h2h_s = (
+                    f"h2h={eval_metrics['eval/1v1_h2h_wr'] * 100.0:.1f}%"
+                    if "eval/1v1_h2h_wr" in eval_metrics
+                    else "h2h=n/a"
+                )
+                rip_s = (
+                    f"ripple={eval_metrics['eval/1v1_ripple_wr'] * 100.0:.1f}%"
+                    if "eval/1v1_ripple_wr" in eval_metrics
+                    else ""
+                )
+                print(
+                    f"  <- [PERIODIC EVAL DONE] step={step_now:,} | {elo_s} {h2h_s} {rip_s} "
+                    f"({eval_metrics.get('eval/wall_s', 0.0):.1f}s)",
+                    flush=True,
+                )
+                dec = early_stop_tracker.update(eval_metrics)
+                if dec.alert:
+                    print(f"  !! [PERIODIC EVAL ALERT] {dec.reason}", flush=True)
+                if dec.should_stop:
+                    early_stop_requested = True
+                    run_status = "early_stopped"
+                    finish_reason = f"periodic_eval_early_stop: {dec.reason}"
+                    print(f"  !! [PERIODIC EVAL EARLY STOP] {finish_reason}", flush=True)
+            else:
+                print(f"  [warn] periodic eval failed at step={step_now:,}: {err}", flush=True)
+
+            # Reset SPS timer so the synchronous eval pause never trips the low-SPS watchdog
+            last_finalize_wall = time.perf_counter()
+            low_sps_streak = 0
 
         def _check_sps_watchdog(iter_num: int, overall_sps: float) -> None:
             nonlocal finalized_in_session, low_sps_streak
@@ -2017,6 +2149,7 @@ class AsyncPPORunner:
 
             self._maybe_update_league(p_iter, p_ts, wall_s=row["wall_s"])
             _check_sps_watchdog(p_iter, row["perf/overall_sps"])
+            _maybe_run_periodic_eval(p_ts, p_iter)
 
             pending_future = None
             pending_iter_info = None
@@ -2049,6 +2182,8 @@ class AsyncPPORunner:
 
                 # Wait for previous 1-lag learner update before launching next & syncing weights
                 _finalize_pending()
+                if early_stop_requested:
+                    break
 
                 do_plast = (
                     self.cfg.ppo.plasticity_log_interval > 0
@@ -2145,6 +2280,9 @@ class AsyncPPORunner:
                         low_sps_streak = 0
                     else:
                         _check_sps_watchdog(self.iteration, row["perf/overall_sps"])
+                    _maybe_run_periodic_eval(self.timesteps, self.iteration)
+                    if early_stop_requested:
+                        break
 
                 if (
                     self.sfl_manager is not None
