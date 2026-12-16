@@ -171,7 +171,7 @@ class _TeamPolicy:
         if self.kind == "galactus":
             gbot: GalactusBot = self._bots[0]
             obs_list = [
-                gbot.build_obs_258(state, lp, prev_action=self._prev_actions[i], shuffle_slots=True)
+                gbot.build_obs_258(state, lp, prev_action=self._prev_actions[i], shuffle_slots=False)
                 for i, lp in enumerate(player_indices)
             ]
             with torch.inference_mode():

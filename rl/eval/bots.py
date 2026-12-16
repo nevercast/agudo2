@@ -1168,7 +1168,7 @@ class GalactusBot:
         player_idx: int,
         prev_action: np.ndarray | None = None,
         *,
-        shuffle_slots: bool = True,
+        shuffle_slots: bool = False,
     ) -> np.ndarray:
         """Build exact GalactusOBS(maxPlayers=3) 258-float observation vector."""
         cars = arena_state["cars"]
