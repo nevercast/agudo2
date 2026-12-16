@@ -61,16 +61,51 @@ export function formatSyncClock(iso: string | null | undefined): string {
   });
 }
 
-export function shortOpponentName(entryId: string): string {
+export interface ShortOpponentOptions {
+  kind?: string;
+  currentRunId?: string | null;
+  currentDisplayName?: string | null;
+}
+
+export function shortOpponentName(
+  entryId: string,
+  opts?: ShortOpponentOptions
+): string {
   // Compact long entry IDs like "historical_agudo2-gen2-phase2-750m_s660480000_f1ad594cde"
+  const isHistorical =
+    opts?.kind === 'historical' || /^historical_/i.test(entryId);
   const clean = entryId
     .replace(/^(historical|seed|external)_/, '')
     .replace(/^agudo2-/, '')
     .replace(/_[0-9a-f]{8,12}$/i, '');
+
+  const normRun = (s: string | null | undefined) =>
+    (s ?? '').trim().replace(/^agudo2-/, '').toLowerCase();
+
+  const matchesCurrentRun = (prefix: string): boolean => {
+    if (!isHistorical) return false;
+    const p = normRun(prefix);
+    if (!p) return false;
+    const rId = normRun(opts?.currentRunId);
+    const dName = normRun(opts?.currentDisplayName);
+    return (Boolean(rId) && p === rId) || (Boolean(dName) && p === dName);
+  };
+
   const m = clean.match(/^(.+)_s(\d+)$/);
   if (m) {
     const steps = Number(m[2]);
-    return `${m[1]}@${steps >= 1000 ? formatSteps(steps) : m[2]}`;
+    const stepStr = steps >= 1000 ? formatSteps(steps) : m[2];
+    const prefix = matchesCurrentRun(m[1]) ? 'self' : m[1];
+    return `${prefix}@${stepStr}`;
+  }
+
+  const atIdx = clean.lastIndexOf('@');
+  if (atIdx > 0) {
+    const base = clean.slice(0, atIdx);
+    const suffix = clean.slice(atIdx + 1);
+    if (matchesCurrentRun(base)) {
+      return `self@${suffix}`;
+    }
   }
   return clean;
 }

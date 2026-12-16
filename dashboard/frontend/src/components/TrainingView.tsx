@@ -785,11 +785,11 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
                 : 'polarity-pos';
 
         const primaryLeague = leagueCompare?.runs[primary.run_id];
-        let hardestOpp: { id: string; wr: number } | null = null;
+        let hardestOpp: { id: string; kind: string; wr: number } | null = null;
         for (const e of primaryLeague?.entries ?? []) {
           if (e.status === 'untested' || e.ema_winrate == null) continue;
           if (!hardestOpp || e.ema_winrate < hardestOpp.wr) {
-            hardestOpp = { id: e.entry_id, wr: e.ema_winrate };
+            hardestOpp = { id: e.entry_id, kind: e.kind, wr: e.ema_winrate };
           }
         }
 
@@ -901,7 +901,13 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
             <div className="kpi-meta">
               {hardestOpp ? (
                 <span className="truncate-inline" title={`Hardest: ${hardestOpp.id}`}>
-                  Min {shortOpponentName(hardestOpp.id)} {formatPct(hardestOpp.wr, 0, true)}
+                  Min{' '}
+                  {shortOpponentName(hardestOpp.id, {
+                    kind: hardestOpp.kind,
+                    currentRunId: primary.run_id,
+                    currentDisplayName: primary.display_name,
+                  })}{' '}
+                  {formatPct(hardestOpp.wr, 0, true)}
                 </span>
               ) : (
                 <>

@@ -309,11 +309,19 @@ export const LeagueView: React.FC<LeagueViewProps> = ({
 
   const renderHistoryPanel = () => {
     if (!selectedOppId) return null;
+    const matchedEntry = detailEntries.find((e) => e.entry_id === selectedOppId);
+    const oppLabel = isMulti
+      ? shortOpponentName(selectedOppId)
+      : shortOpponentName(selectedOppId, {
+          kind: matchedEntry?.kind,
+          currentRunId: detailLeague?.run_id,
+          currentDisplayName: detailLeague?.display_name,
+        });
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
         <div className="section-toolbar">
           <span className="section-label">
-            Winrate Evolution · {shortOpponentName(selectedOppId)}
+            Winrate Evolution · {oppLabel}
           </span>
           <div className="toolbar-group">
             <div className="segmented">
@@ -353,8 +361,8 @@ export const LeagueView: React.FC<LeagueViewProps> = ({
           <TelemetryChart
             title={
               isMulti
-                ? `Selected Runs vs ${shortOpponentName(selectedOppId)} (EMA Winrate)`
-                : `Agudo vs ${shortOpponentName(selectedOppId)}`
+                ? `Selected Runs vs ${oppLabel} (EMA Winrate)`
+                : `Agudo vs ${oppLabel}`
             }
             xMode={histXMode}
             emaAlpha={0}
@@ -794,7 +802,13 @@ export const LeagueView: React.FC<LeagueViewProps> = ({
                           }
                           title={`Click to view winrate history · ${entry.entry_id}`}
                         >
-                          <td className="mono">{shortOpponentName(entry.entry_id)}</td>
+                          <td className="mono">
+                            {shortOpponentName(entry.entry_id, {
+                              kind: entry.kind,
+                              currentRunId: detailLeague?.run_id,
+                              currentDisplayName: detailLeague?.display_name,
+                            })}
+                          </td>
                           <td>
                             <span
                               className={`tag-plain ${entry.kind === 'external' || entry.kind === 'exploiter' ? 'accent' : ''}`}

@@ -78,7 +78,7 @@ export const StrengthView: React.FC<StrengthViewProps> = ({
     let activeCount = 0;
     let dominatedCount = 0;
     let untestedCount = 0;
-    let hardestOpp: { id: string; wr: number } | null = null;
+    let hardestOpp: { id: string; kind: string; wr: number } | null = null;
 
     for (const e of entries) {
       if (e.status === 'untested' || e.ema_winrate == null) {
@@ -87,7 +87,7 @@ export const StrengthView: React.FC<StrengthViewProps> = ({
         if (e.ema_winrate >= 0.7) dominatedCount += 1;
         else activeCount += 1;
         if (hardestOpp === null || e.ema_winrate < hardestOpp.wr) {
-          hardestOpp = { id: e.entry_id, wr: e.ema_winrate };
+          hardestOpp = { id: e.entry_id, kind: e.kind, wr: e.ema_winrate };
         }
       }
     }
@@ -296,7 +296,11 @@ export const StrengthView: React.FC<StrengthViewProps> = ({
           <div className="kpi-value" style={{ fontSize: '16px' }}>
             {summaryStats.hardestOpp ? (
               <span className="truncate-inline" title={summaryStats.hardestOpp.id}>
-                {shortOpponentName(summaryStats.hardestOpp.id)}{' '}
+                {shortOpponentName(summaryStats.hardestOpp.id, {
+                  kind: summaryStats.hardestOpp.kind,
+                  currentRunId: primaryRunId,
+                  currentDisplayName: summaryStats.primaryLeague?.display_name,
+                })}{' '}
                 <span style={{ color: '#F59E2D' }}>
                   {formatPct(summaryStats.hardestOpp.wr, 0, true)}
                 </span>
