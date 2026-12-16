@@ -48,8 +48,26 @@ CORE_METRIC_PRESET: tuple[str, ...] = (
     "ppo/entropy",
     "ppo/approx_kl",
     "league/main_winrate_vs_zoo",
-    "ppo/goals_per_min",
 )
+
+
+def _compact_num(key: str, val: Any) -> Any:
+    """Round floats cleanly for compact MCP transport without losing diagnostic precision."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return val
+    if isinstance(val, int):
+        return val
+    if key in ("iteration", "timesteps", "step") or key.endswith("_sps"):
+        return round(val)
+    if key in ("wall_s", "eta_seconds", "heartbeat_age_s") or key.endswith("_pct"):
+        return round(val, 1)
+    if "kl" in key or "lr" in key or "coef" in key or "q_gain" in key:
+        return round(val, 5)
+    return round(val, 4)
+
+
+def _compact_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {k: _compact_num(k, v) for k, v in row.items() if v is not None}
 
 _LOG_LEVEL_RANK = {
     "debug": 10,
@@ -132,7 +150,7 @@ def _stratify_fleet(
     experiment_group: str | None = None,
     search: str | None = None,
     detail: str = "summary",
-    limit: int = 20,
+    limit: int = 8,
     offset: int = 0,
 ) -> dict[str, Any]:
     all_runs = raw.get("runs", [])
@@ -168,30 +186,40 @@ def _stratify_fleet(
             eff = r.get("effective_status")
             lm = r.get("latest_metrics") or {}
             slim_lm = {
-                k: lm[k]
+                k: _compact_num(k, lm[k])
                 for k in ("timesteps", "wall_s", "overall_sps", "ev_sparse", "zoo_winrate", "approx_kl", "entropy")
                 if lm.get(k) is not None
             }
             item: dict[str, Any] = {
                 "run_id": r["run_id"],
                 "display_name": r["display_name"],
-                "experiment_group": r.get("experiment_group", ""),
                 "effective_status": eff,
-                "heartbeat_age_s": r.get("heartbeat_age_s"),
-                "heartbeat_age_human": r.get("heartbeat_age_human"),
-                "steady_sps": r.get("steady_sps"),
-                "eta_seconds": r.get("eta_seconds"),
-                "eta_human": r.get("eta_human"),
-                "progress_pct": r.get("progress_pct"),
-                "total_timesteps": r.get("total_timesteps"),
-                "gpu_name": r.get("gpu_name", ""),
-                "unread_alerts": r.get("unread_alerts", 0),
                 "latest_metrics": slim_lm,
             }
+            if r.get("experiment_group"):
+                item["experiment_group"] = r["experiment_group"]
+            if r.get("heartbeat_age_s") is not None:
+                item["heartbeat_age_s"] = round(float(r["heartbeat_age_s"]), 1)
+            if r.get("heartbeat_age_human"):
+                item["heartbeat_age_human"] = r["heartbeat_age_human"]
+            if r.get("steady_sps") is not None:
+                item["steady_sps"] = round(float(r["steady_sps"]))
+            if r.get("eta_seconds") is not None:
+                item["eta_seconds"] = round(float(r["eta_seconds"]))
+            if r.get("eta_human"):
+                item["eta_human"] = r["eta_human"]
+            if r.get("progress_pct") is not None:
+                item["progress_pct"] = round(float(r["progress_pct"]), 1)
+            if r.get("total_timesteps") is not None:
+                item["total_timesteps"] = r["total_timesteps"]
+            if r.get("gpu_name"):
+                item["gpu_name"] = r["gpu_name"]
+            if r.get("unread_alerts"):
+                item["unread_alerts"] = r["unread_alerts"]
             if r.get("finish_reason"):
                 item["finish_reason"] = r["finish_reason"]
             if eff in {"running", "stale"} and r.get("hardware"):
-                item["hardware"] = r["hardware"]
+                item["hardware"] = {k: _compact_num(k, v) for k, v in r["hardware"].items() if v is not None}
             compact_runs.append(item)
         out_runs = compact_runs
     else:
@@ -225,7 +253,7 @@ def _stratify_benchmarks(
     include_diag: bool = False,
     include_diag_probes: bool = False,
     exclude_anchors: bool = False,
-    limit: int = 20,
+    limit: int = 15,
     offset: int = 0,
 ) -> dict[str, Any]:
     all_lb = raw.get("leaderboard", [])
@@ -237,7 +265,16 @@ def _stratify_benchmarks(
     if detail != "full":
         out_lb: list[dict[str, Any]] = []
         for row in lb_page:
-            slim = {k: v for k, v in row.items() if k != "anchor_winrates"}
+            slim: dict[str, Any] = {}
+            for k, v in row.items():
+                if k == "anchor_winrates" or v is None:
+                    continue
+                if k in ("elo", "lower_95", "upper_95", "standard_error") and isinstance(v, (int, float)):
+                    slim[k] = round(float(v), 1)
+                elif k in ("mean_anchor_winrate", "worst_anchor_winrate") and isinstance(v, (int, float)):
+                    slim[k] = round(float(v), 3)
+                else:
+                    slim[k] = v
             slim["anchor_count"] = len(row.get("anchor_winrates") or {})
             out_lb.append(slim)
     else:
@@ -291,7 +328,7 @@ def _stratify_lineage(
     max_depth: int | None = None,
     active_only: bool = False,
     compact: bool = True,
-    limit: int = 50,
+    limit: int = 20,
     offset: int = 0,
 ) -> dict[str, Any]:
     all_nodes = raw.get("nodes", [])
@@ -406,11 +443,18 @@ def _stratify_lineage(
                 item["ev_sparse"] = round(float(n["ev_sparse"]), 3)
             if n.get("zoo_winrate") is not None:
                 item["zoo_winrate"] = round(float(n["zoo_winrate"]), 3)
-            if n.get("parent_node_id"):
-                item["parent_node_id"] = n["parent_node_id"]
             out_nodes.append(item)
+        out_edges = [
+            {
+                k: v
+                for k, v in e.items()
+                if k in ("source", "target", "relation", "branch_step") and v is not None
+            }
+            for e in page_edges
+        ]
     else:
         out_nodes = page_nodes
+        out_edges = page_edges
 
     return {
         "synced_at": raw["synced_at"],
@@ -422,12 +466,12 @@ def _stratify_lineage(
             safe_limit,
             total_nodes=len(all_nodes),
             total_edges=len(all_edges),
-            returned_edges=len(page_edges),
+            returned_edges=len(out_edges),
             groups=groups,
             compact=compact,
         ),
         "nodes": out_nodes,
-        "edges": page_edges,
+        "edges": out_edges,
     }
 
 
@@ -437,8 +481,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Return an operational overview of training runs (running/stale/failed sorted first) "
             "with a `container` summary envelope (total_count, counts_by_status, groups, pagination). "
-            "Defaults to compact summary (`limit=20, detail='summary'`); pass `status='active'`, "
-            "`experiment_group`, `search`, `offset`, or `detail='full'` as needed."
+            "Defaults to compact inline summary (`limit=8, detail='summary'`); pass `status='active'`, "
+            "`experiment_group`, `search`, `limit`, `offset`, or `detail='full'` as needed."
         ),
         "inputSchema": {
             "type": "object",
@@ -452,7 +496,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "experiment_group": {"type": "string"},
                 "search": {"type": "string", "description": "Substring match against run_id, display_name, or experiment_group."},
                 "detail": {"type": "string", "enum": ["summary", "full"], "default": "summary"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 8},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
             "additionalProperties": False,
@@ -481,9 +525,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "get_metric_series",
         "description": (
             "Query downsampled training graph series for 1 to 6 runs with full `container` stats "
-            "(total_rows, step_range, wall_range, available_metric_groups). Defaults to curated core-6 "
-            "metrics (`max_points=80`, `include_config=false`, `include_alert_markers=false`). Pass "
-            "`metrics=['*']` for all keys, or slice with `last_n`, `start_step`, and `end_step`."
+            "(total_rows, step_range, wall_range, available_metric_groups). Defaults to curated core-5 "
+            "metrics (`max_points=30`, `include_config=false`, `include_alert_markers=false`) to stay inline. "
+            "Pass `metrics=['*']`, higher `max_points`, or slice with `last_n`, `start_step`, and `end_step`."
         ),
         "inputSchema": {
             "type": "object",
@@ -498,9 +542,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "metrics": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Metric keys to retain (defaults to core-6 preset; pass ['*'] for all metrics).",
+                    "description": "Metric keys to retain (defaults to core-5 preset; pass ['*'] for all metrics).",
                 },
-                "max_points": {"type": "integer", "minimum": 10, "maximum": 1200, "default": 80},
+                "max_points": {"type": "integer", "minimum": 10, "maximum": 1200, "default": 30},
                 "last_n": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "Keep only the last N rows before downsampling."},
                 "start_step": {"type": "number", "description": "Filter rows with timesteps >= start_step."},
                 "end_step": {"type": "number", "description": "Filter rows with timesteps <= end_step."},
@@ -551,10 +595,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "detail": {"type": "string", "enum": ["summary", "full"], "default": "summary"},
                 "kind": {"type": "string", "description": "Filter opponents by kind (e.g. 'exploiter', 'seed', 'historical', 'external')."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 25},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 15},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
                 "last_n": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Keep last N history points for entry_id before downsampling."},
-                "max_history_points": {"type": "integer", "minimum": 10, "maximum": 500, "default": 80},
+                "max_history_points": {"type": "integer", "minimum": 10, "maximum": 500, "default": 40},
             },
             "required": ["run_ids"],
             "additionalProperties": False,
@@ -565,7 +609,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Fetch Regularized Bradley-Terry Elo leaderboard, optional direct H2H matches, and optional "
             "mechanics diagnostics with a `container` summary envelope. Defaults to compact leaderboard "
-            "(`detail='summary', limit=20, include_h2h=false, include_diag=false`); pass `detail='full'` "
+            "(`detail='summary', limit=15, include_h2h=false, include_diag=false`); pass `detail='full'` "
             "for full per-anchor KO/Open matrices or `include_h2h=true` / `include_diag=true`."
         ),
         "inputSchema": {
@@ -579,7 +623,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "include_diag": {"type": "boolean", "default": False},
                 "include_diag_probes": {"type": "boolean", "default": False},
                 "exclude_anchors": {"type": "boolean", "default": False},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 15},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
             "additionalProperties": False,
@@ -602,7 +646,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "max_depth": {"type": "integer", "minimum": 1, "maximum": 20},
                 "active_only": {"type": "boolean", "default": False},
                 "compact": {"type": "boolean", "default": True},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 18},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
             "additionalProperties": False,
@@ -666,7 +710,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "list_alert_events",
         "description": (
             "List recent or unacknowledged alert events with `container` summary (total_count, unread_count, "
-            "time_range, has_more) and pagination/time slicing (`limit=20`, `offset`, `last_n`, `rule_id`, `since`, `until`)."
+            "time_range, has_more) and pagination/time slicing (`limit=12`, `offset`, `last_n`, `rule_id`, `since`, `until`)."
         ),
         "inputSchema": {
             "type": "object",
@@ -677,7 +721,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "since": {"type": "string", "description": "ISO-8601 lower bound on triggered_at."},
                 "until": {"type": "string", "description": "ISO-8601 upper bound on triggered_at."},
                 "last_n": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Alias for limit (most recent N events)."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 20},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 12},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
             "additionalProperties": False,
@@ -783,16 +827,16 @@ def build_mcp_router(
     def _read_resource(uri: str) -> dict[str, Any]:
         if uri == "agudo://fleet/status":
             raw = get_fleet_status_data(db, cfg)
-            data = _stratify_fleet(raw, detail="summary", limit=25, offset=0)
+            data = _stratify_fleet(raw, detail="summary", limit=8, offset=0)
         elif uri == "agudo://alerts/unread":
-            raw = list_alert_events_data(db, unacknowledged_only=True, limit=50, offset=0)
+            raw = list_alert_events_data(db, unacknowledged_only=True, limit=15, offset=0)
             data = {
                 **raw,
                 "container": _page_meta(
                     raw["total_count"],
                     len(raw["events"]),
                     0,
-                    50,
+                    15,
                     unread_count=raw["unread_count"],
                     time_range=raw["time_range"],
                 ),
@@ -801,10 +845,10 @@ def build_mcp_router(
             data = list_alert_rules_data(db)
         elif uri == "agudo://benchmarks/1v1":
             raw = get_benchmarks_data(db, mode="1v1")
-            data = _stratify_benchmarks(raw, detail="summary", limit=25, offset=0)
+            data = _stratify_benchmarks(raw, detail="summary", limit=15, offset=0)
         elif uri == "agudo://lineage":
             raw = get_lineage_data(db, cfg, mode="1v1")
-            data = _stratify_lineage(raw, compact=True, limit=50, offset=0)
+            data = _stratify_lineage(raw, compact=True, limit=20, offset=0)
         else:
             raise KeyError(f"Unknown resource URI: {uri}")
         return {
@@ -833,7 +877,7 @@ def build_mcp_router(
                     experiment_group=args.get("experiment_group"),
                     search=args.get("search"),
                     detail=str(args.get("detail") or "summary").lower(),
-                    limit=int(args.get("limit", 20) or 20),
+                    limit=int(args.get("limit", 8) or 8),
                     offset=int(args.get("offset", 0) or 0),
                 )
                 return _tool_result(data)
@@ -881,7 +925,11 @@ def build_mcp_router(
                 else:
                     metrics_filter = list(CORE_METRIC_PRESET)
 
-                max_pts = max(10, min(1200, int(args.get("max_points", 80) or 80)))
+                if args.get("max_points") is not None:
+                    max_pts = max(10, min(1200, int(args["max_points"])))
+                else:
+                    # Keep multi-run default series under the ~9.5 KB inline MCP ceiling
+                    max_pts = max(12, 30 // max(1, len(raw_ids)))
                 last_n = int(args["last_n"]) if args.get("last_n") is not None else None
                 start_step = float(args["start_step"]) if args.get("start_step") is not None else None
                 end_step = float(args["end_step"]) if args.get("end_step") is not None else None
@@ -903,11 +951,43 @@ def build_mcp_router(
 
                 run_containers: dict[str, Any] = {}
                 for rid, r in data["runs"].items():
-                    lat = (r.get("summary") or {}).get("latest") or {}
+                    summ = r.get("summary") or {}
+                    lat = summ.get("latest") or {}
                     groups = sorted({k.split("/", 1)[0] for k in lat.keys() if "/" in k})
                     if not all_metrics_requested and metrics_filter is not None and isinstance(lat, dict):
                         keep_lat = set(metrics_filter) | {"iteration", "timesteps", "wall_s"}
-                        r["summary"]["latest"] = {k: v for k, v in lat.items() if k in keep_lat}
+                        slim_lat = {k: _compact_num(k, v) for k, v in lat.items() if k in keep_lat and v is not None}
+                        r["summary"] = {
+                            k: _compact_num(k, v)
+                            for k, v in summ.items()
+                            if k
+                            in (
+                                "effective_status",
+                                "timesteps",
+                                "wall_s",
+                                "steady_sps",
+                                "eta_seconds",
+                                "progress_pct",
+                                "heartbeat_age_s",
+                            )
+                            and v is not None
+                        }
+                        r["summary"]["latest"] = slim_lat
+                        r["rows"] = [_compact_row(row) for row in (r.get("rows") or [])]
+                        for drop_k in (
+                            "git_sha",
+                            "finish_reason",
+                            "started_at",
+                            "last_heartbeat_at",
+                            "finished_at",
+                            "parent_policy_hash",
+                            "parent_relation",
+                            "parent_step",
+                            "lineage_step_offset",
+                            "lineage_wall_offset",
+                        ):
+                            if not r.get(drop_k) or drop_k in ("parent_policy_hash", "started_at", "last_heartbeat_at"):
+                                r.pop(drop_k, None)
                     if not include_cfg:
                         r.pop("config", None)
                     if not include_markers:
@@ -916,14 +996,27 @@ def build_mcp_router(
                     if not include_exit:
                         r.pop("exit_phases", None)
                     elif not all_metrics_requested and raw_exit:
-                        # Keep only exit/* keys + x-axis coords on phase rows to avoid 60-key bloat
+                        # Keep compact last-5 exit/* phase summaries by default (pass metrics=['*'] for all)
                         r["exit_phases"] = [
-                            {
-                                k: v
-                                for k, v in row.items()
-                                if k in ("iteration", "timesteps", "wall_s", "event") or k.startswith("exit/")
-                            }
-                            for row in raw_exit[-20:]
+                            _compact_row(
+                                {
+                                    k: v
+                                    for k, v in row.items()
+                                    if k
+                                    in (
+                                        "iteration",
+                                        "timesteps",
+                                        "wall_s",
+                                        "exit/round",
+                                        "exit/accepted",
+                                        "exit/h2h_win_rate",
+                                        "exit/search_kept_mean_q_gain",
+                                        "exit/refine_kl_anchor_end",
+                                        "exit/keep_rate",
+                                    )
+                                }
+                            )
+                            for row in raw_exit[-5:]
                         ]
                     run_containers[rid] = {
                         "total_rows": r.get("total_rows", 0),
@@ -966,10 +1059,10 @@ def build_mcp_router(
                 entry_id = str(args.get("entry_id") or "").strip()
                 detail = str(args.get("detail") or "summary").lower()
                 kind_filter = str(args.get("kind") or "").strip().lower() or None
-                limit = max(1, min(200, int(args.get("limit", 25) or 25)))
+                limit = max(1, min(200, int(args.get("limit", 15) or 15)))
                 offset = max(0, int(args.get("offset", 0) or 0))
                 last_n = int(args["last_n"]) if args.get("last_n") is not None else None
-                max_hist = max(10, min(500, int(args.get("max_history_points", 80) or 80)))
+                max_hist = max(10, min(500, int(args.get("max_history_points", 40) or 40)))
 
                 def _slice_hist_points(pts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                     tot = len(pts)
@@ -1006,6 +1099,19 @@ def build_mcp_router(
                         else all_entries
                     )
                     page = filt[offset : offset + limit]
+                    if detail != "full":
+                        page = [
+                            {
+                                k: (
+                                    round(float(v), 3)
+                                    if k in ("ema_winrate", "pfsp_weight") and isinstance(v, (int, float))
+                                    else v
+                                )
+                                for k, v in e.items()
+                                if k not in ("opponent_policy_hash", "recorded_at", "wall_s") and v is not None
+                            }
+                            for e in page
+                        ]
                     data["entries"] = page
                     data["container"] = _page_meta(
                         len(filt),
@@ -1035,6 +1141,32 @@ def build_mcp_router(
                         else all_opps
                     )
                     page_opps = filt_opps[offset : offset + limit]
+                    if detail != "full":
+                        slim_opps: list[dict[str, Any]] = []
+                        for o in page_opps:
+                            by_run_slim: dict[str, Any] = {}
+                            for rid, cell in (o.get("by_run") or {}).items():
+                                by_run_slim[rid] = {
+                                    k: (
+                                        round(float(v), 3)
+                                        if k in ("ema_winrate", "pfsp_weight") and isinstance(v, (int, float))
+                                        else v
+                                    )
+                                    for k, v in cell.items()
+                                    if k in ("ema_winrate", "pfsp_weight", "games", "goal_diff", "status")
+                                    and v is not None
+                                }
+                            slim_o: dict[str, Any] = {
+                                "entry_id": o["entry_id"],
+                                "kind": o["kind"],
+                                "shared_count": o.get("shared_count", 0),
+                                "total_games": o.get("total_games", 0),
+                                "by_run": by_run_slim,
+                            }
+                            if o.get("mean_winrate") is not None:
+                                slim_o["mean_winrate"] = round(float(o["mean_winrate"]), 3)
+                            slim_opps.append(slim_o)
+                        page_opps = slim_opps
                     data["opponents"] = page_opps
                     if detail != "full":
                         # Avoid duplicating full per-run entries inside `runs` when `opponents` matrix already carries them
@@ -1089,7 +1221,7 @@ def build_mcp_router(
                     include_diag=bool(args.get("include_diag", False)),
                     include_diag_probes=bool(args.get("include_diag_probes", False)),
                     exclude_anchors=bool(args.get("exclude_anchors", False)),
-                    limit=int(args.get("limit", 20) or 20),
+                    limit=int(args.get("limit", 15) or 15),
                     offset=int(args.get("offset", 0) or 0),
                 )
                 return _tool_result(data)
@@ -1110,7 +1242,7 @@ def build_mcp_router(
                     max_depth=int(args["max_depth"]) if args.get("max_depth") is not None else None,
                     active_only=bool(args.get("active_only", False)),
                     compact=bool(args.get("compact", True)),
-                    limit=int(args.get("limit", 50) or 50),
+                    limit=int(args.get("limit", 18) or 18),
                     offset=int(args.get("offset", 0) or 0),
                 )
                 return _tool_result(data)
@@ -1147,7 +1279,7 @@ def build_mcp_router(
                 eff_limit = int(
                     args["last_n"]
                     if args.get("last_n") is not None
-                    else (args.get("limit", 20) or 20)
+                    else (args.get("limit", 12) or 12)
                 )
                 eff_limit = max(1, min(500, eff_limit))
                 eff_offset = max(0, int(args.get("offset", 0) or 0))
