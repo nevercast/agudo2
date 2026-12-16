@@ -19,9 +19,11 @@ from scripts.run_rlbot_v5_match import (  # noqa: E402
     check_memory_pressure,
     extract_actor_weights,
     find_new_replays,
+    is_rocket_league_running,
     main,
     parse_participant_spec,
     resolve_server_path,
+    run_match,
     snapshot_replays,
 )
 
@@ -216,3 +218,68 @@ def test_staged_bot_run_command_avoids_spurious_quotes(tmp_path: Path) -> None:
     run_cmd = staged["settings"]["run_command"]
     if " " not in str(py_exe):
         assert not run_cmd.startswith('"')
+
+
+def test_run_match_exits_early_if_rl_dies_and_ignores_tempdir_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile as _tempfile
+    import types
+    import rlbot.managers
+
+    srv_arg = _resolve_or_stub_server(tmp_path)
+    alive_states = iter([True, False])
+
+    class FakeMatchManager:
+        def __init__(self, rlbot_server_path=None):
+            self.packet = None
+
+        def start_match(self, *args, **kwargs):
+            return None
+
+        def shut_down(self, use_force_if_necessary=True):
+            return None
+
+        def disconnect(self):
+            return None
+
+    monkeypatch.setattr(rlbot.managers, "MatchManager", FakeMatchManager)
+    monkeypatch.setattr("scripts.run_rlbot_v5_match.is_rocket_league_running", lambda: next(alive_states, False))
+    monkeypatch.setattr("scripts.run_rlbot_v5_match.terminate_rocket_league", lambda: [])
+    monkeypatch.setattr("scripts.run_rlbot_v5_match.time.sleep", lambda _s: None)
+
+    orig_tempdir = _tempfile.TemporaryDirectory
+
+    class LockedTempDir(orig_tempdir):
+        def __init__(self, *args, **kwargs):
+            assert kwargs.get("ignore_cleanup_errors") is True
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(_tempfile, "TemporaryDirectory", LockedTempDir)
+
+    args = types.SimpleNamespace(
+        server_path=srv_arg,
+        demos_dir=str(tmp_path),
+        replay_out_dir=None,
+        python_exe=None,
+        use_repo_venv=True,
+        skip_replays=True,
+        auto_save_replay=False,
+        blue=["psyonix:Pro"],
+        orange=["psyonix:AllStar"],
+        launcher="Steam",
+        launcher_arg="",
+        mode="Soccar",
+        map="Stadium_P",
+        start_without_countdown=False,
+        match_length="FiveMinutes",
+        max_score="Unlimited",
+        dry_run=False,
+        timeout_seconds=120.0,
+        min_free_virt_gb=0.0,
+        replay_wait_seconds=0.0,
+        keep_rl_open=True,
+    )
+    res = run_match(args)
+    assert res["end_reason"] == "rocket_league_exited"
+    assert isinstance(is_rocket_league_running(), bool)

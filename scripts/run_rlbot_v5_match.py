@@ -453,16 +453,32 @@ def check_memory_pressure(min_free_virt_gb: float) -> tuple[bool, dict[str, floa
     }
 
 
-def terminate_rocket_league(wait_seconds: float = 5.0) -> list[int]:
-    """Gracefully terminate ``RocketLeague.exe`` (then force-kill stragglers)."""
-    killed: list[int] = []
-    targets: list[psutil.Process] = []
+def _iter_rocket_league_procs() -> list[psutil.Process]:
+    """Return active ``RocketLeague.exe`` processes."""
+    procs: list[psutil.Process] = []
     for proc in psutil.process_iter(["pid", "name"]):
         try:
             name = (proc.info.get("name") or "").lower()
             if name in ("rocketleague.exe", "rocketleague"):
-                proc.terminate()
-                targets.append(proc)
+                procs.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return procs
+
+
+def is_rocket_league_running() -> bool:
+    """Return True if any ``RocketLeague.exe`` process is alive."""
+    return bool(_iter_rocket_league_procs())
+
+
+def terminate_rocket_league(wait_seconds: float = 5.0) -> list[int]:
+    """Gracefully terminate ``RocketLeague.exe`` (then force-kill stragglers)."""
+    killed: list[int] = []
+    targets: list[psutil.Process] = []
+    for proc in _iter_rocket_league_procs():
+        try:
+            proc.terminate()
+            targets.append(proc)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
@@ -512,7 +528,7 @@ def run_match(args: argparse.Namespace) -> dict[str, Any]:
     )
     skip_replays = resolve_skip_replays(args.skip_replays, bool(args.auto_save_replay))
 
-    with tempfile.TemporaryDirectory(prefix="agudo_rlbot_v5_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="agudo_rlbot_v5_", ignore_cleanup_errors=True) as tmp:
         work_dir = Path(tmp)
         cars: list[dict[str, Any]] = []
         for idx, spec in enumerate(args.blue):
@@ -562,15 +578,23 @@ def run_match(args: argparse.Namespace) -> dict[str, Any]:
         try:
             manager.start_match(match_toml_path, wait_for_start=True, ensure_server_started=True)
             deadline = time.monotonic() + float(args.timeout_seconds)
+            saw_rl_alive = False
             while True:
                 pkt = manager.packet
                 if pkt is not None:
+                    saw_rl_alive = True
                     teams = getattr(pkt, "teams", None) or []
                     if len(teams) >= 2:
                         final_scores = [int(teams[0].score), int(teams[1].score)]
                     if pkt.match_info.match_phase == flat.MatchPhase.Ended:
                         end_reason = "match_ended"
                         break
+                rl_alive = is_rocket_league_running()
+                if rl_alive:
+                    saw_rl_alive = True
+                elif saw_rl_alive:
+                    end_reason = "rocket_league_exited"
+                    break
                 ok, mem_stats = check_memory_pressure(float(args.min_free_virt_gb))
                 if not ok:
                     end_reason = "memory_pressure_abort"
