@@ -131,6 +131,12 @@ class PPOConfig:
     kl_prior_init_from_self: bool = False # Initialize magnet rho from starting actor weights (no separate bundle needed)
     kl_prior_ema_tau: float = 0.0         # In-place Polyak EMA rate theta_rho <- (1-tau)*theta_rho + tau*theta_pi (0=frozen)
     kl_prior_ema_interval_iters: int = 1  # Update moving magnet every N learner iterations (tau=1.0 -> R-NaD periodic snap)
+    # Mode-matched Multi-Teacher Function-Space Kickstart (Tier 3; inert when None or coef <= 0)
+    kickstart_teachers: dict[str, list[dict[str, Any] | str]] | None = None
+    kickstart_coef_start: float = 0.0
+    kickstart_coef_end: float = 0.0
+    kickstart_anneal_steps: int = 0
+    kickstart_temperature: float = 1.0
     # KataGo Auxiliary Critic Heads + Multi-Gamma HL-Gauss (Exp 2.2; active only when model.aux_critic_enabled=True)
     aux_gamma_short: float = 0.985        # Tactical horizon (~4.4s at 15 Hz)
     aux_gamma_long: float = 0.999         # Macro horizon (~67s at 15 Hz)

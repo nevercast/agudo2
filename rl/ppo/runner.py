@@ -15,7 +15,7 @@ from typing import Any
 
 import torch
 
-from rl.config import TrainConfig, save_config
+from rl.config import PPOConfig, TrainConfig, save_config
 from rl.curriculum.dataset import load_snapshot_bank
 from rl.curriculum.sfl import SFLCurriculumManager
 from rl.curriculum.value_model import load_replay_value_model
@@ -56,6 +56,59 @@ from sim_core import (
     make_sim_group,
     snapshot_summary,
 )
+
+
+def load_kickstart_teachers(
+    cfg: PPOConfig,
+    device: torch.device,
+) -> tuple[dict[str, ActorCriticEntityTx], dict[str, list[tuple[str, float]]]]:
+    """Load unique frozen teacher actors and normalized mode-matched mixture weights."""
+    raw_map = getattr(cfg, "kickstart_teachers", None)
+    ks_start = float(getattr(cfg, "kickstart_coef_start", 0.0) or 0.0)
+    ks_end = float(getattr(cfg, "kickstart_coef_end", 0.0) or 0.0)
+    if not raw_map or max(ks_start, ks_end) <= 0.0:
+        return {}, {}
+
+    models: dict[str, ActorCriticEntityTx] = {}
+    mode_weights: dict[str, list[tuple[str, float]]] = {}
+    for raw_mode, entries in raw_map.items():
+        mode_key = str(raw_mode).strip().lower()
+        if not mode_key or not entries:
+            continue
+        parsed: list[tuple[str, float]] = []
+        total_w = 0.0
+        for item in entries:
+            if isinstance(item, str):
+                bpath, w = item.strip(), 1.0
+            elif isinstance(item, dict):
+                bpath = str(item.get("bundle", "")).strip()
+                w = float(item.get("weight", 1.0))
+            else:
+                raise ValueError(f"Invalid kickstart teacher entry for {mode_key!r}: {item!r}")
+            if not bpath:
+                raise ValueError(f"Empty bundle path in kickstart_teachers[{mode_key!r}]")
+            if w <= 0.0:
+                raise ValueError(f"kickstart teacher weight must be > 0, got {w} for {bpath!r}")
+            p = Path(bpath)
+            canon = str(p.resolve()) if p.exists() else bpath
+            if canon not in models:
+                t_model, _, _ = load_checkpoint_bundle(bpath, device=device, load_train_state=False)
+                t_model.eval()
+                for param in t_model.parameters():
+                    param.requires_grad_(False)
+                models[canon] = t_model
+            parsed.append((canon, w))
+            total_w += w
+        if parsed and total_w > 0.0:
+            mode_weights[mode_key] = [(k, w / total_w) for k, w in parsed]
+
+    if models:
+        print(
+            f"[KICKSTART] Loaded {len(models)} unique frozen teacher actor(s) "
+            f"across {len(mode_weights)} mode rule(s): {sorted(mode_weights.keys())}",
+            flush=True,
+        )
+    return models, mode_weights
 
 
 def _resolve_curriculum_for_group(
@@ -797,6 +850,7 @@ class AsyncPPORunner:
             kl_prior_model, _, _ = load_checkpoint_bundle(
                 cfg.ppo.kl_prior_bundle, device=self.device, load_train_state=False
             )
+        kickstart_models, kickstart_mode_weights = load_kickstart_teachers(cfg.ppo, self.device)
 
         # Optional PPG-style periodic MuZero ExIt orchestrator & aux KL replay buffer (100% inert when disabled)
         exit_cfg = getattr(cfg, "exit", None)
@@ -873,6 +927,8 @@ class AsyncPPORunner:
                 phi_replay_model=phi_replay_model,
                 phi_replay_weight=phi_replay_weight,
                 kl_prior_model=kl_prior_model,
+                kickstart_models=kickstart_models,
+                kickstart_mode_weights=kickstart_mode_weights,
                 step_dt=step_dt,
                 warmup_origin_step=self.timesteps if reset_critic else 0,
                 **learner_exit_kwargs,
@@ -1045,6 +1101,8 @@ class AsyncPPORunner:
                 phi_replay_model=phi_replay_model,
                 phi_replay_weight=phi_replay_weight,
                 kl_prior_model=kl_prior_model,
+                kickstart_models=kickstart_models,
+                kickstart_mode_weights=kickstart_mode_weights,
                 step_dt=step_dt,
                 **learner_exit_kwargs,
             )
@@ -1169,6 +1227,7 @@ class AsyncPPORunner:
         self._metrics_path = self.output_dir / "metrics.jsonl"
         self._slot_train_masks: list[torch.Tensor | None] = [None, None]
         self._slot_mode_train_slices: list[list[tuple[int, int]] | None] = [None, None]
+        self._slot_mode_keys: list[list[tuple[str, int, int]] | None] = [None, None]
         self._router_goal_kwarg: str | None = None
         self._ckpt_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._pending_ckpt_future: concurrent.futures.Future[BundleMeta] | None = None
@@ -1335,6 +1394,9 @@ class AsyncPPORunner:
         self._slot_mode_train_slices[slot_idx] = (
             [(s, e) for _, s, e in raw_mode_ranges] if len(raw_mode_ranges) > 1 else None
         )
+        self._slot_mode_keys[slot_idx] = [
+            (f"{mk[0]}v{mk[1]}", s, e) for mk, s, e in raw_mode_ranges
+        ]
         zoo_goals_for = 0
         zoo_goals_against = 0
 
@@ -1534,6 +1596,7 @@ class AsyncPPORunner:
         slot = self.rollout_slots[slot_idx]
         train_mask = self._slot_train_masks[slot_idx]
         mode_slices = self._slot_mode_train_slices[slot_idx]
+        mode_keys = self._slot_mode_keys[slot_idx]
         if self.is_cuda:
             assert self.learn_stream is not None
             with torch.cuda.stream(self.learn_stream):
@@ -1545,6 +1608,7 @@ class AsyncPPORunner:
                     shape_lambda_override=shape_lambda_override,
                     train_player_mask=train_mask,
                     mode_train_slices=mode_slices,
+                    mode_player_ranges=mode_keys,
                     compute_plasticity=compute_plasticity,
                     run_redo=run_redo,
                 )
@@ -1561,6 +1625,7 @@ class AsyncPPORunner:
             shape_lambda_override=shape_lambda_override,
             train_player_mask=train_mask,
             mode_train_slices=mode_slices,
+            mode_player_ranges=mode_keys,
             compute_plasticity=compute_plasticity,
             run_redo=run_redo,
         )
@@ -2128,6 +2193,10 @@ class AsyncPPORunner:
                 elif row.get("ppo/kl_prior_coef", 0.0) > 0.0:
                     extra_str += (
                         f" | kl_p={row['ppo/kl_prior']:.3f}({row['ppo/kl_prior_coef']:.3f})"
+                    )
+                if row.get("ppo/kl_kickstart_coef", 0.0) > 0.0:
+                    extra_str += (
+                        f" | ks={row['ppo/kl_kickstart']:.3f}({row['ppo/kl_kickstart_coef']:.3f})"
                     )
                 print(
                     f"[iter {p_iter:5d} | steps {p_ts:10,d}] "

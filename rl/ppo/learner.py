@@ -153,6 +153,8 @@ class PPOLearner:
         phi_replay_model: nn.Module | None = None,
         phi_replay_weight: float = 0.0,
         kl_prior_model: ActorCriticEntityTx | None = None,
+        kickstart_models: dict[str, ActorCriticEntityTx] | None = None,
+        kickstart_mode_weights: dict[str, list[tuple[str, float]]] | None = None,
         step_dt: float = 8.0 / 120.0,
         warmup_origin_step: int = 0,
         exit_buffer: Any | None = None,
@@ -215,6 +217,28 @@ class PPOLearner:
         if ema_iv < 1:
             raise ValueError(f"ppo.kl_prior_ema_interval_iters must be >= 1, got {ema_iv}")
         self._kl_prior_ema_interval_iters = ema_iv
+
+        ks_temp = float(getattr(cfg, "kickstart_temperature", 1.0) or 1.0)
+        if ks_temp <= 0.0:
+            raise ValueError(f"ppo.kickstart_temperature must be > 0, got {ks_temp}")
+        self._kickstart_temp = ks_temp
+        self.kickstart_models: dict[str, ActorCriticEntityTx] = {}
+        if kickstart_models:
+            for k, m in kickstart_models.items():
+                frozen = m.to(device).eval()
+                for p in frozen.parameters():
+                    p.requires_grad_(False)
+                self.kickstart_models[str(k)] = frozen
+        self.kickstart_mode_weights: dict[str, list[tuple[str, float]]] = dict(
+            kickstart_mode_weights or {}
+        )
+        ks_start = float(getattr(cfg, "kickstart_coef_start", 0.0) or 0.0)
+        ks_end = float(getattr(cfg, "kickstart_coef_end", 0.0) or 0.0)
+        self._kickstart_enabled = bool(
+            self.kickstart_models and self.kickstart_mode_weights and max(ks_start, ks_end) > 0.0
+        )
+        if self._kickstart_enabled and self.is_factored:
+            raise NotImplementedError("ppo.kickstart_teachers currently supports discrete90 action space only")
 
         self.actor_params = list(self.model.actor_trunk.parameters()) + list(
             self.model.actor_head.parameters()
@@ -284,6 +308,9 @@ class PPOLearner:
         self._actor_loss_fn = self._raw_actor_loss
         self._actor_loss_prior_fn = self._raw_actor_loss_with_prior
         self._actor_loss_magnet_fn = self._raw_actor_loss_with_magnet
+        self._actor_loss_ks_fn = self._raw_actor_loss_with_ks
+        self._actor_loss_prior_ks_fn = self._raw_actor_loss_with_prior_ks
+        self._actor_loss_magnet_ks_fn = self._raw_actor_loss_with_magnet_ks
         self._critic_loss_fn = self._raw_critic_loss
         self._critic_loss_aux_fn = self._raw_critic_loss_aux
         self._critic_eval_fn = self._raw_critic_fwd
@@ -300,6 +327,11 @@ class PPOLearner:
             self._actor_loss_prior_fn = torch.compile(self._raw_actor_loss_with_prior, **c_kw)
             if self.kl_prior_model is not None:
                 self._actor_loss_magnet_fn = torch.compile(self._raw_actor_loss_with_magnet, **c_kw)
+            if self._kickstart_enabled:
+                self._actor_loss_ks_fn = torch.compile(self._raw_actor_loss_with_ks, **c_kw)
+                self._actor_loss_prior_ks_fn = torch.compile(self._raw_actor_loss_with_prior_ks, **c_kw)
+                if self.kl_prior_model is not None:
+                    self._actor_loss_magnet_ks_fn = torch.compile(self._raw_actor_loss_with_magnet_ks, **c_kw)
             if self._aux_critic_enabled:
                 self._critic_loss_aux_fn = torch.compile(self._raw_critic_loss_aux, **c_kw)
                 self._critic_multi_eval_fn = torch.compile(self._raw_critic_multi_fwd, **c_kw)
@@ -338,6 +370,7 @@ class PPOLearner:
         # Reusable 0-d GPU scalar buffers (avoids repeated tiny H2D allocs)
         self._ent_coef_buf = torch.zeros((), dtype=torch.float32, device=self.device)
         self._kl_prior_coef_buf = torch.zeros((), dtype=torch.float32, device=self.device)
+        self._ks_coef_buf = torch.zeros((), dtype=torch.float32, device=self.device)
         # Double-buffered pinned CPU scalars + events for non-blocking 1-check-lag mid-epoch KL guard
         if self.is_cuda:
             self._kl_host_buf = torch.zeros((2,), dtype=torch.float32, pin_memory=True)
@@ -581,6 +614,13 @@ class PPOLearner:
             st["out_vs_long"] = torch.zeros((), dtype=torch.float32, device=dev)
             st["out_aux_ball"] = torch.zeros((), dtype=torch.float32, device=dev)
             st["out_aux_boost"] = torch.zeros((), dtype=torch.float32, device=dev)
+        if self._kickstart_enabled:
+            st["s_ks_probs"] = torch.empty((mb_size, int(self.model.cfg.num_actions)), dtype=torch.float32, device=dev)
+            st["out_kl_ks"] = torch.zeros((), dtype=torch.float32, device=dev)
+            st["actor_ks_graph"] = None
+            st["actor_ks_warmup"] = 0
+            st["actor_prior_ks_graph"] = None
+            st["actor_prior_ks_warmup"] = 0
         self._step_graph_state = st
         return st
 
@@ -824,6 +864,193 @@ class PPOLearner:
         else:
             g.replay()
         return st["out_pg"], st["out_ent"], st["out_kl"], st["out_clip"]
+
+    def _capture_or_replay_actor_graph(
+        self,
+        st: dict[str, Any],
+        graph_key: str,
+        warmup_key: str,
+        body_fn: Any,
+        out_keys: tuple[str, ...],
+    ) -> tuple[torch.Tensor, ...]:
+        """Warmup, capture, or replay a static CUDA Graph for an actor update step."""
+        g = st[graph_key]
+        if g is not None:
+            g.replay()
+            return tuple(st[k] for k in out_keys)
+
+        if st[warmup_key] < 2:
+            body_fn()
+            st[warmup_key] += 1
+            return tuple(st[k] for k in out_keys)
+
+        cur_stream = torch.cuda.current_stream(self.device)
+        use_fb = cur_stream == torch.cuda.default_stream(self.device)
+        if use_fb:
+            if self._fallback_graph_stream is None:
+                self._fallback_graph_stream = torch.cuda.Stream(device=self.device)
+            cap_stream = self._fallback_graph_stream
+            cap_stream.wait_stream(cur_stream)
+        else:
+            cap_stream = cur_stream
+
+        cap_stream.synchronize()
+        gc.collect()
+        g = torch.cuda.CUDAGraph()
+        was_gc = gc.isenabled()
+        gc.disable()
+        try:
+            with torch.cuda.graph(g, stream=cap_stream):
+                body_fn()
+        finally:
+            if was_gc:
+                gc.enable()
+        st[graph_key] = g
+        if use_fb:
+            with torch.cuda.stream(cap_stream):
+                g.replay()
+            cur_stream.wait_stream(cap_stream)
+        else:
+            g.replay()
+        return tuple(st[k] for k in out_keys)
+
+    def _run_graphed_actor_ks_step(
+        self, st: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dedicated CUDA-graphed actor step combining PPO loss + multi-teacher kickstart KL."""
+        micro_bs = int(st["micro_bs"])
+        accum = int(st["accum"])
+
+        def _body() -> None:
+            self.actor_optimizer.zero_grad(set_to_none=False)
+            if accum == 1:
+                loss, pg, ent, kl, cf, kl_ks = self._actor_loss_ks_fn(
+                    st["s_ent"],
+                    st["s_emask"],
+                    st["s_amask"],
+                    st["s_act"],
+                    st["s_olp"],
+                    st["s_adv"],
+                    self._ent_coef_buf,
+                    st["s_ks_probs"],
+                    self._ks_coef_buf,
+                    st["s_w"],
+                    st["s_pads"],
+                )
+                loss.backward()
+            else:
+                pg = ent = kl = cf = kl_ks = None
+                s_pads = st["s_pads"]
+                for k in range(accum):
+                    a = k * micro_bs
+                    b = a + micro_bs
+                    loss, k_pg, k_ent, k_kl, k_cf, k_ks = self._actor_loss_ks_fn(
+                        st["s_ent"][a:b],
+                        st["s_emask"][a:b],
+                        st["s_amask"][a:b],
+                        st["s_act"][a:b],
+                        st["s_olp"][a:b],
+                        st["s_adv"][a:b],
+                        self._ent_coef_buf,
+                        st["s_ks_probs"][a:b],
+                        self._ks_coef_buf,
+                        st["s_w"][a:b],
+                        s_pads[a:b] if s_pads is not None else None,
+                    )
+                    loss.backward()
+                    pg = k_pg if pg is None else (pg + k_pg)
+                    ent = k_ent if ent is None else (ent + k_ent)
+                    kl = k_kl if kl is None else (kl + k_kl)
+                    cf = k_cf if cf is None else (cf + k_cf)
+                    kl_ks = k_ks if kl_ks is None else (kl_ks + k_ks)
+            if self.cfg.max_grad_norm > 0:
+                torch.nn.utils.clip_grad_norm_(self.actor_params, self.cfg.max_grad_norm)
+            self.actor_optimizer.step()
+            st["out_pg"].copy_(pg)
+            st["out_ent"].copy_(ent)
+            st["out_kl"].copy_(kl)
+            st["out_clip"].copy_(cf)
+            st["out_kl_ks"].copy_(kl_ks)
+
+        out = self._capture_or_replay_actor_graph(
+            st,
+            "actor_ks_graph",
+            "actor_ks_warmup",
+            _body,
+            ("out_pg", "out_ent", "out_kl", "out_clip", "out_kl_ks"),
+        )
+        return out  # type: ignore[return-value]
+
+    def _run_graphed_actor_prior_ks_step(
+        self, st: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dedicated CUDA-graphed actor step combining PPO + MMD magnet + multi-teacher kickstart KL."""
+        micro_bs = int(st["micro_bs"])
+        accum = int(st["accum"])
+
+        def _body() -> None:
+            self.actor_optimizer.zero_grad(set_to_none=False)
+            if accum == 1:
+                loss, pg, ent, kl, cf, klp, kl_ks = self._actor_loss_magnet_ks_fn(
+                    st["s_ent"],
+                    st["s_emask"],
+                    st["s_amask"],
+                    st["s_act"],
+                    st["s_olp"],
+                    st["s_adv"],
+                    self._ent_coef_buf,
+                    self._kl_prior_coef_buf,
+                    st["s_ks_probs"],
+                    self._ks_coef_buf,
+                    st["s_w"],
+                    st["s_pads"],
+                )
+                loss.backward()
+            else:
+                pg = ent = kl = cf = klp = kl_ks = None
+                s_pads = st["s_pads"]
+                for k in range(accum):
+                    a = k * micro_bs
+                    b = a + micro_bs
+                    loss, k_pg, k_ent, k_kl, k_cf, k_klp, k_ks = self._actor_loss_magnet_ks_fn(
+                        st["s_ent"][a:b],
+                        st["s_emask"][a:b],
+                        st["s_amask"][a:b],
+                        st["s_act"][a:b],
+                        st["s_olp"][a:b],
+                        st["s_adv"][a:b],
+                        self._ent_coef_buf,
+                        self._kl_prior_coef_buf,
+                        st["s_ks_probs"][a:b],
+                        self._ks_coef_buf,
+                        st["s_w"][a:b],
+                        s_pads[a:b] if s_pads is not None else None,
+                    )
+                    loss.backward()
+                    pg = k_pg if pg is None else (pg + k_pg)
+                    ent = k_ent if ent is None else (ent + k_ent)
+                    kl = k_kl if kl is None else (kl + k_kl)
+                    cf = k_cf if cf is None else (cf + k_cf)
+                    klp = k_klp if klp is None else (klp + k_klp)
+                    kl_ks = k_ks if kl_ks is None else (kl_ks + k_ks)
+            if self.cfg.max_grad_norm > 0:
+                torch.nn.utils.clip_grad_norm_(self.actor_params, self.cfg.max_grad_norm)
+            self.actor_optimizer.step()
+            st["out_pg"].copy_(pg)
+            st["out_ent"].copy_(ent)
+            st["out_kl"].copy_(kl)
+            st["out_clip"].copy_(cf)
+            st["out_kl_prior"].copy_(klp)
+            st["out_kl_ks"].copy_(kl_ks)
+
+        out = self._capture_or_replay_actor_graph(
+            st,
+            "actor_prior_ks_graph",
+            "actor_prior_ks_warmup",
+            _body,
+            ("out_pg", "out_ent", "out_kl", "out_clip", "out_kl_prior", "out_kl_ks"),
+        )
+        return out  # type: ignore[return-value]
 
     def _run_graphed_actor_prior_step(
         self, st: dict[str, Any]
@@ -1413,6 +1640,160 @@ class PPOLearner:
             pads,
         )
 
+    @staticmethod
+    def _discrete_forward_kl_probs(
+        log_probs_all: torch.Tensor,
+        legal: torch.Tensor,
+        teacher_probs: torch.Tensor,
+        w_f: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute masked forward KL(P_teacher || pi_theta) on valid teacher rows."""
+        tp = teacher_probs.float()
+        tp_log = tp.clamp_min(1e-8).log()
+        kl_per = torch.where(
+            legal,
+            tp * (tp_log - log_probs_all).clamp(-100.0, 100.0),
+            torch.zeros_like(log_probs_all),
+        ).sum(dim=-1)
+        has_teacher = (tp.sum(dim=-1) > 0.5).to(dtype=w_f.dtype)
+        return (kl_per * has_teacher * w_f).sum()
+
+    def _raw_actor_loss_with_ks(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        actions: torch.Tensor,
+        old_log_probs: torch.Tensor,
+        advantages: torch.Tensor,
+        ent_coef: torch.Tensor,
+        ks_probs: torch.Tensor,
+        ks_coef: torch.Tensor,
+        mb_weights: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        with self._autocast():
+            logits = self.model.actor_logits(entities, entity_mask, action_mask, pads=pads)
+        w_f = _demo_masked_actor_weights(mb_weights, entities)
+        log_probs_all = F.log_softmax(logits.float(), dim=-1)
+        new_lp = log_probs_all.gather(1, actions.long().unsqueeze(-1)).squeeze(-1)
+        legal = action_mask.bool()
+        probs = log_probs_all.exp()
+        entropy = -(torch.where(legal, probs * log_probs_all, torch.zeros_like(probs)).sum(dim=-1) * w_f).sum()
+        kl_ks = self._discrete_forward_kl_probs(log_probs_all, legal, ks_probs, w_f)
+        log_ratio = (new_lp - old_log_probs.float()).clamp(-20.0, 20.0)
+        ratio = log_ratio.exp()
+        clip_eps = self.cfg.clip_range
+        pg1 = ratio * advantages.float()
+        pg2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * advantages.float()
+        pg_loss = -(torch.min(pg1, pg2) * w_f).sum()
+        actor_loss = pg_loss - ent_coef.float() * entropy + ks_coef.float() * kl_ks
+        with torch.no_grad():
+            approx_kl = (((ratio - 1.0) - log_ratio) * w_f).sum()
+            clip_frac = (((ratio - 1.0).abs() > clip_eps).float() * w_f).sum()
+        return actor_loss, pg_loss.detach(), entropy.detach(), approx_kl, clip_frac, kl_ks.detach()
+
+    def _raw_actor_loss_with_prior_ks(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        actions: torch.Tensor,
+        old_log_probs: torch.Tensor,
+        advantages: torch.Tensor,
+        ent_coef: torch.Tensor,
+        prior_logits: torch.Tensor,
+        kl_prior_coef: torch.Tensor,
+        ks_probs: torch.Tensor,
+        ks_coef: torch.Tensor,
+        mb_weights: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        with self._autocast():
+            logits = self.model.actor_logits(entities, entity_mask, action_mask, pads=pads)
+        w_f = _demo_masked_actor_weights(mb_weights, entities)
+        log_probs_all = F.log_softmax(logits.float(), dim=-1)
+        prior_lp_all = F.log_softmax(prior_logits.detach().float(), dim=-1)
+        new_lp = log_probs_all.gather(1, actions.long().unsqueeze(-1)).squeeze(-1)
+        legal = action_mask.bool()
+        probs = log_probs_all.exp()
+        entropy = -(torch.where(legal, probs * log_probs_all, torch.zeros_like(probs)).sum(dim=-1) * w_f).sum()
+        if self._kl_prior_direction == "reverse":
+            kl_prior_per = torch.where(
+                legal,
+                probs * (log_probs_all - prior_lp_all).clamp(-100.0, 100.0),
+                torch.zeros_like(probs),
+            ).sum(dim=-1)
+        else:
+            prior_p_all = prior_lp_all.exp()
+            kl_prior_per = torch.where(
+                legal,
+                prior_p_all * (prior_lp_all - log_probs_all).clamp(-100.0, 100.0),
+                torch.zeros_like(prior_p_all),
+            ).sum(dim=-1)
+        kl_prior = (kl_prior_per * w_f).sum()
+        kl_ks = self._discrete_forward_kl_probs(log_probs_all, legal, ks_probs, w_f)
+        log_ratio = (new_lp - old_log_probs.float()).clamp(-20.0, 20.0)
+        ratio = log_ratio.exp()
+        clip_eps = self.cfg.clip_range
+        pg1 = ratio * advantages.float()
+        pg2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * advantages.float()
+        pg_loss = -(torch.min(pg1, pg2) * w_f).sum()
+        actor_loss = (
+            pg_loss
+            - ent_coef.float() * entropy
+            + kl_prior_coef.float() * kl_prior
+            + ks_coef.float() * kl_ks
+        )
+        with torch.no_grad():
+            approx_kl = (((ratio - 1.0) - log_ratio) * w_f).sum()
+            clip_frac = (((ratio - 1.0).abs() > clip_eps).float() * w_f).sum()
+        return (
+            actor_loss,
+            pg_loss.detach(),
+            entropy.detach(),
+            approx_kl,
+            clip_frac,
+            kl_prior.detach(),
+            kl_ks.detach(),
+        )
+
+    def _raw_actor_loss_with_magnet_ks(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        actions: torch.Tensor,
+        old_log_probs: torch.Tensor,
+        advantages: torch.Tensor,
+        ent_coef: torch.Tensor,
+        kl_prior_coef: torch.Tensor,
+        ks_probs: torch.Tensor,
+        ks_coef: torch.Tensor,
+        mb_weights: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.kl_prior_model is not None
+        with torch.no_grad(), self._autocast():
+            prior_logits = self.kl_prior_model.actor_logits(
+                entities, entity_mask, action_mask, pads=pads
+            )
+        return self._raw_actor_loss_with_prior_ks(
+            entities,
+            entity_mask,
+            action_mask,
+            actions,
+            old_log_probs,
+            advantages,
+            ent_coef,
+            prior_logits,
+            kl_prior_coef,
+            ks_probs,
+            ks_coef,
+            mb_weights,
+            pads,
+        )
+
     def actor_lr_at(self, timesteps: int) -> float:
         base_lr = float(self.cfg.actor_lr)
         warmup = int(self.cfg.actor_lr_warmup_steps)
@@ -1423,18 +1804,149 @@ class PPOLearner:
         scale = min(1.0, max(0.05, elapsed / float(warmup)))
         return base_lr * scale
 
+    @staticmethod
+    def _anneal_linear(start: float, end: float, anneal_steps: int, elapsed: int) -> float:
+        if anneal_steps <= 0:
+            return float(start)
+        frac = min(1.0, max(0.0, elapsed / float(anneal_steps)))
+        return float(start + frac * (end - start))
+
     def kl_prior_coef_at(self, timesteps: int) -> float:
         if self.kl_prior_model is None or self.cfg.kl_prior_coef_start <= 0.0:
             return 0.0
         rel_steps = max(0, int(timesteps) - self.warmup_origin_step)
         elapsed = max(0, rel_steps - int(self.cfg.critic_warmup_steps))
-        if self.cfg.kl_prior_anneal_steps <= 0:
-            return float(self.cfg.kl_prior_coef_start)
-        frac = min(1.0, max(0.0, elapsed / float(self.cfg.kl_prior_anneal_steps)))
-        return float(
-            self.cfg.kl_prior_coef_start
-            + frac * (self.cfg.kl_prior_coef_end - self.cfg.kl_prior_coef_start)
+        return self._anneal_linear(
+            float(self.cfg.kl_prior_coef_start),
+            float(self.cfg.kl_prior_coef_end),
+            int(self.cfg.kl_prior_anneal_steps),
+            elapsed,
         )
+
+    def kickstart_coef_at(self, timesteps: int) -> float:
+        if not self._kickstart_enabled:
+            return 0.0
+        rel_steps = max(0, int(timesteps) - self.warmup_origin_step)
+        elapsed = max(0, rel_steps - int(self.cfg.critic_warmup_steps))
+        return max(
+            0.0,
+            self._anneal_linear(
+                float(getattr(self.cfg, "kickstart_coef_start", 0.0) or 0.0),
+                float(getattr(self.cfg, "kickstart_coef_end", 0.0) or 0.0),
+                int(getattr(self.cfg, "kickstart_anneal_steps", 0) or 0),
+                elapsed,
+            ),
+        )
+
+    def _resolve_kickstart_teachers_for_mode(self, mode_str: str) -> list[tuple[str, float]] | None:
+        if mode_str in self.kickstart_mode_weights:
+            return self.kickstart_mode_weights[mode_str]
+        if "v" in mode_str:
+            parts = mode_str.split("v", 1)
+            if len(parts) == 2 and parts[0] != parts[1] and "uneven" in self.kickstart_mode_weights:
+                return self.kickstart_mode_weights["uneven"]
+        return self.kickstart_mode_weights.get("*")
+
+    @torch.no_grad()
+    def _eval_teacher_blend_flat(
+        self,
+        teachers: list[tuple[str, float]],
+        flat_ent: torch.Tensor,
+        flat_emask: torch.Tensor,
+        flat_amask: torch.Tensor,
+        flat_pads: torch.Tensor | None,
+        batch_size: int,
+    ) -> torch.Tensor:
+        n = int(flat_ent.shape[0])
+        num_actions = int(self.model.cfg.num_actions)
+        out = torch.zeros((n, num_actions), dtype=torch.float32, device=self.device)
+        temp = self._kickstart_temp
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            ent_c = flat_ent[start:end]
+            emask_c = flat_emask[start:end]
+            amask_c = flat_amask[start:end]
+            pads_c = flat_pads[start:end] if flat_pads is not None else None
+            legal_c = amask_c.bool()
+            blend = torch.zeros((end - start, num_actions), dtype=torch.float32, device=self.device)
+            for model_key, weight in teachers:
+                t_model = self.kickstart_models[model_key]
+                with self._autocast():
+                    t_logits = t_model.actor_logits(ent_c, emask_c, amask_c, pads=pads_c)
+                t_logits_f = torch.where(
+                    legal_c,
+                    t_logits.float() / temp,
+                    torch.full_like(t_logits, -1e9, dtype=torch.float32),
+                )
+                blend.add_(F.softmax(t_logits_f, dim=-1), alpha=float(weight))
+            blend = torch.where(legal_c, blend, torch.zeros_like(blend))
+            out[start:end] = blend / blend.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        return out
+
+    @torch.no_grad()
+    def _compute_kickstart_probs(
+        self,
+        sel_ent: torch.Tensor,
+        sel_emask: torch.Tensor,
+        sel_amask: torch.Tensor,
+        sel_pad: torch.Tensor | None,
+        batch_size: int,
+        mode_player_ranges: list[tuple[str, int, int]] | None,
+    ) -> torch.Tensor:
+        t_len, p_len = int(sel_ent.shape[0]), int(sel_ent.shape[1])
+        num_actions = int(self.model.cfg.num_actions)
+        if mode_player_ranges:
+            ks_probs = torch.zeros((t_len, p_len, num_actions), dtype=torch.float32, device=self.device)
+            for mode_str, s, e in mode_player_ranges:
+                if e <= s:
+                    continue
+                teachers = self._resolve_kickstart_teachers_for_mode(mode_str)
+                if not teachers:
+                    continue
+                n_cols = e - s
+                flat_n = t_len * n_cols
+                f_ent = sel_ent[:, s:e].reshape(flat_n, sel_ent.shape[2], sel_ent.shape[3])
+                f_emask = sel_emask[:, s:e].reshape(flat_n, sel_emask.shape[2])
+                f_amask = sel_amask[:, s:e].reshape(flat_n, sel_amask.shape[2])
+                f_pad = (
+                    sel_pad[:, s:e].reshape(flat_n, sel_pad.shape[2], sel_pad.shape[3])
+                    if sel_pad is not None
+                    else None
+                )
+                ks_probs[:, s:e] = self._eval_teacher_blend_flat(
+                    teachers, f_ent, f_emask, f_amask, f_pad, batch_size
+                ).view(t_len, n_cols, num_actions)
+            return ks_probs.reshape(t_len * p_len, num_actions)
+
+        flat_n = t_len * p_len
+        f_ent = sel_ent.reshape(flat_n, sel_ent.shape[2], sel_ent.shape[3])
+        f_emask = sel_emask.reshape(flat_n, sel_emask.shape[2])
+        f_amask = sel_amask.reshape(flat_n, sel_amask.shape[2])
+        f_pad = (
+            sel_pad.reshape(flat_n, sel_pad.shape[2], sel_pad.shape[3])
+            if sel_pad is not None
+            else None
+        )
+        out = torch.zeros((flat_n, num_actions), dtype=torch.float32, device=self.device)
+        n_blue = 1 + (f_emask[:, 2:4] > 0.5).sum(dim=-1)
+        n_orange = (f_emask[:, 4:7] > 0.5).sum(dim=-1)
+        pairs_cpu = torch.stack([n_blue, n_orange], dim=-1).unique(dim=0).tolist()
+        for b_sz, o_sz in pairs_cpu:
+            teachers = self._resolve_kickstart_teachers_for_mode(f"{int(b_sz)}v{int(o_sz)}")
+            if not teachers:
+                continue
+            row_idx = ((n_blue == int(b_sz)) & (n_orange == int(o_sz))).nonzero(as_tuple=False).squeeze(-1)
+            if row_idx.numel() == 0:
+                continue
+            out[row_idx] = self._eval_teacher_blend_flat(
+                teachers,
+                f_ent[row_idx],
+                f_emask[row_idx],
+                f_amask[row_idx],
+                f_pad[row_idx] if f_pad is not None else None,
+                batch_size,
+            )
+        return out
 
     def shape_lambda_at(self, timesteps: int) -> float:
         if self.cfg.shape_lambda_anneal_steps <= 0:
@@ -1751,6 +2263,7 @@ class PPOLearner:
         ent_coef_override: float | None = None,
         train_player_mask: torch.Tensor | None = None,
         mode_train_slices: list[tuple[int, int]] | None = None,
+        mode_player_ranges: list[tuple[str, int, int]] | None = None,
         compute_plasticity: bool = False,
         run_redo: bool | None = None,
         current_step: int | None = None,
@@ -2078,6 +2591,15 @@ class PPOLearner:
         self._kl_prior_coef_buf.fill_(cur_kl_prior_coef)
         kl_prior_coef_t = self._kl_prior_coef_buf
 
+        cur_ks_coef = 0.0 if actor_frozen else self.kickstart_coef_at(timesteps)
+        self._ks_coef_buf.fill_(cur_ks_coef)
+        ks_coef_t = self._ks_coef_buf
+        train_ks_probs: torch.Tensor | None = None
+        if self._kickstart_enabled and cur_ks_coef > 0.0 and not actor_frozen:
+            train_ks_probs = self._compute_kickstart_probs(
+                sel_ent, sel_emask, sel_amask, sel_pad, eval_bs, mode_player_ranges
+            )
+
         eff_step = int(timesteps) if current_step is None else int(current_step)
         eff_exit_lambda = 0.0
         exit_aux_step_active = False
@@ -2136,6 +2658,7 @@ class PPOLearner:
         sum_entropy = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_kl = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_kl_prior = torch.zeros((), dtype=torch.float32, device=self.device)
+        sum_kl_ks = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_clip_frac = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_vs_loss = torch.zeros((), dtype=torch.float32, device=self.device)
         sum_vh_loss = torch.zeros((), dtype=torch.float32, device=self.device)
@@ -2234,7 +2757,20 @@ class PPOLearner:
                     if not do_actor:
                         continue
 
-                    if cur_kl_prior_coef > 0.0 and self.kl_prior_model is not None:
+                    prior_active = bool(cur_kl_prior_coef > 0.0 and self.kl_prior_model is not None)
+                    ks_active = bool(cur_ks_coef > 0.0 and train_ks_probs is not None)
+                    if prior_active and ks_active and not exit_aux_step_active:
+                        torch.index_select(train_amask, 0, idx, out=step_st["s_amask"])
+                        torch.index_select(train_actions, 0, idx, out=step_st["s_act"])
+                        torch.index_select(train_old_lp, 0, idx, out=step_st["s_olp"])
+                        torch.index_select(pol_adv, 0, idx, out=step_st["s_adv"])
+                        torch.index_select(train_ks_probs, 0, idx, out=step_st["s_ks_probs"])
+                        pg_loss, entropy, approx_kl, clip_frac, kl_prior, kl_ks = (
+                            self._run_graphed_actor_prior_ks_step(step_st)
+                        )
+                        sum_kl_prior += kl_prior
+                        sum_kl_ks += kl_ks
+                    elif prior_active:
                         torch.index_select(train_amask, 0, idx, out=step_st["s_amask"])
                         torch.index_select(train_actions, 0, idx, out=step_st["s_act"])
                         torch.index_select(train_old_lp, 0, idx, out=step_st["s_olp"])
@@ -2300,6 +2836,16 @@ class PPOLearner:
                             assert pg_loss is not None and entropy is not None and approx_kl is not None
                             assert clip_frac is not None and kl_prior is not None
                             sum_kl_prior += kl_prior
+                    elif ks_active and not exit_aux_step_active:
+                        torch.index_select(train_amask, 0, idx, out=step_st["s_amask"])
+                        torch.index_select(train_actions, 0, idx, out=step_st["s_act"])
+                        torch.index_select(train_old_lp, 0, idx, out=step_st["s_olp"])
+                        torch.index_select(pol_adv, 0, idx, out=step_st["s_adv"])
+                        torch.index_select(train_ks_probs, 0, idx, out=step_st["s_ks_probs"])
+                        pg_loss, entropy, approx_kl, clip_frac, kl_ks = (
+                            self._run_graphed_actor_ks_step(step_st)
+                        )
+                        sum_kl_ks += kl_ks
                     else:
                         torch.index_select(train_amask, 0, idx, out=step_st["s_amask"])
                         torch.index_select(train_actions, 0, idx, out=step_st["s_act"])
@@ -2410,7 +2956,44 @@ class PPOLearner:
                     mb_adv = pol_adv[idx]
                     self.actor_optimizer.zero_grad(set_to_none=True)
                     pg_loss = entropy = approx_kl = clip_frac = None
-                    if cur_kl_prior_coef > 0.0 and self.kl_prior_model is not None:
+                    prior_active = bool(cur_kl_prior_coef > 0.0 and self.kl_prior_model is not None)
+                    ks_active = bool(cur_ks_coef > 0.0 and train_ks_probs is not None)
+                    if prior_active and ks_active:
+                        mb_ks = train_ks_probs[idx]
+                        kl_prior = kl_ks = None
+                        for a in range(0, mb_n, step_micro):
+                            b = a + step_micro
+                            k_pads = mb_pads[a:b] if mb_pads is not None else None
+                            with torch.no_grad(), self._autocast():
+                                k_prior_logits = self.kl_prior_model.actor_logits(
+                                    mb_ent[a:b], mb_emask[a:b], mb_amask[a:b], pads=k_pads
+                                )
+                            k_loss, k_pg, k_ent_v, k_kl, k_cf, k_klp, k_ks = self._actor_loss_prior_ks_fn(
+                                mb_ent[a:b],
+                                mb_emask[a:b],
+                                mb_amask[a:b],
+                                mb_act[a:b],
+                                mb_olp[a:b],
+                                mb_adv[a:b],
+                                ent_coef_t,
+                                k_prior_logits,
+                                kl_prior_coef_t,
+                                mb_ks[a:b],
+                                ks_coef_t,
+                                mb_w[a:b],
+                                k_pads,
+                            )
+                            k_loss.backward()
+                            pg_loss = k_pg if pg_loss is None else (pg_loss + k_pg)
+                            entropy = k_ent_v if entropy is None else (entropy + k_ent_v)
+                            approx_kl = k_kl if approx_kl is None else (approx_kl + k_kl)
+                            clip_frac = k_cf if clip_frac is None else (clip_frac + k_cf)
+                            kl_prior = k_klp if kl_prior is None else (kl_prior + k_klp)
+                            kl_ks = k_ks if kl_ks is None else (kl_ks + k_ks)
+                        assert kl_prior is not None and kl_ks is not None
+                        sum_kl_prior += kl_prior
+                        sum_kl_ks += kl_ks
+                    elif prior_active:
                         kl_prior = None
                         for a in range(0, mb_n, step_micro):
                             b = a + step_micro
@@ -2440,6 +3023,33 @@ class PPOLearner:
                             kl_prior = k_klp if kl_prior is None else (kl_prior + k_klp)
                         assert kl_prior is not None
                         sum_kl_prior += kl_prior
+                    elif ks_active:
+                        mb_ks = train_ks_probs[idx]
+                        kl_ks = None
+                        for a in range(0, mb_n, step_micro):
+                            b = a + step_micro
+                            k_pads = mb_pads[a:b] if mb_pads is not None else None
+                            k_loss, k_pg, k_ent_v, k_kl, k_cf, k_ks = self._actor_loss_ks_fn(
+                                mb_ent[a:b],
+                                mb_emask[a:b],
+                                mb_amask[a:b],
+                                mb_act[a:b],
+                                mb_olp[a:b],
+                                mb_adv[a:b],
+                                ent_coef_t,
+                                mb_ks[a:b],
+                                ks_coef_t,
+                                mb_w[a:b],
+                                k_pads,
+                            )
+                            k_loss.backward()
+                            pg_loss = k_pg if pg_loss is None else (pg_loss + k_pg)
+                            entropy = k_ent_v if entropy is None else (entropy + k_ent_v)
+                            approx_kl = k_kl if approx_kl is None else (approx_kl + k_kl)
+                            clip_frac = k_cf if clip_frac is None else (clip_frac + k_cf)
+                            kl_ks = k_ks if kl_ks is None else (kl_ks + k_ks)
+                        assert kl_ks is not None
+                        sum_kl_ks += kl_ks
                     else:
                         for a in range(0, mb_n, step_micro):
                             b = a + step_micro
@@ -2553,6 +3163,7 @@ class PPOLearner:
             sum_entropy,
             sum_kl,
             sum_kl_prior,
+            sum_kl_ks,
             sum_clip_frac,
             sum_vs_loss,
             sum_vh_loss,
@@ -2567,7 +3178,9 @@ class PPOLearner:
             r_shape_mean_t,
             final_epoch_kl_t,
         ]
+        phi_idx = -1
         if phi_replay_mean_t is not None and phi_replay_pbrs_std_t is not None:
+            phi_idx = len(scalar_tensors)
             scalar_tensors.extend([phi_replay_mean_t, phi_replay_pbrs_std_t])
         exit_aux_idx = -1
         if exit_aux_step_active and sum_exit_aux_kl is not None:
@@ -2592,6 +3205,7 @@ class PPOLearner:
             v_entropy,
             v_kl,
             v_kl_prior,
+            v_kl_ks,
             v_clip_frac,
             v_vs_loss,
             v_vh_loss,
@@ -2605,7 +3219,7 @@ class PPOLearner:
             r_sparse_mean,
             r_shape_mean,
             final_epoch_kl,
-        ) = vals_cpu[:17]
+        ) = vals_cpu[:18]
 
         if (
             not actor_stopped
@@ -2626,6 +3240,8 @@ class PPOLearner:
             "ppo/behavior_rho_mean": float(behavior_rho_mean),
             "ppo/kl_prior": float(v_kl_prior) / denom_a,
             "ppo/kl_prior_coef": cur_kl_prior_coef,
+            "ppo/kl_kickstart": float(v_kl_ks) / denom_a,
+            "ppo/kl_kickstart_coef": cur_ks_coef,
             "ppo/actor_lr": cur_actor_lr,
             "ppo/actor_frozen": 1.0 if actor_frozen else 0.0,
             "ppo/clip_fraction": float(v_clip_frac) / denom_a,
@@ -2644,9 +3260,9 @@ class PPOLearner:
             "ppo/boot_count": float(n_boot),
             "ppo/update_ms": (time.perf_counter() - t0) * 1000.0,
         }
-        if phi_replay_mean_t is not None and phi_replay_pbrs_std_t is not None:
-            metrics["ppo/phi_replay_mean"] = float(vals_cpu[17])
-            metrics["ppo/phi_replay_pbrs_std"] = float(vals_cpu[18])
+        if phi_idx >= 0:
+            metrics["ppo/phi_replay_mean"] = float(vals_cpu[phi_idx])
+            metrics["ppo/phi_replay_pbrs_std"] = float(vals_cpu[phi_idx + 1])
         if aux_critic_idx >= 0:
             metrics["ppo/aux_v_short_loss"] = float(vals_cpu[aux_critic_idx]) / denom_c
             metrics["ppo/aux_v_long_loss"] = float(vals_cpu[aux_critic_idx + 1]) / denom_c
