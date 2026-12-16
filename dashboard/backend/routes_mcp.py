@@ -569,12 +569,20 @@ def _stratify_lineage(
                 item["ev_sparse"] = round(float(n["ev_sparse"]), 3)
             if n.get("zoo_winrate") is not None:
                 item["zoo_winrate"] = round(float(n["zoo_winrate"]), 3)
+            if n.get("annotation"):
+                item["annotation"] = n["annotation"]
+            if n.get("extra_parents"):
+                item["extra_parents"] = [
+                    {"node_id": ep["node_id"], "role": ep.get("role", "ref")}
+                    for ep in n["extra_parents"]
+                ]
             out_nodes.append(item)
         out_edges = [
             {
                 k: v
                 for k, v in e.items()
-                if k in ("source", "target", "relation", "branch_step") and v is not None
+                if (k in ("source", "target", "relation", "branch_step") and v is not None)
+                or (k == "secondary" and v is True)
             }
             for e in page_edges
         ]
@@ -795,6 +803,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "compact": {"type": "boolean", "default": True},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 18},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "inline_budget_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 500000,
+                    "default": DEFAULT_INLINE_BUDGET_BYTES,
+                    "description": "Soft byte budget to stay inline (default 9000; pass 0 to disable).",
+                },
             },
             "additionalProperties": False,
         },
@@ -1426,6 +1441,21 @@ def build_mcp_router(
                     limit=int(args.get("limit", 18) or 18),
                     offset=int(args.get("offset", 0) or 0),
                 )
+                budget = _resolve_budget(args)
+                if budget > 0 and _json_len(data) > budget:
+                    _apply_page_byte_budget(
+                        data,
+                        "nodes",
+                        budget_bytes=budget,
+                        total_filtered=data["container"]["total_count"],
+                        offset=data["container"]["offset"],
+                        limit=data["container"]["limit"],
+                    )
+                    kept_ids = {n["id"] for n in data["nodes"]}
+                    data["edges"] = [
+                        e for e in data["edges"] if e["source"] in kept_ids and e["target"] in kept_ids
+                    ]
+                    data["container"]["returned_edges"] = len(data["edges"])
                 return _tool_result(data)
 
             if name == "list_alert_rules":

@@ -497,6 +497,53 @@ def update_run_meta_data(db: TelemetryDB, run_id: str, payload: dict[str, Any]) 
     }
 
 
+def _parse_cp_meta(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def _is_zero_step_synthesis_cp(cp: dict[str, Any], parent_cp: dict[str, Any] | None = None) -> bool:
+    """Return True for weight-space synthesis/transform checkpoints that add 0 new PPO steps."""
+    meta = _parse_cp_meta(cp.get("metadata_json"))
+    if meta.get("zero_step") is True:
+        return True
+    if meta.get("added_steps") is not None:
+        try:
+            return int(meta["added_steps"]) == 0
+        except (TypeError, ValueError):
+            pass
+    kind = str(cp.get("kind") or "").strip().lower()
+    if kind in {"synthesis", "merge", "transform"}:
+        return True
+    # Standalone derived checkpoint with exact parent step (e.g. weight-space copy/contrast)
+    if not cp.get("run_id") and kind == "checkpoint" and parent_cp is not None:
+        cp_step = int(cp.get("step") or 0)
+        p_step = int(parent_cp.get("step") or 0)
+        if cp_step > 0 and p_step > 0 and cp_step == p_step:
+            return True
+    return False
+
+
+def _cp_added_steps(cp: dict[str, Any], parent_cp: dict[str, Any] | None = None) -> float:
+    meta = _parse_cp_meta(cp.get("metadata_json"))
+    if meta.get("added_steps") is not None:
+        try:
+            return max(0.0, float(meta["added_steps"]))
+        except (TypeError, ValueError):
+            pass
+    if _is_zero_step_synthesis_cp(cp, parent_cp):
+        return 0.0
+    return max(0.0, float(cp.get("step") or 0.0))
+
+
 def _resolve_cp_cumulative_step(
     conn: Any,
     policy_hash: str,
@@ -512,14 +559,15 @@ def _resolve_cp_cumulative_step(
         return 0.0
     visiting_cps.add(policy_hash)
     row = conn.execute(
-        "SELECT policy_hash, run_id, step, parent_policy_hash FROM checkpoints WHERE policy_hash = ? LIMIT 1",
+        "SELECT policy_hash, run_id, step, kind, parent_policy_hash, metadata_json FROM checkpoints WHERE policy_hash = ? LIMIT 1",
         (policy_hash,),
     ).fetchone()
     if not row:
         cp_cache[policy_hash] = 0.0
         return 0.0
-    local_step = max(0.0, float(row["step"] or 0.0))
-    cp_run_id = row["run_id"]
+    cp_dict = dict(row)
+    local_step = max(0.0, float(cp_dict.get("step") or 0.0))
+    cp_run_id = cp_dict.get("run_id")
     if cp_run_id:
         r_exists = conn.execute("SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", (cp_run_id,)).fetchone()
         if r_exists:
@@ -534,8 +582,13 @@ def _resolve_cp_cumulative_step(
             total = base_steps + local_step
             cp_cache[policy_hash] = total
             return total
-    parent_ph = row["parent_policy_hash"]
+    parent_ph = cp_dict.get("parent_policy_hash")
     if parent_ph and parent_ph != policy_hash:
+        prow = conn.execute(
+            "SELECT policy_hash, run_id, step, kind, parent_policy_hash, metadata_json FROM checkpoints WHERE policy_hash = ? LIMIT 1",
+            (parent_ph,),
+        ).fetchone()
+        parent_dict = dict(prow) if prow else None
         parent_cum = _resolve_cp_cumulative_step(
             conn,
             parent_ph,
@@ -544,7 +597,8 @@ def _resolve_cp_cumulative_step(
             visiting_runs=visiting_runs,
             visiting_cps=visiting_cps,
         )
-        total = parent_cum + local_step
+        added = _cp_added_steps(cp_dict, parent_dict)
+        total = parent_cum + added
         cp_cache[policy_hash] = total
         return total
     cp_cache[policy_hash] = local_step
@@ -1354,17 +1408,66 @@ def get_lineage_data(
                 best_elo_by_run[rid] = (elo, ph)
 
     node_ids: set[str] = set()
+    cp_parent_refs = {r.get("parent_policy_hash") for r in run_rows}
     for cp in cp_rows:
         if cp.get("run_id") in run_ids_visible:
             continue
-        if cp["kind"] in {"sl_warmstart", "warmup", "seed"} or cp["policy_hash"] in {
-            r.get("parent_policy_hash") for r in run_rows
-        }:
+        if cp["kind"] in {"sl_warmstart", "warmup", "seed", "synthesis", "merge"} or cp["policy_hash"] in cp_parent_refs:
             nid = f"cp:{cp['policy_hash']}"
             if nid in node_ids:
                 continue
             node_ids.add(nid)
             elo_info = ratings.get(cp["policy_hash"])
+            meta = _parse_cp_meta(cp.get("metadata_json"))
+            pph = cp.get("parent_policy_hash")
+            pcp = cp_by_hash.get(pph) if pph else None
+
+            cp_parent_node_id: str | None = None
+            cp_parent_step: int | None = None
+            if pcp is not None:
+                if pcp.get("run_id") and pcp["run_id"] in run_ids_visible:
+                    cp_parent_node_id = f"run:{pcp['run_id']}"
+                    cp_parent_step = int(pcp.get("step", 0) or 0)
+                else:
+                    cp_parent_node_id = f"cp:{pph}"
+                    cp_parent_step = int(_cp_added_steps(pcp, cp_by_hash.get(pcp.get("parent_policy_hash") or "")))
+
+            is_zero_step = _is_zero_step_synthesis_cp(cp, pcp)
+            local_added_step = int(_cp_added_steps(cp, pcp))
+
+            # Resolve optional secondary/extra parent references for synthesis/merge checkpoints
+            resolved_extra_parents: list[dict[str, Any]] = []
+            for ep in meta.get("extra_parents") or []:
+                if not isinstance(ep, dict):
+                    continue
+                eph = str(ep.get("policy_hash") or "").strip()
+                erid = str(ep.get("run_id") or "").strip()
+                erole = str(ep.get("role") or ep.get("relation") or "ref").strip() or "ref"
+                ep_node_id: str | None = None
+                ep_step: int | None = None
+                ep_cp = cp_by_hash.get(eph) if eph else None
+                if erid and erid in run_ids_visible:
+                    ep_node_id = f"run:{erid}"
+                    ep_step = int(ep_cp.get("step", 0) or 0) if ep_cp else None
+                elif ep_cp is not None:
+                    if ep_cp.get("run_id") and ep_cp["run_id"] in run_ids_visible:
+                        ep_node_id = f"run:{ep_cp['run_id']}"
+                        ep_step = int(ep_cp.get("step", 0) or 0)
+                    else:
+                        ep_node_id = f"cp:{eph}"
+                        ep_step = int(ep_cp.get("step", 0) or 0)
+                if ep_node_id and ep_node_id != nid and ep_node_id != cp_parent_node_id:
+                    resolved_extra_parents.append(
+                        {
+                            "node_id": ep_node_id,
+                            "policy_hash": eph or None,
+                            "role": erole,
+                            "step": ep_step,
+                        }
+                    )
+
+            cp_rel = str(meta.get("parent_relation") or ("synthesis" if is_zero_step else "branch"))
+            cp_annotation = str(meta.get("annotation") or "").strip()
             nodes.append(
                 {
                     "id": nid,
@@ -1373,16 +1476,20 @@ def get_lineage_data(
                     "kind": cp["kind"],
                     "run_id": cp.get("run_id"),
                     "policy_hash": cp["policy_hash"],
-                    "step": cp["step"],
+                    "step": local_added_step,
+                    "raw_step": int(cp.get("step", 0) or 0),
+                    "is_zero_step": is_zero_step,
                     "created_at": cp.get("created_at"),
                     "experiment_group": "",
                     "status": "completed",
                     "elo": elo_info["elo"] if elo_info else None,
                     "ev_sparse": None,
                     "zoo_winrate": None,
-                    "parent_node_id": f"cp:{cp['parent_policy_hash']}"
-                    if cp.get("parent_policy_hash") in cp_by_hash
-                    else None,
+                    "parent_node_id": cp_parent_node_id,
+                    "parent_relation": cp_rel,
+                    "parent_step": cp_parent_step,
+                    "annotation": cp_annotation,
+                    "extra_parents": resolved_extra_parents,
                 }
             )
 
@@ -1402,15 +1509,18 @@ def get_lineage_data(
         parent_node_id: str | None = None
         parent_step: int | None = None
         pcp = cp_by_hash.get(r["parent_policy_hash"]) if r.get("parent_policy_hash") else None
-        if pcp is not None:
-            parent_step = int(pcp.get("step", 0) or 0)
         if r.get("parent_run_id") and r["parent_run_id"] in run_ids_visible:
             parent_node_id = f"run:{r['parent_run_id']}"
+            if pcp is not None:
+                parent_step = int(pcp.get("step", 0) or 0)
         elif pcp is not None:
             if pcp.get("run_id") and pcp["run_id"] in run_ids_visible:
                 parent_node_id = f"run:{pcp['run_id']}"
+                parent_step = int(pcp.get("step", 0) or 0)
             elif f"cp:{r['parent_policy_hash']}" in node_ids:
                 parent_node_id = f"cp:{r['parent_policy_hash']}"
+                pcp_parent = cp_by_hash.get(pcp.get("parent_policy_hash") or "")
+                parent_step = int(_cp_added_steps(pcp, pcp_parent))
 
         nodes.append(
             {
@@ -1430,6 +1540,8 @@ def get_lineage_data(
                 "parent_node_id": parent_node_id,
                 "parent_relation": r.get("parent_relation") or "",
                 "parent_step": parent_step,
+                "annotation": "",
+                "extra_parents": [],
             }
         )
 
@@ -1477,8 +1589,25 @@ def get_lineage_data(
                     "relation": n.get("parent_relation") or "branch",
                     "branch_step": raw_branch,
                     "cumulative_branch_step": cum_branch,
+                    "secondary": False,
                 }
             )
+        for ep in n.get("extra_parents") or []:
+            epid = ep.get("node_id")
+            if epid and epid in node_ids and epid != n["id"]:
+                ep_base = base_steps_cache.get(epid, 0)
+                ep_step = ep.get("step")
+                ep_cum = (ep_base + max(0, int(ep_step))) if ep_step is not None else None
+                edges.append(
+                    {
+                        "source": epid,
+                        "target": n["id"],
+                        "relation": ep.get("role") or "ref",
+                        "branch_step": ep_step,
+                        "cumulative_branch_step": ep_cum,
+                        "secondary": True,
+                    }
+                )
 
     return {
         "synced_at": utc_now_iso(),

@@ -792,3 +792,141 @@ def test_mcp_stratified_pagination_and_time_slicing(tmp_path: Path) -> None:
     assert fl_tight["container"]["budget_applied"] is True
 
 
+def test_lineage_cp_to_run_parent_zero_step_synthesis_and_multiparent_refs(tmp_path: Path) -> None:
+    """Verify cp->run parent resolution, 0-step synthesis cumulative step continuity, and secondary refs."""
+    client = _make_client(tmp_path, seed_default_rules=False)
+    ingest_hdr = {"Authorization": "Bearer tok-ingest"}
+    init_r = _rpc(client, "initialize", {"protocolVersion": "2025-03-26"})
+    sid = init_r.headers["mcp-session-id"]
+
+    h_26 = "9d" * 32
+    h_27_ctrl = "75" * 32
+    h_27_inoc = "31" * 32
+    h_synth = "a3" * 32
+    h_burn = "d7" * 32
+
+    # 1) Base run 26-inoc (15.77B steps) -> 27-ctrl (+1.0B = 16.77B) & 27-inoc (+1.0B = 16.77B)
+    client.post(
+        "/api/v1/ingest/runs/start",
+        headers=ingest_hdr,
+        json={"run_id": "gen5-t2-26-inoc", "dispatch_webhooks": False},
+    )
+    client.post(
+        "/api/v1/ingest/runs/gen5-t2-26-inoc/metrics",
+        headers=ingest_hdr,
+        json={"rows": [{"iteration": 1, "timesteps": 15_766_848_000, "wall_s": 100.0}], "dispatch_webhooks": False},
+    )
+    client.post(
+        "/api/v1/ingest/checkpoints",
+        headers=ingest_hdr,
+        json={"checkpoints": [{"policy_hash": h_26, "run_id": "gen5-t2-26-inoc", "step": 15_766_848_000, "name": "26-inoc@15.77B"}]},
+    )
+
+    for rid, ph in [("gen5-t2-27-ctrl", h_27_ctrl), ("gen5-t2-27-inoc", h_27_inoc)]:
+        client.post(
+            "/api/v1/ingest/runs/start",
+            headers=ingest_hdr,
+            json={"run_id": rid, "parent_policy_hash": h_26, "parent_relation": "init_from_bundle", "dispatch_webhooks": False},
+        )
+        client.post(
+            f"/api/v1/ingest/runs/{rid}/metrics",
+            headers=ingest_hdr,
+            json={"rows": [{"iteration": 1, "timesteps": 1_000_051_200, "wall_s": 50.0}], "dispatch_webhooks": False},
+        )
+        client.post(
+            "/api/v1/ingest/checkpoints",
+            headers=ingest_hdr,
+            json={"checkpoints": [{"policy_hash": ph, "run_id": rid, "step": 1_000_051_200, "name": f"{rid}@1.0B"}]},
+        )
+
+    # 2) Zero-step weight synthesis checkpoint (gs_inoc_contrast) derived at 27-ctrl with 2 secondary parents
+    recipe = "GS orthogonal contrast: θ(27_ctrl) + 4.075·e₂ (27_inoc ⊥ 27_ctrl from 26_inoc; 0 PPO steps)"
+    client.post(
+        "/api/v1/ingest/checkpoints",
+        headers=ingest_hdr,
+        json={
+            "checkpoints": [
+                {
+                    "policy_hash": h_synth,
+                    "step": 1_000_051_200,
+                    "name": "gs_inoc_contrast@1000.1M",
+                    "kind": "synthesis",
+                    "parent_policy_hash": h_27_ctrl,
+                    "annotation": recipe,
+                    "added_steps": 0,
+                    "extra_parents": [
+                        {"policy_hash": h_27_inoc, "role": "signal"},
+                        {"policy_hash": h_26, "role": "anchor"},
+                    ],
+                }
+            ]
+        },
+    )
+
+    # 3) Burn-in 300M -> Sprint 2.7B
+    client.post(
+        "/api/v1/ingest/runs/start",
+        headers=ingest_hdr,
+        json={"run_id": "gen5-t2-contrast-burnin-300m", "parent_policy_hash": h_synth, "parent_relation": "init_from_bundle", "dispatch_webhooks": False},
+    )
+    client.post(
+        "/api/v1/ingest/runs/gen5-t2-contrast-burnin-300m/metrics",
+        headers=ingest_hdr,
+        json={"rows": [{"iteration": 1, "timesteps": 300_096_000, "wall_s": 20.0}], "dispatch_webhooks": False},
+    )
+    client.post(
+        "/api/v1/ingest/checkpoints",
+        headers=ingest_hdr,
+        json={"checkpoints": [{"policy_hash": h_burn, "run_id": "gen5-t2-contrast-burnin-300m", "step": 300_096_000, "name": "burnin@300M"}]},
+    )
+
+    client.post(
+        "/api/v1/ingest/runs/start",
+        headers=ingest_hdr,
+        json={"run_id": "gen5-t2-sprint-17b3-to-20b", "parent_policy_hash": h_burn, "parent_relation": "init_from_bundle", "dispatch_webhooks": False},
+    )
+    client.post(
+        "/api/v1/ingest/runs/gen5-t2-sprint-17b3-to-20b/metrics",
+        headers=ingest_hdr,
+        json={"rows": [{"iteration": 1, "timesteps": 2_700_096_000, "wall_s": 120.0}], "dispatch_webhooks": False},
+    )
+
+    # Verify UI lineage API: cp->run connection, 0-step synthesis cumulative continuity, secondary edges & recipe
+    ui_lin = client.get("/api/v1/lineage?mode=1v1", headers={"Authorization": "Bearer tok-ui"}).json()
+    by_id = {n["id"]: n for n in ui_lin["nodes"]}
+    synth_id = f"cp:{h_synth}"
+    assert by_id[synth_id]["parent_node_id"] == "run:gen5-t2-27-ctrl"
+    assert by_id[synth_id]["cumulative_step"] == 16_766_899_200
+    assert by_id[synth_id]["is_zero_step"] is True
+    assert by_id[synth_id]["annotation"] == recipe
+    assert by_id["run:gen5-t2-contrast-burnin-300m"]["cumulative_base_steps"] == 16_766_899_200
+    assert by_id["run:gen5-t2-contrast-burnin-300m"]["cumulative_step"] == 17_066_995_200
+    assert by_id["run:gen5-t2-sprint-17b3-to-20b"]["cumulative_base_steps"] == 17_066_995_200
+    assert by_id["run:gen5-t2-sprint-17b3-to-20b"]["cumulative_step"] == 19_767_091_200
+
+    sec_edges = [e for e in ui_lin["edges"] if e.get("secondary")]
+    assert {(e["source"], e["target"], e["relation"]) for e in sec_edges} == {
+        ("run:gen5-t2-27-inoc", synth_id, "signal"),
+        ("run:gen5-t2-26-inoc", synth_id, "anchor"),
+    }
+
+    # Verify compare_runs / get_metric_series cumulative offsets stay 100% consistent!
+    ms = _call_tool(
+        client,
+        "get_metric_series",
+        {"run_ids": ["gen5-t2-contrast-burnin-300m", "gen5-t2-sprint-17b3-to-20b"], "metrics": ["*"]},
+        session_id=sid,
+    )
+    assert ms["runs"]["gen5-t2-contrast-burnin-300m"]["lineage_step_offset"] == 16_766_899_200
+    assert ms["runs"]["gen5-t2-sprint-17b3-to-20b"]["lineage_step_offset"] == 17_066_995_200
+
+    # Verify MCP get_lineage compact response stays well under 9.5 KB and carries annotation + secondary edges
+    mcp_lin = _call_tool(client, "get_lineage", {"ancestor_of": "gen5-t2-sprint-17b3-to-20b"}, session_id=sid)
+    assert len(json.dumps(mcp_lin, separators=(",", ":"))) < 9500
+    mcp_by_id = {n["id"]: n for n in mcp_lin["nodes"]}
+    assert mcp_by_id[synth_id]["annotation"] == recipe
+    assert mcp_by_id["run:gen5-t2-sprint-17b3-to-20b"]["cumulative_step"] == 19_767_091_200
+    assert any(e.get("secondary") and e["source"] == "run:gen5-t2-27-inoc" for e in mcp_lin["edges"])
+
+
+

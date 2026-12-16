@@ -62,7 +62,10 @@ function wrapNodeLabel(label: string, maxChars = 30): [string, string | null] {
   return [line1, line2 || null];
 }
 
-function formatEdgeLabel(relation: string, branchStep?: number | null): string {
+function formatEdgeLabel(relation: string, branchStep?: number | null, secondary?: boolean): string {
+  if (secondary) {
+    return `+${relation || 'ref'}`;
+  }
   const shortRel =
     relation === 'init_from_bundle'
       ? 'branch'
@@ -88,6 +91,7 @@ export const LineageView: React.FC<LineageViewProps> = ({
   const suppressClickRef = useRef(false);
   const [isDragging, setIsDragging] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
   const [treeScope, setTreeScope] = useState<'recent' | 'selected' | 'all'>(() =>
     typeof window !== 'undefined' && window.innerWidth <= 680 ? 'recent' : 'all'
   );
@@ -172,7 +176,7 @@ export const LineageView: React.FC<LineageViewProps> = ({
     if (nodes.length === 0) {
       return {
         placed: [] as PositionedNode[],
-        edges: [] as Array<{ x1: number; y1: number; x2: number; y2: number; label: string; isMidRun: boolean }>,
+        edges: [] as Array<{ x1: number; y1: number; x2: number; y2: number; label: string; isMidRun: boolean; secondary: boolean }>,
         width: 640,
         height: 320,
       };
@@ -187,7 +191,7 @@ export const LineageView: React.FC<LineageViewProps> = ({
       children.set(n.id, []);
     }
     for (const e of edges) {
-      if (byId.has(e.source) && byId.has(e.target) && e.source !== e.target) {
+      if (!e.secondary && byId.has(e.source) && byId.has(e.target) && e.source !== e.target) {
         children.get(e.source)!.push(e.target);
         hasParent.add(e.target);
       }
@@ -271,18 +275,21 @@ export const LineageView: React.FC<LineageViewProps> = ({
         const src = placedMap.get(e.source);
         const dst = placedMap.get(e.target);
         if (!src || !dst) return null;
+        const isSecondary = Boolean(e.secondary);
         const isMidRun =
+          !isSecondary &&
           e.branch_step != null &&
           e.branch_step > 0 &&
           src.node.step > 0 &&
           e.branch_step < src.node.step * 0.98;
         return {
           x1: src.x + NODE_W,
-          y1: src.y + NODE_H / 2,
+          y1: src.y + (isSecondary ? NODE_H * 0.65 : NODE_H / 2),
           x2: dst.x,
-          y2: dst.y + NODE_H / 2,
-          label: formatEdgeLabel(e.relation, e.cumulative_branch_step ?? e.branch_step),
+          y2: dst.y + (isSecondary ? NODE_H * 0.65 : NODE_H / 2),
+          label: formatEdgeLabel(e.relation, e.cumulative_branch_step ?? e.branch_step, isSecondary),
           isMidRun,
+          secondary: isSecondary,
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -395,6 +402,11 @@ export const LineageView: React.FC<LineageViewProps> = ({
   }, [layout.placed, selectedRunIds, zoom]);
 
   const totalNodeCount = lineage?.nodes.length ?? 0;
+  const nodeLookup = useMemo(
+    () => new Map((lineage?.nodes ?? []).map((n) => [n.id, n])),
+    [lineage]
+  );
+  const inspectedNode = inspectedNodeId ? nodeLookup.get(inspectedNodeId) ?? null : null;
 
   if (!lineage && loading) {
     return <div className="empty-state">Loading lineage tree…</div>;
@@ -526,6 +538,43 @@ export const LineageView: React.FC<LineageViewProps> = ({
         </div>
       </div>
 
+      {inspectedNode && (inspectedNode.annotation || (inspectedNode.extra_parents?.length ?? 0) > 0) && (
+        <div className="status-bar warn" style={{ flexWrap: 'wrap', alignItems: 'flex-start' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, flex: 1 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span className="mono" style={{ fontWeight: 600, color: '#F4F6FA' }}>
+                {inspectedNode.label}
+              </span>
+              <span className="tag-plain accent">{inspectedNode.kind}</span>
+              {inspectedNode.cumulative_step != null && (
+                <span className="dim-text mono" style={{ fontSize: '11px' }}>
+                  {formatSteps(inspectedNode.cumulative_step)}
+                  {inspectedNode.is_zero_step ? ' (0 PPO steps)' : ''}
+                </span>
+              )}
+            </div>
+            {inspectedNode.annotation && (
+              <div style={{ fontSize: '12px', color: '#EAECEF' }}>{inspectedNode.annotation}</div>
+            )}
+            <div className="dim-text mono" style={{ fontSize: '11px', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              {inspectedNode.parent_node_id && (
+                <span>
+                  primary: {nodeLookup.get(inspectedNode.parent_node_id)?.label ?? inspectedNode.parent_node_id}
+                </span>
+              )}
+              {(inspectedNode.extra_parents ?? []).map((ep) => (
+                <span key={`${ep.node_id}-${ep.role}`} style={{ color: '#FFB443' }}>
+                  +{ep.role}: {nodeLookup.get(ep.node_id)?.label ?? ep.node_id}
+                </span>
+              ))}
+            </div>
+          </div>
+          <button type="button" className="btn-control" onClick={() => setInspectedNodeId(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {layout.placed.length === 0 ? (
         <div className="empty-state">
           No runs or checkpoints recorded yet. Once runs push lineage metadata, their family tree appears here.
@@ -548,26 +597,30 @@ export const LineageView: React.FC<LineageViewProps> = ({
           >
             {layout.edges.map((e, i) => {
               const midX = (e.x1 + e.x2) / 2;
-              const d = `M ${e.x1} ${e.y1} C ${midX} ${e.y1}, ${midX} ${e.y2}, ${e.x2} ${e.y2}`;
+              const ctrlOffset = e.secondary ? 28 : 0;
+              const d = e.secondary
+                ? `M ${e.x1} ${e.y1} C ${midX + ctrlOffset} ${e.y1 + 14}, ${midX - ctrlOffset} ${e.y2 + 14}, ${e.x2} ${e.y2}`
+                : `M ${e.x1} ${e.y1} C ${midX} ${e.y1}, ${midX} ${e.y2}, ${e.x2} ${e.y2}`;
               return (
                 <g key={`edge-${i}`}>
                   <path
                     d={d}
                     fill="none"
-                    stroke={e.isMidRun ? '#E5942B' : '#7C8698'}
-                    strokeDasharray={e.isMidRun ? '5 3' : undefined}
-                    strokeWidth={e.isMidRun ? 1.8 : 1.65}
+                    stroke={e.secondary ? '#E5942B' : e.isMidRun ? '#E5942B' : '#7C8698'}
+                    strokeDasharray={e.secondary ? '4 4' : e.isMidRun ? '5 3' : undefined}
+                    strokeOpacity={e.secondary ? 0.78 : 1}
+                    strokeWidth={e.secondary ? 1.4 : e.isMidRun ? 1.8 : 1.65}
                   />
                   {e.label && (
                     <text
                       x={midX}
-                      y={(e.y1 + e.y2) / 2 - 5}
+                      y={(e.y1 + e.y2) / 2 + (e.secondary ? 14 : -5)}
                       textAnchor="middle"
-                      fill={e.isMidRun ? '#FFB443' : '#C6CDD9'}
+                      fill={e.secondary || e.isMidRun ? '#FFB443' : '#C6CDD9'}
                       stroke="#0A0C10"
                       strokeWidth={3.5}
                       paintOrder="stroke"
-                      fontSize={10}
+                      fontSize={e.secondary ? 9.5 : 10}
                       fontWeight={500}
                       className="tabular"
                     >
@@ -579,19 +632,27 @@ export const LineageView: React.FC<LineageViewProps> = ({
             })}
 
             {layout.placed.map(({ node, x, y }) => {
-              const isSelectable = Boolean(node.run_id);
+              const hasProvenance = Boolean(node.annotation || (node.extra_parents?.length ?? 0) > 0);
+              const isSelectable = Boolean(node.run_id) || hasProvenance;
               const isSelected = Boolean(node.run_id && selectedRunIds.includes(node.run_id));
+              const isInspected = inspectedNodeId === node.id;
               const isRunning = node.status === 'running';
-              const border = isSelected
-                ? '#FFB443'
-                : isRunning
-                  ? '#F59E2D'
-                  : '#4E5768';
-              const bg = isSelected
-                ? '#1E1810'
-                : isRunning
-                  ? '#181510'
-                  : '#14171F';
+              const border =
+                isSelected || isInspected
+                  ? '#FFB443'
+                  : isRunning
+                    ? '#F59E2D'
+                    : hasProvenance
+                      ? '#C58632'
+                      : '#4E5768';
+              const bg =
+                isSelected || isInspected
+                  ? '#1E1810'
+                  : isRunning
+                    ? '#181510'
+                    : hasProvenance
+                      ? '#171512'
+                      : '#14171F';
 
               const [labelLine1, labelLine2] = wrapNodeLabel(node.label, 33);
               const cumBase = node.cumulative_base_steps ?? 0;
@@ -605,14 +666,20 @@ export const LineageView: React.FC<LineageViewProps> = ({
                   style={{ cursor: isDragging ? 'grabbing' : isSelectable ? 'pointer' : 'grab' }}
                   onClick={() => {
                     if (node.run_id) onToggleRunSelect(node.run_id);
+                    if (hasProvenance) {
+                      setInspectedNodeId((prev) => (prev === node.id ? null : node.id));
+                    }
                   }}
                 >
                   <title>
                     {node.label}
                     {node.policy_hash ? ` · ${node.policy_hash.slice(0, 12)}` : ''}
-                    {cumBase > 0
-                      ? ` · Total ${formatSteps(cumTotal)} (Base ${formatSteps(cumBase)} + Run ${formatSteps(node.step)})`
-                      : ''}
+                    {node.is_zero_step && cumBase > 0
+                      ? ` · ${formatSteps(cumTotal)} (0 PPO steps)`
+                      : cumBase > 0
+                        ? ` · Total ${formatSteps(cumTotal)} (Base ${formatSteps(cumBase)} + Run ${formatSteps(node.step)})`
+                        : ''}
+                    {node.annotation ? `\n${node.annotation}` : ''}
                   </title>
                   <rect
                     className="lineage-node-box"
@@ -621,15 +688,15 @@ export const LineageView: React.FC<LineageViewProps> = ({
                     rx={5}
                     fill={bg}
                     stroke={border}
-                    strokeWidth={isSelected ? 2 : isRunning ? 1.6 : 1.25}
+                    strokeWidth={isSelected || isInspected ? 2 : isRunning || hasProvenance ? 1.6 : 1.25}
                   />
                   {/* Kind / Status header */}
                   <text
                     x={12}
                     y={18}
-                    fill="#AAB3C2"
+                    fill={hasProvenance ? '#FFB443' : '#AAB3C2'}
                     fontSize={10}
-                    fontWeight={500}
+                    fontWeight={hasProvenance ? 600 : 500}
                     letterSpacing="0.04em"
                     style={{ textTransform: 'uppercase' }}
                   >
@@ -640,20 +707,22 @@ export const LineageView: React.FC<LineageViewProps> = ({
                     y={18}
                     textAnchor="end"
                     fill={
-                      isRunning
+                      hasProvenance && !node.run_id
                         ? '#FFB443'
-                        : node.status === 'completed'
-                          ? '#3CE0A4'
-                          : node.status === 'failed'
-                            ? '#F06464'
-                            : '#AAB3C2'
+                        : isRunning
+                          ? '#FFB443'
+                          : node.status === 'completed'
+                            ? '#3CE0A4'
+                            : node.status === 'failed'
+                              ? '#F06464'
+                              : '#AAB3C2'
                     }
                     fontSize={10}
                     fontWeight={600}
                     letterSpacing="0.03em"
                     style={{ textTransform: 'uppercase' }}
                   >
-                    {node.status}
+                    {hasProvenance && !node.run_id ? 'RECIPE ⓘ' : node.status}
                   </text>
 
                   {/* Node label (1 or 2 lines, preserving distinguishing suffixes) */}
@@ -695,7 +764,12 @@ export const LineageView: React.FC<LineageViewProps> = ({
 
                   {/* Metrics line */}
                   <text x={12} y={70} fill="#C6CDD9" fontSize={10.5} className="tabular">
-                    {cumBase > 0 ? (
+                    {node.is_zero_step && cumBase > 0 ? (
+                      <>
+                        {formatSteps(cumTotal)}
+                        <tspan fill="#FFB443">{' (0 PPO)'}</tspan>
+                      </>
+                    ) : cumBase > 0 ? (
                       <>
                         {formatSteps(cumTotal)}
                         <tspan fill="#9099AA">{` (+${formatSteps(node.step)})`}</tspan>

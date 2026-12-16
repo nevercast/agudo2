@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     obs_schema TEXT NOT NULL DEFAULT '',
     action_schema TEXT NOT NULL DEFAULT '',
     bundle_uri TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 
@@ -309,6 +310,13 @@ class TelemetryDB:
                     WHERE metrics_json LIKE '%"exit/round"%'
                        OR metrics_json LIKE '%"event":"exit_phase"%'
                     """
+                )
+            cp_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(checkpoints)").fetchall()
+            }
+            if "metadata_json" not in cp_cols:
+                conn.execute(
+                    "ALTER TABLE checkpoints ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'"
                 )
             conn.execute(
                 """

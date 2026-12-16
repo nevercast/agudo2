@@ -130,12 +130,54 @@ def _ensure_checkpoint(conn: Any, payload: dict[str, Any], now: str) -> str:
         exists = conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if not exists:
             run_id = None
+
+    # Merge structured provenance metadata (annotation, extra_parents, added_steps/zero_step, etc.)
+    incoming_meta: dict[str, Any] = {}
+    if isinstance(payload.get("metadata"), dict):
+        incoming_meta.update(payload["metadata"])
+    if isinstance(payload.get("metadata_json"), str) and payload["metadata_json"].strip():
+        try:
+            parsed_m = json.loads(payload["metadata_json"])
+            if isinstance(parsed_m, dict):
+                incoming_meta.update(parsed_m)
+        except json.JSONDecodeError:
+            pass
+    if isinstance(payload.get("annotation"), str) and payload["annotation"].strip():
+        incoming_meta["annotation"] = payload["annotation"].strip()
+    extra_p = payload.get("extra_parents") or payload.get("secondary_parents")
+    if isinstance(extra_p, list):
+        incoming_meta["extra_parents"] = extra_p
+    if payload.get("added_steps") is not None:
+        incoming_meta["added_steps"] = int(payload["added_steps"])
+    if payload.get("zero_step") is not None:
+        incoming_meta["zero_step"] = bool(payload["zero_step"])
+    if isinstance(payload.get("parent_relation"), str) and payload["parent_relation"].strip():
+        incoming_meta["parent_relation"] = payload["parent_relation"].strip()
+
+    merged_meta_json = "{}"
+    existing_cp = conn.execute(
+        "SELECT metadata_json FROM checkpoints WHERE policy_hash = ? LIMIT 1",
+        (ph,),
+    ).fetchone()
+    base_meta: dict[str, Any] = {}
+    if existing_cp and existing_cp["metadata_json"]:
+        try:
+            parsed_existing = json.loads(existing_cp["metadata_json"])
+            if isinstance(parsed_existing, dict):
+                base_meta.update(parsed_existing)
+        except json.JSONDecodeError:
+            pass
+    if incoming_meta:
+        base_meta.update(incoming_meta)
+    if base_meta:
+        merged_meta_json = json.dumps(base_meta, ensure_ascii=False, separators=(",", ":"))
+
     conn.execute(
         """
         INSERT INTO checkpoints (
             policy_hash, run_id, step, iteration, name, kind,
-            parent_policy_hash, obs_schema, action_schema, bundle_uri, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            parent_policy_hash, obs_schema, action_schema, bundle_uri, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(policy_hash) DO UPDATE SET
             run_id = COALESCE(excluded.run_id, checkpoints.run_id),
             step = CASE WHEN excluded.step > 0 THEN excluded.step ELSE checkpoints.step END,
@@ -145,7 +187,8 @@ def _ensure_checkpoint(conn: Any, payload: dict[str, Any], now: str) -> str:
             parent_policy_hash = COALESCE(excluded.parent_policy_hash, checkpoints.parent_policy_hash),
             obs_schema = CASE WHEN excluded.obs_schema != '' THEN excluded.obs_schema ELSE checkpoints.obs_schema END,
             action_schema = CASE WHEN excluded.action_schema != '' THEN excluded.action_schema ELSE checkpoints.action_schema END,
-            bundle_uri = CASE WHEN excluded.bundle_uri != '' THEN excluded.bundle_uri ELSE checkpoints.bundle_uri END
+            bundle_uri = CASE WHEN excluded.bundle_uri != '' THEN excluded.bundle_uri ELSE checkpoints.bundle_uri END,
+            metadata_json = CASE WHEN excluded.metadata_json != '{}' THEN excluded.metadata_json ELSE checkpoints.metadata_json END
         """,
         (
             ph,
@@ -158,6 +201,7 @@ def _ensure_checkpoint(conn: Any, payload: dict[str, Any], now: str) -> str:
             str(payload.get("obs_schema") or ""),
             str(payload.get("action_schema") or ""),
             str(payload.get("bundle_uri") or ""),
+            merged_meta_json,
             str(payload.get("created_at") or now),
             explicit_name,
             explicit_name,

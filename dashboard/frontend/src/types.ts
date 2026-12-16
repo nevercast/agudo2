@@ -240,6 +240,13 @@ export interface LeagueHistoryCompareResponse {
   series: Record<string, LeagueHistoryPoint[]>;
 }
 
+export interface LineageExtraParent {
+  node_id: string;
+  policy_hash?: string | null;
+  role: string;
+  step?: number | null;
+}
+
 export interface LineageNode {
   id: string;
   node_type: 'run' | 'checkpoint';
@@ -248,6 +255,8 @@ export interface LineageNode {
   run_id: string | null;
   policy_hash: string | null;
   step: number;
+  raw_step?: number;
+  is_zero_step?: boolean;
   cumulative_base_steps?: number;
   cumulative_step?: number;
   created_at?: string | null;
@@ -258,6 +267,8 @@ export interface LineageNode {
   zoo_winrate: number | null;
   parent_node_id: string | null;
   parent_relation?: string;
+  annotation?: string;
+  extra_parents?: LineageExtraParent[];
 }
 
 export interface LineageEdge {
@@ -266,6 +277,7 @@ export interface LineageEdge {
   relation: string;
   branch_step?: number | null;
   cumulative_branch_step?: number | null;
+  secondary?: boolean;
 }
 
 export interface LineageResponse {
