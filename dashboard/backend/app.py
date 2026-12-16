@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from dashboard.backend.alerts import ensure_default_lifecycle_rules, evaluate_run_state_alerts
@@ -20,6 +20,20 @@ from dashboard.backend.routes_mcp import build_mcp_router
 from dashboard.backend.routes_ui import build_ui_router
 
 DEFAULT_DIST_DIR = REPO_ROOT / "dashboard" / "frontend" / "dist"
+CHANNEL_SKILL_PATH = Path(__file__).resolve().parent / "channel_skill.md"
+
+
+def _resolve_public_base_url(request: Request) -> str:
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    if host:
+        return f"{proto}://{host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
+def render_channel_skill_md(base_url: str) -> str:
+    raw = CHANNEL_SKILL_PATH.read_text(encoding="utf-8")
+    return raw.replace("{{BASE_URL}}", base_url.rstrip("/"))
 
 
 def create_app(
@@ -107,6 +121,18 @@ def create_app(
     app.include_router(build_ingest_router(database, cfg, alert_bus=alert_bus))
     app.include_router(build_ui_router(database, cfg))
     app.include_router(build_mcp_router(database, cfg, alert_bus))
+
+    # Public, zero-secret machine onboarding SKILL.md (intentionally unauthenticated for fresh PCs)
+    @app.get("/SKILL.md", include_in_schema=False)
+    @app.get("/channel/SKILL.md", include_in_schema=False)
+    @app.get("/api/v1/board/skill.md", include_in_schema=False)
+    def serve_channel_skill_md(request: Request) -> PlainTextResponse:
+        content = render_channel_skill_md(_resolve_public_base_url(request))
+        return PlainTextResponse(
+            content,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:

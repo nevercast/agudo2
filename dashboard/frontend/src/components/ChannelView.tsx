@@ -194,10 +194,13 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
   };
 
   const activeDeviceCount = devices.filter((d) => d.status === 'active').length;
-  const mcpUrl =
+  const originUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}/mcp`
-      : 'https://agudo-telemetry.taild9ffa.ts.net/mcp';
+      ? window.location.origin
+      : 'https://agudo-telemetry.taild9ffa.ts.net';
+  const mcpUrl = `${originUrl}/mcp`;
+  const skillUrl = `${originUrl}/SKILL.md`;
+  const agentOnboardPrompt = `Fetch ${skillUrl} and follow it to onboard this machine to our cross-device channel.`;
 
   const mcpSnippet = provisionedSecret
     ? JSON.stringify(
@@ -265,6 +268,42 @@ export const ChannelView: React.FC<ChannelViewProps> = ({ subTab, onSubTabChange
       {subTab === 'devices' ? (
         <>
           {deviceErr && <div className="status-bar error">{deviceErr}</div>}
+
+          {/* New Machine Onboarding Quick-Copy Card */}
+          <div className="channel-card">
+            <div className="section-toolbar">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span className="section-label">New Machine Onboarding</span>
+                <span className="tag-plain">Public SKILL.md</span>
+              </div>
+              <a
+                href="/SKILL.md"
+                target="_blank"
+                rel="noreferrer"
+                className="btn-control"
+                style={{ textDecoration: 'none' }}
+              >
+                View SKILL.md
+              </a>
+            </div>
+            <div className="dim-text" style={{ fontSize: '12px' }}>
+              Paste this prompt into Antigravity on a new PC. It pulls the hosted onboarding skill,
+              prepares a local key file outside git, waits for your provisioned key below, wires MCP,
+              and announces the machine in <span className="mono">#machines</span>.
+            </div>
+            <div className="channel-code-block">
+              <code className="mono channel-code-text" style={{ color: '#D8DCE3' }}>
+                {agentOnboardPrompt}
+              </code>
+              <button
+                type="button"
+                className="btn-control"
+                onClick={() => handleCopy(agentOnboardPrompt, 'skill-prompt')}
+              >
+                {copiedTag === 'skill-prompt' ? 'Copied' : 'Copy Agent Prompt'}
+              </button>
+            </div>
+          </div>
 
           {/* Provision Form */}
           <form className="channel-card" onSubmit={handleProvision}>

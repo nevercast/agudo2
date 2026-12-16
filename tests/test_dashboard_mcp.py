@@ -1080,5 +1080,34 @@ def test_cross_device_key_provisioning_board_rest_and_mcp(tmp_path: Path) -> Non
     assert _rpc(client, "ping", session_id=sid1, token=key1).status_code == 200
 
 
+def test_public_hosted_onboarding_skill_md(tmp_path: Path) -> None:
+    """Verify GET /SKILL.md (and aliases) serve public zero-secret onboarding instructions without auth."""
+    client = _make_client(
+        tmp_path,
+        ingest_token="SUPER-SECRET-INGEST-123",
+        ui_token="SUPER-SECRET-UI-456",
+        mcp_token="SUPER-SECRET-MCP-789",
+        seed_default_rules=False,
+    )
+    for path in ("/SKILL.md", "/channel/SKILL.md", "/api/v1/board/skill.md"):
+        resp = client.get(path, headers={"Host": "agudo-telemetry.taild9ffa.ts.net", "X-Forwarded-Proto": "https"})
+        assert resp.status_code == 200, path
+        assert "text/markdown" in resp.headers.get("content-type", "")
+        text = resp.text
+        # Must NOT leak any configured secrets
+        assert "SUPER-SECRET-INGEST-123" not in text
+        assert "SUPER-SECRET-UI-456" not in text
+        assert "SUPER-SECRET-MCP-789" not in text
+        # Must contain dynamic base URL, key placeholder prep, MCP wiring, and announcement workflow
+        assert "https://agudo-telemetry.taild9ffa.ts.net/mcp" in text
+        assert "agudo-telemetry-key.txt" in text
+        assert "mcp_config.json" in text
+        assert "board_list_topics" in text
+        assert "board_post_message" in text
+        assert "board_read_messages" in text
+        assert '"machines"' in text
+
+
+
 
 
