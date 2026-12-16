@@ -380,15 +380,19 @@ def build_mcp_server(
         paths: list[str] | None = None,
         remote_root: str = "/workspace/agudo2",
         fix_crlf: bool = True,
+        exclude: list[str] | None = None,
+        use_gitignore: bool = True,
         provider: str | None = None,
     ) -> dict[str, Any]:
-        """Sync repo files/dirs (excluding .git, .venv, runs, __pycache__, node_modules) via SFTP tar.gz."""
+        """Sync repo files/dirs via SFTP tar.gz, honoring .gitignore/.gpuignore, build-artifact defaults, and custom exclude globs."""
         try:
             return await svc.sync_workspace(
                 pod_id,
                 paths=paths,
                 remote_root=remote_root,
                 fix_crlf=fix_crlf,
+                exclude=exclude,
+                use_gitignore=use_gitignore,
                 provider=provider,
             )
         except (ProviderAPIError, SSHError, FileNotFoundError, ValueError, RuntimeError) as exc:

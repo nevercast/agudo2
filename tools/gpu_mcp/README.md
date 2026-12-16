@@ -33,6 +33,13 @@ Every provider implements `CloudProvider` (`tools/gpu_mcp/providers/base.py`) an
    - At `lease_expires_at`: emits a `warning` MCP `notifications/message` (`BORROWED TIME (grace period)`) tagged with `[<provider>]`.
    - At `grace_expires_at` (`lease_expires_at + grace_minutes`, default `5` min): terminates the instance on its owning provider, verifies deletion, removes the lease, and emits an `AUTO-TERMINATED` notification.
 
+## Workspace Sync Filtering (`sync_workspace`)
+
+`sync_workspace(pod_id, paths=..., exclude=..., use_gitignore=True)` prunes excluded directories before traversal and layers three filters:
+1. **Built-in safety & build-artifact defaults**: `.git`, `.venv`, `runs`, `checkpoints`, `wandb`, `__pycache__`, `node_modules`, `build`, `target`, `sim_core/build`, `sim_core/v3/target`, `CMakeFiles`, `*.egg-info`, `cmake-build-*`, `.env*` (except `.env.example`), `tools/gpu_mcp/state.json*`, and compiled binaries (`*.pyd`, `*.so`, `*.dll`, `*.dylib`, `*.exe`, `*.lib`, `*.exp`, `*.o`, `*.obj`, `*.a`, `*.pdb`, `*.ilk`, `*.rlib`, `*.rmeta`, plus `.old`/`.bak`/`.manifest` wrappers).
+2. **`.gitignore` & `.gpuignore`** (enabled by default via `use_gitignore=True`): loads root and nested `.gitignore`/`.gpuignore` rules (comments, trailing `/` dir rules, anchored `/path`, `**` globs, character classes, `!negation`).
+3. **Per-call `exclude`** (e.g. `exclude=["tests/**", "*.bin"]`): optional gitignore-style patterns applied on top of defaults and ignore files.
+
 ## Antigravity Registration (`~/.gemini/config/mcp_config.json`)
 
 ```json

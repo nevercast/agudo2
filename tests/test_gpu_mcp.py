@@ -1076,6 +1076,127 @@ def test_sftp_upload_download_crlf_sync_and_remote_jobs(tmp_path: Path) -> None:
     anyio.run(_run)
 
 
+def test_sync_workspace_defaults_gitignore_and_custom_exclude(tmp_path: Path) -> None:
+    svc, rp_tp, _, ssh_tp, _ = _make_service(tmp_path)
+    rp_tp.add_pod(pod_id="rp-ign", ssh_host="10.0.0.5", ssh_port=22025)
+    repo = svc.config.repo_root
+
+    # Root .gitignore + .gpuignore + nested .gitignore
+    (repo / ".gitignore").write_text(
+        "# comments ignored\n"
+        "data/\n"
+        "!player/vis/data/\n"
+        "/root_only.txt\n"
+        "*.generated\n"
+        "*.py[cod]\n",
+        encoding="utf-8",
+    )
+    (repo / ".gpuignore").write_text("heavy_assets/\n", encoding="utf-8")
+
+    # sim_core source + Windows/Rust/C++ build artifacts
+    (repo / "sim_core" / "src").mkdir(parents=True)
+    (repo / "sim_core" / "src" / "lib.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+    (repo / "sim_core" / "build" / "CMakeFiles").mkdir(parents=True)
+    (repo / "sim_core" / "build" / "sim.lib").write_bytes(b"lib")
+    (repo / "sim_core" / "build" / "sim.exp").write_bytes(b"exp")
+    (repo / "sim_core" / "build" / "sim.exe.manifest").write_text("m", encoding="utf-8")
+    (repo / "sim_core" / "v3" / "src").mkdir(parents=True)
+    (repo / "sim_core" / "v3" / "src" / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+    (repo / "sim_core" / "v3" / "target" / "release").mkdir(parents=True)
+    (repo / "sim_core" / "v3" / "target" / "release" / "crate.rlib").write_bytes(b"rlib")
+    (repo / "sim_core" / "_sim_core_v3.pyd").write_bytes(b"pyd")
+    (repo / "sim_core" / "_sim_core_v3.pyd.old").write_bytes(b"oldpyd")
+    (repo / "sim_core" / "native.o").write_bytes(b"o")
+    (repo / "sim_core" / "native.pdb").write_bytes(b"pdb")
+    (repo / "sim_core" / "tests").mkdir(parents=True)
+    (repo / "sim_core" / "tests" / "test_sim.cpp").write_text("// test\n", encoding="utf-8")
+
+    # Root + nested gitignore & negation cases
+    (repo / "root_only.txt").write_text("ignored at root\n", encoding="utf-8")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "root_only.txt").write_text("kept in subdir\n", encoding="utf-8")
+    (repo / "sub" / ".gitignore").write_text("/local_out/\n*.tmp\n", encoding="utf-8")
+    (repo / "sub" / "local_out").mkdir()
+    (repo / "sub" / "local_out" / "dump.txt").write_text("dump\n", encoding="utf-8")
+    (repo / "sub" / "scratch.tmp").write_text("tmp\n", encoding="utf-8")
+    (repo / "sub" / "keep.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "sub" / "auto.generated").write_text("gen\n", encoding="utf-8")
+    (repo / "data").mkdir()
+    (repo / "data" / "big.bin").write_bytes(b"0" * 1024)
+    (repo / "player" / "vis" / "data").mkdir(parents=True)
+    (repo / "player" / "vis" / "data" / "meta.json").write_text("{}\n", encoding="utf-8")
+    (repo / "heavy_assets").mkdir()
+    (repo / "heavy_assets" / "mesh.dat").write_bytes(b"mesh")
+    (repo / "extra.bin").write_bytes(b"bin")
+    (repo / "pkg.egg-info").mkdir()
+    (repo / "pkg.egg-info" / "PKG-INFO").write_text("info\n", encoding="utf-8")
+
+    # 1) Default sync with .gitignore + .gpuignore enabled
+    _, meta_default = build_workspace_tar_gz(repo, ["."])
+    synced = set(meta_default["file_paths"])
+    assert "sim_core/src/lib.cpp" in synced
+    assert "sim_core/v3/src/lib.rs" in synced
+    assert "sim_core/tests/test_sim.cpp" in synced
+    assert "sub/root_only.txt" in synced
+    assert "sub/keep.py" in synced
+    assert "player/vis/data/meta.json" in synced
+
+    assert "root_only.txt" not in synced
+    assert "sub/scratch.tmp" not in synced
+    assert "sub/auto.generated" not in synced
+    assert "sub/local_out/dump.txt" not in synced
+    assert "data/big.bin" not in synced
+    assert "heavy_assets/mesh.dat" not in synced
+    assert "pkg.egg-info/PKG-INFO" not in synced
+    assert not any(
+        p.startswith(("sim_core/build/", "sim_core/v3/target/"))
+        or p.endswith((".pyd", ".pyd.old", ".lib", ".exp", ".o", ".pdb", ".rlib", ".manifest"))
+        for p in synced
+    )
+    assert "sim_core/build" in meta_default["excluded_dirs"]
+    assert "sim_core/v3/target" in meta_default["excluded_dirs"]
+    assert "data" in meta_default["excluded_dirs"]
+    assert "heavy_assets" in meta_default["excluded_dirs"]
+
+    # 2) Custom exclude patterns (including Windows backslashes, ** globs, and !negation override)
+    _, meta_custom = build_workspace_tar_gz(
+        repo,
+        ["."],
+        exclude=[r"sim_core\tests", "*.bin", "!sub/auto.generated"],
+    )
+    synced_custom = set(meta_custom["file_paths"])
+    assert "sim_core/tests/test_sim.cpp" not in synced_custom
+    assert "extra.bin" not in synced_custom
+    assert "sub/auto.generated" in synced_custom
+    assert "sim_core/src/lib.cpp" in synced_custom
+
+    # 3) use_gitignore=False includes gitignored files while still excluding built-in build artifacts
+    _, meta_no_gi = build_workspace_tar_gz(repo, ["."], use_gitignore=False)
+    synced_no_gi = set(meta_no_gi["file_paths"])
+    assert "data/big.bin" in synced_no_gi
+    assert "root_only.txt" in synced_no_gi
+    assert "heavy_assets/mesh.dat" in synced_no_gi
+    assert "sim_core/v3/target/release/crate.rlib" not in synced_no_gi
+    assert "sim_core/_sim_core_v3.pyd" not in synced_no_gi
+
+    # 4) Service-level sync_workspace passes exclude & use_gitignore through cleanly
+    async def _run() -> None:
+        res = await svc.sync_workspace(
+            "rp-ign",
+            paths=["sim_core"],
+            exclude=["sim_core/tests/**"],
+            use_gitignore=True,
+        )
+        assert set(res["file_paths"]) == {"sim_core/src/lib.cpp", "sim_core/v3/src/lib.rs"}
+        assert res["use_gitignore"] is True
+        assert res["exclude_patterns"] == ["sim_core/tests/**"]
+        assert "sim_core/build" in res["excluded_dirs"]
+        assert "sim_core/v3/target" in res["excluded_dirs"]
+        assert len(ssh_tp.uploaded_archives) == 1
+
+    anyio.run(_run)
+
+
 def test_lease_countdown_warnings_15_10_5_renew_short_and_coalesce(tmp_path: Path) -> None:
     clk = VirtualClock()
     svc, _, _, _, _ = _make_service(tmp_path, clock=clk)
@@ -1275,6 +1396,27 @@ def test_mcp_protocol_multiprovider_tools_and_notifications(tmp_path: Path) -> N
                     # Attach + delete RunPod pod over MCP
                     rp_tp.add_pod(pod_id="rp-manual-1")
                     assert not (await session.call_tool("attach_lease", {"pod_id": "rp-manual-1", "provider": "runpod"})).is_error
+
+                    # Exercise sync_workspace over MCP with exclude + use_gitignore params
+                    (svc.config.repo_root / "sim_core" / "v3" / "src").mkdir(parents=True)
+                    (svc.config.repo_root / "sim_core" / "v3" / "src" / "lib.rs").write_text("fn main() {}\n", encoding="utf-8")
+                    (svc.config.repo_root / "sim_core" / "v3" / "target").mkdir(parents=True)
+                    (svc.config.repo_root / "sim_core" / "v3" / "target" / "huge.rlib").write_bytes(b"huge")
+                    (svc.config.repo_root / "sim_core" / "notes.tmp").write_text("tmp\n", encoding="utf-8")
+                    sync_tool = await session.call_tool(
+                        "sync_workspace",
+                        {
+                            "pod_id": "rp-manual-1",
+                            "paths": ["sim_core"],
+                            "exclude": ["*.tmp"],
+                            "use_gitignore": True,
+                        },
+                    )
+                    assert not sync_tool.is_error
+                    sync_payload = json.loads(sync_tool.content[0].text)  # type: ignore[union-attr]
+                    assert sync_payload["file_paths"] == ["sim_core/v3/src/lib.rs"]
+                    assert "sim_core/v3/target" in sync_payload["excluded_dirs"]
+
                     del_res = json.loads((await session.call_tool("delete_pod", {"pod_id": "rp-manual-1"})).content[0].text)  # type: ignore[union-attr]
                     assert del_res["provider"] == "runpod" and del_res["verified_deleted"] is True
 

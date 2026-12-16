@@ -807,13 +807,19 @@ class GPUService:
         *,
         remote_root: str = "/workspace/agudo2",
         fix_crlf: bool = True,
+        exclude: list[str] | None = None,
+        use_gitignore: bool = True,
         provider: str | None = None,
     ) -> dict[str, Any]:
         sync_paths = paths if paths is not None else ["."]
-        archive_bytes, meta = build_workspace_tar_gz(
-            self.config.repo_root,
-            sync_paths,
-            fix_crlf=fix_crlf,
+        archive_bytes, meta = await anyio.to_thread.run_sync(
+            lambda: build_workspace_tar_gz(
+                self.config.repo_root,
+                sync_paths,
+                fix_crlf=fix_crlf,
+                exclude=exclude,
+                use_gitignore=use_gitignore,
+            )
         )
         prov_name, raw_id, host, port, user = await self._resolve_ssh_endpoint(pod_id, provider=provider)
         res = await self.ssh.upload_archive(host, port, archive_bytes, remote_root, username=user)
@@ -830,6 +836,11 @@ class GPUService:
             "files_synced": meta["files_synced"],
             "raw_bytes": meta["raw_bytes"],
             "archive_bytes": meta["archive_bytes"],
+            "use_gitignore": meta["use_gitignore"],
+            "exclude_patterns": meta["exclude_patterns"],
+            "excluded_dir_count": meta["excluded_dir_count"],
+            "excluded_dirs": meta["excluded_dirs"],
+            "excluded_file_count": meta["excluded_file_count"],
             "crlf_normalized_files": meta["crlf_normalized_files"],
             "file_paths": meta["file_paths"],
         }

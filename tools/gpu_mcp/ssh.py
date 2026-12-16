@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import os
 import posixpath
+import re
 import shlex
 import tarfile
 import time
@@ -25,36 +26,63 @@ EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
         "__pycache__",
         "node_modules",
         ".pytest_cache",
+        ".pytest-tmp",
         ".ruff_cache",
+        ".mypy_cache",
         "wandb",
         "checkpoints",
         "bin",
         "build",
+        "target",
+        "CMakeFiles",
+        ".vs",
+        ".vscode",
+        ".idea",
     }
 )
 
 EXCLUDED_REL_PREFIXES: tuple[str, ...] = (
     "sim_core/build",
+    "sim_core/v3/target",
     "dashboard/frontend/node_modules",
     "dashboard/frontend/dist",
 )
 
 EXCLUDED_FILE_SUFFIXES: frozenset[str] = frozenset(
-    {".pyc", ".pyo", ".pyd", ".so", ".dll", ".exe", ".obj", ".o", ".a", ".lib", ".exp"}
+    {
+        ".pyc",
+        ".pyo",
+        ".pyd",
+        ".so",
+        ".dll",
+        ".dylib",
+        ".exe",
+        ".obj",
+        ".o",
+        ".a",
+        ".lib",
+        ".exp",
+        ".pdb",
+        ".ilk",
+        ".rlib",
+        ".rmeta",
+    }
 )
+
+EXCLUDED_BACKUP_WRAPPERS: frozenset[str] = frozenset({".old", ".bak", ".manifest"})
 
 EXCLUDED_FILENAMES: frozenset[str] = frozenset({"agudo-main.zip", ".DS_Store", "Thumbs.db"})
 
 TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".sh", ".bash", ".py", ".yaml", ".yml", ".toml", ".json", ".md", ".txt",
-        ".cfg", ".ini", ".cmake", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp",
+        ".cfg", ".ini", ".cmake", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".rs",
         ".ps1", ".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".sql",
     }
 )
 
 TEXT_FILENAMES: frozenset[str] = frozenset(
-    {"CMakeLists.txt", "Dockerfile", "Makefile", ".gitignore", ".env.example"}
+    {"CMakeLists.txt", "Dockerfile", "Makefile", ".gitignore", ".gpuignore", ".env.example"}
 )
 
 BINARY_EXTENSIONS: frozenset[str] = frozenset(
@@ -118,12 +146,17 @@ def should_normalize_crlf(path: Path, data: bytes, *, sh_only: bool = False) -> 
     return False
 
 
-def _is_excluded_rel_path(rel_posix: str, is_dir: bool) -> bool:
+def _is_default_excluded_rel_path(rel_posix: str, is_dir: bool) -> bool:
     parts = [p for p in rel_posix.split("/") if p and p != "."]
     if not parts:
         return False
     dir_parts = parts if is_dir else parts[:-1]
-    if any(part in EXCLUDED_DIR_NAMES for part in dir_parts):
+    if any(
+        part in EXCLUDED_DIR_NAMES
+        or part.endswith(".egg-info")
+        or part.startswith("cmake-build-")
+        for part in dir_parts
+    ):
         return True
     for prefix in EXCLUDED_REL_PREFIXES:
         if rel_posix == prefix or rel_posix.startswith(prefix + "/"):
@@ -139,7 +172,220 @@ def _is_excluded_rel_path(rel_posix: str, is_dir: bool) -> bool:
         filename == "state.json" or filename.startswith("state.json.") or filename.endswith(".state.json")
     ):
         return True
-    return Path(filename).suffix.lower() in EXCLUDED_FILE_SUFFIXES
+    suffixes = [s.lower() for s in Path(filename).suffixes]
+    if not suffixes:
+        return False
+    if suffixes[-1] in EXCLUDED_FILE_SUFFIXES:
+        return True
+    if len(suffixes) >= 2 and suffixes[-1] in EXCLUDED_BACKUP_WRAPPERS and suffixes[-2] in EXCLUDED_FILE_SUFFIXES:
+        return True
+    return False
+
+
+def _gitignore_glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a gitignore-style glob pattern to a compiled anchored regex."""
+    i = 0
+    n = len(pattern)
+    out: list[str] = ["^"]
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(re.escape(pattern[i + 1]))
+            i += 2
+        elif ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                # Handle ** segments: **/, /**, /**/, or bare **
+                if i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                elif i > 0 and pattern[i - 1] == "/" and i + 2 == n:
+                    out.append(".*")
+                    i += 2
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                if pattern[j] == "\\" and j + 1 < n:
+                    j += 2
+                else:
+                    j += 1
+            if j >= n:
+                out.append(r"\[")
+                i += 1
+            else:
+                inner = pattern[i + 1 : j]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                out.append("[" + inner + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+@dataclass(frozen=True, slots=True)
+class IgnoreRule:
+    """Single compiled gitignore/exclude rule scoped to `base_dir` (POSIX rel path or '')."""
+
+    raw: str
+    base_dir: str
+    regex: re.Pattern[str]
+    negated: bool
+    dir_only: bool
+    anchored: bool
+
+    def matches(self, rel_posix: str, *, is_dir: bool) -> bool:
+        if self.dir_only and not is_dir:
+            return False
+        if self.base_dir:
+            prefix = self.base_dir + "/"
+            if not rel_posix.startswith(prefix):
+                return False
+            sub_path = rel_posix[len(prefix) :]
+        else:
+            sub_path = rel_posix
+        if not sub_path:
+            return False
+        if self.anchored:
+            return self.regex.match(sub_path) is not None
+        basename = sub_path.rsplit("/", 1)[-1]
+        return self.regex.match(basename) is not None
+
+
+def _parse_ignore_line(
+    raw_line: str,
+    *,
+    base_dir: str = "",
+    normalize_backslashes: bool = False,
+) -> IgnoreRule | None:
+    line = raw_line.rstrip("\r\n")
+    if normalize_backslashes:
+        line = line.replace("\\", "/")
+    else:
+        line = re.sub(r"(?<!\\)[ \t]+$", "", line)
+    if normalize_backslashes:
+        line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+
+    negated = False
+    if line.startswith("!"):
+        negated = True
+        line = line[1:]
+    elif line.startswith(r"\#") or line.startswith(r"\!"):
+        line = line[1:]
+
+    if not line:
+        return None
+
+    dir_only = line.endswith("/")
+    if dir_only:
+        line = line.rstrip("/")
+    if not line:
+        return None
+
+    anchored = line.startswith("/")
+    if anchored:
+        line = line.lstrip("/")
+    if not line:
+        return None
+    if "/" in line:
+        anchored = True
+
+    return IgnoreRule(
+        raw=raw_line.strip(),
+        base_dir=base_dir,
+        regex=_gitignore_glob_to_regex(line),
+        negated=negated,
+        dir_only=dir_only,
+        anchored=anchored,
+    )
+
+
+class WorkspaceIgnoreMatcher:
+    """Combines built-in build-artifact defaults, .gitignore/.gpuignore files, and caller excludes."""
+
+    def __init__(
+        self,
+        repo_root: Path,
+        *,
+        use_gitignore: bool = True,
+        exclude: list[str] | None = None,
+    ) -> None:
+        self.repo_root = repo_root.resolve()
+        self.use_gitignore = use_gitignore
+        self._dir_rules_cache: dict[str, list[IgnoreRule]] = {}
+        self._custom_rules: list[IgnoreRule] = []
+        for pat in exclude or []:
+            rule = _parse_ignore_line(str(pat), base_dir="", normalize_backslashes=True)
+            if rule is not None:
+                self._custom_rules.append(rule)
+
+    def _load_dir_rules(self, dir_rel: str) -> list[IgnoreRule]:
+        cached = self._dir_rules_cache.get(dir_rel)
+        if cached is not None:
+            return cached
+        rules: list[IgnoreRule] = []
+        if self.use_gitignore:
+            dir_path = self.repo_root if not dir_rel else (self.repo_root / dir_rel)
+            for ignore_name in (".gitignore", ".gpuignore"):
+                ignore_file = dir_path / ignore_name
+                try:
+                    if ignore_file.is_file():
+                        for raw_line in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                            rule = _parse_ignore_line(raw_line, base_dir=dir_rel)
+                            if rule is not None:
+                                rules.append(rule)
+                except OSError:
+                    pass
+        self._dir_rules_cache[dir_rel] = rules
+        return rules
+
+    def _ancestor_dirs(self, rel_posix: str) -> list[str]:
+        parts = [p for p in rel_posix.split("/") if p and p != "."]
+        dirs = [""]
+        for idx in range(1, len(parts)):
+            dirs.append("/".join(parts[:idx]))
+        return dirs
+
+    def _matches_ignore_files(self, rel_posix: str, *, is_dir: bool) -> bool:
+        if not self.use_gitignore:
+            return False
+        ignored = False
+        for dir_rel in self._ancestor_dirs(rel_posix):
+            for rule in self._load_dir_rules(dir_rel):
+                if rule.matches(rel_posix, is_dir=is_dir):
+                    ignored = not rule.negated
+        return ignored
+
+    def is_excluded(self, rel_posix: str, *, is_dir: bool, check_ancestors: bool = False) -> bool:
+        if _is_default_excluded_rel_path(rel_posix, is_dir=is_dir):
+            return True
+        if check_ancestors:
+            parts = [p for p in rel_posix.split("/") if p and p != "."]
+            for idx in range(1, len(parts)):
+                anc = "/".join(parts[:idx])
+                if self.is_excluded(anc, is_dir=True, check_ancestors=False):
+                    return True
+        ignored = self._matches_ignore_files(rel_posix, is_dir=is_dir)
+        for rule in self._custom_rules:
+            if rule.matches(rel_posix, is_dir=is_dir):
+                ignored = not rule.negated
+        return ignored
 
 
 def build_workspace_tar_gz(
@@ -147,14 +393,19 @@ def build_workspace_tar_gz(
     paths: list[str],
     *,
     fix_crlf: bool = True,
+    exclude: list[str] | None = None,
+    use_gitignore: bool = True,
 ) -> tuple[bytes, dict[str, Any]]:
     """Build an in-memory .tar.gz archive of selected repo files/dirs for Linux upload."""
     root = repo_root.resolve()
     if not paths:
         raise ValueError("paths must contain at least one relative file or directory path.")
 
+    matcher = WorkspaceIgnoreMatcher(root, use_gitignore=use_gitignore, exclude=exclude)
     collected: list[tuple[Path, str]] = []
     seen: set[str] = set()
+    excluded_dirs: list[str] = []
+    excluded_file_count = 0
 
     for raw_entry in paths:
         rel_input = Path(raw_entry)
@@ -170,9 +421,16 @@ def build_workspace_tar_gz(
 
         if target.is_file():
             rel_posix = rel_base.as_posix()
-            if not _is_excluded_rel_path(rel_posix, is_dir=False) and rel_posix not in seen:
+            if matcher.is_excluded(rel_posix, is_dir=False, check_ancestors=True):
+                excluded_file_count += 1
+            elif rel_posix not in seen:
                 seen.add(rel_posix)
                 collected.append((target, rel_posix))
+            continue
+
+        rel_base_posix = rel_base.as_posix()
+        if rel_base_posix != "." and matcher.is_excluded(rel_base_posix, is_dir=True, check_ancestors=True):
+            excluded_dirs.append(rel_base_posix)
             continue
 
         for dirpath, dirnames, filenames in os.walk(target):
@@ -180,7 +438,9 @@ def build_workspace_tar_gz(
             kept_dirs: list[str] = []
             for dname in sorted(dirnames):
                 d_rel = (cur_dir / dname).resolve().relative_to(root).as_posix()
-                if not _is_excluded_rel_path(d_rel, is_dir=True):
+                if matcher.is_excluded(d_rel, is_dir=True):
+                    excluded_dirs.append(d_rel)
+                else:
                     kept_dirs.append(dname)
             dirnames[:] = kept_dirs
 
@@ -189,7 +449,10 @@ def build_workspace_tar_gz(
                 if not fpath.is_file():
                     continue
                 f_rel = fpath.resolve().relative_to(root).as_posix()
-                if _is_excluded_rel_path(f_rel, is_dir=False) or f_rel in seen:
+                if matcher.is_excluded(f_rel, is_dir=False):
+                    excluded_file_count += 1
+                    continue
+                if f_rel in seen:
                     continue
                 seen.add(f_rel)
                 collected.append((fpath, f_rel))
@@ -220,6 +483,11 @@ def build_workspace_tar_gz(
         "crlf_normalized_files": crlf_normalized,
         "raw_bytes": total_raw_bytes,
         "archive_bytes": len(archive_bytes),
+        "use_gitignore": use_gitignore,
+        "exclude_patterns": list(exclude or []),
+        "excluded_dir_count": len(excluded_dirs),
+        "excluded_dirs": excluded_dirs[:50],
+        "excluded_file_count": excluded_file_count,
     }
     return archive_bytes, meta
 

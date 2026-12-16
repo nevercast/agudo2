@@ -62,6 +62,15 @@ CANONICAL_FILES = [
     "runs/checkpoints/gen4_5b_exit_final/weights.pt",
     "runs/checkpoints/gen2_750m/meta.json",
     "runs/checkpoints/gen2_750m/weights.pt",
+    # Canonical 1409-Elo Tier-2 teacher & Agudo Pico (<=24k) milestones
+    "runs/tier2_ablations/checkpoints/t2_21a_mmd_003/meta.json",
+    "runs/tier2_ablations/checkpoints/t2_21a_mmd_003/weights.pt",
+    "runs/pico/shootout_v1/looped_tx/meta.json",
+    "runs/pico/shootout_v1/looped_tx/weights.pt",
+    "runs/pico/looped_tx_ppo_25b/step_500m/meta.json",
+    "runs/pico/looped_tx_ppo_25b/step_500m/weights.pt",
+    "runs/pico/exit_sl_sprint_16g/best/meta.json",
+    "runs/pico/exit_sl_sprint_16g/best/weights.pt",
 ]
 
 REPLAY_BANKS = [
