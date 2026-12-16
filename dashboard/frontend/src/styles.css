@@ -1687,6 +1687,23 @@ select:focus-visible {
   padding: 0 10px;
 }
 
+.channel-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.channel-live-dot.live {
+  background: var(--green);
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.55);
+}
+
+.channel-live-dot.polling {
+  background: var(--accent);
+}
+
 .channel-topics-strip {
   display: flex;
   align-items: center;

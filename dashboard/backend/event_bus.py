@@ -1,4 +1,4 @@
-"""Thread-safe in-process alert event bus for real-time MCP SSE push notifications."""
+"""Thread-safe in-process event buses for real-time MCP and board SSE push notifications."""
 from __future__ import annotations
 
 import asyncio
@@ -8,7 +8,7 @@ from typing import Any
 
 
 class AlertEventBus:
-    """Bridges synchronous alert evaluation threads to async MCP SSE subscriber queues."""
+    """Bridges synchronous writer threads to async SSE subscriber queues with bounded replay."""
 
     def __init__(self, *, replay_size: int = 200, queue_maxsize: int = 256) -> None:
         self._lock = threading.RLock()
@@ -20,6 +20,13 @@ class AlertEventBus:
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         with self._lock:
             self._loop = loop
+
+    def oldest_replay_id(self) -> int | None:
+        """Return the smallest event ID currently buffered in the in-memory replay deque."""
+        with self._lock:
+            if not self._replay:
+                return None
+            return int(self._replay[0].get("id", 0) or 0) or None
 
     def subscribe(
         self,
@@ -84,3 +91,10 @@ class AlertEventBus:
         else:
             for q in queues:
                 self._enqueue_nowait(q, payload)
+
+
+class BoardEventBus(AlertEventBus):
+    """Thread-safe in-process pub/sub bus for real-time cross-device board message SSE."""
+
+    def __init__(self, *, replay_size: int = 200, queue_maxsize: int = 256) -> None:
+        super().__init__(replay_size=replay_size, queue_maxsize=queue_maxsize)

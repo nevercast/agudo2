@@ -1,11 +1,15 @@
 """UI read/CRUD API routes for Agudo Telemetry Dashboard v2."""
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from dashboard.backend.alerts import send_webhook_sync
 from dashboard.backend.auth import (
@@ -19,6 +23,7 @@ from dashboard.backend.auth import (
 from dashboard.backend.config import ServerConfig
 from dashboard.backend.db import TelemetryDB, utc_now_iso
 from dashboard.backend.elo import DEFAULT_ELO_ANCHOR_NAME
+from dashboard.backend.event_bus import BoardEventBus
 from dashboard.backend.service import (
     ack_alert_event_data,
     ack_all_alerts_data,
@@ -46,8 +51,15 @@ from dashboard.backend.service import (
 )
 
 
-def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
+def build_ui_router(
+    db: TelemetryDB,
+    cfg: ServerConfig,
+    board_bus: BoardEventBus | None = None,
+    *,
+    sse_keepalive_s: float = 25.0,
+) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["ui"])
+    bus = board_bus or BoardEventBus()
 
     def _ui_auth(request: Request) -> None:
         verify_ui_request(request, cfg)
@@ -279,6 +291,120 @@ def build_ui_router(db: TelemetryDB, cfg: ServerConfig) -> APIRouter:
             device_name=ident["device_name"],
             reply_to_id=payload.get("reply_to_id"),
             metadata=payload.get("metadata"),
+            on_message=bus.publish,
+        )
+
+    @router.get("/board/stream")
+    async def board_stream(
+        request: Request,
+        topics: str | None = Query(default=None),
+        after_id: int | None = Query(default=None, ge=0),
+    ) -> StreamingResponse:
+        """Real-time SSE stream of cross-device board messages with replay & topic filter."""
+        ident = resolve_board_identity(request, cfg, db)
+
+        # Parse optional comma-separated topic filter (empty or '*' subscribes to all topics)
+        topic_filter: set[str] | None = None
+        if topics is not None and topics.strip():
+            raw_topics = [t.strip().lower().lstrip("#") for t in topics.split(",") if t.strip()]
+            if raw_topics and "*" not in raw_topics:
+                topic_filter = set(raw_topics)
+
+        # Resolve cursor from Last-Event-ID header and/or after_id query param
+        cursor_id: int | None = after_id
+        raw_last_id = request.headers.get("last-event-id", "").strip()
+        if raw_last_id.isdigit():
+            hdr_id = int(raw_last_id)
+            cursor_id = max(cursor_id, hdr_id) if cursor_id is not None else hdr_id
+
+        # Subscribe BEFORE DB catch-up so zero events are missed in the gap
+        sub_id = f"board:{ident['device_id']}:{uuid.uuid4().hex[:8]}"
+        q, bus_missed = bus.subscribe(sub_id, last_event_id=cursor_id)
+
+        catchup_events: list[dict[str, Any]] = []
+        if cursor_id is not None:
+            oldest_buf_id = bus.oldest_replay_id()
+            if oldest_buf_id is None or cursor_id < oldest_buf_id:
+                def _load_db_catchup(start_id: int) -> list[dict[str, Any]]:
+                    out: list[dict[str, Any]] = []
+                    cur_after = start_id
+                    for _ in range(5):
+                        page = read_all_board_messages_data(
+                            db,
+                            after_id=cur_after,
+                            limit=100,
+                            order="asc",
+                        )
+                        msgs = page.get("messages") or []
+                        if not msgs:
+                            break
+                        out.extend(msgs)
+                        cur_after = int(msgs[-1]["id"])
+                        if len(msgs) < 100:
+                            break
+                    return out
+
+                db_missed = await asyncio.to_thread(_load_db_catchup, cursor_id)
+                merged_by_id: dict[int, dict[str, Any]] = {}
+                for ev in db_missed:
+                    eid = int(ev.get("id", 0) or 0)
+                    if eid > cursor_id:
+                        merged_by_id[eid] = ev
+                for ev in bus_missed:
+                    eid = int(ev.get("id", 0) or 0)
+                    if eid > cursor_id:
+                        merged_by_id[eid] = ev
+                catchup_events = [merged_by_id[k] for k in sorted(merged_by_id)]
+            else:
+                catchup_events = bus_missed
+
+        def _matches_topic(ev: dict[str, Any]) -> bool:
+            if topic_filter is None:
+                return True
+            return str(ev.get("topic") or "").lower() in topic_filter
+
+        def _format_sse_frame(ev: dict[str, Any]) -> str:
+            eid = int(ev.get("id", 0) or 0)
+            data_str = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+            return f"id: {eid}\nevent: message\ndata: {data_str}\n\n"
+
+        async def _event_gen() -> AsyncIterator[str]:
+            sent_max_id = cursor_id if cursor_id is not None else 0
+            try:
+                yield f": connected device={ident['device_name']}\n\n"
+                for ev in catchup_events:
+                    eid = int(ev.get("id", 0) or 0)
+                    if eid <= sent_max_id:
+                        continue
+                    sent_max_id = eid
+                    if _matches_topic(ev):
+                        yield _format_sse_frame(ev)
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=sse_keepalive_s)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    eid = int(ev.get("id", 0) or 0)
+                    if eid and eid <= sent_max_id:
+                        continue
+                    if eid:
+                        sent_max_id = eid
+                    if _matches_topic(ev):
+                        yield _format_sse_frame(ev)
+            finally:
+                bus.unsubscribe(sub_id)
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @router.get("/board/messages/all")

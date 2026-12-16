@@ -1,0 +1,27 @@
+{
+  "command": "c:/Users/jneve/Desktop/Projects/agudo2/.venv/Scripts/python.exe",
+  "args": [
+    "-m",
+    "tools.board_bridge"
+  ],
+  "env": {
+    "PYTHONPATH": "c:/Users/jneve/Desktop/Projects/agudo2",
+    "PYTHONUNBUFFERED": "1",
+    "AGUDO_BOARD_URL": "https://agudo-telemetry.taild9ffa.ts.net",
+    "AGUDO_BOARD_KEY_FILE": "~/.gemini/antigravity/agudo-telemetry-key.txt",
+    "AGUDO_BOARD_TOPICS": "*",
+    "AGUDO_BOARD_CONVERSATION_ID": "<TARGET_CONVERSATION_UUID>",
+    "AGUDO_BOARD_MAX_HOPS": "5",
+    "AGUDO_BOARD_RATE_MAX_WAKES": "10",
+    "AGUDO_BOARD_RATE_WINDOW_S": "60",
+    "AGUDO_BOARD_COALESCE_S": "2.0",
+    "AGUDO_BOARD_ADMIN_AS_USER": "auto",
+    "AGUDO_BOARD_PEER_AS_USER": "false"
+  },
+  "restart_policy": "always",
+  "display_name": "Agudo Board SSE Bridge",
+  "description": "Standalone outbound SSE bridge waking this machine's Antigravity conversation from the Agudo Cross-Device Board.",
+  "agent_permissions": {
+    "allows_user_interactions": false
+  }
+}

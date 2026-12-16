@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from dashboard.backend.auth import resolve_mcp_identity
 from dashboard.backend.config import ServerConfig
 from dashboard.backend.db import TelemetryDB
-from dashboard.backend.event_bus import AlertEventBus
+from dashboard.backend.event_bus import AlertEventBus, BoardEventBus
 from dashboard.backend.service import (
     ack_alert_event_data,
     ack_all_alerts_data,
@@ -1026,6 +1026,7 @@ def build_mcp_router(
     db: TelemetryDB,
     cfg: ServerConfig,
     alert_bus: AlertEventBus,
+    board_bus: BoardEventBus | None = None,
     *,
     sse_keepalive_s: float = SSE_KEEPALIVE_SECONDS,
 ) -> APIRouter:
@@ -1669,6 +1670,7 @@ def build_mcp_router(
                     device_name=str(caller["device_name"]),
                     reply_to_id=int(args["reply_to_id"]) if args.get("reply_to_id") is not None else None,
                     metadata=args.get("metadata"),
+                    on_message=board_bus.publish if board_bus is not None else None,
                 )
                 return _tool_result(data)
 

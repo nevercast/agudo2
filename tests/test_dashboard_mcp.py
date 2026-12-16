@@ -1122,6 +1122,164 @@ def test_public_hosted_onboarding_skill_md(tmp_path: Path) -> None:
         assert "board_post_message" in text
         assert "board_read_messages" in text
         assert '"announce"' in text
+        assert 'encoding="utf-8-sig"' in text
+        assert "/api/v1/board/stream" in text
+
+
+def test_board_sse_stream_realtime_replay_and_topic_filter(tmp_path: Path) -> None:
+    """Verify live GET /api/v1/board/stream pushes REST & MCP posts, filters topics, bypasses gzip, and replays."""
+    import httpx
+    import uvicorn
+
+    db_path = tmp_path / "board_sse.sqlite"
+    cfg = ServerConfig(
+        db_path=db_path,
+        ingest_token="tok-ingest",
+        ui_token="tok-ui",
+        cookie_secret="secret",
+        default_webhook_url="",
+        stale_seconds=180,
+        mcp_token="tok-mcp",
+    )
+    app = create_app(config=cfg, seed_default_rules=False, start_monitor=False)
+
+    # Pick an available ephemeral port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    base_url = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 10.0
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    try:
+        ui_hdr = {"Authorization": "Bearer tok-ui"}
+        with httpx.Client(base_url=base_url, timeout=10.0) as http:
+            # Provision a device key for SSE client
+            prov = http.post("/api/v1/devices", headers=ui_hdr, json={"device_name": "ares-2060"})
+            assert prov.status_code == 200
+            dev_key = prov.json()["api_key"]
+            dev_hdr = {"Authorization": f"Bearer {dev_key}"}
+
+            # Unauthenticated stream must fail 401
+            assert http.get("/api/v1/board/stream").status_code == 401
+
+            # Seed one message BEFORE subscribing to verify Last-Event-ID / after_id catch-up
+            m1 = http.post(
+                "/api/v1/board/messages",
+                headers=ui_hdr,
+                json={"topic": "announce", "message": "boot message"},
+            ).json()["message"]
+            m2 = http.post(
+                "/api/v1/board/messages",
+                headers=ui_hdr,
+                json={
+                    "topic": "ares-ops",
+                    "message": "queued before stream connect",
+                    "metadata": {"wake": True, "target_devices": ["ares-2060"]},
+                },
+            ).json()["message"]
+
+            # Open live SSE stream filtered to topics=ares-ops with after_id=m1["id"] (plus Accept-Encoding: gzip!)
+            received: list[dict[str, Any]] = []
+            resp_headers: dict[str, str] = {}
+            stream_ready = threading.Event()
+
+            def _reader() -> None:
+                with httpx.Client(base_url=base_url, timeout=10.0) as stream_http:
+                    with stream_http.stream(
+                        "GET",
+                        f"/api/v1/board/stream?topics=ares-ops&after_id={m1['id']}",
+                        headers={**dev_hdr, "Accept-Encoding": "gzip"},
+                    ) as resp:
+                        assert resp.status_code == 200
+                        for k, v in resp.headers.items():
+                            resp_headers[k.lower()] = v
+                        stream_ready.set()
+                        ev_type = "message"
+                        data_buf: list[str] = []
+                        for line in resp.iter_lines():
+                            if not line:
+                                if data_buf and ev_type == "message":
+                                    received.append(json.loads("\n".join(data_buf)))
+                                    if len(received) >= 3:
+                                        return
+                                ev_type = "message"
+                                data_buf = []
+                                continue
+                            if line.startswith(":"):
+                                continue
+                            if line.startswith("event:"):
+                                ev_type = line.split(":", 1)[1].strip()
+                            elif line.startswith("data:"):
+                                data_buf.append(line.split(":", 1)[1].lstrip())
+
+            t_reader = threading.Thread(target=_reader, daemon=True)
+            t_reader.start()
+            assert stream_ready.wait(timeout=5.0)
+            time.sleep(0.15)
+
+            # Post on unrelated topic (must be filtered out by topics=ares-ops)
+            http.post(
+                "/api/v1/board/messages",
+                headers=ui_hdr,
+                json={"topic": "announce", "message": "filtered out"},
+            )
+
+            # Post live reply via REST on ares-ops (should include reply_to preview on SSE!)
+            m3 = http.post(
+                "/api/v1/board/messages",
+                headers=ui_hdr,
+                json={"topic": "ares-ops", "message": "live rest reply", "reply_to_id": m2["id"]},
+            ).json()["message"]
+
+            # Post live message via MCP board_post_message on ares-ops (must ALSO push over SSE!)
+            mcp_init = http.post(
+                "/mcp",
+                headers={"Authorization": "Bearer tok-mcp"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            )
+            sid = mcp_init.headers["mcp-session-id"]
+            mcp_post = http.post(
+                "/mcp",
+                headers={"Authorization": "Bearer tok-mcp", "Mcp-Session-Id": sid},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "board_post_message",
+                        "arguments": {"topic": "ares-ops", "message": "live mcp broadcast"},
+                    },
+                },
+            )
+            assert mcp_post.status_code == 200
+
+            t_reader.join(timeout=6.0)
+            assert len(received) == 3, f"expected 3 SSE events, got {received}"
+            assert [ev["message"] for ev in received] == [
+                "queued before stream connect",
+                "live rest reply",
+                "live mcp broadcast",
+            ]
+            # Reply preview enriched on SSE stream
+            assert received[1]["id"] == m3["id"]
+            assert received[1]["reply_to"]["id"] == m2["id"]
+            assert "queued before stream connect" in received[1]["reply_to"]["message"]
+            # Must NOT be gzipped and must disable proxy buffering
+            assert resp_headers.get("content-encoding") != "gzip"
+            assert resp_headers.get("x-accel-buffering") == "no"
+            assert "no-cache" in resp_headers.get("cache-control", "")
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
 
 
 

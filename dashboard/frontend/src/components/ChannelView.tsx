@@ -77,6 +77,11 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
   const activeTopicRef = useRef(effectiveTopic);
   activeTopicRef.current = effectiveTopic;
   const maxCursorRef = useRef<number>(0);
+  const maxGlobalIdRef = useRef<number>(0);
+  const [sseLive, setSseLive] = useState(false);
+  const sseLiveRef = useRef(false);
+  const esRef = useRef<EventSource | null>(null);
+  const [sseReconnectNonce, setSseReconnectNonce] = useState(0);
 
   const loadDevices = useCallback(async (silent = false) => {
     if (!silent) setDevicesLoading(true);
@@ -142,6 +147,9 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
         });
         deduped.sort((a, b) => (allMode ? b.id - a.id : b.seq - a.seq));
         maxCursorRef.current = deduped.length > 0 ? (allMode ? deduped[0].id : deduped[0].seq) : 0;
+        for (const m of deduped) {
+          if (m.id > maxGlobalIdRef.current) maxGlobalIdRef.current = m.id;
+        }
         return deduped;
       });
       setMsgHasMore(res.container.has_more);
@@ -183,6 +191,9 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
             combined.sort((a, b) => (allMode ? b.id - a.id : b.seq - a.seq));
             maxCursorRef.current =
               combined.length > 0 ? (allMode ? combined[0].id : combined[0].seq) : maxCursorRef.current;
+            for (const m of fresh) {
+              if (m.id > maxGlobalIdRef.current) maxGlobalIdRef.current = m.id;
+            }
             return combined;
           });
         }
@@ -196,6 +207,9 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
         if (res.messages.length > 0) {
           setMessages(res.messages);
           maxCursorRef.current = allMode ? res.messages[0].id : res.messages[0].seq;
+          for (const m of res.messages) {
+            if (m.id > maxGlobalIdRef.current) maxGlobalIdRef.current = m.id;
+          }
           setMsgHasMore(res.container.has_more);
           setMsgNextCursor(res.container.next_cursor);
         }
@@ -227,21 +241,131 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
     }
   }, [effectiveTopic, loadMessages]);
 
-  // Snappy 3s auto-update on Board (silent incremental append) + 10s on Devices; pauses when hidden
+  // Live SSE stream for Board (/api/v1/board/stream) with automatic fallback to 3s polling
+  useEffect(() => {
+    if (subTab !== 'board' || typeof EventSource === 'undefined') {
+      sseLiveRef.current = false;
+      setSseLive(false);
+      return;
+    }
+
+    const qs = maxGlobalIdRef.current > 0 ? `?after_id=${maxGlobalIdRef.current}` : '';
+    const es = new EventSource(`/api/v1/board/stream${qs}`);
+    esRef.current = es;
+    let hadDisconnect = false;
+
+    es.onopen = () => {
+      sseLiveRef.current = true;
+      setSseLive(true);
+      if (hadDisconnect) {
+        hadDisconnect = false;
+        loadTopics(true);
+        if (activeTopicRef.current) pollLatestMessages(activeTopicRef.current);
+      }
+    };
+
+    const handleSseMessage = (evt: MessageEvent) => {
+      let msg: BoardMessageItem;
+      try {
+        msg = JSON.parse(evt.data) as BoardMessageItem;
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg.id !== 'number' || !msg.topic) return;
+      if (msg.id > maxGlobalIdRef.current) {
+        maxGlobalIdRef.current = msg.id;
+      }
+
+      // Live-update topic counts, latest seq, and ordering without re-fetching
+      setTopics((prev) => {
+        const idx = prev.findIndex((t) => t.topic === msg.topic);
+        let next: BoardTopicItem[];
+        if (idx >= 0) {
+          const existing = prev[idx];
+          if (msg.seq <= existing.latest_seq) return prev;
+          const participants = existing.participants.includes(msg.device_name)
+            ? existing.participants
+            : [...existing.participants, msg.device_name];
+          const updated: BoardTopicItem = {
+            ...existing,
+            message_count: existing.message_count + 1,
+            latest_seq: msg.seq,
+            latest_at: msg.created_at,
+            participants,
+          };
+          next = [...prev.slice(0, idx), updated, ...prev.slice(idx + 1)];
+        } else {
+          const created: BoardTopicItem = {
+            topic: msg.topic,
+            message_count: 1,
+            latest_seq: msg.seq,
+            latest_at: msg.created_at,
+            participants: [msg.device_name],
+          };
+          next = [created, ...prev];
+        }
+        next.sort((a, b) => (b.latest_at || '').localeCompare(a.latest_at || ''));
+        return next;
+      });
+
+      // Merge into active message feed if #* or matching topic
+      const curTopic = activeTopicRef.current;
+      if (curTopic === '*' || curTopic === msg.topic) {
+        const allMode = curTopic === '*';
+        let inserted = false;
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === msg.id)) return prev;
+          inserted = true;
+          const combined = [msg, ...prev];
+          combined.sort((a, b) => (allMode ? b.id - a.id : b.seq - a.seq));
+          maxCursorRef.current =
+            combined.length > 0 ? (allMode ? combined[0].id : combined[0].seq) : maxCursorRef.current;
+          return combined;
+        });
+        if (inserted) {
+          setMsgTotal((n) => n + 1);
+        }
+      }
+    };
+
+    es.addEventListener('message', handleSseMessage as EventListener);
+
+    es.onerror = () => {
+      hadDisconnect = true;
+      sseLiveRef.current = false;
+      setSseLive(false);
+    };
+
+    return () => {
+      es.removeEventListener('message', handleSseMessage as EventListener);
+      es.close();
+      if (esRef.current === es) esRef.current = null;
+      sseLiveRef.current = false;
+      setSseLive(false);
+    };
+  }, [subTab, sseReconnectNonce, loadTopics, pollLatestMessages]);
+
+  // Fallback polling (3s on Board ONLY while SSE disconnected, 10s on Devices) + visibility catch-up
   useEffect(() => {
     const intervalMs = subTab === 'board' ? 3000 : 10000;
-    const tick = () => {
+    const tick = (forceCatchup = false) => {
       if (typeof document !== 'undefined' && document.hidden) return;
       if (subTab === 'board') {
+        if (!forceCatchup && sseLiveRef.current) return;
         loadTopics(true);
         if (activeTopicRef.current) pollLatestMessages(activeTopicRef.current);
       } else {
         loadDevices(true);
       }
     };
-    const timer = window.setInterval(tick, intervalMs);
+    const timer = window.setInterval(() => tick(false), intervalMs);
     const onVis = () => {
-      if (typeof document !== 'undefined' && !document.hidden) tick();
+      if (typeof document !== 'undefined' && !document.hidden) {
+        tick(true);
+        if (subTab === 'board' && esRef.current && esRef.current.readyState === EventSource.CLOSED) {
+          setSseReconnectNonce((n) => n + 1);
+        }
+      }
     };
     document.addEventListener('visibilitychange', onVis);
     return () => {
@@ -378,24 +502,31 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
 
         <div className="channel-top-actions">
           {subTab === 'board' && (
-            <button
-              type="button"
-              className={`btn-control channel-compact-btn ${composeOpen ? 'active' : ''}`}
-              onClick={() => {
-                setComposeOpen((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    if (!composeTopic && topics.length > 0) setComposeTopic(topics[0].topic);
-                    requestAnimationFrame(() => document.getElementById('board-msg-input')?.focus());
-                  } else {
-                    setReplyTarget(null);
-                  }
-                  return next;
-                });
-              }}
-            >
-              {composeOpen ? 'Close' : '+ Post'}
-            </button>
+            <>
+              <span
+                className={`channel-live-dot ${sseLive ? 'live' : 'polling'}`}
+                title={sseLive ? 'Live SSE stream connected' : 'Reconnecting SSE (3s polling fallback)'}
+                aria-label={sseLive ? 'Live SSE connected' : 'Polling fallback'}
+              />
+              <button
+                type="button"
+                className={`btn-control channel-compact-btn ${composeOpen ? 'active' : ''}`}
+                onClick={() => {
+                  setComposeOpen((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      if (!composeTopic && topics.length > 0) setComposeTopic(topics[0].topic);
+                      requestAnimationFrame(() => document.getElementById('board-msg-input')?.focus());
+                    } else {
+                      setReplyTarget(null);
+                    }
+                    return next;
+                  });
+                }}
+              >
+                {composeOpen ? 'Close' : '+ Post'}
+              </button>
+            </>
           )}
           <button
             type="button"

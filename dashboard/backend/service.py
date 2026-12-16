@@ -2339,6 +2339,7 @@ def post_board_message_data(
     device_name: str,
     reply_to_id: int | None = None,
     metadata: dict[str, Any] | None = None,
+    on_message: Any | None = None,
 ) -> dict[str, Any]:
     clean_topic = _normalize_topic(topic)
     body = str(message or "").strip()
@@ -2355,18 +2356,32 @@ def post_board_message_data(
 
     reply_id = int(reply_to_id) if reply_to_id is not None else None
     now = utc_now_iso()
+    parent_preview: dict[str, Any] | None = None
 
     with db.write_conn() as conn:
         if reply_id is not None:
-            exists = conn.execute(
-                "SELECT 1 FROM board_messages WHERE id = ? AND topic = ? LIMIT 1",
+            parent_row = conn.execute(
+                """
+                SELECT id, seq, topic, device_name, message, created_at
+                FROM board_messages
+                WHERE id = ? AND topic = ?
+                LIMIT 1
+                """,
                 (reply_id, clean_topic),
             ).fetchone()
-            if exists is None:
+            if parent_row is None:
                 raise HTTPException(
                     status_code=422,
                     detail=f"reply_to_id {reply_id} not found in topic '{clean_topic}'",
                 )
+            parent_preview = {
+                "id": int(parent_row["id"]),
+                "seq": int(parent_row["seq"]),
+                "topic": str(parent_row["topic"]),
+                "device_name": str(parent_row["device_name"]),
+                "message": str(parent_row["message"]),
+                "created_at": str(parent_row["created_at"]),
+            }
         row_seq = conn.execute(
             "SELECT COALESCE(MAX(seq), 0) AS mx FROM board_messages WHERE topic = ?",
             (clean_topic,),
@@ -2395,6 +2410,16 @@ def post_board_message_data(
         msg_out["reply_to_id"] = reply_id
     if meta_dict:
         msg_out["metadata"] = meta_dict
+
+    if on_message is not None:
+        bus_event = dict(msg_out)
+        if parent_preview is not None:
+            bus_event["reply_to"] = parent_preview
+        try:
+            on_message(bus_event)
+        except Exception:
+            pass
+
     return {"ok": True, "message": msg_out}
 
 

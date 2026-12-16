@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from dashboard.backend.alerts import ensure_default_lifecycle_rules, evaluate_run_state_alerts
 from dashboard.backend.config import REPO_ROOT, ServerConfig, load_server_config
 from dashboard.backend.db import TelemetryDB
-from dashboard.backend.event_bus import AlertEventBus
+from dashboard.backend.event_bus import AlertEventBus, BoardEventBus
 from dashboard.backend.routes_ingest import build_ingest_router
 from dashboard.backend.routes_mcp import build_mcp_router
 from dashboard.backend.routes_ui import build_ui_router
@@ -49,13 +49,16 @@ def create_app(
     database = db or TelemetryDB(cfg.db_path)
     static_root = dist_dir or DEFAULT_DIST_DIR
     alert_bus = AlertEventBus()
+    board_bus = BoardEventBus()
 
     if seed_default_rules:
         ensure_default_lifecycle_rules(database)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> Any:
-        alert_bus.bind_loop(asyncio.get_running_loop())
+        loop = asyncio.get_running_loop()
+        alert_bus.bind_loop(loop)
+        board_bus.bind_loop(loop)
         database.warm_counts_async()
         task: asyncio.Task[None] | None = None
         if start_monitor:
@@ -94,14 +97,19 @@ def create_app(
         lifespan=lifespan,
     )
 
-    # Compress large JSON/asset payloads (10x smaller compareRuns on mobile) while bypassing /mcp SSE
+    # Compress large JSON/asset payloads (10x smaller compareRuns on mobile) while bypassing SSE streams
     class _SelectiveGZipMiddleware:
         def __init__(self, asgi_app: Any, minimum_size: int = 1024) -> None:
             self.raw_app = asgi_app
             self.gzip_app = GZipMiddleware(asgi_app, minimum_size=minimum_size)
 
         async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-            if scope.get("type") == "http" and not str(scope.get("path", "")).startswith("/mcp"):
+            path = str(scope.get("path", ""))
+            if (
+                scope.get("type") == "http"
+                and not path.startswith("/mcp")
+                and path != "/api/v1/board/stream"
+            ):
                 await self.gzip_app(scope, receive, send)
                 return
             await self.raw_app(scope, receive, send)
@@ -110,17 +118,18 @@ def create_app(
     app.state.config = cfg
     app.state.db = database
     app.state.alert_bus = alert_bus
+    app.state.board_bus = board_bus
 
     @app.middleware("http")
     async def _no_store_api(request: Request, call_next: Any) -> Any:
         response = await call_next(request)
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/") and "cache-control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
         return response
 
     app.include_router(build_ingest_router(database, cfg, alert_bus=alert_bus))
-    app.include_router(build_ui_router(database, cfg))
-    app.include_router(build_mcp_router(database, cfg, alert_bus))
+    app.include_router(build_ui_router(database, cfg, board_bus=board_bus))
+    app.include_router(build_mcp_router(database, cfg, alert_bus, board_bus=board_bus))
 
     # Public, zero-secret machine onboarding SKILL.md (intentionally unauthenticated for fresh PCs)
     @app.get("/SKILL.md", include_in_schema=False)
