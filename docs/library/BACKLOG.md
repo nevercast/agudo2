@@ -1,8 +1,8 @@
 # agudo2 Backlog & Dead-End Registry
 
 ## Active / Next-Up (`$0.00/hr` Post-Stage-3.3 -> Consolidation & Stage 3.4 Prep)
-1. **Wayfinder-Guided CMA-ES Merge (`Stage 3.3` + `Stage 3.2`):**
-   - Merge `s33_2p0b` (`2v2` `2525.1` / `3v3` `2299.6` `Ripple`, `0` slowR) & `s33_1p0b` (`83.3%` `3v3` / `61.7%` `2v2` vs `s32_r2`, `93.8%` `3v3 Chronos`) with `cand_rank2_g6_i6` / `cand_rank1_g0_i11` (`pad_cross`, `block0_mlp`, `block1_attn` ExIt steering). *(Canonical `ledger.sqlite` already reconciled at `seq=77`, `4,587,520 B`.)*
+1. **Direct Multi-Mode CMA-ES Merge (`Stage 3.3` + `Stage 3.2`) Under RocketSim Fitness:**
+   - Merge `s33_2p0b` (`2v2` `2525.1` / `3v3` `2299.6` `Ripple`, `0` slowR) & `s33_1p0b` (`83.3%` `3v3` / `61.7%` `2v2` vs `s32_r2`, `93.8%` `3v3 Chronos`) with `cand_rank2_g6_i6` / `cand_rank1_g0_i11` driven by live `1v1 + 2v2 + 3v3` RocketSim fitness (not standalone 16-sim `KL_exit`, which overfit in OOS split-half checks). *(Canonical `ledger.sqlite` reconciled at `seq=77`, `4,587,520 B`.)*
 2. **Wire Triple-Mirrored `6x500ms` Passing & `v2` Blunder Drills into Stage 3.4 Curriculum:**
    - Ares CUDA `6x500ms` `drill_passing_{2v2,3v3}.bin` (`20`/`46` events) and `drill_critic_surprise_*_v2.bin` are triple-mirrored locally (`data/kaggle_replays_v2/`) and ready for Stage 3.4 training.
 3. **Smooth `compute_x_mirror_mask` `±50 uu` Centerline Seam (`rl/models/entity_tx.py:32`):**
