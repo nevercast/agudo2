@@ -357,3 +357,29 @@ def test_blue_name_loadout_override_and_nexto_v5_wrapper(tmp_path: Path) -> None
         ctrl = nb.get_output(pkt)
         assert isinstance(ctrl, ControllerState)
         assert nb._next_decision_frame == 18
+
+
+def test_obs_record_dry_run_sets_never_show_and_backend(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    srv_arg = _resolve_or_stub_server(tmp_path)
+    out_mp4 = tmp_path / "showcase.mp4"
+    rc = main(
+        [
+            "--blue",
+            "psyonix:AllStar",
+            "--orange",
+            "psyonix:Pro",
+            "--server-path",
+            srv_arg,
+            "--record-mp4",
+            str(out_mp4),
+            "--hide-spectator-bar",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["record_backend"] == "obs"
+    assert payload["record_mp4"] == str(out_mp4.resolve())
+    assert 'performance_monitor = "NeverShow"' in payload["match_toml"]
