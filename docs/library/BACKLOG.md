@@ -1,18 +1,18 @@
 # agudo2 Backlog & Dead-End Registry
 
-## Active / Next-Up (`$0.00/hr` Post-Stage-3.2 -> RLBot Nullifier Cleared -> Stage 3.3 Prep)
-1. **Smooth `compute_x_mirror_mask` `±50 uu` Centerline Seam (`rl/models/entity_tx.py:32`):**
-   - `X_MIRROR_CENTERLINE_NORM = 50.0 / 4096.0` creates a sharp policy/logit jump as `ego.x` crosses `±50 uu` (observed in `interp/viz_3d/`). Fix before Stage 3.3+ RL continuation.
-2. **Verify `s32_r3` (`cand_rank3_g6_i9`) & Resolve `s32_r1`/`s32_r2` `2v2` vs `1v1` Specialization:**
-   - Optionally rate `s32_r3` (`100%` `300s` `1v1 Chronos`, `98.3%` `soup50`, `90.6%` `3v3 Chronos`) in `ledger.sqlite`; note Stage 3.2 `s32_r1`/`s32_r2` swept `1v1 GalactusV2` (`93.8%`/`59.4%`) while remaining `0-0-16` (`2v2 GalactusV2`) and below `2.0B`'s `2712.1` `2v2` peak.
-3. **Completed `2026-12-17` RLBot Qualification Milestones (Ready for Review/Publish):**
-   - All-Star `50-1` (`agudo_20261217_152444_9800.replay`), `3v3` `ChronosV2.1` **`7-3`** + OBS MP4 (`agudo_orange_soup25_vs_chronos_3v3_5m_v1.mp4`), and **`50-0` Nexto Nullifier sweep** (`cand_rank1_g0_i11`, `agudo_20261217_191409_c400.replay`, `42-<28` bar cleared) are archived locally & on Drive.
+## Active / Next-Up (`$0.00/hr` Post-Stage-3.3 -> Consolidation & Stage 3.4 Prep)
+1. **Wayfinder-Guided CMA-ES Merge (`Stage 3.3` + `Stage 3.2`):**
+   - Merge `s33_2p0b` (`2v2` `2525.1` / `3v3` `2299.6` `Ripple`, `0` slowR) & `s33_1p0b` (`83.3%` `3v3` / `61.7%` `2v2` vs `s32_r2`, `93.8%` `3v3 Chronos`) with `cand_rank2_g6_i6` / `cand_rank1_g0_i11` (`pad_cross`, `block0_mlp`, `block1_attn` ExIt steering). *(Canonical `ledger.sqlite` already reconciled at `seq=77`, `4,587,520 B`.)*
+2. **Wire Triple-Mirrored `6x500ms` Passing & `v2` Blunder Drills into Stage 3.4 Curriculum:**
+   - Ares CUDA `6x500ms` `drill_passing_{2v2,3v3}.bin` (`20`/`46` events) and `drill_critic_surprise_*_v2.bin` are triple-mirrored locally (`data/kaggle_replays_v2/`) and ready for Stage 3.4 training.
+3. **Smooth `compute_x_mirror_mask` `±50 uu` Centerline Seam (`rl/models/entity_tx.py:32`):**
+   - `X_MIRROR_CENTERLINE_NORM = 50.0 / 4096.0` creates a sharp policy/logit jump as `ego.x` crosses `±50 uu` (observed in `interp/viz_3d/`). Fix before Stage 3.4 RL continuation.
 
 ---
 
 ## Theoretical / Tier-3 Backlog (Remaining / Untested)
-1. **Non-Decaying Mode-Matched Kickstart + `actor_trunk.pool_norm` Spatial Aux Heads (Stage 3.3+ RL):**
-   - Stage 3.1 proved mode-matched forward-KL lifted `1v1` to `1949.4` (`1.5B`) and `2v2` to `2712.1` (`2.0B`), and Stage 3.2 CMA-ES jumped `1v1` to **`2017.8`** (`93.8%` `1v1 GalactusV2` on `s32_r1`), yet `2v2 GalactusV2` (`0-0-16`) and `s32_r2` slow-roller vulnerability (`slowR=44` `180s` / `77` `300s` vs `1v1 GalactusV2`) remain open. Test `s32_r2`/`s32_r1` or `gen5_19b` continuation with a non-zero KL floor toward `{s32_r1, s32_r2, t3_s1_2p0b, run1_rank2_g5_i10}` + `actor_trunk` spatial physics heads (`ball_dist_to_own_goal` `R^2` `0.125 -> 0.9+`).
+1. **Close Remaining `1v1` vs `2v2` Trade-Off & Push `actor_trunk.pool_norm` Spatial `R^2` Above `0.375` (Stage 3.4 RL):**
+   - Stage 3.3 lifted `actor_trunk.pool_norm` `ball_dist_to_own_goal R^2` (`0.131 -> 0.375`, aux head `0.891`) and eliminated `3v3` slow rollers (`0`), yet `s33_2p0b` still dropped `1v1` H2H (`85.0% -> 38.3%`) and `2v2 GalactusV2` stayed `<= 18.8%`. Test higher `spatial_aux_coef` (`> 0.08`) or stronger `1v1`/`2v2` replay+passing balance on Stage 3.4.
 2. **Macro-Option Search (`VQ-BeT` + Two-Stage RocketSim Lookahead + NGP Critic):**
    - Retrieve `32` `32`-tick `VQ-BeT` options -> prune to `8` via `critic_trunk` -> `128`-tick NGP rollout. (`adventure-gpt/catsim-better-inputs` applies only to live RLBot v5 lookahead inference, not headless `sim_core v3`.)
 3. **AlphaFive Portfolio & Deep `$0/hr` Mech Interp:**
