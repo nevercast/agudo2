@@ -81,18 +81,24 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
 
   const activeTopicRef = useRef(effectiveTopic);
   activeTopicRef.current = effectiveTopic;
+  const rawActiveTopicRef = useRef(activeTopic);
+  rawActiveTopicRef.current = activeTopic;
+  const onTopicChangeRef = useRef(onTopicChange);
+  onTopicChangeRef.current = onTopicChange;
   const maxCursorRef = useRef<number>(0);
   const maxGlobalIdRef = useRef<number>(0);
   const [sseLive, setSseLive] = useState(false);
   const sseLiveRef = useRef(false);
   const esRef = useRef<EventSource | null>(null);
   const [sseReconnectNonce, setSseReconnectNonce] = useState(0);
+  const devicesLoadedRef = useRef(false);
 
   const loadDevices = useCallback(async (silent = false) => {
     if (!silent) setDevicesLoading(true);
     try {
       const res = await api.listDevices(true);
       setDevices(res.devices);
+      devicesLoadedRef.current = true;
       setDeviceErr(null);
     } catch (err) {
       if (!silent) setDeviceErr(err instanceof Error ? err.message : String(err));
@@ -101,27 +107,25 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
     }
   }, []);
 
-  const loadTopics = useCallback(
-    async (silent = false) => {
-      if (!silent) setTopicsLoading(true);
-      try {
-        const res = await api.listBoardTopics({ limit: 50 });
-        setTopics(res.topics);
-        setBoardErr(null);
-        if (!activeTopic) {
-          onTopicChange('*');
-        }
-        if (!composeTopic && res.topics.length > 0) {
-          setComposeTopic(res.topics[0].topic);
-        }
-      } catch (err) {
-        if (!silent) setBoardErr(err instanceof Error ? err.message : String(err));
-      } finally {
-        if (!silent) setTopicsLoading(false);
+  const loadTopics = useCallback(async (silent = false) => {
+    if (!silent) setTopicsLoading(true);
+    try {
+      const res = await api.listBoardTopics({ limit: 50 });
+      setTopics(res.topics);
+      setBoardErr(null);
+      if (!rawActiveTopicRef.current) {
+        onTopicChangeRef.current('*');
       }
-    },
-    [activeTopic, composeTopic, onTopicChange]
-  );
+      if (res.topics.length > 0) {
+        const defaultTopic = res.topics[0].topic;
+        setComposeTopic((prev) => (prev ? prev : defaultTopic));
+      }
+    } catch (err) {
+      if (!silent) setBoardErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!silent) setTopicsLoading(false);
+    }
+  }, []);
 
   const loadMessages = useCallback(async (topicName: string, beforeCursor?: number) => {
     if (!topicName) {
@@ -225,10 +229,19 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
     }
   }, []);
 
+  // Load topics once on mount (never re-fires on topic switch or composer typing!)
   useEffect(() => {
-    loadDevices();
     loadTopics();
-  }, [loadDevices, loadTopics]);
+  }, [loadTopics]);
+
+  // Lazy-load devices only when Devices tab is active or composer opens
+  useEffect(() => {
+    if (subTab === 'devices') {
+      loadDevices(devicesLoadedRef.current);
+    } else if (composeOpen && !devicesLoadedRef.current) {
+      loadDevices(true);
+    }
+  }, [subTab, composeOpen, loadDevices]);
 
   useEffect(() => {
     maxCursorRef.current = 0;

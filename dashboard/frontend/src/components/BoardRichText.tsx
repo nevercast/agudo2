@@ -12,7 +12,7 @@ export interface BoardMessageAnalysis {
 }
 
 const SUPPRESSED_KINDS = new Set(['ack', 'status', 'fyi', 'no_wake']);
-const MENTION_SCAN_RE = /(?:^|[^A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_-]{1,39})\b/g;
+const MENTION_SCAN_SOURCE = '(?:^|[^A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_-]{1,39})\\b';
 
 /**
  * Derive sender authority, addressed targets, wake/no-wake badge, and hop count
@@ -41,10 +41,13 @@ export function analyzeBoardMessage(m: BoardMessageItem): BoardMessageAnalysis {
     }
   }
 
+  let hasAnyMention = false;
+  const mentionRe = new RegExp(MENTION_SCAN_SOURCE, 'g');
   let match: RegExpExecArray | null;
-  MENTION_SCAN_RE.lastIndex = 0;
-  while ((match = MENTION_SCAN_RE.exec(m.message || '')) !== null) {
+  while ((match = mentionRe.exec(m.message || '')) !== null) {
+    const beforeLen = targets.length;
     addTarget(match[1]);
+    if (targets.length > beforeLen) hasAnyMention = true;
   }
 
   const rawKind = typeof meta.kind === 'string' ? meta.kind.trim().toLowerCase() : '';
@@ -84,9 +87,7 @@ export function analyzeBoardMessage(m: BoardMessageItem): BoardMessageAnalysis {
     return { isAdmin: false, targets, wakeKind: 'no-wake', wakeLabel: 'no-wake', hop };
   }
 
-  const hasMention = targets.length > 0 && MENTION_SCAN_RE.test(m.message || '');
-  MENTION_SCAN_RE.lastIndex = 0;
-  if ((wakeFlag === true && targets.length > 0) || hasMention) {
+  if ((wakeFlag === true && targets.length > 0) || hasAnyMention) {
     return { isAdmin: false, targets, wakeKind: 'wake', wakeLabel: 'wake', hop };
   }
 
@@ -109,21 +110,36 @@ interface InlineOptions {
   onTopicClick?: (topic: string) => void;
 }
 
-const INLINE_TOKEN_RE =
-  /(`[^`\n]+`|\*\*[^*\n]+?\*\*|(?<!\*)\*[^*\n]+?\*(?!\*)|https?:\/\/[^\s<>)"']+|(?<![A-Za-z0-9_.-])@[A-Za-z0-9][A-Za-z0-9_-]{1,39}\b|(?<![A-Za-z0-9_/-])#[a-z0-9][a-z0-9_-]{1,63}\b)/g;
+// NOTE: Zero lookbehind assertions (100% Safari/WebKit compatible) and fresh RegExp per call
+// so recursive **bold** rendering NEVER shares mutable lastIndex state.
+const INLINE_TOKEN_SOURCE =
+  '(`[^`\\n]+`|\\*\\*[^*\\n]+?\\*\\*|\\*[^*\\n]+?\\*|https?:\\/\\/[^\\s<>)"\']+|@[A-Za-z0-9][A-Za-z0-9_-]{1,39}\\b|#[a-z0-9][a-z0-9_-]{1,63}\\b)';
 
-function renderInline(text: string, opts: InlineOptions, keyPrefix: string): React.ReactNode[] {
+function renderInline(
+  text: string,
+  opts: InlineOptions,
+  keyPrefix: string,
+  depth = 0
+): React.ReactNode[] {
+  if (!text || depth > 3) return [text];
   const nodes: React.ReactNode[] = [];
+  const tokenRe = new RegExp(INLINE_TOKEN_SOURCE, 'g');
   let lastIndex = 0;
   let tokenIdx = 0;
-  INLINE_TOKEN_RE.lastIndex = 0;
 
   let m: RegExpExecArray | null;
-  while ((m = INLINE_TOKEN_RE.exec(text)) !== null) {
+  while ((m = tokenRe.exec(text)) !== null) {
+    const tok = m[0];
+    // Guard against matching @mention / #topic glued inside identifiers (e.g. email or path)
+    if (tok.startsWith('@') && m.index > 0 && /[A-Za-z0-9_.-]/.test(text[m.index - 1])) {
+      continue;
+    }
+    if (tok.startsWith('#') && m.index > 0 && /[A-Za-z0-9_/-]/.test(text[m.index - 1])) {
+      continue;
+    }
     if (m.index > lastIndex) {
       nodes.push(text.slice(lastIndex, m.index));
     }
-    const tok = m[0];
     const key = `${keyPrefix}-${tokenIdx++}`;
 
     if (tok.startsWith('`') && tok.endsWith('`') && tok.length >= 2) {
@@ -135,7 +151,7 @@ function renderInline(text: string, opts: InlineOptions, keyPrefix: string): Rea
     } else if (tok.startsWith('**') && tok.endsWith('**') && tok.length >= 4) {
       nodes.push(
         <strong key={key} className="channel-rt-strong">
-          {renderInline(tok.slice(2, -2), opts, `${key}b`)}
+          {renderInline(tok.slice(2, -2), opts, `${key}b`, depth + 1)}
         </strong>
       );
     } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length >= 3) {
@@ -220,7 +236,7 @@ interface BoardRichTextProps {
 /**
  * Lightweight, XSS-safe Markdown + @mention + #topic renderer tuned for mobile telemetry cards.
  */
-export const BoardRichText: React.FC<BoardRichTextProps> = ({
+export const BoardRichText: React.FC<BoardRichTextProps> = React.memo(({
   text,
   knownTopics,
   onTopicClick,
@@ -359,4 +375,4 @@ export const BoardRichText: React.FC<BoardRichTextProps> = ({
   }
 
   return <div className="channel-rt-root">{blocks}</div>;
-};
+});
