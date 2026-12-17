@@ -1,18 +1,18 @@
 # agudo2 Backlog & Dead-End Registry
 
-## Active / Next-Up (`vast:66295323` Held Warm -> Stage 3.2 Prep)
-1. **Stage 3.2 Consolidation / CMA-ES Merge (`1.5B` + `2.0B` + `run4_pareto_g6_i2` + `run1_rank2_g5_i10`) & Pod Teardown:**
-   - Synthesize a unified Stage 3.2 trunk combining `1.5B` (`1v1` `1949.4` & `3v3` `2370.1`), `2.0B` (`2v2` `2712.1`), and `run4_pareto_g6_i2` (`56.25%` `300s` `1v1 GalactusV2`), then verify clean `vast:66295323` teardown (`$0.00/hr`).
+## Active / Next-Up (`$0.00/hr` Post-Stage-3.2 -> RLBot & Next Phase)
+1. **Live RLBot v5 `1v1` Nexto Nullifier Qualifier (`42-<28` before `28`):**
+   - `agudo_20261217_152444_9800.replay` cleared All-Star warm-up `50-1`; benchmark `s32_r2` (`cand_rank2_g6_i6`) / `s32_r1` (`cand_rank1_g0_i11`) in live `Unlimited + FiftyGoals` RLBot v5 vs `Nexto`.
 2. **Smooth `compute_x_mirror_mask` `±50 uu` Centerline Seam (`rl/models/entity_tx.py:32`):**
-   - `X_MIRROR_CENTERLINE_NORM = 50.0 / 4096.0` creates a sharp policy/logit jump as `ego.x` crosses `±50 uu` (observed in `interp/viz_3d/`). Fix before Stage 3.2+ RL continuation.
-3. **Live RLBot v5 Qualification & `1v2` Nexto Nullifier Benchmark:**
-   - Complete Ares `Unlimited + FiftyGoals` All-Star warm-up and check `soup_18b_19b_20b` vs `1.5B/2.0B` (`34.4%`) on `1v2 Nexto` (`--nexto-hardcoded-kickoffs`) ahead of the `42-<28` eligibility match.
+   - `X_MIRROR_CENTERLINE_NORM = 50.0 / 4096.0` creates a sharp policy/logit jump as `ego.x` crosses `±50 uu` (observed in `interp/viz_3d/`). Fix before Stage 3.3+ RL continuation.
+3. **Verify `s32_r3` (`cand_rank3_g6_i9`) & Resolve `s32_r1`/`s32_r2` `2v2` vs `1v1` Specialization:**
+   - Optionally rate `s32_r3` (`100%` `300s` `1v1 Chronos`, `98.3%` `soup50`, `90.6%` `3v3 Chronos`) in `ledger.sqlite`; note Stage 3.2 `s32_r1`/`s32_r2` swept `1v1 GalactusV2` (`93.8%`/`59.4%`) while remaining `0-0-16` (`2v2 GalactusV2`) and below `2.0B`'s `2712.1` `2v2` peak.
 
 ---
 
 ## Theoretical / Tier-3 Backlog (Remaining / Untested)
-1. **Non-Decaying Mode-Matched Kickstart + `actor_trunk.pool_norm` Spatial Aux Heads (Stage 3.2+ RL):**
-   - Stage 3.1 proved mode-matched forward-KL lifted `1v1` to `1949.4` (`1.5B`) and `2v2` to `2712.1` (`2.0B`), but `1v1` drifted once `kickstart_coef` hit `0.0` at `1.5B` (`OP` vs `180s/300s GalactusV2` stayed `<=12.5%` in `1v1`/`2v2`, `slowR` remained high vs `GalactusV2`/`Ripple` at `1.5B`). Test non-zero KL floor + `actor_trunk` auxiliary spatial physics heads (`ball_dist_to_own_goal` `R^2` `0.125 -> 0.9+`).
+1. **Non-Decaying Mode-Matched Kickstart + `actor_trunk.pool_norm` Spatial Aux Heads (Stage 3.3+ RL):**
+   - Stage 3.1 proved mode-matched forward-KL lifted `1v1` to `1949.4` (`1.5B`) and `2v2` to `2712.1` (`2.0B`), and Stage 3.2 CMA-ES jumped `1v1` to **`2017.8`** (`93.8%` `1v1 GalactusV2` on `s32_r1`), yet `2v2 GalactusV2` (`0-0-16`) and `s32_r2` slow-roller vulnerability (`slowR=44` `180s` / `77` `300s` vs `1v1 GalactusV2`) remain open. Test `s32_r2`/`s32_r1` or `gen5_19b` continuation with a non-zero KL floor toward `{s32_r1, s32_r2, t3_s1_2p0b, run1_rank2_g5_i10}` + `actor_trunk` spatial physics heads (`ball_dist_to_own_goal` `R^2` `0.125 -> 0.9+`).
 2. **Macro-Option Search (`VQ-BeT` + Two-Stage RocketSim Lookahead + NGP Critic):**
    - Retrieve `32` `32`-tick `VQ-BeT` options -> prune to `8` via `critic_trunk` -> `128`-tick NGP rollout. (`adventure-gpt/catsim-better-inputs` applies only to live RLBot v5 lookahead inference, not headless `sim_core v3`.)
 3. **AlphaFive Portfolio & Deep `$0/hr` Mech Interp:**
