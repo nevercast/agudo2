@@ -128,3 +128,72 @@ def test_kickoff_first_touch_and_aerial_shot_speed_with_side_swap() -> None:
     assert abs(c["mean_shot_speed_kph"] - 90.0) < 0.2
     assert c["shots_on_target_per_game"] == 1.0
     assert o["ko_first_touch_pct"] == 0.0
+
+
+def test_ballchasing_boost_pads_positioning_movement_powerslide_and_reset() -> None:
+    tr = BehavioralTracker(team_size=2)
+    dt = 0.25
+
+    def _pads(*, stolen_big_active: bool = True) -> list[dict]:
+        # Pad 0: Orange big corner (+3072, +4096, 73), Pad 1: Blue small pad (0, -2816, 70)
+        return [
+            {"pos": (3072.0, 4096.0, 73.0), "is_big": True, "is_active": stolen_big_active, "cooldown": 0.0},
+            {"pos": (0.0, -2816.0, 70.0), "is_big": False, "is_active": True, "cooldown": 0.0},
+        ]
+
+    # Step 1: Blue car 0 starts near Orange big corner at boost=50 with handbrake ON, car 1 behind ball
+    st1 = _make_state(
+        ball_pos=(0.0, 1000.0, 93.0),
+        ball_vel=(0.0, 0.0, 0.0),
+        cars=[
+            {"team": 0, "pos": (3000.0, 4050.0, 17.0), "vel": (0.0, 2250.0, 0.0), "boost": 50.0, "is_on_ground": True, "is_demoed": False, "last_controls": (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)},
+            {"team": 0, "pos": (0.0, -2000.0, 17.0), "vel": (0.0, 1500.0, 0.0), "boost": 100.0, "is_on_ground": True, "is_demoed": False, "last_controls": (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)},
+            {"team": 1, "pos": (0.0, 2500.0, 17.0), "vel": (0.0, -500.0, 0.0), "boost": 30.0, "is_on_ground": True, "is_demoed": False, "last_controls": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)},
+            {"team": 1, "pos": (500.0, 3500.0, 17.0), "vel": (0.0, -500.0, 0.0), "boost": 80.0, "is_on_ground": True, "is_demoed": False, "last_controls": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)},
+        ],
+    )
+    st1["boost_pads"] = _pads(stolen_big_active=True)
+
+    # Step 2: Blue car 0 steals Orange big corner (+100 from 50 -> gained=50, overfill=50!), hits handbrake, burns 10 supersonic boost
+    st2 = _make_state(
+        ball_pos=(0.0, 1000.0, 93.0),
+        ball_vel=(0.0, 0.0, 0.0),
+        cars=[
+            {"team": 0, "pos": (3050.0, 4100.0, 17.0), "vel": (0.0, 2250.0, 0.0), "boost": 90.0, "is_on_ground": True, "is_demoed": False, "last_controls": (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0)},
+            {"team": 0, "pos": (0.0, -1800.0, 17.0), "vel": (0.0, 1500.0, 0.0), "boost": 100.0, "is_on_ground": True, "is_demoed": False, "last_controls": (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)},
+            {"team": 1, "pos": (0.0, 2500.0, 17.0), "vel": (0.0, -500.0, 0.0), "boost": 30.0, "is_on_ground": True, "is_demoed": False, "last_controls": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)},
+            {"team": 1, "pos": (500.0, 3500.0, 17.0), "vel": (0.0, -500.0, 0.0), "boost": 80.0, "is_on_ground": True, "is_demoed": False, "last_controls": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)},
+        ],
+    )
+    st2["boost_pads"] = _pads(stolen_big_active=False)
+
+    tr.observe(st1, dt)
+    tr.observe(st2, dt)
+    # Trigger goal & reset: verify reset clears handbrake edge / car pos so kickoff spawn doesn't count teleport or bogus powerslide
+    tr.on_goal(scoring_team=0)
+    st_ko = _make_state(
+        ball_pos=(0.0, 0.0, 93.0),
+        ball_vel=(0.0, 0.0, 0.0),
+        cars=[
+            {"team": 0, "pos": (0.0, -4608.0, 17.0), "vel": (0.0, 0.0, 0.0), "boost": 33.0, "is_on_ground": True, "is_demoed": False, "last_controls": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)},
+            {"team": 0, "pos": (-256.0, -3840.0, 17.0), "vel": (0.0, 0.0, 0.0), "boost": 33.0, "is_on_ground": True, "is_demoed": False, "last_controls": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)},
+            {"team": 1, "pos": (0.0, 4608.0, 17.0), "vel": (0.0, 0.0, 0.0), "boost": 33.0, "is_on_ground": True, "is_demoed": False, "last_controls": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)},
+            {"team": 1, "pos": (256.0, 3840.0, 17.0), "vel": (0.0, 0.0, 0.0), "boost": 33.0, "is_on_ground": True, "is_demoed": False, "last_controls": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)},
+        ],
+    )
+    st_ko["boost_pads"] = _pads(stolen_big_active=True)
+    tr.observe(st_ko, dt)
+
+    agg = aggregate_behavioral_records([{"side": 0, "behavioral_raw": tr.export_raw()}])
+    c = agg["cand"]
+    assert c["goals_per_game"] == 1.0
+    assert c["big_pads_per_game"] == 1.0
+    assert c["stolen_big_pads_per_game"] == 1.0
+    assert c["boost_collected_per_game"] == 50.0
+    assert c["boost_overfill_per_game"] == 50.0
+    assert c["boost_stolen_per_game"] == 50.0
+    # Only the genuine step-2 rising edge counts (not step-3 reset frame with handbrake=1.0)
+    assert c["powerslide_per_game"] == 1.0
+    assert c["avg_dist_to_teammates"] > 1000.0
+    assert abs(c["boost_0_25_pct"] + c["boost_25_50_pct"] + c["boost_50_75_pct"] + c["boost_75_100_pct"] - 100.0) < 0.1
+    assert "ovf=50" in format_behavioral_line(agg)
