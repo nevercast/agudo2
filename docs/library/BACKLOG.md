@@ -1,12 +1,12 @@
 # agudo2 Backlog & Dead-End Registry
 
-## Active / Next-Up (`$0.00/hr` Post-Stage-3.2 -> RLBot & Next Phase)
-1. **Live RLBot v5 `1v1` Nexto Nullifier Qualifier (`42-<28` before `28`):**
-   - `agudo_20261217_152444_9800.replay` cleared All-Star warm-up `50-1`; benchmark `s32_r2` (`cand_rank2_g6_i6`) / `s32_r1` (`cand_rank1_g0_i11`) in live `Unlimited + FiftyGoals` RLBot v5 vs `Nexto`.
-2. **Smooth `compute_x_mirror_mask` `±50 uu` Centerline Seam (`rl/models/entity_tx.py:32`):**
+## Active / Next-Up (`$0.00/hr` Post-Stage-3.2 -> RLBot Nullifier Cleared -> Stage 3.3 Prep)
+1. **Smooth `compute_x_mirror_mask` `±50 uu` Centerline Seam (`rl/models/entity_tx.py:32`):**
    - `X_MIRROR_CENTERLINE_NORM = 50.0 / 4096.0` creates a sharp policy/logit jump as `ego.x` crosses `±50 uu` (observed in `interp/viz_3d/`). Fix before Stage 3.3+ RL continuation.
-3. **Verify `s32_r3` (`cand_rank3_g6_i9`) & Resolve `s32_r1`/`s32_r2` `2v2` vs `1v1` Specialization:**
+2. **Verify `s32_r3` (`cand_rank3_g6_i9`) & Resolve `s32_r1`/`s32_r2` `2v2` vs `1v1` Specialization:**
    - Optionally rate `s32_r3` (`100%` `300s` `1v1 Chronos`, `98.3%` `soup50`, `90.6%` `3v3 Chronos`) in `ledger.sqlite`; note Stage 3.2 `s32_r1`/`s32_r2` swept `1v1 GalactusV2` (`93.8%`/`59.4%`) while remaining `0-0-16` (`2v2 GalactusV2`) and below `2.0B`'s `2712.1` `2v2` peak.
+3. **Completed `2026-12-17` RLBot Qualification Milestones (Ready for Review/Publish):**
+   - All-Star `50-1` (`agudo_20261217_152444_9800.replay`), `3v3` `ChronosV2.1` **`7-3`** + OBS MP4 (`agudo_orange_soup25_vs_chronos_3v3_5m_v1.mp4`), and **`50-0` Nexto Nullifier sweep** (`cand_rank1_g0_i11`, `agudo_20261217_191409_c400.replay`, `42-<28` bar cleared) are archived locally & on Drive.
 
 ---
 
