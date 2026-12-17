@@ -283,3 +283,77 @@ def test_run_match_exits_early_if_rl_dies_and_ignores_tempdir_locks(
     res = run_match(args)
     assert res["end_reason"] == "rocket_league_exited"
     assert isinstance(is_rocket_league_running(), bool)
+
+
+def test_blue_name_loadout_override_and_nexto_v5_wrapper(tmp_path: Path) -> None:
+    bot_toml = REPO_ROOT / "rlbot_bots" / "nexto_v5" / "bot.toml"
+    assert bot_toml.is_file()
+    parsed = tomllib.loads(bot_toml.read_text(encoding="utf-8"))
+    assert parsed["settings"]["name"] == "Nexto"
+
+    custom_loadout = tmp_path / "fennec.toml"
+    custom_loadout.write_text("[blue_loadout]\ncar_id = 4284\n", encoding="utf-8")
+
+    py_exe = REPO_ROOT / ".venv" / "Scripts" / "python.exe"
+    if not py_exe.is_file():
+        py_exe = Path(sys.executable)
+
+    staged = parse_participant_spec(
+        f"bot:{bot_toml}",
+        0,
+        0,
+        tmp_path,
+        py_exe,
+        bot_name="Agudo",
+        loadout_file=custom_loadout,
+    )
+    staged_cfg = tomllib.loads(Path(staged["config_file"]).read_text(encoding="utf-8"))
+    assert staged_cfg["settings"]["name"] == "Agudo"
+    assert staged_cfg["settings"]["loadout_file"] == str(custom_loadout.resolve())
+
+    nexto_pt = REPO_ROOT / "third_party_bots" / "nexto" / "nexto-model.pt"
+    if nexto_pt.is_file():
+        nexto_src = REPO_ROOT / "rlbot_bots" / "nexto_v5"
+        sys.path.insert(0, str(nexto_src))
+        try:
+            from bot import NextoV5Bot  # type: ignore
+            from rlbot.flat import AirState, BallInfo, BoxShape, ControllerState, GamePacket, MatchInfo, MatchPhase, Physics, PlayerInfo, Rotator, Vector3  # noqa: E402
+        finally:
+            if str(nexto_src) in sys.path:
+                sys.path.remove(str(nexto_src))
+
+        nb = NextoV5Bot(weights_path=nexto_pt, default_agent_id="nexto/v2")
+        nb._actor = torch.jit.load(str(nexto_pt), map_location="cpu")
+        nb._actor.eval()
+        nb.index = 0
+        pkt = GamePacket(
+            players=[
+                PlayerInfo(
+                    physics=Physics(
+                        location=Vector3(0.0, -2000.0, 17.0),
+                        velocity=Vector3(0.0, 500.0, 0.0),
+                        rotation=Rotator(0.0, 1.57, 0.0),
+                        angular_velocity=Vector3(0.0, 0.0, 0.0),
+                    ),
+                    air_state=AirState.OnGround,
+                    boost=33,
+                    team=0,
+                ),
+                PlayerInfo(
+                    physics=Physics(
+                        location=Vector3(0.0, 2000.0, 17.0),
+                        velocity=Vector3(0.0, -500.0, 0.0),
+                        rotation=Rotator(0.0, -1.57, 0.0),
+                        angular_velocity=Vector3(0.0, 0.0, 0.0),
+                    ),
+                    air_state=AirState.OnGround,
+                    boost=33,
+                    team=1,
+                ),
+            ],
+            balls=[BallInfo(physics=Physics(location=Vector3(0.0, 0.0, 93.15)), shape=BoxShape())],
+            match_info=MatchInfo(match_phase=MatchPhase.Active, frame_num=10),
+        )
+        ctrl = nb.get_output(pkt)
+        assert isinstance(ctrl, ControllerState)
+        assert nb._next_decision_frame == 18

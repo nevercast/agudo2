@@ -183,12 +183,18 @@ def _stage_existing_bot_toml(
     work_dir: Path,
     python_exe: Path,
     use_repo_venv: bool,
+    *,
+    bot_name: str | None = None,
+    loadout_file: Path | None = None,
 ) -> dict[str, Any]:
     with toml_path.open("rb") as f:
         data = tomllib.load(f)
     settings = dict(data.get("settings", {}))
     details = dict(data.get("details", {})) if isinstance(data.get("details"), dict) else None
     bot_dir = toml_path.parent.resolve()
+
+    if bot_name:
+        settings["name"] = str(bot_name)
 
     for key in ("loadout_file", "logo_file"):
         val = settings.get(key)
@@ -198,6 +204,9 @@ def _stage_existing_bot_toml(
                 cand = (bot_dir / p).resolve()
                 if cand.exists():
                     settings[key] = str(cand)
+
+    if loadout_file is not None:
+        settings["loadout_file"] = str(loadout_file.resolve())
 
     if isinstance(settings.get("run_command"), str):
         settings["run_command"] = _rewrite_run_command(
@@ -220,6 +229,9 @@ def _stage_checkpoint_bot(
     slot_idx: int,
     work_dir: Path,
     python_exe: Path,
+    *,
+    bot_name: str | None = None,
+    loadout_file: Path | None = None,
 ) -> dict[str, Any]:
     if not python_exe.is_file():
         raise FileNotFoundError(f"Python executable not found: {python_exe}")
@@ -231,11 +243,16 @@ def _stage_checkpoint_bot(
 
     slug = re.sub(r"[^a-zA-Z0-9_]+", "_", ckpt_target.stem).strip("_") or f"t{team}_{slot_idx}"
     agent_id = f"agudo2/{slug}_{team}_{slot_idx}"
-    bot_name = f"Agudo2 ({ckpt_target.name})"
+    resolved_name = str(bot_name) if bot_name else f"Agudo2 ({ckpt_target.name})"
+    resolved_loadout = (
+        str(loadout_file.resolve())
+        if loadout_file is not None
+        else (str(DEFAULT_LOADOUT_TOML) if DEFAULT_LOADOUT_TOML.is_file() else "")
+    )
     settings: dict[str, Any] = {
         "agent_id": agent_id,
-        "name": bot_name,
-        "loadout_file": str(DEFAULT_LOADOUT_TOML) if DEFAULT_LOADOUT_TOML.is_file() else "",
+        "name": resolved_name,
+        "loadout_file": resolved_loadout,
         "run_command": _format_cmd_tokens(
             [
                 str(python_exe),
@@ -271,6 +288,9 @@ def parse_participant_spec(
     work_dir: Path,
     python_exe: Path,
     use_repo_venv: bool = True,
+    *,
+    bot_name: str | None = None,
+    loadout_file: Path | None = None,
 ) -> dict[str, Any]:
     """Convert a CLI participant spec into a ``[[cars]]`` entry."""
     raw = spec.strip()
@@ -288,16 +308,41 @@ def parse_participant_spec(
     if lower.startswith("bot:"):
         raw = raw[4:].strip()
     elif lower.startswith("ckpt:"):
-        return _stage_checkpoint_bot(Path(raw[5:].strip()), team, slot_idx, work_dir, python_exe)
+        return _stage_checkpoint_bot(
+            Path(raw[5:].strip()),
+            team,
+            slot_idx,
+            work_dir,
+            python_exe,
+            bot_name=bot_name,
+            loadout_file=loadout_file,
+        )
 
     candidate = Path(raw)
     if candidate.suffix.lower() == ".toml":
         if not candidate.is_file():
             raise FileNotFoundError(f"Bot config not found: {candidate}")
-        return _stage_existing_bot_toml(candidate, team, slot_idx, work_dir, python_exe, use_repo_venv)
+        return _stage_existing_bot_toml(
+            candidate,
+            team,
+            slot_idx,
+            work_dir,
+            python_exe,
+            use_repo_venv,
+            bot_name=bot_name,
+            loadout_file=loadout_file,
+        )
 
     if candidate.is_dir() or candidate.suffix.lower() == ".pt":
-        return _stage_checkpoint_bot(candidate, team, slot_idx, work_dir, python_exe)
+        return _stage_checkpoint_bot(
+            candidate,
+            team,
+            slot_idx,
+            work_dir,
+            python_exe,
+            bot_name=bot_name,
+            loadout_file=loadout_file,
+        )
 
     raise ValueError(
         f"Unrecognized participant '{spec}'. Use psyonix[:skill], human, bot:<path.toml>, or ckpt:<path>."
@@ -528,16 +573,43 @@ def run_match(args: argparse.Namespace) -> dict[str, Any]:
     )
     skip_replays = resolve_skip_replays(args.skip_replays, bool(args.auto_save_replay))
 
+    blue_loadout = Path(args.blue_loadout) if getattr(args, "blue_loadout", None) else None
+    orange_loadout = Path(args.orange_loadout) if getattr(args, "orange_loadout", None) else None
+    blue_name = getattr(args, "blue_name", None)
+    orange_name = getattr(args, "orange_name", None)
+    if blue_loadout is not None and not blue_loadout.is_file():
+        raise FileNotFoundError(f"Blue loadout not found: {blue_loadout}")
+    if orange_loadout is not None and not orange_loadout.is_file():
+        raise FileNotFoundError(f"Orange loadout not found: {orange_loadout}")
+
     with tempfile.TemporaryDirectory(prefix="agudo_rlbot_v5_", ignore_cleanup_errors=True) as tmp:
         work_dir = Path(tmp)
         cars: list[dict[str, Any]] = []
         for idx, spec in enumerate(args.blue):
             cars.append(
-                parse_participant_spec(spec, 0, idx, work_dir, python_exe, args.use_repo_venv)
+                parse_participant_spec(
+                    spec,
+                    0,
+                    idx,
+                    work_dir,
+                    python_exe,
+                    args.use_repo_venv,
+                    bot_name=blue_name,
+                    loadout_file=blue_loadout,
+                )
             )
         for idx, spec in enumerate(args.orange):
             cars.append(
-                parse_participant_spec(spec, 1, idx, work_dir, python_exe, args.use_repo_venv)
+                parse_participant_spec(
+                    spec,
+                    1,
+                    idx,
+                    work_dir,
+                    python_exe,
+                    args.use_repo_venv,
+                    bot_name=orange_name,
+                    loadout_file=orange_loadout,
+                )
             )
 
         match_toml_str = build_match_toml(
@@ -633,6 +705,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Run an automated RLBot v5 match with auto-save replay.")
     p.add_argument("--blue", action="append", default=[], help="Blue participant (ckpt:<path>, bot:<toml>, psyonix[:skill], human)")
     p.add_argument("--orange", action="append", default=[], help="Orange participant (ckpt:<path>, bot:<toml>, psyonix[:skill], human)")
+    p.add_argument("--blue-name", default=None, help="Override display name for staged Blue RLBot bots")
+    p.add_argument("--orange-name", default=None, help="Override display name for staged Orange RLBot bots")
+    p.add_argument("--blue-loadout", default=None, help="Override loadout.toml path for staged Blue RLBot bots")
+    p.add_argument("--orange-loadout", default=None, help="Override loadout.toml path for staged Orange RLBot bots")
     p.add_argument("--mode", default="Soccar", choices=VALID_MODES)
     p.add_argument("--map", default="Stadium_P", help="UPK map name (e.g. Stadium_P, HoopsStadium_P, ShatterShot_P)")
     p.add_argument("--match-length", default="FiveMinutes", choices=VALID_MATCH_LENGTHS)
