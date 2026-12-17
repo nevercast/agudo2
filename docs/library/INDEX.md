@@ -20,9 +20,9 @@
 - `interp/`: `checkpoints.py`, `manifold.py`, `conflict.py`, `traits.py`, `probes.py`, `extrapolate.py`, `gram_schmidt.py`, `verify_gs_inoc.py`, `mode_opponent_rotation.py`, `run_initial_analysis.py`, `plots.py`, `README.md`.
 - `interp/merge_search/`: Manifold Merge Optimizer (`blocks.py`, `recipes.py`, `cma_es.py`, `fitness.py`, `evaluator.py`, `run_search.py`).
 - `interp/viz_3d/`: WebGL Three.js 3D `EntityTx-v2` visualizer (`export_trace.py`, `record_match.py`, `serve.py`, `app.js`, `index.html`, `style.css`, `sample_trace.json`, `match_replay.npz`).
-- `dashboard/`: FastAPI + MCP (`backend/app.py`, `routes_mcp.py`, `routes_ingest.py`, `routes_ui.py`, `auth.py`, `service.py`, `db.py`, `channel_skill.md` `/SKILL.md`) + mobile React UI (`frontend/src/` incl. `ChannelView.tsx`).
-- `tools/gpu_mcp/`: Cloud GPU lifecycle & `.gitignore`-aware workspace sync (`server.py`, `service.py`, `ssh.py`).
-- `tests/`: 55 `test_*.py` suites (`test_interp_prototype.py`, `test_manifold_merge_search.py`, `test_viz_3d_export.py`, `test_rlbot_v5_runner.py`, `test_uneven_handicap.py`, `test_dashboard_mcp.py`, `test_gpu_mcp.py`, `test_devlog_extractor.py`, etc.).
+- `dashboard/`: FastAPI + MCP (`backend/app.py`, `routes_mcp.py`, `routes_ingest.py`, `routes_ui.py`, `event_bus.py`, `auth.py`, `service.py`, `db.py`, `channel_skill.md` `/SKILL.md`) + mobile React UI (`frontend/src/` incl. `ChannelView.tsx`, `BoardRichText.tsx`).
+- `tools/`: `gpu_mcp/` (cloud GPU lifecycle & `.gitignore`-aware workspace sync) and `board_bridge/` (`SSE /api/v1/board/stream` Antigravity sidecar).
+- `tests/`: 57 `test_*.py` suites (`test_kickstart_teachers.py`, `test_board_bridge.py`, `test_manifold_merge_search.py`, `test_viz_3d_export.py`, `test_rlbot_v5_runner.py`, `test_dashboard_mcp.py`, `test_gpu_mcp.py`, `test_devlog_extractor.py`, etc.).
 
 ## Key Scripts (`scripts/`)
 - Training & Infra: `train.py`, `run_tier2_arm.py`, `run_tier2_exploiter_arm.py`, `build_sim_core.py`, `sync_volume_s3.py`, `s3_mirror_daemon.py`, `extract_devlog_context.py`.
@@ -33,12 +33,14 @@
 - `17.0B` (`Exp 2.7`): `configs/gen5_t2_27_ctrl_16b_to_17b.yaml`, `configs/gen5_t2_27_inoc_16b_to_17b.yaml`.
 - `17.3B` Contrast Burn-In: `configs/gen5_t2_contrast_burnin_300m.yaml`.
 - `17.3B -> 20.0B` Sprint: `configs/gen5_t2_sprint_17b3_to_20b.yaml` (milestones `700M` / `1.7B` / `2.7B`).
+- Tier-3 Stage 3.0/3.1 Kickstart: `configs/gen5_t3_kickstart_smoke_50m.yaml`, `configs/gen5_t3_kickstart_stage1.yaml` (`2.0B` steps, 4 modes).
 
 ## Canonical Ledgers, Checkpoints & Artifacts
-- Primary `1v1` Elo Ledger: `runs/gauntlet_8anchor_5b_ledger/ledger.sqlite` (`3,878,912 B`, latest `seq=65`, `t000065`) + `run{3_rank1_g4_i4,1_rank2_g5_i10,3_pareto_g10_i10,4_pareto_g6_i2}_gauntlet_report.json`.
+- Primary `1v1` Elo Ledger: `runs/gauntlet_8anchor_5b_ledger/ledger.sqlite` (`4,222,976 B`, latest `seq=71`, `t000071`, `75` candidates).
+- Tier-3 Stage 3.1 Run: `runs/t3_kickstart_stage1/` (`milestone_000500..002000`, `periodic_evals/`, `eval_gauntlet_{1p5b,2p0b}_full.json`, `eval_t3_s1_multimode_300s.json`, `eval_t3_s1_{1p5b,2p0b}_nexto_handicap.json`).
 - Legacy 6-Anchor Ledger: `runs/gauntlet_6anchor_ledger/ledger.sqlite` (8 tournaments).
-- Tier-2 Checkpoints: `runs/tier2_ablations/checkpoints/` (`t2_27_ctrl`, `t2_27_inoc`, `gs_inoc_contrast`, `t2_contrast_burnin_300m`, `gen5_18b`, `gen5_19b`, `gen5_20b`).
-- Sprint & Soup Evals: `runs/tier2_ablations/` (`eval_18b_19b_multimode_300s.json`, `eval_soups_4cand_multimode_300s.json`, `eval_ridge_19b_20b_multimode_300s.json`, `eval_soup_*`, `eval_uneven_*`, `tactical_behavior_traces_17b3_to_20b.json`) and `runs/tier2_ablations/evals/` (`gauntlet_frontier_gen5_20b.json`, `gen5_20b_*`, `eval_uneven_20b_*`).
+- Tier-2 Checkpoints & Evals: `runs/tier2_ablations/checkpoints/` (`t2_27_ctrl`, `t2_27_inoc`, `gs_inoc_contrast`, `t2_contrast_burnin_300m`, `gen5_18b`, `gen5_19b`, `gen5_20b`) + `eval_*`, `tactical_behavior_traces_17b3_to_20b.json`.
+- RLBot v5 Bots: `rlbot_bots/` (`agudo2_gen5/`, `agudo2_t2_21c_exp/`, `agudo_pico/`, `nexto_v5/`).
 - Candidate Blends: `interp/outputs/candidates/` (`soup_19b_20b_50`, `soup_19b_20b_75`, `soup_19b_20b_25`, `soup_18b_19b_50`, `soup_18b_19b_20b`, `gen5_19b_plus_u3_orth_50`).
 - Manifold Merge Campaign: `interp/outputs/merge_search_results/` (`bundles/` 9 candidates, `evals/stage{2,3}_*.json`, `summaries/run{1..4}_*.json`).
 - Interpretability Outputs: `interp/outputs/` (`initial_findings.json`, `concept_probes.json`, `followup_findings.json`, `gram_schmidt_findings.json`, `gs_inoc_verification.json`, `gs_inoc_3v3_pre.json`, `mode_opponent_rotation.json`, plots `01_*.png`–`10_*.png`).
