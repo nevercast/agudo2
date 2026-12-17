@@ -264,8 +264,7 @@ export const BoardRichText: React.FC<BoardRichTextProps> = React.memo(({
     }
 
     // Fenced code block ```...```
-    const fenceMatch = line.match(/^\s*```([A-Za-z0-9_-]*)\s*$/);
-    if (fenceMatch) {
+    if (/^\s*```/.test(line)) {
       const codeLines: string[] = [];
       i += 1;
       while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
@@ -282,13 +281,16 @@ export const BoardRichText: React.FC<BoardRichTextProps> = React.memo(({
     }
 
     // Heading (# / ## / ###)
-    const headMatch = line.match(/^\s*(#{1,4})\s+(.+)$/);
+    const headMatch = line.match(/^\s*(#{1,4})\s+(.*)$/);
     if (headMatch) {
-      blocks.push(
-        <div key={`b-${bIdx++}`} className="channel-rt-heading">
-          {renderInline(headMatch[2].trim(), opts, `h${bIdx}`)}
-        </div>
-      );
+      const hText = headMatch[2].trim();
+      if (hText) {
+        blocks.push(
+          <div key={`b-${bIdx++}`} className="channel-rt-heading">
+            {renderInline(hText, opts, `h${bIdx}`)}
+          </div>
+        );
+      }
       i += 1;
       continue;
     }
@@ -348,7 +350,7 @@ export const BoardRichText: React.FC<BoardRichTextProps> = React.memo(({
       continue;
     }
 
-    // Regular paragraph (consume consecutive non-special lines)
+    // Regular paragraph (consume consecutive non-special lines; always guarantee progress!)
     const pLines: string[] = [];
     while (
       i < lines.length &&
@@ -359,6 +361,10 @@ export const BoardRichText: React.FC<BoardRichTextProps> = React.memo(({
       !/^\s*[-*•]\s+/.test(lines[i]) &&
       !/^\s*\d+[.)]\s+/.test(lines[i])
     ) {
+      pLines.push(lines[i]);
+      i += 1;
+    }
+    if (pLines.length === 0) {
       pLines.push(lines[i]);
       i += 1;
     }

@@ -175,7 +175,14 @@ def create_app(
                 return FileResponse(str(candidate))
             index_file = static_root / "index.html"
             if index_file.is_file():
-                return FileResponse(str(index_file), headers={"Cache-Control": "no-cache"})
+                return FileResponse(
+                    str(index_file),
+                    headers={
+                        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                        "Pragma": "no-cache",
+                        "Expires": "0",
+                    },
+                )
             raise HTTPException(status_code=404, detail="Frontend build missing.")
 
     return app
