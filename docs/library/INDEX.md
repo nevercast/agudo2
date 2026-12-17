@@ -41,7 +41,7 @@
 - Tier-3 Stage 3.2 CMA-ES Merge: `runs/t3_cmaes_stage32/` (`search_summary.json`, `bundles/cand_rank{1_g0_i11,2_g6_i6,3_g6_i9}`, `eval_gauntlet_s32_r{1,2}_full.json`, `eval_s32_multimode_300s.json`, `eval_s32_h2h_vs_1p5b.json`, `eval_s32_r{1,2}_nexto_handicap.json`, `eval_s2_*_1v2_nexto.json`).
 - Legacy 6-Anchor Ledger: `runs/gauntlet_6anchor_ledger/ledger.sqlite` (8 tournaments).
 - Tier-2 Checkpoints & Evals: `runs/tier2_ablations/checkpoints/` (`t2_27_ctrl`, `t2_27_inoc`, `gs_inoc_contrast`, `t2_contrast_burnin_300m`, `gen5_18b`, `gen5_19b`, `gen5_20b`) + `eval_*`, `tactical_behavior_traces_17b3_to_20b.json`.
-- RLBot v5 Bots, Replays & Videos: `rlbot_bots/` (`agudo2_gen5/`, `agudo2_t2_21c_exp/`, `agudo_pico/`, `nexto_v5/`), `runs/rlbot_replays/` (`allstar_50g/`, `chronos_3v3_orange_obs/`, `nexto_nullifier/`), and `runs/rlbot_videos/`.
+- RLBot v5 Bots, Replays & Videos: `rlbot_bots/` (`agudo2_gen5/`, `agudo2_t2_21c_exp/`, `agudo_pico/`, `nexto_v5/`), `runs/rlbot_replays/` (`allstar_50g/`, `chronos_3v3_orange_obs/`, `nexto_nullifier/`, `ripple_50g/`, `ripple_2v2_orange_obs/`), and `runs/rlbot_videos/`.
 - Candidate Blends: `interp/outputs/candidates/` (`soup_19b_20b_50`, `soup_19b_20b_75`, `soup_19b_20b_25`, `soup_18b_19b_50`, `soup_18b_19b_20b`, `gen5_19b_plus_u3_orth_50`).
 - Manifold Merge Campaign: `interp/outputs/merge_search_results/` (`bundles/` 9 candidates, `evals/stage{2,3}_*.json`, `summaries/run{1..4}_*.json`).
 - Interpretability Outputs: `interp/outputs/` (`initial_findings.json`, `concept_probes.json`, `followup_findings.json`, `gram_schmidt_findings.json`, `gs_inoc_verification.json`, `gs_inoc_3v3_pre.json`, `mode_opponent_rotation.json`, plots `01_*.png`–`10_*.png`).
