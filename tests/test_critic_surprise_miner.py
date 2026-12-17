@@ -225,3 +225,42 @@ def test_collect_critic_surprise_rocketsim_2v2_smoke(tmp_path: Path) -> None:
     # All mined snapshots must have 2v2 players
     for c in cands:
         assert c.snapshot.num_blue == 2 and c.snapshot.num_orange == 2
+
+
+def test_collect_critic_surprise_rocketsim_uneven_1v2_smoke(tmp_path: Path) -> None:
+    mcfg = ModelConfig(d_model=64, n_heads=2, n_layers=1, ffn_dim=128, critic_type="hl_gauss", use_bf16=False)
+    model = ActorCriticEntityTx(mcfg)
+    with torch.no_grad():
+        torch.manual_seed(99)
+        for p in model.critic_head.parameters():
+            p.normal_(0.0, 0.25)
+
+    bundle_a = tmp_path / "agent_a"
+    bundle_b = tmp_path / "agent_b"
+    save_checkpoint_bundle(bundle_a, model=model, step=100, iteration=1, run_name="test_a")
+    save_checkpoint_bundle(bundle_b, model=model, step=100, iteration=1, run_name="test_b")
+
+    ctx = BatchedEvalContext(repo_root=REPO_ROOT, device="cpu", sim_threads=2, use_bf16=False)
+    cfg = CriticSurpriseConfig(
+        team_size=1,
+        orange_team_size=2,
+        num_arenas=2,
+        regulation_seconds=4.0,
+        min_drop=0.01,
+        min_pre_v=-1.0,
+        rewind_s=0.8,
+        nms_s=0.5,
+        pair_mirror=True,
+        pair_team_swap=True,  # Must auto-suppress for 1v2 so num_blue==1, num_orange==2
+    )
+    cands, frames = collect_critic_surprise_candidates(
+        ctx,
+        actor_bundle=bundle_a,
+        critic_bundle=bundle_a,
+        opp_spec=str(bundle_b),
+        cfg=cfg,
+    )
+    assert frames == 2 * int(round(4.0 * 15.0))
+    bank, _ = select_and_expand_blunders(cands, cfg, frames_scanned=frames)
+    for snap in bank:
+        assert snap.num_blue == 1 and snap.num_orange == 2

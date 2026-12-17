@@ -41,6 +41,13 @@ def parse_args() -> argparse.Namespace:
         help="Opponent specs (galactus, nexto, chronos, or bundle path)",
     )
     p.add_argument("--team-size", type=int, default=2, choices=[1, 2, 3])
+    p.add_argument(
+        "--orange-team-size",
+        type=int,
+        default=None,
+        choices=[1, 2, 3],
+        help="Opponent team size (defaults to --team-size; set e.g. 2 or 3 for 1v2/1v3/2v3)",
+    )
     p.add_argument("--num-arenas", type=int, default=16)
     p.add_argument("--regulation-seconds", type=float, default=180.0)
     p.add_argument("--sim-threads", type=int, default=8)
@@ -68,8 +75,10 @@ def main() -> None:
         sim_threads=args.sim_threads,
         nexto_hardcoded_kickoffs=True,
     )
+    ots = int(args.orange_team_size) if args.orange_team_size is not None else int(args.team_size)
     cfg = CriticSurpriseConfig(
         team_size=args.team_size,
+        orange_team_size=ots,
         num_arenas=args.num_arenas,
         regulation_seconds=args.regulation_seconds,
         base_seed=args.base_seed,
@@ -98,7 +107,7 @@ def main() -> None:
         all_cands.extend(cands)
         total_frames += frames
         print(
-            f"[MINE] {args.team_size}v{args.team_size} vs {opp}: {len(cands)} blunders from {frames:,} frames",
+            f"[MINE] {args.team_size}v{ots} vs {opp}: {len(cands)} blunders from {frames:,} frames",
             flush=True,
         )
 
@@ -109,6 +118,7 @@ def main() -> None:
         "critic": str(args.critic),
         "opponents": list(args.opponents),
         "team_size": int(args.team_size),
+        "orange_team_size": ots,
         "rewind_s": float(args.rewind_s),
         "stats": asdict(stats),
     }

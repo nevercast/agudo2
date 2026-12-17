@@ -695,6 +695,7 @@ class AsyncPPORunner:
         if bucket_lists is not None:
             self.sfl_manager = SFLCurriculumManager(
                 group_team_sizes=self.group_team_sizes,
+                group_orange_team_sizes=self.group_orange_team_sizes,
                 group_bucket_paths=bucket_lists,
                 group_bucket_weights=cfg.curriculum.sfl_bucket_weights,
                 max_drill_fraction=cfg.curriculum.sfl_max_drill_fraction,

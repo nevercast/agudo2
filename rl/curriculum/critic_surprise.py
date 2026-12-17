@@ -52,6 +52,7 @@ class CriticSurpriseConfig:
     """Configuration for live RocketSim critic-surprise blunder mining."""
 
     team_size: int = 2
+    orange_team_size: int | None = None
     num_arenas: int = 16
     regulation_seconds: float = 180.0
     tick_skip: int = 8
@@ -234,7 +235,13 @@ def _mine_segment_blunders(
             continue
         taken.append(t_err)
         spawn_idx = max(0, t_err - k_rewind)
-        snap = frames[spawn_idx].snapshot
+        raw_snap = frames[spawn_idx].snapshot
+        eff_ots = int(cfg.orange_team_size) if cfg.orange_team_size is not None else int(cfg.team_size)
+        snap = (
+            swap_snapshot_teams(raw_snap)
+            if (not agudo_is_blue and int(cfg.team_size) != eff_ots)
+            else raw_snap
+        )
         cat = classify_blunder_category(
             frames,
             spawn_idx=spawn_idx,
@@ -294,7 +301,8 @@ def collect_critic_surprise_candidates(
     Returns `(candidates, total_frames_scanned)`.
     """
     ts = int(cfg.team_size)
-    p_per_arena = 2 * ts
+    ots = int(cfg.orange_team_size) if cfg.orange_team_size is not None else ts
+    p_per_arena = ts + ots
     n_pairs = max(1, (int(cfg.num_arenas) + 1) // 2)
     t_skip = max(1, int(cfg.tick_skip))
     hz = 120.0 / float(t_skip)
@@ -319,9 +327,8 @@ def collect_critic_surprise_candidates(
         opp_model.eval()
 
     t_per_grp = max(1, min(n_pairs, max(1, ctx.sim_threads // 2)))
-    sim_kwargs: dict[str, Any] = {
+    base_sim_kwargs: dict[str, Any] = {
         "num_arenas": n_pairs,
-        "team_size": ts,
         "base_seed": int(cfg.base_seed),
         "num_threads": t_per_grp,
         "tick_skip": t_skip,
@@ -332,28 +339,39 @@ def collect_critic_surprise_candidates(
         "pin_memory": ctx.device.type == "cuda",
         "use_direct_controls": True,
     }
-    grp0, buf0 = make_sim_group(**sim_kwargs)
-    grp1, buf1 = make_sim_group(**sim_kwargs)
+    # grp0: Agudo = Blue (ts) vs Opponent = Orange (ots)
+    # grp1: Opponent = Blue (ots) vs Agudo = Orange (ts)
+    grp0, buf0 = make_sim_group(team_size=ts, orange_team_size=ots, **base_sim_kwargs)
+    grp1, buf1 = make_sim_group(team_size=ots, orange_team_size=ts, **base_sim_kwargs)
 
     candidates: list[BlunderCandidate] = []
     frames_scanned = 0
-    src_name = source_label or f"{Path(str(actor_bundle)).name}_vs_{opp_key}_{ts}v{ts}"
+    src_name = source_label or f"{Path(str(actor_bundle)).name}_vs_{opp_key}_{ts}v{ots}"
 
     try:
         grp0.reset_all()
         grp1.reset_all()
 
-        blue_idx = torch.tensor(
+        agudo_idx_0 = torch.tensor(
             [a * p_per_arena + lp for a in range(n_pairs) for lp in range(ts)],
             dtype=torch.long,
         )
-        orange_idx = torch.tensor(
+        agudo_idx_1 = torch.tensor(
+            [a * p_per_arena + lp for a in range(n_pairs) for lp in range(ots, p_per_arena)],
+            dtype=torch.long,
+        )
+        opp_idx_0 = torch.tensor(
             [a * p_per_arena + lp for a in range(n_pairs) for lp in range(ts, p_per_arena)],
             dtype=torch.long,
         )
-        n_half = blue_idx.numel()
+        opp_idx_1 = torch.tensor(
+            [a * p_per_arena + lp for a in range(n_pairs) for lp in range(ots)],
+            dtype=torch.long,
+        )
+        n_ag_half = agudo_idx_0.numel()
+        n_op_half = opp_idx_0.numel()
         opp_lps_0 = [lp for _a in range(n_pairs) for lp in range(ts, p_per_arena)]
-        opp_lps_1 = [lp for _a in range(n_pairs) for lp in range(ts)]
+        opp_lps_1 = [lp for _a in range(n_pairs) for lp in range(ots)]
         opp_lps_all = opp_lps_0 + opp_lps_1
 
         segs0: list[list[_FrameRecord]] = [[] for _ in range(n_pairs)]
@@ -381,9 +399,9 @@ def collect_critic_surprise_candidates(
                 seg.clear()
 
         for step_i in range(reg_steps):
-            ent_a = torch.cat([buf0.entities[blue_idx], buf1.entities[orange_idx]], dim=0)
-            em_a = torch.cat([buf0.entity_mask[blue_idx], buf1.entity_mask[orange_idx]], dim=0)
-            am_a = torch.cat([buf0.action_mask[blue_idx], buf1.action_mask[orange_idx]], dim=0)
+            ent_a = torch.cat([buf0.entities[agudo_idx_0], buf1.entities[agudo_idx_1]], dim=0)
+            em_a = torch.cat([buf0.entity_mask[agudo_idx_0], buf1.entity_mask[agudo_idx_1]], dim=0)
+            am_a = torch.cat([buf0.action_mask[agudo_idx_0], buf1.action_mask[agudo_idx_1]], dim=0)
 
             # Capture arena states & snapshots BEFORE sim_group async step
             st0 = [grp0.get_arena_state(a) for a in range(n_pairs)]
@@ -401,25 +419,25 @@ def collect_critic_surprise_candidates(
                     use_bf16=ctx.use_bf16,
                     temperature=float(cfg.action_temp),
                 )
-                buf0.controls[blue_idx] = ctrls_a[:n_half]
-                buf1.controls[orange_idx] = ctrls_a[n_half:]
+                buf0.controls[agudo_idx_0] = ctrls_a[:n_ag_half]
+                buf1.controls[agudo_idx_1] = ctrls_a[n_ag_half:]
 
                 assert opp_bot is not None
-                opp_states = [s for s in st0 for _ in range(ts)] + [s for s in st1 for _ in range(ts)]
-                opp_am = torch.cat([buf0.action_mask[orange_idx], buf1.action_mask[blue_idx]], dim=0)
+                opp_states = [s for s in st0 for _ in range(ots)] + [s for s in st1 for _ in range(ots)]
+                opp_am = torch.cat([buf0.action_mask[opp_idx_0], buf1.action_mask[opp_idx_1]], dim=0)
                 _, ctrls_b_np = opp_bot.act_batch_controls(
                     opp_states, opp_lps_all, opp_am, need_action90=False
                 )
                 ctrls_b = torch.from_numpy(np.ascontiguousarray(ctrls_b_np, dtype=np.float32))
-                buf0.controls[orange_idx] = ctrls_b[:n_half]
-                buf1.controls[blue_idx] = ctrls_b[n_half:]
+                buf0.controls[opp_idx_0] = ctrls_b[:n_op_half]
+                buf1.controls[opp_idx_1] = ctrls_b[n_op_half:]
 
                 grp0.step_first_half_async()
                 grp1.step_first_half_async()
             else:
-                ent_b = torch.cat([buf0.entities[orange_idx], buf1.entities[blue_idx]], dim=0)
-                em_b = torch.cat([buf0.entity_mask[orange_idx], buf1.entity_mask[blue_idx]], dim=0)
-                am_b = torch.cat([buf0.action_mask[orange_idx], buf1.action_mask[blue_idx]], dim=0)
+                ent_b = torch.cat([buf0.entities[opp_idx_0], buf1.entities[opp_idx_1]], dim=0)
+                em_b = torch.cat([buf0.entity_mask[opp_idx_0], buf1.entity_mask[opp_idx_1]], dim=0)
+                am_b = torch.cat([buf0.action_mask[opp_idx_0], buf1.action_mask[opp_idx_1]], dim=0)
                 grp0.step_first_half_async()
                 grp1.step_first_half_async()
                 ctrls_a = _entity_tx_act_batch(
@@ -441,10 +459,10 @@ def collect_critic_surprise_candidates(
                     use_bf16=ctx.use_bf16,
                     temperature=float(cfg.opp_temp),
                 )
-                buf0.controls[blue_idx] = ctrls_a[:n_half]
-                buf1.controls[orange_idx] = ctrls_a[n_half:]
-                buf0.controls[orange_idx] = ctrls_b[:n_half]
-                buf1.controls[blue_idx] = ctrls_b[n_half:]
+                buf0.controls[agudo_idx_0] = ctrls_a[:n_ag_half]
+                buf1.controls[agudo_idx_1] = ctrls_a[n_ag_half:]
+                buf0.controls[opp_idx_0] = ctrls_b[:n_op_half]
+                buf1.controls[opp_idx_1] = ctrls_b[n_op_half:]
 
             # Score Agudo states with live HL-Gauss critic while sim_group steps in C++
             v_all = _batch_critic_v_sparse(
@@ -576,13 +594,16 @@ def select_and_expand_blunders(
         cat_counts[item.category] = cat_counts.get(item.category, 0) + 1
         selected.append(item)
 
+    eff_ots = int(cfg.orange_team_size) if cfg.orange_team_size is not None else int(cfg.team_size)
+    allow_team_swap = bool(cfg.pair_team_swap and int(cfg.team_size) == eff_ots)
+
     bank: list[ArenaSnapshot] = []
     for item in selected:
         base = item.snapshot
         bank.append(base)
         if cfg.pair_mirror:
             bank.append(mirror_snapshot(base))
-        if cfg.pair_team_swap:
+        if allow_team_swap:
             sw = swap_snapshot_teams(base)
             bank.append(sw)
             if cfg.pair_mirror:

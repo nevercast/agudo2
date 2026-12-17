@@ -179,6 +179,7 @@ class SFLCurriculumManager:
         self,
         *,
         group_team_sizes: list[int],
+        group_orange_team_sizes: list[int] | None = None,
         group_bucket_paths: list[list[str]],
         group_bucket_weights: list[list[float]] | None = None,
         max_drill_fraction: float = 0.18,
@@ -198,6 +199,15 @@ class SFLCurriculumManager:
         max_ball_z: float | None = None,
     ) -> None:
         self.group_team_sizes = [int(ts) for ts in group_team_sizes]
+        if group_orange_team_sizes is not None:
+            if len(group_orange_team_sizes) != len(self.group_team_sizes):
+                raise ValueError(
+                    f"group_orange_team_sizes length ({len(group_orange_team_sizes)}) != "
+                    f"group_team_sizes ({len(self.group_team_sizes)})"
+                )
+            self.group_orange_team_sizes = [int(ots) for ots in group_orange_team_sizes]
+        else:
+            self.group_orange_team_sizes = list(self.group_team_sizes)
         self.num_groups = len(self.group_team_sizes)
         self.max_drill_fraction = max(0.0, min(1.0, float(max_drill_fraction)))
         self.candidates_per_mode = max(4, int(candidates_per_mode))
@@ -224,6 +234,7 @@ class SFLCurriculumManager:
         self.group_weights: list[np.ndarray] = []
         for g, paths in enumerate(group_bucket_paths):
             ts = self.group_team_sizes[g]
+            ots = self.group_orange_team_sizes[g]
             buckets: list[BucketSpec] = []
             for p_str in paths:
                 p = Path(p_str)
@@ -235,10 +246,10 @@ class SFLCurriculumManager:
                     snaps = [s for s in snaps if snapshot_summary(s)["ball_pos"][2] <= z_cap]
                 valid = [
                     s for s in snaps
-                    if int(s.num_blue) == ts and int(s.num_orange) == ts
+                    if int(s.num_blue) == ts and int(s.num_orange) == ots
                 ]
                 if not valid:
-                    raise ValueError(f"SFL bucket {p} has 0 snapshots matching {ts}v{ts}")
+                    raise ValueError(f"SFL bucket {p} has 0 snapshots matching {ts}v{ots}")
                 bname = str(meta.get("bucket") or p.stem)
                 is_drill = bool(
                     meta.get("is_drill")
@@ -323,20 +334,23 @@ class SFLCurriculumManager:
         control Orange (`team 1`) when provided (falling back to Main mirror self-play if None).
         """
         ts = self.group_team_sizes[group_idx]
+        ots = self.group_orange_team_sizes[group_idx]
         cands, cand_buckets = self._sample_stratified_candidates(group_idx)
         m = len(cands)
         r_per = self.rollouts_per_candidate
-        p_per_arena = 2 * ts
+        p_per_arena = ts + ots
         is_factored = bool(actor_model.is_factored)
 
         # Pick wave arena count as an exact multiple of `r_per` for maximum GPU batch efficiency
-        max_arenas_mode = 256 if ts == 1 else (128 if ts == 2 else 96)
+        max_team = max(ts, ots)
+        max_arenas_mode = 256 if max_team == 1 else (128 if max_team == 2 else 96)
         cands_per_wave = max(1, min(m, max_arenas_mode // r_per))
         n_arenas = cands_per_wave * r_per
 
         grp, buf = make_sim_group(
             num_arenas=n_arenas,
             team_size=ts,
+            orange_team_size=ots,
             base_seed=int(self.rng.integers(1, 2**30)),
             num_threads=max(1, int(probe_threads)),
             tick_skip=self.tick_skip,
@@ -470,7 +484,7 @@ class SFLCurriculumManager:
         scores = [compute_zero_sum_learnability(outs) for outs in outcomes_by_cand]
         scored_counts = [len(outs) for outs in outcomes_by_cand]
         stats = {
-            "mode": f"{ts}v{ts}",
+            "mode": f"{ts}v{ots}",
             "episodes": int(episodes_done),
             "zoo_probed": bool(using_zoo_opp),
             "num_probe_opponents": int(len(opps)),
