@@ -369,3 +369,66 @@ def build_sprint_task_catalog(
         key_slices=tuple(key_slices),
         partition=partition,
     )
+
+
+def _bundle_record_from_dir(label: str, bundle_dir: str | Path) -> CheckpointRecord:
+    from pathlib import Path
+    import json
+
+    b_dir = Path(bundle_dir).resolve()
+    meta_p = b_dir / "meta.json"
+    weights_p = b_dir / "weights.pt"
+    if not weights_p.is_file():
+        raise FileNotFoundError(f"Checkpoint bundle {label!r} missing weights.pt at {b_dir}")
+    raw_meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
+    return CheckpointRecord(
+        name=label,
+        path=b_dir,
+        run_name=str(raw_meta.get("run_name", label)),
+        step=int(raw_meta.get("step", 0)),
+        cumulative_step=int(raw_meta.get("step", 0)),
+        iteration=int(raw_meta.get("iteration", 0)),
+        action_schema=str(raw_meta.get("action_schema", "DefaultAction90V2")),
+        obs_schema=str(raw_meta.get("obs_schema", "")),
+        policy_hash=str(raw_meta.get("policy_hash", "")),
+        parent_policy_hash=raw_meta.get("parent_policy_hash"),
+        parent_name=None,
+        category="custom_bundle",
+        model_config=dict(raw_meta.get("model_config", {})),
+    )
+
+
+def build_bundle_task_catalog(
+    base_bundle: str | Path,
+    task_bundles: Sequence[tuple[str, str | Path]],
+    *,
+    base_label: str = "base",
+    partition_preset: str = "10block",
+) -> TaskVectorCatalog:
+    """Build a Ripple-excluded `TaskVectorCatalog` directly from explicit bundle paths."""
+    if not task_bundles:
+        raise ValueError("task_bundles must be non-empty")
+    for text in (base_label, str(base_bundle), *[t for pair in task_bundles for t in (pair[0], str(pair[1]))]):
+        if "ripple" in str(text).lower():
+            raise ValueError(f"Ripple reference strictly excluded from merge catalog: {text!r}")
+
+    base_rec = _bundle_record_from_dir(base_label, base_bundle)
+    task_recs = [_bundle_record_from_dir(lbl, p) for lbl, p in task_bundles]
+    all_recs = [base_rec, *task_recs]
+    shared_keys, _ = extract_shared_keys(all_recs, prefixes=("actor_trunk.", "actor_head."))
+    param_mat, key_slices = load_parameter_matrix(all_recs, shared_keys, dtype=np.dtype(np.float64))
+
+    base_vec = param_mat[0].copy()
+    task_names = tuple(r.name for r in task_recs)
+    task_vecs = np.stack([param_mat[i + 1] - base_vec for i in range(len(task_recs))], axis=0)
+    partition = partition_actor_keys(key_slices, preset=partition_preset)
+    return TaskVectorCatalog(
+        base_name=base_label,
+        base_path=base_rec.path,
+        base_vector=base_vec,
+        task_names=task_names,
+        task_vectors=task_vecs,
+        shared_keys=tuple(shared_keys),
+        key_slices=tuple(key_slices),
+        partition=partition,
+    )

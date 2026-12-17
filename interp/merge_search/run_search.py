@@ -14,7 +14,11 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
-from interp.merge_search.blocks import TaskVectorCatalog, build_sprint_task_catalog
+from interp.merge_search.blocks import (
+    TaskVectorCatalog,
+    build_bundle_task_catalog,
+    build_sprint_task_catalog,
+)
 from interp.merge_search.cma_es import CMAES
 from interp.merge_search.evaluator import (
     DEFAULT_STAGE1A_SPECS,
@@ -142,14 +146,22 @@ def _init_eval_worker(cfg: dict[str, Any]) -> None:
     import torch
 
     torch.set_num_threads(1)
-    catalog = build_sprint_task_catalog(
-        cfg["repo_root"],
-        base_name=cfg["base_name"],
-        anchor_names=tuple(cfg["anchor_names"]),
-        include_u3_noripple=bool(cfg["include_u3_noripple"]),
-        extra_leaf_pairs=tuple(tuple(x) for x in cfg["extra_leaf_pairs"]),
-        partition_preset=cfg["partition_preset"],
-    )
+    if cfg.get("bundle_task_catalog"):
+        catalog = build_bundle_task_catalog(
+            cfg["base_bundle"],
+            [(str(x[0]), str(x[1])) for x in cfg["bundle_task_bundles"]],
+            base_label=str(cfg.get("base_name", "base")),
+            partition_preset=cfg["partition_preset"],
+        )
+    else:
+        catalog = build_sprint_task_catalog(
+            cfg["repo_root"],
+            base_name=cfg["base_name"],
+            anchor_names=tuple(cfg["anchor_names"]),
+            include_u3_noripple=bool(cfg["include_u3_noripple"]),
+            extra_leaf_pairs=tuple(tuple(x) for x in cfg["extra_leaf_pairs"]),
+            partition_preset=cfg["partition_preset"],
+        )
     space = MergeSearchSpace(
         recipe_kind=cfg["recipe_kind"],
         num_blocks=catalog.partition.num_blocks,
@@ -600,6 +612,9 @@ def main() -> None:
     parser.add_argument("--partition", default="5group", choices=("5group", "10block"))
     parser.add_argument("--warm-start", default="soup_19b_20b_50", choices=sorted(WARM_START_PRESETS))
     parser.add_argument("--warm-start-recipe", default=None, help="Optional merge_recipe.json to lift as CMA-ES mean0")
+    parser.add_argument("--base-bundle", default=None, help="Optional explicit base checkpoint bundle dir")
+    parser.add_argument("--task-bundles", nargs="*", default=None, help="Optional label=path list of explicit task bundles")
+    parser.add_argument("--warm-start-weights", nargs="*", default=None, help="Optional label=weight uniform warm-start weights")
     parser.add_argument("--top-k-save", type=int, default=3, help="Number of top candidates to materialize")
     parser.add_argument("--generations", type=int, default=16)
     parser.add_argument("--pop-size", type=int, default=12)
@@ -626,12 +641,29 @@ def main() -> None:
         )
 
     anchor_names = ("gen5_18b", "gen5_19b", "gen5_20b")
-    catalog = build_sprint_task_catalog(
-        args.repo_root,
-        anchor_names=anchor_names,
-        partition_preset=args.partition,
-        extra_leaf_pairs=extra_leaves,
-    )
+    custom_task_pairs: list[tuple[str, str]] = []
+    if args.base_bundle or args.task_bundles:
+        if not (args.base_bundle and args.task_bundles):
+            parser.error("Provide both --base-bundle and --task-bundles together.")
+        for spec in args.task_bundles:
+            if "=" not in spec:
+                parser.error(f"Expected label=path in --task-bundles, got {spec!r}")
+            lbl, path = spec.split("=", 1)
+            custom_task_pairs.append((lbl.strip(), path.strip()))
+        catalog = build_bundle_task_catalog(
+            args.base_bundle,
+            custom_task_pairs,
+            base_label=Path(args.base_bundle).name or "base",
+            partition_preset=args.partition,
+        )
+    else:
+        catalog = build_sprint_task_catalog(
+            args.repo_root,
+            anchor_names=anchor_names,
+            partition_preset=args.partition,
+            extra_leaf_pairs=extra_leaves,
+        )
+
     warm_genome: np.ndarray | None = None
     if args.warm_start_recipe:
         tmp_space = MergeSearchSpace(
@@ -646,6 +678,24 @@ def main() -> None:
             init_dare_p=args.init_dare_p,
             init_trim_keep=args.init_trim_keep,
         )
+    elif args.warm_start_weights:
+        tmp_space = MergeSearchSpace(
+            recipe_kind=args.recipe,
+            num_blocks=catalog.partition.num_blocks,
+            num_tasks=catalog.num_tasks,
+        )
+        w_map: dict[str, float] = {}
+        for item in args.warm_start_weights:
+            if "=" not in item:
+                parser.error(f"Expected label=weight in --warm-start-weights, got {item!r}")
+            lbl, val = item.split("=", 1)
+            w_map[lbl.strip()] = float(val)
+        init_w = np.array([w_map.get(nm, 0.0) for nm in catalog.task_names], dtype=np.float64)
+        warm_genome = tmp_space.encode_uniform_soup(
+            init_w,
+            dare_drop_rates=np.full(catalog.num_tasks, float(args.init_dare_p), dtype=np.float64),
+            trim_keep_frac=float(args.init_trim_keep),
+        )
     stage1a_specs = (
         EvalStageSpec("1v1_galactus", "galactus", team_size=1, seed_pairs=args.stage1a_pairs, regulation_seconds=float(args.stage1a_seconds), base_seed=911000),
         EvalStageSpec("1v1_chronos", "chronos", team_size=1, seed_pairs=args.stage1a_pairs, regulation_seconds=float(args.stage1a_seconds), base_seed=912000),
@@ -654,6 +704,26 @@ def main() -> None:
         EvalStageSpec("2v2_galactus", "galactus", team_size=2, seed_pairs=args.stage1b_pairs, regulation_seconds=float(args.stage1b_seconds), base_seed=921000),
         EvalStageSpec("2v2_chronos", "chronos", team_size=2, seed_pairs=args.stage1b_pairs, regulation_seconds=float(args.stage1b_seconds), base_seed=922000),
     )
+
+    worker_cfg: dict[str, Any] = {
+        "repo_root": args.repo_root,
+        "base_name": catalog.base_name,
+        "anchor_names": list(anchor_names),
+        "include_u3_noripple": True,
+        "extra_leaf_pairs": [list(x) for x in extra_leaves],
+        "device": args.device,
+        "sim_threads": int(args.sim_threads),
+        "gate_min_chronos_wr": 0.25,
+        "gate_min_gal_gd": -12.0,
+    }
+    if custom_task_pairs:
+        worker_cfg.update(
+            {
+                "bundle_task_catalog": True,
+                "base_bundle": str(Path(args.base_bundle).resolve()),
+                "bundle_task_bundles": [[lbl, str(Path(p).resolve())] for lbl, p in custom_task_pairs],
+            }
+        )
 
     if int(args.workers) > 1:
         summary = run_cmaes_manifold_search(
@@ -668,17 +738,7 @@ def main() -> None:
             init_trim_keep=args.init_trim_keep,
             seed=args.seed,
             num_workers=int(args.workers),
-            worker_catalog_cfg={
-                "repo_root": args.repo_root,
-                "base_name": catalog.base_name,
-                "anchor_names": list(anchor_names),
-                "include_u3_noripple": True,
-                "extra_leaf_pairs": [list(x) for x in extra_leaves],
-                "device": args.device,
-                "sim_threads": int(args.sim_threads),
-                "gate_min_chronos_wr": 0.25,
-                "gate_min_gal_gd": -12.0,
-            },
+            worker_catalog_cfg=worker_cfg,
             stage1a_specs=stage1a_specs,
             stage1b_specs=stage1b_specs,
             output_dir=args.output_dir,

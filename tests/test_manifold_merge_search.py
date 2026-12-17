@@ -23,6 +23,7 @@ from interp.merge_search import (
     TaskVectorCatalog,
     apply_actor_vector_to_model,
     assert_no_ripple_keys,
+    build_bundle_task_catalog,
     build_ripple_free_subspace_vectors,
     compute_manifold_fitness,
     dare_sparsify_vector,
@@ -507,5 +508,26 @@ def test_lift_5group_recipe_to_10block_exact_parity(tmp_path: Path) -> None:
     g10 = lift_recipe_to_search_space(recipe_p, cat10, sp10)
     vec10 = synthesize_actor_vector(cat10, sp10, g10)
     assert float(np.max(np.abs(vec5 - vec10))) < 1e-12
+
+
+def test_build_bundle_task_catalog_and_ripple_guard(tmp_path: Path) -> None:
+    r_base = _make_bundle(tmp_path / "base_b", seed=51, step=100, run_name="base_b")
+    r_a = _make_bundle(tmp_path / "t3_15b", seed=52, step=200, run_name="t3_15b")
+    r_b = _make_bundle(tmp_path / "t3_20b", seed=53, step=300, run_name="t3_20b")
+
+    with pytest.raises(ValueError, match="Ripple"):
+        build_bundle_task_catalog(r_base.path, [("bad_ripple_cand", r_a.path)])
+
+    cat = build_bundle_task_catalog(
+        r_base.path,
+        [("t3_15b", r_a.path), ("t3_20b", r_b.path)],
+        partition_preset="10block",
+    )
+    assert cat.task_names == ("t3_15b", "t3_20b")
+    assert cat.task_vectors.shape == (2, cat.total_dim)
+    sp = MergeSearchSpace("block_linear_soup", num_blocks=cat.partition.num_blocks, num_tasks=2)
+    g = sp.encode_uniform_soup(np.array([0.5, 0.5], dtype=np.float64))
+    vec = synthesize_actor_vector(cat, sp, g)
+    assert vec.shape == (cat.total_dim,)
 
 
