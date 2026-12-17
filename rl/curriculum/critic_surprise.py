@@ -1,18 +1,22 @@
-"""Critic-surprise pre-blunder failure miner (1-2s lead-time drills for PPO).
+"""Critic-surprise v2 pre-blunder & breakthrough miner (1-2s lead-time drills for PPO).
 
 Records live vectorized RocketSim matches (e.g. Agudo vs GalactusV2 / Nexto) and uses
-a trained zero-sum / HL-Gauss critic V_sparse(s) to detect sharp value drops:
+a trained zero-sum / HL-Gauss critic V_sparse(s) to detect both sharp negative drops
+(blunders) and symmetric positive breakthroughs (`surprise_up`):
     surprise_drop = V_agudo(s_{t - lead}) - V_agudo(s_t)
-where the position was still playable prior to the mistake (V_pre >= min_pre_v).
+    surprise_up   = V_agudo(s_t) - V_agudo(s_{t - lead})
 
-Each detected blunder is rewound by `rewind_s` (1.0-2.0s prior) so the resulting
-ArenaSnapshot gives the policy actionable runway to act before the mistake,
-tagged into actionable tactical buckets:
+Each detected event is rewound by `rewind_s` (1.0-2.0s prior) so the resulting
+ArenaSnapshot gives the policy actionable runway to act, tagged into tactical buckets:
   - `ko_beat`: lost or scuffed early kickoff (<= 3.5s after kickoff)
   - `slow_roller`: low, slow (<65 kph) ball in defending half / goal-line danger
-  - `aerial_beat`: high airborne ball (>= 350 uu) where opponent wins / threatens
+  - `own_backboard_aerial`: airborne ball (>= 500 uu) near own goal / backboard
+  - `ceiling_high_aerial`: very high aerial / ceiling plays (ball_z >= 900 uu)
+  - `aerial_beat`: remaining mid-field aerial challenges (ball_z >= 350 uu)
   - `demo_5s`: Agudo player gets demolished right around the critic drop
+  - `offensive_whiff`: high-value attacking-half breakdown (V_pre >= 0.45) without opp goal
   - `general_blunder`: other sharp negative value swings (e.g., missed clears/shots)
+  - `surprise_up`: symmetric positive critic surprise (unexpected winning breakthroughs/goals)
 """
 from __future__ import annotations
 
@@ -42,9 +46,13 @@ UU_PER_SEC_TO_KPH = 0.036
 BLUNDER_CATEGORIES: tuple[str, ...] = (
     "ko_beat",
     "slow_roller",
+    "own_backboard_aerial",
+    "ceiling_high_aerial",
     "aerial_beat",
     "demo_5s",
+    "offensive_whiff",
     "general_blunder",
+    "surprise_up",
 )
 
 
@@ -75,7 +83,16 @@ class CriticSurpriseConfig:
     slow_ball_max_z: float = 230.0
     slow_ball_max_kph: float = 65.0
     slow_ball_max_own_goal_dist: float = 4200.0
+    own_backboard_min_z: float = 500.0
+    own_backboard_max_goal_dist2d: float = 2200.0
+    own_backboard_max_endwall_dist: float = 1300.0
+    ceiling_aerial_min_z: float = 900.0
     aerial_min_z: float = 350.0
+    offensive_whiff_min_pre_v: float = 0.45
+
+    # Symmetric positive surprise (`surprise_up`)
+    include_surprise_up: bool = True
+    max_up_pre_v: float | None = None  # Defaults to -min_pre_v when None
 
     # Output caps & symmetry
     max_unique_states: int = 2000
@@ -99,6 +116,7 @@ class BlunderCandidate:
     team_size: int
     blunder_step: int
     spawn_step: int
+    direction: str = "down"
 
 
 @dataclass
@@ -168,8 +186,15 @@ def classify_blunder_category(
     agudo_is_blue: bool,
     cfg: CriticSurpriseConfig,
     hz: float,
+    pre_idx: int | None = None,
+    pre_v: float | None = None,
+    is_surprise_up: bool = False,
+    opponent_scored_at_end: bool = False,
 ) -> str:
-    """Classify a detected critic-drop window into an actionable Rocket League blunder type."""
+    """Classify a detected critic-surprise window into an actionable Rocket League bucket."""
+    if is_surprise_up:
+        return "surprise_up"
+
     hi = min(len(frames) - 1, blunder_idx + max(1, int(round(0.75 * hz))))
     lo = max(0, min(spawn_idx, blunder_idx - max(1, int(round(0.75 * hz)))))
 
@@ -183,14 +208,52 @@ def classify_blunder_category(
     if fr_err.steps_since_ko <= ko_steps:
         return "ko_beat"
 
-    # 2) Aerial beat: elevated ball near blunder where opponent matches/wins the challenge
+    # 2) Split aerial plays: own_backboard_aerial -> ceiling_high_aerial
     win_start = max(0, blunder_idx - max(1, int(round(0.6 * hz))))
+    own_goal_y = -GOAL_Y if agudo_is_blue else GOAL_Y
+    for k in range(win_start, hi + 1):
+        bx, by, bz = frames[k].ball_pos
+        d2_own = math.hypot(bx, by - own_goal_y)
+        endwall_dist = (by - (-GOAL_Y)) if agudo_is_blue else (GOAL_Y - by)
+        if bz >= cfg.own_backboard_min_z and (
+            d2_own <= cfg.own_backboard_max_goal_dist2d
+            or endwall_dist <= cfg.own_backboard_max_endwall_dist
+        ):
+            return "own_backboard_aerial"
+
     max_z = max(frames[k].ball_pos[2] for k in range(win_start, hi + 1))
+    if max_z >= cfg.ceiling_aerial_min_z:
+        return "ceiling_high_aerial"
+
+    # 3) Offensive whiff: high-value attacking-half breakdown without opponent scoring
+    eff_pre_v = (
+        float(pre_v)
+        if pre_v is not None
+        else (
+            frames[pre_idx].v_agudo
+            if pre_idx is not None
+            else frames[max(0, spawn_idx)].v_agudo
+        )
+    )
+    ref_idx = pre_idx if pre_idx is not None else blunder_idx
+    in_att_half = (
+        (frames[ref_idx].ball_pos[1] > 0.0 or fr_err.ball_pos[1] > 0.0)
+        if agudo_is_blue
+        else (frames[ref_idx].ball_pos[1] < 0.0 or fr_err.ball_pos[1] < 0.0)
+    )
+    if (
+        not opponent_scored_at_end
+        and eff_pre_v >= cfg.offensive_whiff_min_pre_v
+        and in_att_half
+    ):
+        return "offensive_whiff"
+
+    # 4) Remaining mid-field aerial challenges
     if max_z >= cfg.aerial_min_z:
         return "aerial_beat"
 
-    # 3) Slow roller danger: low slow ball inside own defensive half / goal approach
-    own_goal = (0.0, -GOAL_Y if agudo_is_blue else GOAL_Y, 0.0)
+    # 5) Slow roller danger: low slow ball inside own defensive half / goal approach
+    own_goal = (0.0, own_goal_y, 0.0)
     for k in range(win_start, hi + 1):
         fk = frames[k]
         bpos = fk.ball_pos
@@ -217,7 +280,7 @@ def _mine_segment_blunders(
     source: str,
     terminal_agudo_v: float | None = None,
 ) -> list[BlunderCandidate]:
-    """Scan one contiguous kickoff->goal/timeout segment for sharp V_agudo drops."""
+    """Scan one contiguous kickoff->goal/timeout segment for sharp V_agudo swings."""
     hz = 120.0 / float(max(1, cfg.tick_skip))
     k_min = max(1, int(round(cfg.drop_lookback_min_s * hz)))
     k_max = max(k_min, int(round(cfg.drop_lookback_max_s * hz)))
@@ -228,17 +291,22 @@ def _mine_segment_blunders(
     if n <= k_min + 2:
         return []
 
-    raw_peaks: list[tuple[float, int, float, float]] = []
+    eff_ots = int(cfg.orange_team_size) if cfg.orange_team_size is not None else int(cfg.team_size)
+    need_swap = not agudo_is_blue and int(cfg.team_size) != eff_ots
+
+    # Negative drops (blunders)
+    raw_neg: list[tuple[float, int, float, float, int, bool]] = []
     for t in range(k_min, n):
         v_post = frames[t].v_agudo
         w_lo = max(0, t - k_max)
         w_hi = t - k_min
-        v_pre = max(frames[k].v_agudo for k in range(w_lo, w_hi + 1))
+        pre_idx = max(range(w_lo, w_hi + 1), key=lambda k: frames[k].v_agudo)
+        v_pre = frames[pre_idx].v_agudo
         if v_pre < cfg.min_pre_v:
             continue
         drop = v_pre - v_post
         if drop >= cfg.min_drop:
-            raw_peaks.append((drop, t, v_pre, v_post))
+            raw_neg.append((drop, t, v_pre, v_post, pre_idx, False))
 
     # Also treat a conceded goal (ground-truth terminal -1.0) as a critic-surprise peak
     # at the final pre-goal frame whenever the critic still rated V_pre >= min_pre_v 1-2s earlier.
@@ -247,48 +315,85 @@ def _mine_segment_blunders(
         w_lo = max(0, n - k_max)
         w_hi = max(0, n - k_min)
         if w_hi >= w_lo:
-            v_pre = max(frames[k].v_agudo for k in range(w_lo, w_hi + 1))
+            pre_idx = max(range(w_lo, w_hi + 1), key=lambda k: frames[k].v_agudo)
+            v_pre = frames[pre_idx].v_agudo
             drop = v_pre - float(terminal_agudo_v)
             if v_pre >= cfg.min_pre_v and drop >= cfg.min_drop:
-                raw_peaks.append((drop, t_end, v_pre, float(terminal_agudo_v)))
+                raw_neg.append((drop, t_end, v_pre, float(terminal_agudo_v), pre_idx, True))
 
-    raw_peaks.sort(key=lambda item: item[0], reverse=True)
-    taken: list[int] = []
+    # Symmetric positive surprises (`surprise_up`: unexpected winning breakthroughs/goals)
+    raw_pos: list[tuple[float, int, float, float, int, bool]] = []
+    if cfg.include_surprise_up:
+        max_up_pre = (
+            float(cfg.max_up_pre_v) if cfg.max_up_pre_v is not None else -float(cfg.min_pre_v)
+        )
+        for t in range(k_min, n):
+            v_post = frames[t].v_agudo
+            w_lo = max(0, t - k_max)
+            w_hi = t - k_min
+            pre_idx = min(range(w_lo, w_hi + 1), key=lambda k: frames[k].v_agudo)
+            v_pre = frames[pre_idx].v_agudo
+            if v_pre > max_up_pre:
+                continue
+            gain = v_post - v_pre
+            if gain >= cfg.min_drop:
+                raw_pos.append((gain, t, v_pre, v_post, pre_idx, False))
+
+        if terminal_agudo_v is not None and terminal_agudo_v > 0.0:
+            t_end = n - 1
+            w_lo = max(0, n - k_max)
+            w_hi = max(0, n - k_min)
+            if w_hi >= w_lo:
+                pre_idx = min(range(w_lo, w_hi + 1), key=lambda k: frames[k].v_agudo)
+                v_pre = frames[pre_idx].v_agudo
+                gain = float(terminal_agudo_v) - v_pre
+                if v_pre <= max_up_pre and gain >= cfg.min_drop:
+                    raw_pos.append((gain, t_end, v_pre, float(terminal_agudo_v), pre_idx, True))
+
     out: list[BlunderCandidate] = []
-    for drop, t_err, v_pre, v_post in raw_peaks:
-        if any(abs(t_err - prev) < k_nms for prev in taken):
-            continue
-        taken.append(t_err)
-        spawn_idx = max(0, t_err - k_rewind)
-        raw_snap = frames[spawn_idx].snapshot
-        eff_ots = int(cfg.orange_team_size) if cfg.orange_team_size is not None else int(cfg.team_size)
-        snap = (
-            swap_snapshot_teams(raw_snap)
-            if (not agudo_is_blue and int(cfg.team_size) != eff_ots)
-            else raw_snap
-        )
-        cat = classify_blunder_category(
-            frames,
-            spawn_idx=spawn_idx,
-            blunder_idx=t_err,
-            agudo_is_blue=agudo_is_blue,
-            cfg=cfg,
-            hz=hz,
-        )
-        out.append(
-            BlunderCandidate(
-                snapshot=snap,
-                drop=float(drop),
-                pre_v=float(v_pre),
-                post_v=float(v_post),
-                category=cat,
-                zone_key=_blunder_zone_key(snap, cat, frames[spawn_idx].steps_since_ko),
-                source=source,
-                team_size=int(cfg.team_size),
-                blunder_step=int(t_err),
-                spawn_step=int(spawn_idx),
+    for is_up, raw_peaks in ((False, raw_neg), (True, raw_pos)):
+        raw_peaks.sort(key=lambda item: item[0], reverse=True)
+        taken: list[int] = []
+        for mag, t_err, v_pre, v_post, pre_idx, is_term in raw_peaks:
+            if any(abs(t_err - prev) < k_nms for prev in taken):
+                continue
+            taken.append(t_err)
+            spawn_idx = max(0, t_err - k_rewind)
+            raw_snap = frames[spawn_idx].snapshot
+            snap = swap_snapshot_teams(raw_snap) if need_swap else raw_snap
+            opp_scored = bool(
+                not is_up
+                and is_term
+                and terminal_agudo_v is not None
+                and terminal_agudo_v < 0.0
             )
-        )
+            cat = classify_blunder_category(
+                frames,
+                spawn_idx=spawn_idx,
+                blunder_idx=t_err,
+                agudo_is_blue=agudo_is_blue,
+                cfg=cfg,
+                hz=hz,
+                pre_idx=pre_idx,
+                pre_v=v_pre,
+                is_surprise_up=is_up,
+                opponent_scored_at_end=opp_scored,
+            )
+            out.append(
+                BlunderCandidate(
+                    snapshot=snap,
+                    drop=float(mag),
+                    pre_v=float(v_pre),
+                    post_v=float(v_post),
+                    category=cat,
+                    zone_key=_blunder_zone_key(snap, cat, frames[spawn_idx].steps_since_ko),
+                    source=source,
+                    team_size=int(cfg.team_size),
+                    blunder_step=int(t_err),
+                    spawn_step=int(spawn_idx),
+                    direction="up" if is_up else "down",
+                )
+            )
     return out
 
 

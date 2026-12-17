@@ -13,6 +13,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from rl.config import ModelConfig, TrainConfig
 from rl.curriculum.critic_surprise import (
+    BLUNDER_CATEGORIES,
     CriticSurpriseConfig,
     _FrameRecord,
     _mine_segment_blunders,
@@ -134,7 +135,7 @@ def test_critic_surprise_blunder_classification_and_rewind(tmp_path: Path) -> No
     assert len(demo_cands) == 1
     assert demo_cands[0].category == "demo_5s"
 
-    # Segment 4: High airborne ball -> aerial_beat
+    # Segment 4: Mid-field airborne ball -> aerial_beat
     air_seg = [
         _rec(
             120 + t,
@@ -146,6 +147,62 @@ def test_critic_surprise_blunder_classification_and_rewind(tmp_path: Path) -> No
     air_cands = _mine_segment_blunders(air_seg, agudo_is_blue=True, cfg=cfg, source="air")
     assert len(air_cands) == 1
     assert air_cands[0].category == "aerial_beat"
+
+    # Segment 4b: Own backboard aerial (ball_z >= 500 near own goal / backboard)
+    bb_seg = [
+        _rec(
+            140 + t,
+            0.10 if t < 28 else -0.30,
+            bpos=(-2600.0, -4500.0, 620.0 if t >= 26 else 150.0),
+        )
+        for t in range(36)
+    ]
+    bb_cands = _mine_segment_blunders(bb_seg, agudo_is_blue=True, cfg=cfg, source="bb")
+    assert len(bb_cands) == 1
+    assert bb_cands[0].category == "own_backboard_aerial"
+
+    # Segment 4c: Very high aerial / ceiling play (ball_z >= 900)
+    ceil_seg = [
+        _rec(
+            160 + t,
+            0.15 if t < 28 else -0.25,
+            bpos=(400.0, 300.0, 1050.0 if t >= 26 else 200.0),
+        )
+        for t in range(36)
+    ]
+    ceil_cands = _mine_segment_blunders(ceil_seg, agudo_is_blue=True, cfg=cfg, source="ceil")
+    assert len(ceil_cands) == 1
+    assert ceil_cands[0].category == "ceiling_high_aerial"
+
+    # Segment 4d: Offensive whiff (v_pre >= 0.45 in attacking half without opp goal)
+    whiff_seg = [
+        _rec(
+            180 + t,
+            0.60 if t < 28 else 0.10,
+            bpos=(150.0, 3600.0, 110.0),
+            bvel=(200.0, 400.0, 0.0),
+        )
+        for t in range(36)
+    ]
+    whiff_cands = _mine_segment_blunders(whiff_seg, agudo_is_blue=True, cfg=cfg, source="whiff")
+    assert len(whiff_cands) == 1
+    assert whiff_cands[0].category == "offensive_whiff"
+
+    # Segment 4e: Symmetric positive breakthrough (`surprise_up`: -0.15 -> +0.35)
+    up_seg = [
+        _rec(
+            220 + t,
+            -0.15 if t < 28 else 0.35,
+            bpos=(-200.0, 2200.0, 140.0),
+            bvel=(0.0, 1200.0, 0.0),
+        )
+        for t in range(36)
+    ]
+    up_cands = _mine_segment_blunders(up_seg, agudo_is_blue=True, cfg=cfg, source="up")
+    assert len(up_cands) == 1
+    assert up_cands[0].category == "surprise_up"
+    assert up_cands[0].direction == "up"
+    assert up_cands[0].drop == pytest.approx(0.50, abs=1e-5)
 
     # Segment 5: Slow roller in own defending half ending in conceded goal (terminal -1.0)
     slow_seg = [
@@ -170,23 +227,40 @@ def test_critic_surprise_blunder_classification_and_rewind(tmp_path: Path) -> No
     assert slow_cands[0].category == "slow_roller"
     assert slow_cands[0].post_v == pytest.approx(-1.0)
 
+    # Segment 6: General blunder (fast shot/clear miss in mid/own field, >= 90 kph)
+    gen_seg = [
+        _rec(
+            260 + t,
+            0.20 if t < 28 else -0.20,
+            bpos=(0.0, -2500.0, 110.0),
+            bvel=(0.0, -2500.0, 0.0),
+        )
+        for t in range(36)
+    ]
+    gen_cands = _mine_segment_blunders(gen_seg, agudo_is_blue=True, cfg=cfg, source="gen")
+    assert len(gen_cands) == 1
+    assert gen_cands[0].category == "general_blunder"
+
     # Expand 4-way and verify AG2BANK1 save/load round-trip
-    bank, stats = select_and_expand_blunders(
-        ko_cands + demo_cands + air_cands + slow_cands, cfg, frames_scanned=186
+    all_cands = (
+        ko_cands
+        + demo_cands
+        + air_cands
+        + bb_cands
+        + ceil_cands
+        + whiff_cands
+        + up_cands
+        + slow_cands
+        + gen_cands
     )
-    assert stats.selected_unique == 4
-    assert stats.final_bank_size == 16
-    assert stats.category_counts_selected == {
-        "ko_beat": 1,
-        "slow_roller": 1,
-        "aerial_beat": 1,
-        "demo_5s": 1,
-        "general_blunder": 0,
-    }
+    bank, stats = select_and_expand_blunders(all_cands, cfg, frames_scanned=325)
+    assert stats.selected_unique == len(BLUNDER_CATEGORIES)
+    assert stats.final_bank_size == 4 * len(BLUNDER_CATEGORIES)
+    assert stats.category_counts_selected == {cat: 1 for cat in BLUNDER_CATEGORIES}
     bank_path = tmp_path / "test_surprise.bin"
     save_snapshot_bank(bank_path, bank, metadata={"test": True})
     loaded_snaps, loaded_meta = load_snapshot_bank(bank_path)
-    assert len(loaded_snaps) == 16
+    assert len(loaded_snaps) == 4 * len(BLUNDER_CATEGORIES)
     assert loaded_meta["test"] is True
 
 
@@ -293,3 +367,58 @@ def test_ko_beat_dedicated_zone_not_starved_by_center_field() -> None:
     assert ko_cands[0].zone_key[0] == -1
     assert stats.category_counts_selected["general_blunder"] == 2
     assert stats.category_counts_selected["ko_beat"] == 2
+
+
+def test_v2_category_zone_dedup_and_orange_perspective() -> None:
+    cfg = CriticSurpriseConfig(
+        team_size=2,
+        tick_skip=8,
+        min_drop=0.20,
+        min_pre_v=-0.40,
+        rewind_s=1.2,
+        nms_s=2.0,
+        max_per_zone=1,
+        pair_mirror=False,
+        pair_team_swap=False,
+    )
+    # Orange perspective: own goal is +5120, attacking half is y < 0
+    bb_orange = [
+        _rec(
+            120 + t,
+            0.10 if t < 28 else -0.25,
+            bpos=(500.0, 4400.0, 620.0 if t >= 26 else 120.0),
+        )
+        for t in range(36)
+    ]
+    whiff_orange = [
+        _rec(
+            160 + t,
+            0.55 if t < 28 else 0.05,
+            bpos=(100.0, -3200.0, 110.0),
+            bvel=(0.0, -500.0, 0.0),
+        )
+        for t in range(36)
+    ]
+    # Also test surprise_up on same ball zone as whiff_orange -> separate (category, zone_key) dedup!
+    up_orange = [
+        _rec(
+            200 + t,
+            -0.20 if t < 28 else 0.35,
+            bpos=(100.0, -3200.0, 110.0),
+            bvel=(0.0, -500.0, 0.0),
+        )
+        for t in range(36)
+    ]
+    c_bb = _mine_segment_blunders(bb_orange, agudo_is_blue=False, cfg=cfg, source="bb_o")
+    c_wh = _mine_segment_blunders(whiff_orange, agudo_is_blue=False, cfg=cfg, source="wh_o")
+    c_up = _mine_segment_blunders(up_orange, agudo_is_blue=False, cfg=cfg, source="up_o")
+    c_wh_dup = _mine_segment_blunders(whiff_orange, agudo_is_blue=False, cfg=cfg, source="wh_o2")
+    assert c_bb[0].category == "own_backboard_aerial"
+    assert c_wh[0].category == "offensive_whiff"
+    assert c_up[0].category == "surprise_up"
+
+    _, stats = select_and_expand_blunders(c_bb + c_wh + c_wh_dup + c_up, cfg, frames_scanned=108)
+    assert stats.category_counts_selected["own_backboard_aerial"] == 1
+    assert stats.category_counts_selected["offensive_whiff"] == 1
+    assert stats.category_counts_selected["surprise_up"] == 1
+    assert stats.selected_unique == 3

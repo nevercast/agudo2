@@ -56,6 +56,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--min-drop", type=float, default=0.18)
     p.add_argument("--min-pre-v", type=float, default=-0.55)
     p.add_argument("--rewind-s", type=float, default=1.5)
+    p.add_argument("--offensive-whiff-min-pre-v", type=float, default=0.45)
+    p.add_argument("--own-backboard-min-z", type=float, default=500.0)
+    p.add_argument("--ceiling-aerial-min-z", type=float, default=900.0)
+    p.add_argument("--aerial-min-z", type=float, default=350.0)
+    p.add_argument("--no-surprise-up", action="store_true", help="Disable positive surprise_up mining")
     p.add_argument("--max-unique-states", type=int, default=1500)
     p.add_argument("--max-per-category", type=int, default=450)
     p.add_argument("--max-per-zone", type=int, default=12)
@@ -85,6 +90,11 @@ def main() -> None:
         min_drop=args.min_drop,
         min_pre_v=args.min_pre_v,
         rewind_s=args.rewind_s,
+        own_backboard_min_z=args.own_backboard_min_z,
+        ceiling_aerial_min_z=args.ceiling_aerial_min_z,
+        aerial_min_z=args.aerial_min_z,
+        offensive_whiff_min_pre_v=args.offensive_whiff_min_pre_v,
+        include_surprise_up=not args.no_surprise_up,
         max_unique_states=args.max_unique_states,
         max_per_category=args.max_per_category,
         max_per_zone=args.max_per_zone,
@@ -113,13 +123,14 @@ def main() -> None:
 
     bank, stats = select_and_expand_blunders(all_cands, cfg, frames_scanned=total_frames)
     meta = {
-        "kind": "critic_surprise_pre_blunder",
+        "kind": "critic_surprise_v2",
         "actor": str(args.actor),
         "critic": str(args.critic),
         "opponents": list(args.opponents),
         "team_size": int(args.team_size),
         "orange_team_size": ots,
         "rewind_s": float(args.rewind_s),
+        "include_surprise_up": bool(not args.no_surprise_up),
         "stats": asdict(stats),
     }
     save_snapshot_bank(args.out, bank, metadata=meta)
