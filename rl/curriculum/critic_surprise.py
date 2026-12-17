@@ -32,6 +32,7 @@ from sim_core import (
     ArenaSnapshot,
     make_sim_group,
     mirror_snapshot,
+    snapshot_summary,
     swap_snapshot_teams,
 )
 
@@ -126,6 +127,30 @@ class BlunderMineStats:
     category_counts_selected: dict[str, int] = field(default_factory=dict)
     mean_drop_selected: float = 0.0
     mean_pre_v_selected: float = 0.0
+
+
+def _blunder_zone_key(
+    snap: ArenaSnapshot, category: str, steps_since_ko: int
+) -> tuple[int, ...]:
+    """Return spatial dedup zone key, giving `ko_beat` dedicated kickoff-formation zones."""
+    base = _canonical_zone_key(snap)
+    if category != "ko_beat":
+        return base
+    info = snapshot_summary(snap)
+    cars = info.get("car_pos") or []
+    nb = int(info.get("num_blue", 0))
+    blue_lead = min(cars[:nb], key=lambda p: abs(p[1])) if nb > 0 and cars[:nb] else (0.0, 0.0, 0.0)
+    orng_cars = cars[nb:]
+    orng_lead = min(orng_cars, key=lambda p: abs(p[1])) if orng_cars else (0.0, 0.0, 0.0)
+    return (
+        -1,
+        int(abs(blue_lead[0]) // 350.0),
+        int(abs(blue_lead[1]) // 500.0),
+        int(abs(orng_lead[0]) // 350.0),
+        int(abs(orng_lead[1]) // 500.0),
+        int(max(0, steps_since_ko) // 8),
+        *base,
+    )
 
 
 def _dist3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
@@ -257,7 +282,7 @@ def _mine_segment_blunders(
                 pre_v=float(v_pre),
                 post_v=float(v_post),
                 category=cat,
-                zone_key=_canonical_zone_key(snap),
+                zone_key=_blunder_zone_key(snap, cat, frames[spawn_idx].steps_since_ko),
                 source=source,
                 team_size=int(cfg.team_size),
                 blunder_step=int(t_err),
@@ -578,7 +603,7 @@ def select_and_expand_blunders(
     raw_counts = Counter(c.category for c in candidates)
     ordered = sorted(candidates, key=lambda c: c.drop, reverse=True)
 
-    zone_counts: dict[tuple[int, ...], int] = {}
+    zone_counts: dict[tuple[str, tuple[int, ...]], int] = {}
     cat_counts: dict[str, int] = {}
     selected: list[BlunderCandidate] = []
 
@@ -587,10 +612,11 @@ def select_and_expand_blunders(
             break
         if cfg.max_per_category > 0 and cat_counts.get(item.category, 0) >= cfg.max_per_category:
             continue
-        cur_z = zone_counts.get(item.zone_key, 0)
+        zk = (item.category, item.zone_key)
+        cur_z = zone_counts.get(zk, 0)
         if cfg.max_per_zone > 0 and cur_z >= cfg.max_per_zone:
             continue
-        zone_counts[item.zone_key] = cur_z + 1
+        zone_counts[zk] = cur_z + 1
         cat_counts[item.category] = cat_counts.get(item.category, 0) + 1
         selected.append(item)
 

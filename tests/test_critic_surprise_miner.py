@@ -264,3 +264,32 @@ def test_collect_critic_surprise_rocketsim_uneven_1v2_smoke(tmp_path: Path) -> N
     bank, _ = select_and_expand_blunders(cands, cfg, frames_scanned=frames)
     for snap in bank:
         assert snap.num_blue == 1 and snap.num_orange == 2
+
+
+def test_ko_beat_dedicated_zone_not_starved_by_center_field() -> None:
+    cfg = CriticSurpriseConfig(
+        team_size=1,
+        tick_skip=8,
+        min_drop=0.20,
+        min_pre_v=-0.40,
+        rewind_s=1.5,
+        nms_s=2.0,
+        max_per_zone=2,
+        pair_mirror=False,
+        pair_team_swap=False,
+    )
+    # 3 high-drop general blunders sitting in exact center ball zone (0,0,93)
+    gen_cands = []
+    for i in range(3):
+        seg = [_rec(100 + t, 0.40 if t < 30 else -0.20, bpos=(0.0, 0.0, 93.0), bvel=(0.0, 0.0, 0.0)) for t in range(40)]
+        gen_cands.extend(_mine_segment_blunders(seg, agudo_is_blue=True, cfg=cfg, source=f"gen_{i}"))
+    # 2 early ko_beat blunders also near center ball (0,0,93) with lower drop than general
+    ko_cands = []
+    for i in range(2):
+        seg = [_rec(t, 0.15 if t < 32 else -0.15, bpos=(0.0, 0.0, 93.0), bvel=(0.0, 0.0, 0.0)) for t in range(42)]
+        ko_cands.extend(_mine_segment_blunders(seg, agudo_is_blue=True, cfg=cfg, source=f"ko_{i}"))
+
+    _, stats = select_and_expand_blunders(gen_cands + ko_cands, cfg, frames_scanned=200)
+    assert ko_cands[0].zone_key[0] == -1
+    assert stats.category_counts_selected["general_blunder"] == 2
+    assert stats.category_counts_selected["ko_beat"] == 2
