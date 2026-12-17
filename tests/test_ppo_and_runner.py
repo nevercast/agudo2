@@ -492,3 +492,75 @@ def test_runner_kickoff_floor_010_and_gen5_cpu_smoke_and_config_lint(tmp_path: P
     # ReDo fires at iters 2 and 4 (redo_interval_iters=2)
     assert "plasticity/critic_redo_recycled" in hist[1]
     assert "plasticity/critic_redo_recycled" in hist[3]
+
+
+@pytest.mark.parametrize("action_space", ["discrete90", "factored8"])
+def test_critic_warmup_emits_real_policy_entropy_not_zero(action_space: str) -> None:
+    """During critic_warmup_steps (ppo/actor_frozen == 1.0), learner.update() must emit
+    the frozen policy's true positive entropy rather than 0.0 (avoids false Entropy Collapse alerts)."""
+    torch.manual_seed(17)
+    device = torch.device("cpu")
+    m_cfg = ModelConfig(
+        d_model=32,
+        n_heads=2,
+        n_layers=1,
+        ffn_dim=64,
+        action_space=action_space,
+        use_bf16=False,
+    )
+    model = ActorCriticEntityTx(m_cfg)
+    ppo_cfg = PPOConfig(
+        steps_per_rollout=4,
+        minibatch_size=8,
+        microbatch_size=8,
+        epochs=2,
+        critic_warmup_steps=100,
+        use_bf16=False,
+        compile_learner=False,
+        use_learner_cuda_graph=False,
+        target_kl=0.0,
+    )
+    learner = PPOLearner(model, ppo_cfg, device)
+
+    is_factored = action_space == "factored8"
+    slot = RolloutSlot(
+        steps=4,
+        num_players=4,
+        device=device,
+        use_bf16_obs=False,
+        action_dim=8 if is_factored else 1,
+    )
+    slot.entities.normal_()
+    slot.entity_mask.fill_(1)
+    slot.action_mask.fill_(1)
+    if is_factored:
+        slot.actions[..., :5].random_(0, 3)
+        slot.actions[..., 5:].random_(0, 2)
+    else:
+        slot.actions.random_(0, 90)
+    slot.log_probs.fill_(-3.5)
+    slot.rewards[..., 0].uniform_(-1.0, 1.0)
+    slot.rewards[..., 1].uniform_(-0.2, 0.2)
+    slot.terminals.zero_()
+    slot.horizon_entities.normal_()
+    slot.horizon_entity_mask.fill_(1)
+
+    init_actor_w = {k: v.detach().clone() for k, v in model.actor_trunk.state_dict().items()}
+    init_head_w = model.actor_head.logits.weight.detach().clone()
+
+    # Frozen step: actor weights remain untouched, yet ppo/entropy reflects true policy entropy > 0
+    m_frozen = learner.update(slot, timesteps=32)
+    assert m_frozen["ppo/actor_frozen"] == 1.0
+    assert "ppo/entropy" in m_frozen
+    assert m_frozen["ppo/entropy"] > 0.5
+    assert m_frozen["ppo/entropy"] != 0.0
+    assert m_frozen["ppo/policy_loss"] == 0.0
+    assert m_frozen["ppo/approx_kl"] == 0.0
+    assert torch.allclose(model.actor_head.logits.weight, init_head_w)
+    for k, v in model.actor_trunk.state_dict().items():
+        assert torch.allclose(v, init_actor_w[k])
+
+    # Unfrozen step: actor resumes updating and entropy remains positive
+    m_active = learner.update(slot, timesteps=128)
+    assert m_active["ppo/actor_frozen"] == 0.0
+    assert m_active["ppo/entropy"] > 0.5

@@ -362,6 +362,7 @@ class PPOLearner:
         self._critic_eval_fn = self._raw_critic_fwd
         self._critic_multi_eval_fn = self._raw_critic_multi_fwd
         self._actor_lp_eval_fn = self._raw_actor_lp_fwd
+        self._actor_ent_eval_fn = self._raw_actor_entropy_fwd
         self._gae_fn = compute_two_head_gae
         self._compile_mode = str(getattr(cfg, "compile_learner_mode", "default") or "default")
         self._compile_learner = bool(cfg.compile_learner and self.is_cuda)
@@ -1452,6 +1453,32 @@ class PPOLearner:
             lp = log_probs_all.gather(1, actions.long().unsqueeze(-1)).squeeze(-1)
         return lp.float()
 
+    def _raw_actor_entropy_fwd(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with self._autocast():
+            logits = self.model.actor_logits(entities, entity_mask, action_mask, pads=pads)
+        if self.is_factored:
+            act_m = factored_active_axis_mask(entities, action_mask)
+            padded = _logits29_to_padded8x5(logits.float())
+            lp = F.log_softmax(padded, dim=-1)
+            p = lp.exp()
+            ent = -(p * lp.clamp_min(-100.0)).sum(dim=-1)
+            ent_per = (act_m * ent).sum(dim=-1)
+        else:
+            log_probs_all = F.log_softmax(logits.float(), dim=-1)
+            legal = action_mask.bool()
+            probs = log_probs_all.exp()
+            ent_per = -torch.where(legal, probs * log_probs_all, torch.zeros_like(probs)).sum(
+                dim=-1
+            )
+        alive = actor_alive_mask(entities)
+        return ent_per, alive
+
     def _raw_critic_loss(
         self,
         entities: torch.Tensor,
@@ -2312,6 +2339,56 @@ class PPOLearner:
             else:
                 out[start:end] = self._actor_lp_eval_fn(mb_e, mb_em, mb_am, mb_a, mb_p)
         return out
+
+    @torch.no_grad()
+    def _eval_actor_entropy_batched(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        batch_size: int = 4096,
+        pads: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute mean policy entropy over alive frames when actor updates were skipped."""
+        n = int(entities.shape[0])
+        if n == 0:
+            return torch.zeros((), dtype=torch.float32, device=self.device)
+        if self._compile_learner and self._actor_ent_eval_fn is self._raw_actor_entropy_fwd:
+            c_kw: dict[str, Any] = {}
+            if self._compile_mode != "default":
+                c_kw["mode"] = self._compile_mode
+            self._actor_ent_eval_fn = torch.compile(self._raw_actor_entropy_fwd, **c_kw)
+
+        use_static_pad = bool(self.cfg.compile_learner and self.is_cuda)
+        ent_weighted_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+        alive_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+        unweighted_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            rem = end - start
+            mb_e = entities[start:end]
+            mb_em = entity_mask[start:end]
+            mb_am = action_mask[start:end]
+            mb_p = pads[start:end] if pads is not None else None
+            if use_static_pad and rem < batch_size:
+                mb_e = _pad_to_batch(mb_e, batch_size)
+                mb_em = _pad_to_batch(mb_em, batch_size)
+                mb_am = _pad_to_batch(mb_am, batch_size)
+                if mb_p is not None:
+                    mb_p = _pad_to_batch(mb_p, batch_size)
+                ent_b, alive_b = self._actor_ent_eval_fn(mb_e, mb_em, mb_am, mb_p)
+                ent_b = ent_b[:rem]
+                alive_b = alive_b[:rem]
+            else:
+                ent_b, alive_b = self._actor_ent_eval_fn(mb_e, mb_em, mb_am, mb_p)
+            ent_weighted_sum = ent_weighted_sum + (ent_b * alive_b).sum()
+            alive_sum = alive_sum + alive_b.sum()
+            unweighted_sum = unweighted_sum + ent_b.sum()
+        return torch.where(
+            alive_sum > 1e-8,
+            ent_weighted_sum / alive_sum.clamp_min(1e-8),
+            unweighted_sum / float(n),
+        )
 
     def update(
         self,
@@ -3203,6 +3280,15 @@ class PPOLearner:
             ):
                 # Final epoch: check without extra sync by comparing after batched metrics sync below
                 pass
+
+        if actor_updates == 0:
+            sum_entropy = self._eval_actor_entropy_batched(
+                train_entities,
+                train_emask,
+                train_amask,
+                batch_size=eval_bs,
+                pads=train_pads,
+            )
 
         denom_a = max(actor_updates, 1)
         denom_c = max(critic_updates, 1)

@@ -528,7 +528,15 @@ def evaluate_alerts_for_run(
     for rule in matching_rules:
         rid = int(rule["id"])
         mkey = rule["metric_key"]
-        series = [pt for pt in recent if _extract_metric(pt, mkey) is not None]
+        series = [
+            pt
+            for pt in recent
+            if _extract_metric(pt, mkey) is not None
+            and not (
+                mkey == "ppo/entropy"
+                and (_extract_metric(pt, "ppo/actor_frozen") or 0.0) >= 0.5
+            )
+        ]
         if not series:
             continue
         metric_latest = series[-1]

@@ -1087,3 +1087,63 @@ def test_default_lifecycle_alerts_state_changes_and_eta_under_5m(tmp_path: Path)
     rules_after = client2.get("/api/v1/alerts/rules").json()["rules"]
     assert len(rules_after) == 1
     assert rules_after[0]["metric_key"] == "run/eta_seconds"
+
+
+def test_entropy_alerts_suppressed_while_actor_frozen(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    hdr = _ingest_headers()
+
+    client.post("/api/v1/ingest/runs/start", headers=hdr, json={"run_id": "run_warmup"})
+    r_rule = client.post(
+        "/api/v1/alerts/rules",
+        json={
+            "name": "Entropy Collapse",
+            "metric_key": "ppo/entropy",
+            "condition_type": "lt",
+            "threshold": 1.0,
+            "min_elapsed_seconds": 300,
+            "consecutive_hits": 2,
+            "cooldown_seconds": 900,
+        },
+    )
+    assert r_rule.status_code == 200
+
+    # Frozen actor past min_elapsed_seconds must NOT fire Entropy Collapse even if entropy < 1.0
+    res_frozen = client.post(
+        "/api/v1/ingest/runs/run_warmup/metrics",
+        headers=hdr,
+        json={
+            "dispatch_webhooks": False,
+            "rows": [
+                {"iteration": 1, "timesteps": 1_000_000, "wall_s": 320, "ppo/entropy": 0.0, "ppo/actor_frozen": 1.0},
+                {"iteration": 2, "timesteps": 2_000_000, "wall_s": 360, "ppo/entropy": 0.0, "ppo/actor_frozen": 1.0},
+            ],
+        },
+    ).json()
+    assert res_frozen["alerts_triggered"] == 0
+
+    # Once actor unfreezes (ppo/actor_frozen == 0.0), 1 hit is insufficient (needs consecutive_hits=2)
+    res_unfrozen_1 = client.post(
+        "/api/v1/ingest/runs/run_warmup/metrics",
+        headers=hdr,
+        json={
+            "dispatch_webhooks": False,
+            "rows": [
+                {"iteration": 3, "timesteps": 3_000_000, "wall_s": 400, "ppo/entropy": 0.8, "ppo/actor_frozen": 0.0},
+            ],
+        },
+    ).json()
+    assert res_unfrozen_1["alerts_triggered"] == 0
+
+    # 2nd active-actor hit triggers Entropy Collapse legitimately
+    res_unfrozen_2 = client.post(
+        "/api/v1/ingest/runs/run_warmup/metrics",
+        headers=hdr,
+        json={
+            "dispatch_webhooks": False,
+            "rows": [
+                {"iteration": 4, "timesteps": 4_000_000, "wall_s": 440, "ppo/entropy": 0.7, "ppo/actor_frozen": 0.0},
+            ],
+        },
+    ).json()
+    assert res_unfrozen_2["alerts_triggered"] == 1
