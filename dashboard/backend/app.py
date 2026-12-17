@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from dashboard.backend.alerts import ensure_default_lifecycle_rules, evaluate_run_state_alerts
 from dashboard.backend.config import REPO_ROOT, ServerConfig, load_server_config
 from dashboard.backend.db import TelemetryDB
-from dashboard.backend.event_bus import AlertEventBus, BoardEventBus
+from dashboard.backend.event_bus import AlertEventBus, BoardEventBus, SyncEventBus
 from dashboard.backend.routes_ingest import build_ingest_router
 from dashboard.backend.routes_mcp import build_mcp_router
 from dashboard.backend.routes_ui import build_ui_router
@@ -50,6 +50,7 @@ def create_app(
     static_root = dist_dir or DEFAULT_DIST_DIR
     alert_bus = AlertEventBus()
     board_bus = BoardEventBus()
+    sync_bus = SyncEventBus()
 
     if seed_default_rules:
         ensure_default_lifecycle_rules(database)
@@ -59,10 +60,15 @@ def create_app(
         loop = asyncio.get_running_loop()
         alert_bus.bind_loop(loop)
         board_bus.bind_loop(loop)
-        database.warm_counts_async()
+        sync_bus.bind_loop(loop)
         task: asyncio.Task[None] | None = None
         if start_monitor:
             interval = max(1.0, float(monitor_interval_s))
+
+            def _on_watchdog_alert(ev: dict[str, Any]) -> None:
+                alert_bus.publish(ev)
+                sync_bus.bump("alerts", run_id=ev.get("run_id"))
+                sync_bus.bump("runs", run_id=ev.get("run_id"))
 
             async def _watchdog() -> None:
                 while True:
@@ -73,7 +79,7 @@ def create_app(
                             database,
                             cfg.stale_seconds,
                             cfg.default_webhook_url,
-                            on_event=alert_bus.publish,
+                            on_event=_on_watchdog_alert,
                         )
                     except Exception:
                         pass
@@ -99,16 +105,16 @@ def create_app(
 
     # Compress large JSON/asset payloads (10x smaller compareRuns on mobile) while bypassing SSE streams
     class _SelectiveGZipMiddleware:
-        def __init__(self, asgi_app: Any, minimum_size: int = 1024) -> None:
+        def __init__(self, asgi_app: Any, minimum_size: int = 1024, compresslevel: int = 4) -> None:
             self.raw_app = asgi_app
-            self.gzip_app = GZipMiddleware(asgi_app, minimum_size=minimum_size)
+            self.gzip_app = GZipMiddleware(asgi_app, minimum_size=minimum_size, compresslevel=compresslevel)
 
         async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
             path = str(scope.get("path", ""))
             if (
                 scope.get("type") == "http"
                 and not path.startswith("/mcp")
-                and path != "/api/v1/board/stream"
+                and path not in {"/api/v1/board/stream", "/api/v1/sync/stream"}
             ):
                 await self.gzip_app(scope, receive, send)
                 return
@@ -119,6 +125,7 @@ def create_app(
     app.state.db = database
     app.state.alert_bus = alert_bus
     app.state.board_bus = board_bus
+    app.state.sync_bus = sync_bus
 
     @app.middleware("http")
     async def _no_store_api(request: Request, call_next: Any) -> Any:
@@ -127,9 +134,9 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
         return response
 
-    app.include_router(build_ingest_router(database, cfg, alert_bus=alert_bus))
-    app.include_router(build_ui_router(database, cfg, board_bus=board_bus))
-    app.include_router(build_mcp_router(database, cfg, alert_bus, board_bus=board_bus))
+    app.include_router(build_ingest_router(database, cfg, alert_bus=alert_bus, sync_bus=sync_bus))
+    app.include_router(build_ui_router(database, cfg, board_bus=board_bus, sync_bus=sync_bus))
+    app.include_router(build_mcp_router(database, cfg, alert_bus, board_bus=board_bus, sync_bus=sync_bus))
 
     # Public, zero-secret machine onboarding SKILL.md (intentionally unauthenticated for fresh PCs)
     @app.get("/SKILL.md", include_in_schema=False)

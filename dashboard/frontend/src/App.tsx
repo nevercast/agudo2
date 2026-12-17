@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from './api';
 import { AlertsDrawer } from './components/AlertsDrawer';
 import { ChannelView } from './components/ChannelView';
@@ -9,16 +10,13 @@ import { SettingsDrawer } from './components/SettingsDrawer';
 import { StrengthView } from './components/StrengthView';
 import { TrainingView } from './components/TrainingView';
 import { formatSyncClock } from './format';
+import { clearEtagCache } from './sync/etagCache';
+import { clearPersistedQueryCache } from './sync/queryClient';
+import { useSyncBridge } from './sync/useSyncBridge';
 import type {
   AlertEvent,
-  AlertRule,
   AuthStatus,
-  BenchmarksResponse,
   ChannelSubTab,
-  CompareRunsResponse,
-  LeagueCompareResponse,
-  LineageResponse,
-  RunListItem,
   ServerSettings,
   StrengthSubTab,
   TabId,
@@ -86,6 +84,7 @@ function buildRouteUrl(
 }
 
 export const App: React.FC = () => {
+  const queryClient = useQueryClient();
   const initialRoute = useRef<ParsedRoute | null>(null);
   if (initialRoute.current === null) {
     initialRoute.current = parseRouteFromLocation();
@@ -102,40 +101,30 @@ export const App: React.FC = () => {
   const [channelTopic, setChannelTopic] = useState<string>(initialRoute.current.channelTopic);
   const syncingPopstateRef = useRef(false);
   const [includeScratch, setIncludeScratch] = useState(false);
-  const [runs, setRuns] = useState<RunListItem[]>([]);
-  const [runsLoaded, setRunsLoaded] = useState(false);
-  const [scratchHiddenCount, setScratchHiddenCount] = useState(0);
   const [selectedRunIds, setSelectedRunIds] = useState<string[]>([]);
-  const tabReqSeqRef = useRef(0);
-
-  const [compareData, setCompareData] = useState<CompareRunsResponse | null>(null);
-  const [leagueCompare, setLeagueCompare] = useState<LeagueCompareResponse | null>(null);
-  const [benchmarks, setBenchmarks] = useState<BenchmarksResponse | null>(null);
-  const [lineage, setLineage] = useState<LineageResponse | null>(null);
-  const [settings, setSettings] = useState<ServerSettings | null>(null);
 
   const [bmMode, setBmMode] = useState('1v1');
   const [bmSuiteId, setBmSuiteId] = useState('');
   const [bmScope, setBmScope] = useState<'selected' | 'all'>('selected');
 
-  const [alertEvents, setAlertEvents] = useState<AlertEvent[]>([]);
-  const [alertRules, setAlertRules] = useState<AlertRule[]>([]);
-  const [unreadAlerts, setUnreadAlerts] = useState(0);
   const [focusedAlert, setFocusedAlert] = useState<AlertEvent | null>(null);
-
   const [pickerOpen, setPickerOpen] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [settingsOverride, setSettingsOverride] = useState<ServerSettings | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+
+  const isAuthed = Boolean(auth?.authenticated);
+
+  // Dedicated Web Worker SSE sync bridge with BroadcastChannel multi-tab leader election
+  const syncStatus = useSyncBridge(queryClient, isAuthed);
 
   const checkAuth = useCallback(async () => {
     try {
       const st = await api.getAuthStatus();
       setAuth(st);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } catch {
+      // Wait for user retry / login
     }
   }, []);
 
@@ -153,7 +142,6 @@ export const App: React.FC = () => {
     const nextUrl = buildRouteUrl(tab, strengthSubTab, channelSubTab, channelTopic);
     const curUrl = `${window.location.pathname}${window.location.search}`;
     if (curUrl !== nextUrl) {
-      // Replace on initial root '/' normalization or topic query tweak; push on deliberate view navigation
       if (window.location.pathname === '/' || window.location.pathname === nextUrl.split('?')[0]) {
         window.history.replaceState(null, '', nextUrl);
       } else {
@@ -178,153 +166,159 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const loadSettings = useCallback(async () => {
-    if (!auth?.authenticated) return;
-    try {
-      const cfgRes = await api.getSettings();
-      setSettings(cfgRes);
-    } catch {
-      // Non-blocking: settings drawer will retry when opened
-    }
-  }, [auth?.authenticated]);
+  // --- Synchronized TanStack Queries (IndexedDB-persisted + ETag/304 + Worker SSE invalidated) ---
+  const runsQuery = useQuery({
+    queryKey: ['runs', includeScratch],
+    queryFn: () => api.listRuns(includeScratch),
+    enabled: isAuthed,
+    staleTime: syncStatus.live ? 60_000 : 15_000,
+  });
 
+  const runs = runsQuery.data?.runs ?? [];
+  const runsLoaded = runsQuery.isFetched || runs.length > 0;
+  const scratchHiddenCount = runsQuery.data?.scratch_hidden_count ?? 0;
+  const hasActiveRun = useMemo(
+    () => runs.some((r) => r.effective_status === 'running'),
+    [runs]
+  );
+
+  // Keep selectedRunIds valid without ever allocating a new array when contents match
   useEffect(() => {
-    if (auth?.authenticated) {
-      loadSettings();
-    }
-  }, [auth?.authenticated, loadSettings]);
+    if (!runsQuery.data) return;
+    const available = runsQuery.data.runs;
+    setSelectedRunIds((prev) => {
+      const valid = prev.filter((id) => available.some((r) => r.run_id === id));
+      const next = valid.length > 0 ? valid : available.length > 0 ? [available[0].run_id] : [];
+      if (next.length === prev.length && next.every((id, i) => id === prev[i])) {
+        return prev;
+      }
+      return next;
+    });
+  }, [runsQuery.data]);
 
+  const alertsQuery = useQuery({
+    queryKey: ['alerts'],
+    queryFn: () => api.listAlertEvents(false),
+    enabled: isAuthed,
+    staleTime: syncStatus.live ? 60_000 : 15_000,
+  });
+
+  const alertRulesQuery = useQuery({
+    queryKey: ['alertRules'],
+    queryFn: () => api.listAlertRules(),
+    enabled: isAuthed && alertsOpen,
+    staleTime: 5 * 60_000,
+  });
+
+  const settingsQuery = useQuery({
+    queryKey: ['settings'],
+    queryFn: () => api.getSettings(),
+    enabled: isAuthed && settingsOpen,
+    staleTime: 60_000,
+  });
+
+  const selectedKey = selectedRunIds.join(',');
+  const maxPts = typeof window !== 'undefined' && window.innerWidth <= 680 ? 400 : 1200;
+
+  const compareQuery = useQuery({
+    queryKey: ['compare', selectedKey, maxPts],
+    queryFn: () => api.compareRuns(selectedRunIds, maxPts),
+    enabled: isAuthed && tab === 'training' && selectedRunIds.length > 0,
+    placeholderData: keepPreviousData,
+    staleTime: syncStatus.live ? (hasActiveRun ? 30_000 : Infinity) : 15_000,
+  });
+
+  const leagueQuery = useQuery({
+    queryKey: ['league', selectedKey],
+    queryFn: () => api.compareLeague(selectedRunIds),
+    enabled: isAuthed && (tab === 'training' || tab === 'strength') && selectedRunIds.length > 0,
+    placeholderData: keepPreviousData,
+    staleTime: syncStatus.live ? (hasActiveRun ? 30_000 : Infinity) : 15_000,
+  });
+
+  const effBmScope = selectedRunIds.length > 0 ? bmScope : 'all';
+  const benchmarksQuery = useQuery({
+    queryKey: ['benchmarks', bmMode, bmSuiteId, effBmScope === 'selected' ? selectedKey : 'all'],
+    queryFn: () =>
+      api.getBenchmarks({
+        mode: bmMode,
+        suiteId: bmSuiteId,
+        runIds: effBmScope === 'selected' ? selectedRunIds : undefined,
+      }),
+    enabled: isAuthed && tab === 'strength',
+    placeholderData: keepPreviousData,
+    staleTime: syncStatus.live ? Infinity : 30_000,
+  });
+
+  const lineageQuery = useQuery({
+    queryKey: ['lineage', includeScratch, bmMode],
+    queryFn: () => api.getLineage(includeScratch, bmMode),
+    enabled: isAuthed && tab === 'lineage',
+    placeholderData: keepPreviousData,
+    staleTime: syncStatus.live ? Infinity : 30_000,
+  });
+
+  // Handle 401 session expiry from any query cleanly
   useEffect(() => {
-    if (settingsOpen && auth?.authenticated) {
-      loadSettings();
-    }
-  }, [settingsOpen, auth?.authenticated, loadSettings]);
-
-  const loadRunsAndAlerts = useCallback(async () => {
-    if (!auth?.authenticated) return;
-    const [runsRes, evRes, rulesRes] = await Promise.allSettled([
-      api.listRuns(includeScratch),
-      api.listAlertEvents(false),
-      api.listAlertRules(),
-    ]);
-
-    const unauthorized = [runsRes, evRes, rulesRes].some(
-      (r) => r.status === 'rejected' && (r.reason as Error & { status?: number })?.status === 401
+    const errors = [
+      runsQuery.error,
+      alertsQuery.error,
+      compareQuery.error,
+      leagueQuery.error,
+      benchmarksQuery.error,
+      lineageQuery.error,
+    ];
+    const isUnauth = errors.some(
+      (e) => e && (e as Error & { status?: number }).status === 401
     );
-    if (unauthorized) {
+    if (isUnauth && isAuthed) {
       setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
-      return;
     }
+  }, [
+    isAuthed,
+    runsQuery.error,
+    alertsQuery.error,
+    compareQuery.error,
+    leagueQuery.error,
+    benchmarksQuery.error,
+    lineageQuery.error,
+  ]);
 
-    if (runsRes.status === 'fulfilled') {
-      const data = runsRes.value;
-      setRuns(data.runs);
-      setRunsLoaded(true);
-      setScratchHiddenCount(data.scratch_hidden_count);
-      setLastSyncedAt(data.synced_at);
-      setErrorBanner(null);
-
-      setSelectedRunIds((prev) => {
-        const valid = prev.filter((id) => data.runs.some((r) => r.run_id === id));
-        if (valid.length > 0) return valid;
-        return data.runs.length > 0 ? [data.runs[0].run_id] : [];
-      });
-    } else {
-      setRunsLoaded(true);
-      const msg = runsRes.reason instanceof Error ? runsRes.reason.message : String(runsRes.reason);
-      setErrorBanner(msg);
-    }
-
-    if (evRes.status === 'fulfilled') {
-      setAlertEvents(evRes.value.events);
-      setUnreadAlerts(evRes.value.unread_count);
-    }
-    if (rulesRes.status === 'fulfilled') {
-      setAlertRules(rulesRes.value.rules);
-    }
-  }, [auth?.authenticated, includeScratch]);
-
+  // Safety fallback polling ONLY when Sync Worker SSE is disconnected (zero blind polling while live!)
   useEffect(() => {
-    loadRunsAndAlerts();
-  }, [loadRunsAndAlerts]);
-
-  const loadActiveTab = useCallback(async () => {
-    if (!auth?.authenticated) return;
-    const reqSeq = ++tabReqSeqRef.current;
-    setLoading(true);
-    try {
-      if (tab === 'training') {
-        if (selectedRunIds.length === 0) {
-          setCompareData(null);
-          return;
-        }
-        // Keep mobile payloads fast (400 pts > 1px/pt on 330px mobile charts) and never block on league fetch
-        const maxPts = typeof window !== 'undefined' && window.innerWidth <= 680 ? 400 : 1200;
-        const leaguePromise = api.compareLeague(selectedRunIds);
-        const cmpData = await api.compareRuns(selectedRunIds, maxPts);
-        if (tabReqSeqRef.current !== reqSeq) return;
-        setCompareData(cmpData);
-        setLastSyncedAt(cmpData.synced_at);
-        setErrorBanner(null);
-        leaguePromise
-          .then((lgData) => {
-            if (tabReqSeqRef.current === reqSeq) setLeagueCompare(lgData);
-          })
-          .catch(() => {
-            // Non-blocking: Training view renders cleanly even if Zoo snapshot lookup is slow/unavailable
-          });
-      } else if (tab === 'strength') {
-        const effScope = selectedRunIds.length > 0 ? bmScope : 'all';
-        const [bmRes, lgRes] = await Promise.allSettled([
-          api.getBenchmarks({
-            mode: bmMode,
-            suiteId: bmSuiteId,
-            runIds: effScope === 'selected' ? selectedRunIds : undefined,
-          }),
-          selectedRunIds.length > 0 ? api.compareLeague(selectedRunIds) : Promise.resolve(null),
-        ]);
-        if (tabReqSeqRef.current !== reqSeq) return;
-        if (bmRes.status === 'fulfilled') {
-          setBenchmarks(bmRes.value);
-          setLastSyncedAt(bmRes.value.synced_at);
-          setErrorBanner(null);
-        } else {
-          throw bmRes.reason;
-        }
-        if (lgRes.status === 'fulfilled') {
-          setLeagueCompare(lgRes.value);
-        }
-      } else if (tab === 'lineage') {
-        const res = await api.getLineage(includeScratch, bmMode);
-        if (tabReqSeqRef.current !== reqSeq) return;
-        setLineage(res);
-        setLastSyncedAt(res.synced_at);
-        setErrorBanner(null);
-      }
-    } catch (err) {
-      if (tabReqSeqRef.current === reqSeq) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      if (tabReqSeqRef.current === reqSeq) {
-        setLoading(false);
-      }
-    }
-  }, [auth?.authenticated, tab, selectedRunIds, bmMode, bmSuiteId, bmScope, includeScratch]);
-
-  useEffect(() => {
-    loadActiveTab();
-  }, [loadActiveTab]);
-
-  // Quiet background polling (10s)
-  useEffect(() => {
-    if (!auth?.authenticated) return;
+    if (!isAuthed || syncStatus.live) return;
+    const intervalMs = tab === 'channel' ? 60_000 : hasActiveRun ? 20_000 : 60_000;
     const timer = window.setInterval(() => {
-      loadRunsAndAlerts();
-      loadActiveTab();
-    }, 10000);
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+      void queryClient.invalidateQueries({ queryKey: ['alerts'] });
+      if (tab === 'training') {
+        void queryClient.invalidateQueries({ queryKey: ['compare'] });
+        void queryClient.invalidateQueries({ queryKey: ['league'] });
+      } else if (tab === 'strength') {
+        void queryClient.invalidateQueries({ queryKey: ['benchmarks'] });
+        void queryClient.invalidateQueries({ queryKey: ['league'] });
+      } else if (tab === 'lineage') {
+        void queryClient.invalidateQueries({ queryKey: ['lineage'] });
+      }
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [auth?.authenticated, loadRunsAndAlerts, loadActiveTab]);
+  }, [isAuthed, syncStatus.live, tab, hasActiveRun, queryClient]);
+
+  const handleManualRefresh = useCallback(() => {
+    setDismissedError(null);
+    void queryClient.invalidateQueries({ queryKey: ['runs'] });
+    void queryClient.invalidateQueries({ queryKey: ['alerts'] });
+    if (tab === 'training') {
+      void queryClient.invalidateQueries({ queryKey: ['compare'] });
+      void queryClient.invalidateQueries({ queryKey: ['league'] });
+    } else if (tab === 'strength') {
+      void queryClient.invalidateQueries({ queryKey: ['benchmarks'] });
+      void queryClient.invalidateQueries({ queryKey: ['league'] });
+    } else if (tab === 'lineage') {
+      void queryClient.invalidateQueries({ queryKey: ['lineage'] });
+    }
+  }, [queryClient, tab]);
 
   const handleToggleMulti = (runId: string) => {
     setSelectedRunIds((prev) => {
@@ -345,6 +339,36 @@ export const App: React.FC = () => {
   if (auth && auth.ui_auth_enabled && !auth.authenticated) {
     return <LoginGate onAuthenticated={checkAuth} />;
   }
+
+  const compareData = compareQuery.data ?? null;
+  const leagueCompare = leagueQuery.data ?? null;
+  const benchmarks = benchmarksQuery.data ?? null;
+  const lineage = lineageQuery.data ?? null;
+  const settings = settingsOverride ?? settingsQuery.data ?? null;
+  const alertEvents = alertsQuery.data?.events ?? [];
+  const alertRules = alertRulesQuery.data?.rules ?? [];
+  const unreadAlerts = alertsQuery.data?.unread_count ?? 0;
+
+  const loading =
+    (tab === 'training' && compareQuery.isFetching) ||
+    (tab === 'strength' && benchmarksQuery.isFetching) ||
+    (tab === 'lineage' && lineageQuery.isFetching);
+
+  const activeErrorObj =
+    (tab === 'training' ? compareQuery.error : null) ??
+    (tab === 'strength' ? benchmarksQuery.error : null) ??
+    (tab === 'lineage' ? lineageQuery.error : null) ??
+    runsQuery.error ??
+    null;
+  const rawErrorMsg = activeErrorObj instanceof Error ? activeErrorObj.message : null;
+  const errorBanner = rawErrorMsg && rawErrorMsg !== dismissedError ? rawErrorMsg : null;
+
+  const lastSyncedAt =
+    (tab === 'training' ? compareData?.synced_at : null) ??
+    (tab === 'strength' ? benchmarks?.synced_at : null) ??
+    (tab === 'lineage' ? lineage?.synced_at : null) ??
+    runsQuery.data?.synced_at ??
+    null;
 
   const primaryRun = runs.find((r) => r.run_id === selectedRunIds[0]);
   const pickerLabel =
@@ -412,13 +436,19 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="sync-stamp sync-stamp-btn"
-            title="Tap to refresh telemetry"
-            onClick={() => {
-              loadRunsAndAlerts();
-              loadActiveTab();
-            }}
+            title={
+              syncStatus.live
+                ? `Live sync worker connected (${syncStatus.isLeader ? 'leader' : 'shared'}, rev ${syncStatus.rev}) — tap to refresh`
+                : 'Sync worker reconnecting (fallback active) — tap to refresh'
+            }
+            onClick={handleManualRefresh}
             disabled={loading}
           >
+            <span
+              className={`channel-live-dot ${syncStatus.live ? 'live' : 'polling'}`}
+              style={{ marginRight: '5px', verticalAlign: 'middle' }}
+              aria-hidden="true"
+            />
             <span className="desktop-only-inline">Synced </span>
             {formatSyncClock(lastSyncedAt)}
           </button>
@@ -426,10 +456,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn-control desktop-only-btn"
-            onClick={() => {
-              loadRunsAndAlerts();
-              loadActiveTab();
-            }}
+            onClick={handleManualRefresh}
             disabled={loading}
           >
             Refresh
@@ -461,7 +488,11 @@ export const App: React.FC = () => {
         {errorBanner && (
           <div className="status-bar error">
             <span>{errorBanner}</span>
-            <button type="button" className="btn-control" onClick={() => setErrorBanner(null)}>
+            <button
+              type="button"
+              className="btn-control"
+              onClick={() => setDismissedError(errorBanner)}
+            >
               Dismiss
             </button>
           </div>
@@ -486,7 +517,7 @@ export const App: React.FC = () => {
             }
             onOpenPicker={() => setPickerOpen(true)}
             onOpenAlerts={() => setAlertsOpen(true)}
-            onRetry={loadActiveTab}
+            onRetry={handleManualRefresh}
             loading={loading}
           />
         )}
@@ -614,8 +645,12 @@ export const App: React.FC = () => {
         onClose={() => setAlertsOpen(false)}
         onJumpToAlert={handleJumpToAlert}
         onRefreshAlerts={() => {
-          loadRunsAndAlerts();
-          if (tab === 'training') loadActiveTab();
+          void queryClient.invalidateQueries({ queryKey: ['alerts'] });
+          void queryClient.invalidateQueries({ queryKey: ['alertRules'] });
+          void queryClient.invalidateQueries({ queryKey: ['runs'] });
+          if (tab === 'training') {
+            void queryClient.invalidateQueries({ queryKey: ['compare'] });
+          }
         }}
       />
 
@@ -623,9 +658,17 @@ export const App: React.FC = () => {
         open={settingsOpen}
         settings={settings}
         onClose={() => setSettingsOpen(false)}
-        onSaved={(updated) => setSettings(updated)}
+        onSaved={(updated) => {
+          setSettingsOverride(updated);
+          void queryClient.invalidateQueries({ queryKey: ['benchmarks'] });
+          void queryClient.invalidateQueries({ queryKey: ['lineage'] });
+        }}
         onLogout={async () => {
           await api.logout();
+          await clearEtagCache();
+          await clearPersistedQueryCache();
+          queryClient.clear();
+          setSettingsOverride(null);
           setSettingsOpen(false);
           checkAuth();
         }}

@@ -4,6 +4,11 @@ from __future__ import annotations
 import math
 from typing import Any
 
+try:
+    import numpy as _np  # Optional C-speed fast path when available
+except Exception:  # pragma: no cover - pure-Python fallback always supported
+    _np = None
+
 ELO_SCALE = 400.0 / math.log(10.0)
 DEFAULT_ELO_ANCHOR_NAME = "external_nexto"
 RLGYM_ANCHOR_ELO_BY_MODE: dict[str, float] = {
@@ -25,8 +30,55 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
+def _cholesky_factor(a: list[list[float]]) -> list[list[float]] | None:
+    """Lower-triangular Cholesky factor L of symmetric positive-definite matrix A = L L^T."""
+    n = len(a)
+    L = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        row_i = L[i]
+        a_i = a[i]
+        for j in range(i):
+            row_j = L[j]
+            s = a_i[j]
+            for k in range(j):
+                s -= row_i[k] * row_j[k]
+            row_i[j] = s / row_j[j]
+        diag = a_i[i]
+        for k in range(i):
+            v = row_i[k]
+            diag -= v * v
+        if diag <= 1e-14:
+            return None
+        row_i[i] = math.sqrt(diag)
+    return L
+
+
+def _cholesky_solve(L: list[list[float]], b: list[float]) -> list[float]:
+    """Solve (L L^T) x = b given lower-triangular Cholesky factor L."""
+    n = len(b)
+    y = [0.0] * n
+    for i in range(n):
+        row_i = L[i]
+        s = b[i]
+        for k in range(i):
+            s -= row_i[k] * y[k]
+        y[i] = s / row_i[i]
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        s = y[i]
+        for k in range(i + 1, n):
+            s -= L[k][i] * x[k]
+        x[i] = s / L[i][i]
+    return x
+
+
 def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float]:
-    """Gaussian elimination with partial pivoting for small dense SPD matrices."""
+    """Solve SPD system A x = b via NumPy, Cholesky, or Gaussian elimination fallback."""
+    if _np is not None:
+        return [float(v) for v in _np.linalg.solve(_np.asarray(a, dtype=_np.float64), _np.asarray(b, dtype=_np.float64))]
+    L = _cholesky_factor(a)
+    if L is not None:
+        return _cholesky_solve(L, b)
     n = len(b)
     mat = [row[:] + [b[i]] for i, row in enumerate(a)]
     for col in range(n):
@@ -35,8 +87,7 @@ def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float]:
             continue
         if piv != col:
             mat[col], mat[piv] = mat[piv], mat[col]
-        diag = mat[col][col]
-        inv_diag = 1.0 / diag
+        inv_diag = 1.0 / mat[col][col]
         for c in range(col, n + 1):
             mat[col][c] *= inv_diag
         for r in range(n):
@@ -51,8 +102,32 @@ def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float]:
 
 
 def _invert_matrix(a: list[list[float]]) -> list[list[float]]:
-    """Invert a small dense SPD matrix via Gauss-Jordan with partial pivoting."""
+    """Invert SPD matrix A via NumPy, Cholesky inverse, or Gauss-Jordan fallback."""
+    if _np is not None:
+        inv = _np.linalg.inv(_np.asarray(a, dtype=_np.float64))
+        return inv.tolist()
     n = len(a)
+    L = _cholesky_factor(a)
+    if L is not None:
+        # Compute L^-1 (lower triangular) then A^-1 = (L^-1)^T L^-1
+        linv = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            linv[i][i] = 1.0 / L[i][i]
+            for j in range(i):
+                s = 0.0
+                row_i = L[i]
+                for k in range(j, i):
+                    s -= row_i[k] * linv[k][j]
+                linv[i][j] = s / row_i[i]
+        inv = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(i, n):
+                s = 0.0
+                for k in range(j, n):
+                    s += linv[k][i] * linv[k][j]
+                inv[i][j] = s
+                inv[j][i] = s
+        return inv
     aug = [a[i][:] + [1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
     for col in range(n):
         piv = max(range(col, n), key=lambda r: abs(aug[r][col]))

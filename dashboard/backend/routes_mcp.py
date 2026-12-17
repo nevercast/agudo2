@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from dashboard.backend.auth import resolve_mcp_identity
 from dashboard.backend.config import ServerConfig
 from dashboard.backend.db import TelemetryDB
-from dashboard.backend.event_bus import AlertEventBus, BoardEventBus
+from dashboard.backend.event_bus import AlertEventBus, BoardEventBus, SyncEventBus
 from dashboard.backend.service import (
     ack_alert_event_data,
     ack_all_alerts_data,
@@ -1027,6 +1027,7 @@ def build_mcp_router(
     cfg: ServerConfig,
     alert_bus: AlertEventBus,
     board_bus: BoardEventBus | None = None,
+    sync_bus: SyncEventBus | None = None,
     *,
     sse_keepalive_s: float = SSE_KEEPALIVE_SECONDS,
 ) -> APIRouter:
@@ -1305,6 +1306,9 @@ def build_mcp_router(
                     return _tool_result({"error": "run_id is required"}, is_error=True)
                 payload = {k: v for k, v in args.items() if k != "run_id" and v is not None}
                 data = await asyncio.to_thread(update_run_meta_data, db, run_id, payload)
+                if sync_bus is not None:
+                    sync_bus.bump("runs", run_id=run_id)
+                    sync_bus.bump("lineage", run_id=run_id)
                 return _tool_result(data)
 
             if name == "get_league":
@@ -1554,12 +1558,16 @@ def build_mcp_router(
                     data = await asyncio.to_thread(update_alert_rule_data, db, int(rule_id), payload)
                 else:
                     data = await asyncio.to_thread(create_alert_rule_data, db, payload)
+                if sync_bus is not None:
+                    sync_bus.bump("alerts")
                 return _tool_result(data)
 
             if name == "delete_alert_rule":
                 if args.get("rule_id") is None:
                     return _tool_result({"error": "rule_id is required"}, is_error=True)
                 data = await asyncio.to_thread(delete_alert_rule_data, db, int(args["rule_id"]))
+                if sync_bus is not None:
+                    sync_bus.bump("alerts")
                 return _tool_result(data)
 
             if name == "list_alert_events":
@@ -1600,6 +1608,9 @@ def build_mcp_router(
                     return _tool_result(
                         {"error": "Provide either event_id or ack_all=true"}, is_error=True
                     )
+                if sync_bus is not None:
+                    sync_bus.bump("alerts")
+                    sync_bus.bump("runs")
                 return _tool_result(data)
 
             if name == "wait_for_alert":
@@ -1672,6 +1683,8 @@ def build_mcp_router(
                     metadata=args.get("metadata"),
                     on_message=board_bus.publish if board_bus is not None else None,
                 )
+                if sync_bus is not None:
+                    sync_bus.bump("board", topic=data["message"]["topic"])
                 return _tool_result(data)
 
             if name == "board_read_messages":

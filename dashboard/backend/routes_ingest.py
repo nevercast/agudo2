@@ -15,7 +15,7 @@ from dashboard.backend.alerts import evaluate_alerts_for_run, evaluate_run_state
 from dashboard.backend.auth import verify_ingest_request
 from dashboard.backend.config import ServerConfig
 from dashboard.backend.db import TelemetryDB, utc_now_iso
-from dashboard.backend.event_bus import AlertEventBus
+from dashboard.backend.event_bus import AlertEventBus, SyncEventBus
 
 
 def infer_experiment_group(run_id: str) -> str:
@@ -217,9 +217,14 @@ def build_ingest_router(
     db: TelemetryDB,
     cfg: ServerConfig,
     alert_bus: AlertEventBus | None = None,
+    sync_bus: SyncEventBus | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["ingest"])
     on_event = alert_bus.publish if alert_bus is not None else None
+
+    def _bump(scope: str, *, run_id: str | None = None) -> None:
+        if sync_bus is not None:
+            sync_bus.bump(scope, run_id=run_id)
 
     def _auth(request: Request) -> None:
         verify_ingest_request(request, cfg)
@@ -318,6 +323,10 @@ def build_ingest_router(
             dispatch_webhooks=bool(payload.get("dispatch_webhooks", True)),
             on_event=on_event,
         )
+        _bump("runs", run_id=run_id)
+        _bump("lineage", run_id=run_id)
+        if state_alerts:
+            _bump("alerts", run_id=run_id)
         return {
             "ok": True,
             "run_id": run_id,
@@ -508,6 +517,9 @@ def build_ingest_router(
             dispatch_webhooks=dispatch_wh,
             on_event=on_event,
         )
+        _bump("metrics", run_id=run_id)
+        if alerts or state_alerts:
+            _bump("alerts", run_id=run_id)
         return {"ok": True, "ingested": inserted, "alerts_triggered": len(alerts) + len(state_alerts)}
 
     @router.post("/ingest/runs/{run_id}/zoo", dependencies=[Depends(_auth)])
@@ -603,7 +615,7 @@ def build_ingest_router(
                 "UPDATE runs SET last_heartbeat_at = ? WHERE run_id = ?", (now, run_id)
             )
 
-        evaluate_run_state_alerts(
+        state_alerts = evaluate_run_state_alerts(
             db,
             cfg.stale_seconds,
             cfg.default_webhook_url,
@@ -611,6 +623,9 @@ def build_ingest_router(
             dispatch_webhooks=bool(payload.get("dispatch_webhooks", True)),
             on_event=on_event,
         )
+        _bump("league", run_id=run_id)
+        if state_alerts:
+            _bump("alerts", run_id=run_id)
         return {"ok": True, "entries": len(computed), "iteration": iteration}
 
     @router.post("/ingest/runs/{run_id}/finish", dependencies=[Depends(_auth)])
@@ -638,6 +653,10 @@ def build_ingest_router(
             dispatch_webhooks=bool(payload.get("dispatch_webhooks", True)),
             on_event=on_event,
         )
+        _bump("runs", run_id=run_id)
+        _bump("lineage", run_id=run_id)
+        if state_alerts:
+            _bump("alerts", run_id=run_id)
         return {
             "ok": True,
             "run_id": run_id,
@@ -656,6 +675,10 @@ def build_ingest_router(
             for item in items:
                 if isinstance(item, dict):
                     hashes.append(_ensure_checkpoint(conn, item, now))
+        if hashes:
+            _bump("benchmarks")
+            _bump("lineage")
+            _bump("runs")
         return {"ok": True, "count": len(hashes), "policy_hashes": hashes}
 
     @router.post("/ingest/evals/matches", dependencies=[Depends(_auth)])
@@ -770,6 +793,9 @@ def build_ingest_router(
                 )
                 ingested += 1
 
+        if ingested:
+            _bump("benchmarks")
+            _bump("lineage")
         return {"ok": True, "ingested": ingested}
 
     @router.post("/ingest/evals/diag", dependencies=[Depends(_auth)])
@@ -880,6 +906,8 @@ def build_ingest_router(
                 )
                 ingested += 1
 
+        if ingested:
+            _bump("benchmarks")
         return {"ok": True, "ingested": ingested}
 
     @router.get("/admin/backup", dependencies=[Depends(_auth)])

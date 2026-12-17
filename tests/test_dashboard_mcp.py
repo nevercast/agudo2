@@ -1281,6 +1281,175 @@ def test_board_sse_stream_realtime_replay_and_topic_filter(tmp_path: Path) -> No
         thread.join(timeout=5.0)
 
 
+def test_sync_sse_stream_and_etag_304_consistency(tmp_path: Path) -> None:
+    """Verify GET /api/v1/sync/stream push/catch-up/restart-resync and ETag/304 across heavy read routes."""
+    import httpx
+    import uvicorn
+
+    db_path = tmp_path / "sync_etag.sqlite"
+    cfg = ServerConfig(
+        db_path=db_path,
+        ingest_token="tok-ingest",
+        ui_token="tok-ui",
+        cookie_secret="secret",
+        default_webhook_url="",
+        stale_seconds=180,
+        mcp_token="tok-mcp",
+    )
+    app = create_app(config=cfg, seed_default_rules=False, start_monitor=False)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 10.0
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    try:
+        ui_hdr = {"Authorization": "Bearer tok-ui"}
+        ing_hdr = {"Authorization": "Bearer tok-ingest"}
+        with httpx.Client(base_url=base_url, timeout=10.0) as http:
+            # Seed a run + metrics
+            http.post(
+                "/api/v1/ingest/runs/start",
+                headers=ing_hdr,
+                json={"run_id": "sync-run-1", "dispatch_webhooks": False},
+            )
+            http.post(
+                "/api/v1/ingest/runs/sync-run-1/metrics",
+                headers=ing_hdr,
+                json={
+                    "rows": [{"iteration": 1, "timesteps": 1000, "wall_s": 5.0, "perf/overall_sps": 200000.0}],
+                    "dispatch_webhooks": False,
+                },
+            )
+
+            # 1) Verify ETag + 304 Not Modified on /runs/compare, /lineage, /benchmarks, /league/compare
+            for path in (
+                "/api/v1/runs/compare?run_ids=sync-run-1&max_points=400",
+                "/api/v1/lineage?include_scratch=false&mode=1v1",
+                "/api/v1/benchmarks?mode=1v1",
+                "/api/v1/league/compare?run_ids=sync-run-1",
+            ):
+                r1 = http.get(path, headers=ui_hdr)
+                assert r1.status_code == 200, path
+                etag = r1.headers.get("etag")
+                assert etag and etag.startswith('W/"'), f"missing ETag on {path}"
+                r2 = http.get(path, headers={**ui_hdr, "If-None-Match": etag})
+                assert r2.status_code == 304, f"expected 304 on {path}, got {r2.status_code}"
+                assert r2.content == b""
+
+            # 2) Open live /api/v1/sync/stream and verify hello + live invalidation + ETag bust on write
+            received: list[tuple[str, dict[str, Any]]] = []
+            resp_headers: dict[str, str] = {}
+            stream_ready = threading.Event()
+
+            def _reader() -> None:
+                with httpx.Client(base_url=base_url, timeout=10.0) as shttp:
+                    with shttp.stream(
+                        "GET",
+                        "/api/v1/sync/stream",
+                        headers={**ui_hdr, "Accept-Encoding": "gzip"},
+                    ) as resp:
+                        assert resp.status_code == 200
+                        for k, v in resp.headers.items():
+                            resp_headers[k.lower()] = v
+                        stream_ready.set()
+                        ev_type = "message"
+                        data_buf: list[str] = []
+                        for line in resp.iter_lines():
+                            if not line:
+                                if data_buf:
+                                    received.append((ev_type, json.loads("\n".join(data_buf))))
+                                    if len(received) >= 2:
+                                        return
+                                ev_type = "message"
+                                data_buf = []
+                                continue
+                            if line.startswith(":"):
+                                continue
+                            if line.startswith("event:"):
+                                ev_type = line.split(":", 1)[1].strip()
+                            elif line.startswith("data:"):
+                                data_buf.append(line.split(":", 1)[1].lstrip())
+
+            t_reader = threading.Thread(target=_reader, daemon=True)
+            t_reader.start()
+            assert stream_ready.wait(timeout=5.0)
+            time.sleep(0.15)
+
+            r_before = http.get("/api/v1/runs/compare?run_ids=sync-run-1&max_points=400", headers=ui_hdr)
+            old_etag = r_before.headers["etag"]
+
+            # Ingest new metric row -> must push sync invalidation AND bust ETag!
+            http.post(
+                "/api/v1/ingest/runs/sync-run-1/metrics",
+                headers=ing_hdr,
+                json={
+                    "rows": [{"iteration": 2, "timesteps": 2000, "wall_s": 10.0, "perf/overall_sps": 210000.0}],
+                    "dispatch_webhooks": False,
+                },
+            )
+            t_reader.join(timeout=6.0)
+
+            assert len(received) >= 2, f"expected hello + sync event, got {received}"
+            assert received[0][0] == "hello"
+            boot_id = received[0][1]["boot_id"]
+            rev_before = received[0][1]["rev"]
+            assert received[1][0] == "sync"
+            assert received[1][1]["scope"] == "metrics"
+            assert received[1][1]["run_id"] == "sync-run-1"
+            assert resp_headers.get("content-encoding") != "gzip"
+            assert resp_headers.get("x-accel-buffering") == "no"
+
+            # ETag must now bust and return 200 with 2 rows!
+            r_after = http.get(
+                "/api/v1/runs/compare?run_ids=sync-run-1&max_points=400",
+                headers={**ui_hdr, "If-None-Match": old_etag},
+            )
+            assert r_after.status_code == 200
+            assert r_after.json()["runs"]["sync-run-1"]["total_rows"] == 2
+
+            # 3) Catch-up test: reconnect with after_rev=rev_before + matching boot_id -> missed contains metrics
+            with http.stream(
+                "GET",
+                f"/api/v1/sync/stream?after_rev={rev_before}&boot_id={boot_id}",
+                headers=ui_hdr,
+            ) as resp:
+                hello_data = None
+                for line in resp.iter_lines():
+                    if line.startswith("data:"):
+                        hello_data = json.loads(line.split(":", 1)[1].lstrip())
+                        break
+                assert hello_data is not None
+                assert hello_data["resync"] is False
+                assert any(m["scope"] == "metrics" and m.get("run_id") == "sync-run-1" for m in hello_data["missed"])
+
+            # 4) Server-restart catch-up test: mismatched boot_id -> resync=True!
+            with http.stream(
+                "GET",
+                f"/api/v1/sync/stream?after_rev={rev_before}&boot_id=staleboot000",
+                headers=ui_hdr,
+            ) as resp:
+                hello_data = None
+                for line in resp.iter_lines():
+                    if line.startswith("data:"):
+                        hello_data = json.loads(line.split(":", 1)[1].lstrip())
+                        break
+                assert hello_data is not None
+                assert hello_data["resync"] is True
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+
 
 
 

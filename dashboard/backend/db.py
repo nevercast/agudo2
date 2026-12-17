@@ -243,9 +243,9 @@ class TelemetryDB:
         self,
         db_path: Path,
         *,
-        max_read_conns: int = 3,
-        cache_kb: int = 12000,
-        counts_ttl_s: float = 120.0,
+        max_read_conns: int = 2,
+        cache_kb: int = 16000,
+        counts_ttl_s: float = 600.0,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -465,6 +465,17 @@ class TelemetryDB:
                         pass
                     self._write_conn = None
                 raise
+
+    def mtime_token(self) -> str:
+        """Fast stat()-based fingerprint of DB + WAL files to catch out-of-band SQLite writes."""
+        parts: list[str] = []
+        for p in (self.db_path, Path(f"{self.db_path}-wal")):
+            try:
+                st = os.stat(p)
+                parts.append(f"{st.st_mtime_ns:x}:{st.st_size:x}")
+            except OSError:
+                parts.append("0")
+        return "-".join(parts)
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self.read_conn() as conn:

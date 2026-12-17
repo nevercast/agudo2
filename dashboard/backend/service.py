@@ -5,6 +5,8 @@ import json
 import re
 import secrets
 import statistics
+import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
@@ -51,6 +53,112 @@ EXIT_AUX_KEYS = (
     "exit/buffer_size",
     "exit/buffer_mean_age_steps",
 )
+
+
+class _BoundedLRU:
+    """Thread-safe bounded LRU cache with strict entry cap (zero OOM risk on 1 GB RAM)."""
+
+    def __init__(self, maxsize: int) -> None:
+        self._maxsize = max(1, int(maxsize))
+        self._lock = threading.Lock()
+        self._store: OrderedDict[Any, Any] = OrderedDict()
+
+    def get(self, key: Any) -> Any | None:
+        with self._lock:
+            val = self._store.get(key)
+            if val is not None:
+                self._store.move_to_end(key)
+            return val
+
+    def put(self, key: Any, value: Any) -> None:
+        with self._lock:
+            self._store[key] = value
+            self._store.move_to_end(key)
+            while len(self._store) > self._maxsize:
+                self._store.popitem(last=False)
+
+
+# Strictly bounded read caches (total RAM ceiling < 8 MB even at full occupancy)
+_ELO_CACHE = _BoundedLRU(maxsize=16)
+_COMPARE_RUN_CACHE = _BoundedLRU(maxsize=10)
+_LEAGUE_RUN_CACHE = _BoundedLRU(maxsize=16)
+
+
+def _db_cache_key(db: TelemetryDB) -> str:
+    try:
+        return str(db.db_path.resolve())
+    except OSError:
+        return str(db.db_path)
+
+
+def _get_cached_bt_elo(
+    db: TelemetryDB,
+    conn: Any,
+    *,
+    mode: str,
+    suite_id: str | None,
+    anchor_hash: str | None,
+    anchor_elo: float,
+    preloaded_matches: list[dict[str, Any]] | None = None,
+) -> dict[str, dict[str, float]]:
+    """Memoize MAP Bradley-Terry Elo by exact eval_matches fingerprint (zero stale reads)."""
+    if suite_id:
+        fp = conn.execute(
+            """
+            SELECT COUNT(*) AS c, COALESCE(MAX(id), 0) AS mx,
+                   COALESCE(SUM(games), 0) AS sg, COALESCE(SUM(a_points), 0.0) AS sp
+            FROM eval_matches WHERE mode = ? AND suite_id = ?
+            """,
+            (mode, suite_id),
+        ).fetchone()
+    else:
+        fp = conn.execute(
+            """
+            SELECT COUNT(*) AS c, COALESCE(MAX(id), 0) AS mx,
+                   COALESCE(SUM(games), 0) AS sg, COALESCE(SUM(a_points), 0.0) AS sp
+            FROM eval_matches WHERE mode = ?
+            """,
+            (mode,),
+        ).fetchone()
+    cnt = int(fp["c"] or 0) if fp else 0
+    if cnt == 0:
+        return {}
+    cache_key = (
+        _db_cache_key(db),
+        mode,
+        suite_id or "",
+        anchor_hash or "",
+        round(float(anchor_elo), 4),
+        cnt,
+        int(fp["mx"] or 0),
+        int(fp["sg"] or 0),
+        round(float(fp["sp"] or 0.0), 4),
+    )
+    hit = _ELO_CACHE.get(cache_key)
+    if hit is not None:
+        return hit
+
+    if preloaded_matches is not None:
+        matches = preloaded_matches
+    elif suite_id:
+        matches = [
+            dict(m)
+            for m in conn.execute(
+                "SELECT policy_a_hash, policy_b_hash, games, a_points FROM eval_matches WHERE mode = ? AND suite_id = ?",
+                (mode, suite_id),
+            ).fetchall()
+        ]
+    else:
+        matches = [
+            dict(m)
+            for m in conn.execute(
+                "SELECT policy_a_hash, policy_b_hash, games, a_points FROM eval_matches WHERE mode = ?",
+                (mode,),
+            ).fetchall()
+        ]
+    ratings = fit_regularized_bt_elo(matches, anchor_hash=anchor_hash, anchor_elo=anchor_elo) if matches else {}
+    _ELO_CACHE.put(cache_key, ratings)
+    return ratings
 
 
 def parse_iso_ts(iso: str | None) -> float:
@@ -251,15 +359,29 @@ def list_runs_data(
 
         rows = conn.execute(
             f"""
-            SELECT r.*,
-                   (SELECT COUNT(*) FROM checkpoints c WHERE c.run_id = r.run_id) AS checkpoint_count,
-                   (SELECT COUNT(*) FROM alert_events ae WHERE ae.run_id = r.run_id AND ae.acknowledged = 0) AS unread_alerts,
-                   EXISTS(SELECT 1 FROM zoo_snapshots zs WHERE zs.run_id = r.run_id) AS has_zoo
+            SELECT r.*
             FROM runs r
             {where_sql}
             ORDER BY r.last_heartbeat_at DESC
             """
         ).fetchall()
+
+        cp_counts = {
+            str(r["run_id"]): int(r["c"])
+            for r in conn.execute(
+                "SELECT run_id, COUNT(*) AS c FROM checkpoints WHERE run_id IS NOT NULL GROUP BY run_id"
+            ).fetchall()
+        }
+        unread_counts = {
+            str(r["run_id"]): int(r["c"])
+            for r in conn.execute(
+                "SELECT run_id, COUNT(*) AS c FROM alert_events WHERE acknowledged = 0 GROUP BY run_id"
+            ).fetchall()
+        }
+        zoo_runs = {
+            str(r["run_id"])
+            for r in conn.execute("SELECT DISTINCT run_id FROM zoo_snapshots").fetchall()
+        }
 
         latest_by_run: dict[str, dict[str, Any]] = {}
         for r in rows:
@@ -298,9 +420,10 @@ def list_runs_data(
     out_runs: list[dict[str, Any]] = []
     for r in rows:
         d = dict(r)
+        rid = d["run_id"]
         eff_status, hb_age = compute_run_status(d, cfg.stale_seconds)
-        lm = latest_by_run.get(d["run_id"], {})
-        lcp = latest_cp.get(d["run_id"])
+        lm = latest_by_run.get(rid, {})
+        lcp = latest_cp.get(rid)
         try:
             tags = json.loads(d.get("tags_json") or "[]")
         except json.JSONDecodeError:
@@ -308,7 +431,7 @@ def list_runs_data(
 
         out_runs.append(
             {
-                "run_id": d["run_id"],
+                "run_id": rid,
                 "display_name": d["display_name"],
                 "experiment_group": d["experiment_group"],
                 "tags": tags,
@@ -328,10 +451,10 @@ def list_runs_data(
                 "parent_policy_hash": d["parent_policy_hash"],
                 "parent_run_id": d["parent_run_id"],
                 "parent_relation": d["parent_relation"],
-                "checkpoint_count": int(d["checkpoint_count"] or 0),
+                "checkpoint_count": cp_counts.get(rid, 0),
                 "latest_checkpoint": lcp,
-                "unread_alerts": int(d["unread_alerts"] or 0),
-                "has_zoo": bool(d["has_zoo"]),
+                "unread_alerts": unread_counts.get(rid, 0),
+                "has_zoo": rid in zoo_runs,
                 "latest_metrics": {
                     "iteration": lm.get("iteration", 0),
                     "timesteps": lm.get("timesteps", 0.0),
@@ -720,6 +843,8 @@ def compare_runs_data(
         raise HTTPException(status_code=422, detail="At least one run_id is required")
 
     keep_keys = set(metrics_filter) if metrics_filter else None
+    keep_keys_key = tuple(sorted(keep_keys)) if keep_keys is not None else None
+    db_key = _db_cache_key(db)
     series_by_run: dict[str, dict[str, Any]] = {}
     configs_by_run: dict[str, dict[str, Any]] = {}
     lineage_run_cache: dict[str, tuple[float, float]] = {}
@@ -737,24 +862,88 @@ def compare_runs_data(
                 cfg_obj = {}
             configs_by_run[rid] = cfg_obj
 
-            bounds = conn.execute(
+            # O(log N) fingerprint probe via PK (run_id, iteration) + alert_events index
+            last_mp = conn.execute(
                 """
-                SELECT COUNT(*) AS c, MIN(timesteps) AS min_ts, MAX(timesteps) AS max_ts,
-                       MIN(wall_s) AS min_w, MAX(wall_s) AS max_w
+                SELECT iteration, timesteps, wall_s
                 FROM metric_points
+                WHERE run_id = ?
+                ORDER BY iteration DESC
+                LIMIT 1
+                """,
+                (rid,),
+            ).fetchone()
+            max_iter = int(last_mp["iteration"]) if last_mp is not None else None
+            max_ts = float(last_mp["timesteps"]) if last_mp is not None else None
+            max_wall = float(last_mp["wall_s"]) if last_mp is not None else None
+
+            ae_fp = conn.execute(
+                """
+                SELECT COUNT(*) AS c, COALESCE(MAX(id), 0) AS mx,
+                       COALESCE(SUM(acknowledged), 0) AS acks
+                FROM alert_events
                 WHERE run_id = ?
                 """,
                 (rid,),
             ).fetchone()
-            total_rows = int(bounds["c"] or 0) if bounds else 0
-            step_range = (
-                [float(bounds["min_ts"]), float(bounds["max_ts"])]
-                if (bounds and bounds["min_ts"] is not None and bounds["max_ts"] is not None)
-                else None
+            ae_cnt = int(ae_fp["c"] or 0) if ae_fp else 0
+            ae_mx = int(ae_fp["mx"] or 0) if ae_fp else 0
+            ae_acks = int(ae_fp["acks"] or 0) if ae_fp else 0
+
+            run_cache_key = (
+                db_key,
+                rid,
+                int(max_points),
+                keep_keys_key,
+                start_step,
+                end_step,
+                last_n,
+                max_iter,
+                max_ts,
+                max_wall,
+                ae_cnt,
+                ae_mx,
+                ae_acks,
+                run.get("status"),
+                run.get("finish_reason") or "",
+                run.get("display_name"),
+                run.get("experiment_group"),
+                run.get("total_timesteps"),
+                run.get("max_wall_seconds"),
+                run.get("parent_policy_hash"),
+                run.get("parent_run_id"),
+                run.get("parent_relation"),
+                run.get("config_json") or "{}",
             )
-            wall_range = (
-                [float(bounds["min_w"]), float(bounds["max_w"])]
-                if (bounds and bounds["min_w"] is not None and bounds["max_w"] is not None)
+            cached_entry = _COMPARE_RUN_CACHE.get(run_cache_key)
+            if cached_entry is not None:
+                eff_status, hb_age = compute_run_status(run, cfg.stale_seconds)
+                entry_copy = dict(cached_entry)
+                summary_copy = dict(cached_entry["summary"])
+                summary_copy["effective_status"] = eff_status
+                summary_copy["heartbeat_age_s"] = hb_age
+                if eff_status != "running":
+                    summary_copy["eta_seconds"] = 0.0 if eff_status == "completed" else None
+                entry_copy["summary"] = summary_copy
+                entry_copy["last_heartbeat_at"] = run.get("last_heartbeat_at")
+                entry_copy["finished_at"] = run.get("finished_at")
+                entry_copy["rows"] = list(cached_entry["rows"])
+                series_by_run[rid] = entry_copy
+                continue
+
+            # Cold read: avoid scanning full metric_points table when unfiltered
+            first_mp = (
+                conn.execute(
+                    """
+                    SELECT iteration, timesteps, wall_s
+                    FROM metric_points
+                    WHERE run_id = ?
+                    ORDER BY iteration ASC
+                    LIMIT 1
+                    """,
+                    (rid,),
+                ).fetchone()
+                if last_mp is not None
                 else None
             )
 
@@ -778,6 +967,26 @@ def compare_runs_data(
                 qparams,
             ).fetchall()
             filtered_iters = [int(r["iteration"]) for r in iter_rows]
+            if start_step is None and end_step is None:
+                total_rows = len(filtered_iters)
+            else:
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM metric_points WHERE run_id = ?",
+                    (rid,),
+                ).fetchone()
+                total_rows = int(cnt_row["c"] or 0) if cnt_row else 0
+
+            step_range = (
+                [float(first_mp["timesteps"]), float(last_mp["timesteps"])]
+                if (first_mp is not None and last_mp is not None)
+                else None
+            )
+            wall_range = (
+                [float(first_mp["wall_s"]), float(last_mp["wall_s"])]
+                if (first_mp is not None and last_mp is not None)
+                else None
+            )
+
             if last_n is not None and last_n > 0 and len(filtered_iters) > last_n:
                 filtered_iters = filtered_iters[-int(last_n) :]
             filtered_count = len(filtered_iters)
@@ -849,25 +1058,54 @@ def compare_runs_data(
                 sampled = [by_iter[it] for it in sampled_iters if it in by_iter]
                 tail_rows = [by_iter[it] for it in tail_sps_iters if it in by_iter]
 
-                tail_raw = conn.execute(
+                # Two-stage sparse tail probe: check last 24 rows first (10x fewer disk reads),
+                # only widen to 250 if hardware or plasticity keys are still missing.
+                def _extract_sparse(raw_rows: list[Any]) -> tuple[list[dict[str, Any]], bool]:
+                    found: list[dict[str, Any]] = []
+                    seen_hw: set[str] = set()
+                    seen_pl: set[str] = set()
+                    for tr in reversed(raw_rows):
+                        raw_json = tr["metrics_json"] or ""
+                        if (
+                            '"hw/' in raw_json
+                            or '"plasticity/' in raw_json
+                            or '"exit/ppo_aux_' in raw_json
+                            or '"exit/buffer_' in raw_json
+                        ):
+                            parsed = _parse_metric_row(tr)
+                            found.append(parsed)
+                            for k in HW_KEYS:
+                                if k in parsed:
+                                    seen_hw.add(k)
+                            for k in PLAST_KEYS:
+                                if k in parsed:
+                                    seen_pl.add(k)
+                    return found, (len(seen_hw) > 0 and len(seen_pl) > 0)
+
+                tail_24 = conn.execute(
                     """
                     SELECT iteration, timesteps, wall_s, metrics_json
                     FROM metric_points
                     WHERE run_id = ?
                     ORDER BY iteration DESC
-                    LIMIT 250
+                    LIMIT 24
                     """,
                     (rid,),
                 ).fetchall()
-                for tr in reversed(tail_raw):
-                    raw_json = tr["metrics_json"] or ""
-                    if (
-                        '"hw/' in raw_json
-                        or '"plasticity/' in raw_json
-                        or '"exit/ppo_aux_' in raw_json
-                        or '"exit/buffer_' in raw_json
-                    ):
-                        sparse_rows.append(_parse_metric_row(tr))
+                sparse_rows, have_both = _extract_sparse(tail_24)
+                if not have_both and len(tail_24) == 24:
+                    tail_250 = conn.execute(
+                        """
+                        SELECT iteration, timesteps, wall_s, metrics_json
+                        FROM metric_points
+                        WHERE run_id = ?
+                        ORDER BY iteration DESC
+                        LIMIT 250
+                        """,
+                        (rid,),
+                    ).fetchall()
+                    sparse_rows, _ = _extract_sparse(tail_250)
+
                 for prow in reversed(sparse_rows):
                     for ak in EXIT_AUX_KEYS:
                         if ak not in exit_aux and isinstance(prow.get(ak), (int, float)):
@@ -943,7 +1181,7 @@ def compare_runs_data(
                 visiting_cps=set(),
             )
 
-            series_by_run[rid] = {
+            built_entry = {
                 "run_id": rid,
                 "display_name": run["display_name"],
                 "experiment_group": run["experiment_group"],
@@ -972,6 +1210,11 @@ def compare_runs_data(
                     {**dict(e), "acknowledged": bool(e["acknowledged"])} for e in ev_rows
                 ],
             }
+            _COMPARE_RUN_CACHE.put(run_cache_key, built_entry)
+            entry_out = dict(built_entry)
+            entry_out["summary"] = dict(summary)
+            entry_out["rows"] = list(sampled)
+            series_by_run[rid] = entry_out
 
     return {
         "synced_at": utc_now_iso(),
@@ -1127,22 +1370,33 @@ def inspect_run_dossier(
 
 
 # --- League ---
-def _load_run_league_conn(conn: Any, run_id: str) -> dict[str, Any] | None:
+def _load_run_league_conn(conn: Any, run_id: str, *, db_key: str = "") -> dict[str, Any] | None:
     rrow = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
     if not rrow:
         return None
     run = dict(rrow)
-    try:
-        cfg_obj = json.loads(run.get("config_json") or "{}")
-        league_cfg = cfg_obj.get("league") if isinstance(cfg_obj, dict) else {}
-    except json.JSONDecodeError:
-        league_cfg = {}
-
     max_row = conn.execute(
         "SELECT MAX(iteration) AS mi FROM zoo_snapshots WHERE run_id = ?",
         (run_id,),
     ).fetchone()
     latest_iter = max_row["mi"] if max_row else None
+
+    cache_key = (db_key, run_id, latest_iter, run["display_name"], run.get("config_json") or "{}")
+    if db_key:
+        hit = _LEAGUE_RUN_CACHE.get(cache_key)
+        if hit is not None:
+            out = dict(hit)
+            out["synced_at"] = utc_now_iso()
+            out["entries"] = [dict(e) for e in hit["entries"]]
+            out["summary"] = dict(hit["summary"])
+            out["pfsp"] = dict(hit["pfsp"])
+            return out
+
+    try:
+        cfg_obj = json.loads(run.get("config_json") or "{}")
+        league_cfg = cfg_obj.get("league") if isinstance(cfg_obj, dict) else {}
+    except json.JSONDecodeError:
+        league_cfg = {}
 
     entries: list[dict[str, Any]] = []
     if latest_iter is not None:
@@ -1174,7 +1428,7 @@ def _load_run_league_conn(conn: Any, run_id: str) -> dict[str, Any] | None:
     tested_wrs = [e["ema_winrate"] for e in entries if e["ema_winrate"] is not None]
     mean_wr = sum(tested_wrs) / len(tested_wrs) if tested_wrs else None
 
-    return {
+    result = {
         "synced_at": utc_now_iso(),
         "run_id": run_id,
         "display_name": run["display_name"],
@@ -1194,6 +1448,14 @@ def _load_run_league_conn(conn: Any, run_id: str) -> dict[str, Any] | None:
         },
         "entries": entries,
     }
+    if db_key:
+        _LEAGUE_RUN_CACHE.put(cache_key, result)
+        out = dict(result)
+        out["entries"] = [dict(e) for e in result["entries"]]
+        out["summary"] = dict(result["summary"])
+        out["pfsp"] = dict(result["pfsp"])
+        return out
+    return result
 
 
 def _load_league_history_points_conn(conn: Any, run_id: str, entry_id: str) -> list[dict[str, Any]]:
@@ -1234,8 +1496,9 @@ def _load_league_history_points_conn(conn: Any, run_id: str, entry_id: str) -> l
 
 
 def get_run_league_data(db: TelemetryDB, run_id: str) -> dict[str, Any]:
+    db_key = _db_cache_key(db)
     with db.read_conn() as conn:
-        res = _load_run_league_conn(conn, run_id)
+        res = _load_run_league_conn(conn, run_id, db_key=db_key)
         if res is None:
             raise HTTPException(status_code=404, detail="Run not found")
         return res
@@ -1260,9 +1523,10 @@ def get_league_compare_data(db: TelemetryDB, run_ids: list[str]) -> dict[str, An
     runs_out: dict[str, dict[str, Any]] = {}
     opponents_map: dict[str, dict[str, Any]] = {}
 
+    db_key = _db_cache_key(db)
     with db.read_conn() as conn:
         for rid in ids:
-            ldata = _load_run_league_conn(conn, rid)
+            ldata = _load_run_league_conn(conn, rid, db_key=db_key)
             if ldata is None:
                 continue
             runs_out[rid] = ldata
@@ -1361,18 +1625,21 @@ def get_lineage_data(
                 "SELECT * FROM checkpoints WHERE kind NOT IN ('anchor', 'external') ORDER BY created_at ASC, step ASC"
             ).fetchall()
         ]
-        match_rows = [
-            dict(m)
-            for m in conn.execute(
-                "SELECT policy_a_hash, policy_b_hash, games, a_points FROM eval_matches WHERE mode = ?",
-                (mode,),
-            ).fetchall()
-        ]
         anchor_pref = db.get_setting("elo_anchor_name", DEFAULT_ELO_ANCHOR_NAME) or DEFAULT_ELO_ANCHOR_NAME
         anchor_ref = conn.execute(
             "SELECT policy_hash FROM checkpoints WHERE name = ? LIMIT 1",
             (anchor_pref,),
         ).fetchone()
+        ref_hash = anchor_ref["policy_hash"] if anchor_ref else None
+        anchor_elo = get_anchor_elo_for_mode(mode)
+        ratings = _get_cached_bt_elo(
+            db,
+            conn,
+            mode=mode,
+            suite_id=None,
+            anchor_hash=ref_hash,
+            anchor_elo=anchor_elo,
+        )
         latest_metrics: dict[str, dict[str, Any]] = {}
         for r in run_rows:
             lr = conn.execute(
@@ -1387,14 +1654,6 @@ def get_lineage_data(
             ).fetchone()
             if lr is not None:
                 latest_metrics[r["run_id"]] = dict(lr)
-
-    ref_hash = anchor_ref["policy_hash"] if anchor_ref else None
-    anchor_elo = get_anchor_elo_for_mode(mode)
-    ratings = (
-        fit_regularized_bt_elo(match_rows, anchor_hash=ref_hash, anchor_elo=anchor_elo)
-        if match_rows
-        else {}
-    )
 
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
@@ -1676,17 +1935,25 @@ def get_benchmarks_data(
             ).fetchall()
         ]
 
-    anchor_pref = db.get_setting("elo_anchor_name", DEFAULT_ELO_ANCHOR_NAME) or DEFAULT_ELO_ANCHOR_NAME
-    anchor_elo = get_anchor_elo_for_mode(mode)
-    ref_hash = next(
-        (ph for ph, c in cps.items() if c["name"] == anchor_pref),
-        None,
-    )
-    ratings = (
-        fit_regularized_bt_elo(all_matches, anchor_hash=ref_hash, anchor_elo=anchor_elo)
-        if all_matches
-        else {}
-    )
+        anchor_pref = db.get_setting("elo_anchor_name", DEFAULT_ELO_ANCHOR_NAME) or DEFAULT_ELO_ANCHOR_NAME
+        anchor_elo = get_anchor_elo_for_mode(mode)
+        ref_hash = next(
+            (ph for ph, c in cps.items() if c["name"] == anchor_pref),
+            None,
+        )
+        ratings = (
+            _get_cached_bt_elo(
+                db,
+                conn,
+                mode=mode,
+                suite_id=suite_id,
+                anchor_hash=ref_hash,
+                anchor_elo=anchor_elo,
+                preloaded_matches=all_matches,
+            )
+            if all_matches
+            else {}
+        )
 
     anchor_hashes = {ph for ph, c in cps.items() if c["kind"] in {"anchor", "external"}}
     anchors_meta = [

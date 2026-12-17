@@ -1,3 +1,10 @@
+import {
+  clearEtagCache,
+  deleteEtagEntry,
+  getEtagEntry,
+  isEtagCacheablePath,
+  putEtagEntry,
+} from './sync/etagCache';
 import type {
   AlertEvent,
   AlertRule,
@@ -18,16 +25,33 @@ import type {
 } from './types';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase();
+  const useEtag = method === 'GET' && isEtagCacheablePath(url);
+  const cached = useEtag ? await getEtagEntry(url) : null;
+
+  const headers: Record<string, string> = {
+    ...(method !== 'GET' ? { 'Content-Type': 'application/json' } : {}),
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (cached?.etag) {
+    headers['If-None-Match'] = cached.etag;
+  }
+
   const res = await fetch(url, {
-    cache: 'no-store',
+    cache: useEtag ? 'no-cache' : 'no-store',
     credentials: 'same-origin',
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
+    headers,
   });
+
+  if (res.status === 304 && cached) {
+    return cached.data as T;
+  }
+
   if (!res.ok) {
+    if (res.status === 401 && useEtag) {
+      void deleteEtagEntry(url);
+    }
     let msg = `${res.status} ${res.statusText}`;
     try {
       const body = await res.json();
@@ -41,7 +65,15 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     err.status = res.status;
     throw err;
   }
-  return (await res.json()) as T;
+
+  const data = (await res.json()) as T;
+  if (useEtag) {
+    const etag = res.headers.get('etag');
+    if (etag) {
+      void putEtagEntry(url, etag, data);
+    }
+  }
+  return data;
 }
 
 function qs(params: Record<string, string | number | boolean | undefined | null>): string {
@@ -65,8 +97,10 @@ export const api = {
       body: JSON.stringify({ passphrase }),
     });
   },
-  logout(): Promise<{ ok: boolean }> {
-    return requestJson('/api/v1/auth/logout', { method: 'POST' });
+  async logout(): Promise<{ ok: boolean }> {
+    const res = await requestJson<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' });
+    await clearEtagCache();
+    return res;
   },
   listRuns(includeScratch = false): Promise<RunsResponse> {
     return requestJson(`/api/v1/runs${qs({ include_scratch: includeScratch })}`);

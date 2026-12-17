@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from dashboard.backend.alerts import send_webhook_sync
 from dashboard.backend.auth import (
@@ -23,7 +25,7 @@ from dashboard.backend.auth import (
 from dashboard.backend.config import ServerConfig
 from dashboard.backend.db import TelemetryDB, utc_now_iso
 from dashboard.backend.elo import DEFAULT_ELO_ANCHOR_NAME
-from dashboard.backend.event_bus import BoardEventBus
+from dashboard.backend.event_bus import BoardEventBus, SyncEventBus
 from dashboard.backend.service import (
     ack_alert_event_data,
     ack_all_alerts_data,
@@ -55,14 +57,43 @@ def build_ui_router(
     db: TelemetryDB,
     cfg: ServerConfig,
     board_bus: BoardEventBus | None = None,
+    sync_bus: SyncEventBus | None = None,
     *,
     sse_keepalive_s: float = 25.0,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["ui"])
     bus = board_bus or BoardEventBus()
+    sbus = sync_bus or SyncEventBus()
 
     def _ui_auth(request: Request) -> None:
         verify_ui_request(request, cfg)
+
+    def _make_etag(scope: str, *, run_ids: list[str] | None = None, extra: str = "") -> str:
+        raw = f"{sbus.scope_rev(scope, run_ids=run_ids)}|{db.mtime_token()}|{extra}"
+        digest = hashlib.blake2b(raw.encode("utf-8"), digest_size=10).hexdigest()
+        return f'W/"{digest}"'
+
+    def _etag_matches(request: Request, etag: str) -> bool:
+        inm = request.headers.get("if-none-match")
+        if not inm:
+            return False
+        bare = etag[2:] if etag.startswith("W/") else etag
+        for tok in inm.split(","):
+            c = tok.strip()
+            if c == "*" or c == etag or c == bare or (c.startswith("W/") and c[2:] == bare):
+                return True
+        return False
+
+    def _etag_json(request: Request, etag: str, compute: Callable[[], dict[str, Any]]) -> Response:
+        if _etag_matches(request, etag):
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Cache-Control": "no-cache"},
+            )
+        return JSONResponse(
+            content=compute(),
+            headers={"ETag": etag, "Cache-Control": "no-cache"},
+        )
 
     # --- Auth ---
     @router.get("/auth/status")
@@ -98,29 +129,99 @@ def build_ui_router(
             "counts": db.table_counts(),
         }
 
+    # --- Real-Time Frontend Cache Sync Stream (SSE) ---
+    @router.get("/sync/stream", dependencies=[Depends(_ui_auth)])
+    async def sync_stream(
+        request: Request,
+        after_rev: int | None = Query(default=None, ge=0),
+        boot_id: str | None = Query(default=None),
+    ) -> StreamingResponse:
+        """Lightweight SSE invalidation stream with monotonic rev & server-restart catch-up."""
+        cursor_rev = after_rev
+        raw_last_id = request.headers.get("last-event-id", "").strip()
+        if raw_last_id.isdigit():
+            hdr_rev = int(raw_last_id)
+            cursor_rev = max(cursor_rev, hdr_rev) if cursor_rev is not None else hdr_rev
+
+        sub_id = f"sync:{uuid.uuid4().hex[:10]}"
+        q, _ = sbus.subscribe(sub_id, last_event_id=None)
+        hello_payload = sbus.catchup_since(after_rev=cursor_rev, client_boot_id=boot_id)
+        start_rev = int(hello_payload.get("rev", 0) or 0)
+
+        async def _event_gen() -> AsyncIterator[str]:
+            sent_rev = start_rev
+            try:
+                hello_json = json.dumps(hello_payload, ensure_ascii=False, separators=(",", ":"))
+                yield f"id: {start_rev}\nevent: hello\ndata: {hello_json}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=sse_keepalive_s)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    rev = int(ev.get("rev", 0) or 0)
+                    if rev and rev <= sent_rev:
+                        continue
+                    if rev:
+                        sent_rev = rev
+                    data_str = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+                    yield f"id: {rev}\nevent: sync\ndata: {data_str}\n\n"
+            finally:
+                sbus.unsubscribe(sub_id)
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     # --- Runs ---
     @router.get("/runs", dependencies=[Depends(_ui_auth)])
     def list_runs(
+        request: Request,
         include_scratch: bool = Query(default=False),
         include_archived: bool = Query(default=False),
-    ) -> dict[str, Any]:
-        return list_runs_data(
-            db,
-            cfg,
-            include_scratch=include_scratch,
-            include_archived=include_archived,
+    ) -> Response:
+        # 15s time bucket keeps heartbeat_age/stale status fresh while enabling instant 304 on rapid polls
+        bucket = int(time.time() // 15)
+        etag = _make_etag("runs", extra=f"s={int(include_scratch)}:a={int(include_archived)}:t={bucket}")
+        return _etag_json(
+            request,
+            etag,
+            lambda: list_runs_data(
+                db,
+                cfg,
+                include_scratch=include_scratch,
+                include_archived=include_archived,
+            ),
         )
 
     @router.patch("/runs/{run_id}", dependencies=[Depends(_ui_auth)])
     def update_run_meta(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return update_run_meta_data(db, run_id, payload)
+        res = update_run_meta_data(db, run_id, payload)
+        sbus.bump("runs", run_id=run_id)
+        sbus.bump("lineage", run_id=run_id)
+        return res
 
     @router.get("/runs/compare", dependencies=[Depends(_ui_auth)])
     def compare_runs(
+        request: Request,
         run_ids: str = Query(..., description="Comma-separated run IDs (1 to 6)"),
         max_points: int = Query(default=1000, ge=50, le=10000),
-    ) -> dict[str, Any]:
-        return compare_runs_data(db, cfg, run_ids.split(","), max_points=max_points)
+    ) -> Response:
+        rids = [r.strip() for r in run_ids.split(",") if r.strip()][:6]
+        etag = _make_etag("metrics", run_ids=rids, extra=f"mp={max_points}")
+        return _etag_json(
+            request,
+            etag,
+            lambda: compare_runs_data(db, cfg, rids, max_points=max_points),
+        )
 
     # --- League ---
     @router.get("/runs/{run_id}/league", dependencies=[Depends(_ui_auth)])
@@ -136,9 +237,12 @@ def build_ui_router(
 
     @router.get("/league/compare", dependencies=[Depends(_ui_auth)])
     def compare_league(
+        request: Request,
         run_ids: str = Query(..., description="Comma-separated run IDs (1 to 6)"),
-    ) -> dict[str, Any]:
-        return get_league_compare_data(db, run_ids.split(","))
+    ) -> Response:
+        rids = [r.strip() for r in run_ids.split(",") if r.strip()][:6]
+        etag = _make_etag("league", run_ids=rids)
+        return _etag_json(request, etag, lambda: get_league_compare_data(db, rids))
 
     @router.get("/league/history/compare", dependencies=[Depends(_ui_auth)])
     def compare_league_history(
@@ -150,64 +254,101 @@ def build_ui_router(
     # --- Lineage Family Tree ---
     @router.get("/lineage", dependencies=[Depends(_ui_auth)])
     def get_lineage(
+        request: Request,
         include_scratch: bool = Query(default=False),
         mode: str = Query(default="1v1"),
-    ) -> dict[str, Any]:
-        return get_lineage_data(db, cfg, include_scratch=include_scratch, mode=mode)
+    ) -> Response:
+        etag = _make_etag("lineage", extra=f"s={int(include_scratch)}:m={mode}")
+        return _etag_json(
+            request,
+            etag,
+            lambda: get_lineage_data(db, cfg, include_scratch=include_scratch, mode=mode),
+        )
 
     # --- Benchmarks & Unified Leaderboard ---
     @router.get("/benchmarks", dependencies=[Depends(_ui_auth)])
     def get_benchmarks(
+        request: Request,
         mode: str = Query(default="1v1"),
         suite_id: str | None = Query(default=None),
         run_ids: str | None = Query(default=None),
         policy_hashes: str | None = Query(default=None),
-    ) -> dict[str, Any]:
-        return get_benchmarks_data(
-            db,
-            mode=mode,
-            suite_id=suite_id,
-            run_ids=run_ids.split(",") if run_ids else None,
-            policy_hashes=policy_hashes.split(",") if policy_hashes else None,
+    ) -> Response:
+        etag = _make_etag(
+            "benchmarks",
+            extra=f"m={mode}:su={suite_id or ''}:r={run_ids or ''}:p={policy_hashes or ''}",
+        )
+        return _etag_json(
+            request,
+            etag,
+            lambda: get_benchmarks_data(
+                db,
+                mode=mode,
+                suite_id=suite_id,
+                run_ids=run_ids.split(",") if run_ids else None,
+                policy_hashes=policy_hashes.split(",") if policy_hashes else None,
+            ),
         )
 
     # --- Alerts ---
     @router.get("/alerts/rules", dependencies=[Depends(_ui_auth)])
-    def list_alert_rules() -> dict[str, Any]:
-        return list_alert_rules_data(db)
+    def list_alert_rules(request: Request) -> Response:
+        etag = _make_etag("alerts", extra="rules")
+        return _etag_json(request, etag, lambda: list_alert_rules_data(db))
 
     @router.post("/alerts/rules", dependencies=[Depends(_ui_auth)])
     def create_alert_rule(payload: dict[str, Any]) -> dict[str, Any]:
-        return create_alert_rule_data(db, payload)
+        res = create_alert_rule_data(db, payload)
+        sbus.bump("alerts")
+        return res
 
     @router.put("/alerts/rules/{rule_id}", dependencies=[Depends(_ui_auth)])
     def update_alert_rule(rule_id: int, payload: dict[str, Any]) -> dict[str, Any]:
-        return update_alert_rule_data(db, rule_id, payload)
+        res = update_alert_rule_data(db, rule_id, payload)
+        sbus.bump("alerts")
+        return res
 
     @router.delete("/alerts/rules/{rule_id}", dependencies=[Depends(_ui_auth)])
     def delete_alert_rule(rule_id: int) -> dict[str, Any]:
-        return delete_alert_rule_data(db, rule_id)
+        res = delete_alert_rule_data(db, rule_id)
+        sbus.bump("alerts")
+        return res
 
     @router.get("/alerts/events", dependencies=[Depends(_ui_auth)])
     def list_alert_events(
+        request: Request,
         unacknowledged_only: bool = Query(default=False),
         run_id: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
-    ) -> dict[str, Any]:
-        return list_alert_events_data(
-            db,
-            unacknowledged_only=unacknowledged_only,
-            run_id=run_id,
-            limit=limit,
+    ) -> Response:
+        etag = _make_etag(
+            "alerts",
+            extra=f"u={int(unacknowledged_only)}:r={run_id or ''}:l={limit}",
+        )
+        return _etag_json(
+            request,
+            etag,
+            lambda: list_alert_events_data(
+                db,
+                unacknowledged_only=unacknowledged_only,
+                run_id=run_id,
+                limit=limit,
+            ),
         )
 
     @router.post("/alerts/events/{event_id}/ack", dependencies=[Depends(_ui_auth)])
     def ack_alert_event(event_id: int) -> dict[str, Any]:
-        return ack_alert_event_data(db, event_id)
+        res = ack_alert_event_data(db, event_id)
+        sbus.bump("alerts")
+        sbus.bump("runs")
+        return res
 
     @router.post("/alerts/events/ack-all", dependencies=[Depends(_ui_auth)])
     def ack_all_alert_events() -> dict[str, Any]:
-        return ack_all_alerts_data(db)
+        res = ack_all_alerts_data(db)
+        sbus.bump("alerts")
+        sbus.bump("runs")
+        return res
 
     @router.post("/alerts/test-webhook", dependencies=[Depends(_ui_auth)])
     def test_webhook(payload: dict[str, Any]) -> dict[str, Any]:
@@ -242,6 +383,8 @@ def build_ui_router(
         if "elo_anchor_name" in payload:
             val = str(payload["elo_anchor_name"] or "").strip() or DEFAULT_ELO_ANCHOR_NAME
             db.set_setting("elo_anchor_name", val)
+            sbus.bump("benchmarks")
+            sbus.bump("lineage")
         return get_settings()
 
     @router.get("/backup", dependencies=[Depends(_ui_auth)])
@@ -261,11 +404,15 @@ def build_ui_router(
 
     @router.post("/devices", dependencies=[Depends(_ui_auth)])
     def provision_device(payload: dict[str, Any]) -> dict[str, Any]:
-        return provision_device_key_data(db, str(payload.get("device_name") or ""))
+        res = provision_device_key_data(db, str(payload.get("device_name") or ""))
+        sbus.bump("devices")
+        return res
 
     @router.post("/devices/{device_id}/revoke", dependencies=[Depends(_ui_auth)])
     def revoke_device(device_id: str) -> dict[str, Any]:
-        return revoke_device_key_data(db, device_id)
+        res = revoke_device_key_data(db, device_id)
+        sbus.bump("devices")
+        return res
 
     # --- Cross-Device Topic Message Board (Device Key OR Dashboard Admin/MCP Auth) ---
     @router.get("/board/topics")
@@ -283,7 +430,7 @@ def build_ui_router(
     @router.post("/board/messages")
     def board_post_message(payload: dict[str, Any], request: Request) -> dict[str, Any]:
         ident = resolve_board_identity(request, cfg, db)
-        return post_board_message_data(
+        res = post_board_message_data(
             db,
             topic=str(payload.get("topic") or ""),
             message=str(payload.get("message") or ""),
@@ -293,6 +440,8 @@ def build_ui_router(
             metadata=payload.get("metadata"),
             on_message=bus.publish,
         )
+        sbus.bump("board", topic=res["message"]["topic"])
+        return res
 
     @router.get("/board/stream")
     async def board_stream(
