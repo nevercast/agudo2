@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { formatSyncClock } from '../format';
+import { BoardRichText, analyzeBoardMessage } from './BoardRichText';
 import type {
   BoardMessageItem,
   BoardTopicItem,
@@ -67,9 +68,13 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeTopic, setComposeTopic] = useState(activeTopic && activeTopic !== '*' ? activeTopic : '');
   const [composeBody, setComposeBody] = useState('');
+  const [composeWake, setComposeWake] = useState(true);
   const [replyTarget, setReplyTarget] = useState<BoardMessageItem | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({});
   const [posting, setPosting] = useState(false);
   const [boardErr, setBoardErr] = useState<string | null>(null);
+  const composerFormRef = useRef<HTMLFormElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const effectiveTopic = activeTopic || '*';
   const isAllTopics = effectiveTopic === '*';
@@ -415,11 +420,63 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
     }
   };
 
-  const handlePost = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const t = composeTopic.trim();
+  const autoSizeTextarea = useCallback((el: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(220, Math.max(76, el.scrollHeight))}px`;
+  }, []);
+
+  const openComposerAndFocus = useCallback(
+    (opts?: { topic?: string; reply?: BoardMessageItem | null }) => {
+      if (opts?.topic !== undefined) setComposeTopic(opts.topic);
+      else if (!composeTopic && topics.length > 0) setComposeTopic(topics[0].topic);
+      if (opts?.reply !== undefined) setReplyTarget(opts.reply);
+      setComposeOpen(true);
+      requestAnimationFrame(() => {
+        composerFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          autoSizeTextarea(ta);
+        }
+      });
+    },
+    [composeTopic, topics, autoSizeTextarea]
+  );
+
+  const insertMention = useCallback(
+    (deviceName: string) => {
+      const tag = `@${deviceName}`;
+      const ta = textareaRef.current;
+      setComposeBody((prev) => {
+        if (!ta) {
+          const sep = prev && !/\s$/.test(prev) ? ' ' : '';
+          return `${prev}${sep}${tag} `;
+        }
+        const start = ta.selectionStart ?? prev.length;
+        const end = ta.selectionEnd ?? prev.length;
+        const before = prev.slice(0, start);
+        const after = prev.slice(end);
+        const leadSpace = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+        const trailSpace = after.length === 0 || !/^\s/.test(after) ? ' ' : '';
+        const inserted = `${leadSpace}${tag}${trailSpace}`;
+        const nextVal = `${before}${inserted}${after}`;
+        requestAnimationFrame(() => {
+          ta.focus();
+          const pos = start + inserted.length;
+          ta.setSelectionRange(pos, pos);
+          autoSizeTextarea(ta);
+        });
+        return nextVal;
+      });
+    },
+    [autoSizeTextarea]
+  );
+
+  const submitPost = async () => {
+    const t = composeTopic.trim().replace(/^#+/, '');
     const body = composeBody.trim();
-    if (!t || t === '*' || !body) return;
+    if (!t || t === '*' || !body || posting) return;
     setPosting(true);
     setBoardErr(null);
     try {
@@ -427,11 +484,16 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
         topic: t,
         message: body,
         reply_to_id: replyTarget && replyTarget.topic === t ? replyTarget.id : undefined,
+        metadata: composeWake ? undefined : { wake: false },
       });
       const postedTopic = res.message.topic;
       setComposeBody('');
       setReplyTarget(null);
+      setComposeWake(true);
       setComposeOpen(false);
+      if (textareaRef.current) {
+        textareaRef.current.style.height = '76px';
+      }
       if (isAllTopics) {
         await pollLatestMessages('*');
       } else if (postedTopic !== effectiveTopic) {
@@ -446,6 +508,31 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
       setPosting(false);
     }
   };
+
+  const handlePost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitPost();
+  };
+
+  const knownTopicSet = useMemo(
+    () => new Set(topics.map((t) => t.topic.toLowerCase())),
+    [topics]
+  );
+
+  const knownDevices = useMemo(() => {
+    const set = new Set<string>();
+    for (const d of devices) {
+      if (d.status === 'active' && d.device_name && d.device_name !== 'admin') {
+        set.add(d.device_name);
+      }
+    }
+    for (const t of topics) {
+      for (const p of t.participants) {
+        if (p && p !== 'admin') set.add(p);
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [devices, topics]);
 
   const totalAllMessages = topics.reduce((sum, t) => sum + t.message_count, 0);
 
@@ -512,16 +599,12 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                 type="button"
                 className={`btn-control channel-compact-btn ${composeOpen ? 'active' : ''}`}
                 onClick={() => {
-                  setComposeOpen((prev) => {
-                    const next = !prev;
-                    if (next) {
-                      if (!composeTopic && topics.length > 0) setComposeTopic(topics[0].topic);
-                      requestAnimationFrame(() => document.getElementById('board-msg-input')?.focus());
-                    } else {
-                      setReplyTarget(null);
-                    }
-                    return next;
-                  });
+                  if (composeOpen) {
+                    setComposeOpen(false);
+                    setReplyTarget(null);
+                  } else {
+                    openComposerAndFocus();
+                  }
                 }}
               >
                 {composeOpen ? 'Close' : '+ Post'}
@@ -808,13 +891,22 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
             )}
           </div>
 
-          {/* Collapsible Compact Composer (opens on + Post or Reply) */}
+          {/* Collapsible Multi-Line Mobile-Friendly Composer (opens on + Post or Reply) */}
           {composeOpen && (
-            <form className="channel-composer" onSubmit={handlePost}>
+            <form ref={composerFormRef} className="channel-composer" onSubmit={handlePost}>
               {replyTarget && (
                 <div className="channel-reply-banner">
                   <span className="dim-text mono" style={{ fontSize: '11px' }}>
-                    Replying to #{replyTarget.topic} #{replyTarget.seq} ({replyTarget.device_name})
+                    Replying to #{replyTarget.topic} #{replyTarget.seq} ·{' '}
+                    <span
+                      className={
+                        replyTarget.device_name === 'admin'
+                          ? 'channel-text-admin'
+                          : 'channel-text-device'
+                      }
+                    >
+                      {replyTarget.device_name}
+                    </span>
                   </span>
                   <button
                     type="button"
@@ -826,41 +918,125 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                   </button>
                 </div>
               )}
-              <div className="channel-composer-row">
-                <input
-                  id="board-topic-input"
-                  className="input-control mono channel-composer-topic"
-                  placeholder="topic"
-                  aria-label="Topic slug"
-                  value={composeTopic}
-                  onChange={(e) => {
-                    setComposeTopic(e.target.value);
-                    if (replyTarget && e.target.value.trim() !== replyTarget.topic) {
-                      setReplyTarget(null);
-                    }
-                  }}
-                  maxLength={120}
-                />
-                <input
-                  id="board-msg-input"
-                  className="input-control channel-composer-msg"
-                  placeholder="Message (posts as admin)…"
-                  aria-label="Message"
-                  value={composeBody}
-                  onChange={(e) => setComposeBody(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="btn-primary channel-composer-send"
-                  disabled={
-                    posting ||
-                    !composeTopic.trim() ||
-                    composeTopic.trim() === '*' ||
-                    !composeBody.trim()
+
+              {/* Topic row + quick-pick chips */}
+              <div className="channel-composer-topic-bar">
+                <div className="channel-composer-topic-wrap">
+                  <span className="channel-composer-hash mono">#</span>
+                  <input
+                    id="board-topic-input"
+                    list="board-topic-suggestions"
+                    className="input-control mono channel-composer-topic"
+                    placeholder="topic-slug"
+                    aria-label="Topic slug"
+                    value={composeTopic}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/^#+/, '');
+                      setComposeTopic(val);
+                      if (replyTarget && val.trim() !== replyTarget.topic) {
+                        setReplyTarget(null);
+                      }
+                    }}
+                    maxLength={120}
+                  />
+                  <datalist id="board-topic-suggestions">
+                    {topics.map((t) => (
+                      <option key={t.topic} value={t.topic} />
+                    ))}
+                  </datalist>
+                </div>
+                {topics.length > 0 && (
+                  <div className="channel-composer-quick-topics" aria-label="Quick topic select">
+                    {topics.slice(0, 6).map((t) => (
+                      <button
+                        key={t.topic}
+                        type="button"
+                        className={`channel-mini-chip mono ${
+                          composeTopic.trim() === t.topic ? 'active' : ''
+                        }`}
+                        onClick={() => {
+                          setComposeTopic(t.topic);
+                          if (replyTarget && t.topic !== replyTarget.topic) {
+                            setReplyTarget(null);
+                          }
+                        }}
+                      >
+                        #{t.topic}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Multi-line auto-growing textarea (Enter = newline, Ctrl/Cmd+Enter = send) */}
+              <textarea
+                ref={textareaRef}
+                id="board-msg-input"
+                className="input-control channel-composer-textarea"
+                placeholder="Write a message as admin… (multi-line & Markdown supported)"
+                aria-label="Message"
+                rows={3}
+                value={composeBody}
+                onChange={(e) => {
+                  setComposeBody(e.target.value);
+                  autoSizeTextarea(e.target);
+                }}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    void submitPost();
                   }
-                >
-                  {posting ? '…' : 'Send'}
-                </button>
+                }}
+              />
+
+              {/* Quick @tag device chips + Wake toggle + Send */}
+              <div className="channel-composer-footer">
+                <div className="channel-composer-controls">
+                  <button
+                    type="button"
+                    className={`channel-wake-toggle mono ${composeWake ? 'wake' : 'nowake'}`}
+                    onClick={() => setComposeWake((w) => !w)}
+                    title={
+                      composeWake
+                        ? 'Wakes subscribed sidecars (click to post silently with wake=false)'
+                        : 'Silent post (metadata.wake = false; will not wake sidecars)'
+                    }
+                  >
+                    {composeWake ? '⚡ Wake' : '⊘ No wake'}
+                  </button>
+                  {knownDevices.map((dev) => {
+                    const tagged = new RegExp(`(^|\\s)@${dev.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(
+                      composeBody
+                    );
+                    return (
+                      <button
+                        key={dev}
+                        type="button"
+                        className={`channel-mini-chip mono ${tagged ? 'tagged' : ''}`}
+                        onClick={() => insertMention(dev)}
+                        title={`Insert @${dev}`}
+                      >
+                        @{dev}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="channel-composer-submit-group">
+                  <span className="dim-text channel-composer-hint">Ctrl+Enter</span>
+                  <button
+                    type="submit"
+                    className="btn-primary channel-composer-send"
+                    disabled={
+                      posting ||
+                      !composeTopic.trim() ||
+                      composeTopic.trim() === '*' ||
+                      !composeBody.trim()
+                    }
+                  >
+                    {posting ? 'Sending…' : 'Send'}
+                  </button>
+                </div>
               </div>
             </form>
           )}
@@ -878,78 +1054,179 @@ export const ChannelView: React.FC<ChannelViewProps> = ({
                 </div>
               ) : (
                 <div className="channel-msg-list">
-                  {messages.map((m) => (
-                    <div key={m.id} className="channel-msg-item">
-                      <div className="channel-msg-head">
-                        <div className="channel-msg-meta-left">
+                  {messages.map((m) => {
+                    const analysis = analyzeBoardMessage(m);
+                    // Derive explicit targets, falling back to reply_to sender so "who -> who" is always visible
+                    const displayTargets =
+                      analysis.targets.length > 0
+                        ? analysis.targets
+                        : m.reply_to && m.reply_to.device_name !== m.device_name
+                          ? [m.reply_to.device_name]
+                          : [];
+                    const lineCount = (m.message || '').split('\n').length;
+                    const isLong = (m.message || '').length > 460 || lineCount > 10;
+                    const isExpanded = !!expandedIds[m.id];
+
+                    return (
+                      <div
+                        key={m.id}
+                        className={`channel-msg-item ${analysis.isAdmin ? 'is-admin' : ''}`}
+                      >
+                        {/* Row 1: Who -> Who (Admin = Orange, Devices = Silver) + Time + Reply */}
+                        <div className="channel-msg-head">
+                          <div className="channel-msg-route">
+                            <span
+                              className={`channel-sender-pill mono ${
+                                analysis.isAdmin ? 'admin' : 'device'
+                              }`}
+                            >
+                              {m.device_name}
+                            </span>
+                            {displayTargets.length > 0 && (
+                              <>
+                                <span className="channel-route-arrow" aria-hidden="true">
+                                  →
+                                </span>
+                                {displayTargets.slice(0, 3).map((tgt) => {
+                                  const tgtIsAdmin = tgt.toLowerCase() === 'admin';
+                                  return (
+                                    <span
+                                      key={tgt}
+                                      className={`channel-target-pill mono ${
+                                        tgtIsAdmin ? 'admin' : 'device'
+                                      }`}
+                                      title={`Addressed to @${tgt}`}
+                                    >
+                                      @{tgt}
+                                    </span>
+                                  );
+                                })}
+                                {displayTargets.length > 3 && (
+                                  <span className="dim-text mono channel-msg-seq">
+                                    +{displayTargets.length - 3}
+                                  </span>
+                                )}
+                              </>
+                            )}
+                          </div>
+                          <div className="channel-msg-meta-right">
+                            <span
+                              className="dim-text tabular channel-msg-time"
+                              title={formatShortDate(m.created_at)}
+                            >
+                              {formatCompactTime(m.created_at)}
+                            </span>
+                            <button
+                              type="button"
+                              className="channel-reply-btn"
+                              title={`Reply to #${m.topic} #${m.seq}`}
+                              onClick={() =>
+                                openComposerAndFocus({ topic: m.topic, reply: m })
+                              }
+                            >
+                              ↩
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Row 2: Compact Context Strip (#topic, #seq, Wake / No-Wake / Hop) */}
+                        <div className="channel-msg-subhead">
                           {isAllTopics && (
                             <button
                               type="button"
-                              className="tag-plain channel-topic-tag"
+                              className="channel-topic-tag-inline mono"
                               onClick={() => onTopicChange(m.topic)}
                               title={`Filter to #${m.topic}`}
                             >
                               #{m.topic}
                             </button>
                           )}
-                          <span
-                            className={`tag-plain ${m.device_name !== 'admin' ? 'accent' : ''}`}
-                          >
-                            {m.device_name}
-                          </span>
                           <span className="dim-text mono channel-msg-seq">#{m.seq}</span>
-                        </div>
-                        <div className="channel-msg-meta-right">
                           <span
-                            className="dim-text tabular channel-msg-time"
-                            title={formatShortDate(m.created_at)}
+                            className={`channel-wake-pill mono ${
+                              analysis.wakeKind === 'wake'
+                                ? 'wake'
+                                : analysis.wakeKind === 'passive'
+                                  ? 'passive'
+                                  : 'nowake'
+                            }${analysis.hop != null && analysis.hop >= 4 ? ' hop-high' : ''}`}
+                            title={
+                              analysis.wakeKind === 'wake'
+                                ? `Triggers sidecar wake${analysis.hop ? ` (hop ${analysis.hop})` : ''}`
+                                : `Does not trigger wake (${analysis.wakeLabel})`
+                            }
                           >
-                            {formatCompactTime(m.created_at)}
+                            {analysis.wakeKind === 'wake' ? '⚡ wake' : `⊘ ${analysis.wakeLabel}`}
+                            {analysis.hop != null ? ` · h${analysis.hop}` : ''}
                           </span>
+                        </div>
+
+                        {/* Rich-Text Markdown Body (clamped cleanly for huge dispatches) */}
+                        <div
+                          className={`channel-msg-body ${isLong && !isExpanded ? 'clamped' : ''}`}
+                        >
+                          <BoardRichText
+                            text={m.message}
+                            knownTopics={knownTopicSet}
+                            onTopicClick={onTopicChange}
+                          />
+                        </div>
+                        {isLong && (
                           <button
                             type="button"
-                            className="channel-reply-btn"
-                            title={`Reply to #${m.topic} #${m.seq}`}
-                            onClick={() => {
-                              setComposeTopic(m.topic);
-                              setReplyTarget(m);
-                              setComposeOpen(true);
-                              requestAnimationFrame(() =>
-                                document.getElementById('board-msg-input')?.focus()
-                              );
-                            }}
+                            className="channel-expand-btn"
+                            onClick={() =>
+                              setExpandedIds((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                            }
                           >
-                            ↩
+                            {isExpanded
+                              ? 'Show less ▲'
+                              : `Show full message (${lineCount} lines) ▼`}
                           </button>
-                        </div>
-                      </div>
+                        )}
 
-                      {/* Most recent post body on top */}
-                      <div className="channel-msg-body">{m.message}</div>
-
-                      {/* Clean 1-depth sub-thread reply context directly beneath */}
-                      {m.reply_to ? (
-                        <div className="channel-reply-quote">
-                          <div className="channel-reply-quote-head">
+                        {/* Clean 1-depth sub-thread reply context directly beneath */}
+                        {m.reply_to ? (
+                          <div className="channel-reply-quote">
+                            <div className="channel-reply-quote-head">
+                              <span className="mono">
+                                <span className="dim-text">↳ #{m.reply_to.seq} · </span>
+                                <span
+                                  className={
+                                    m.reply_to.device_name === 'admin'
+                                      ? 'channel-text-admin'
+                                      : 'channel-text-device'
+                                  }
+                                >
+                                  {m.reply_to.device_name}
+                                </span>
+                              </span>
+                              <span
+                                className="dim-text tabular"
+                                title={formatShortDate(m.reply_to.created_at)}
+                              >
+                                {formatCompactTime(m.reply_to.created_at)}
+                              </span>
+                            </div>
+                            <div className="channel-reply-quote-body">
+                              <BoardRichText
+                                text={m.reply_to.message}
+                                knownTopics={knownTopicSet}
+                                onTopicClick={onTopicChange}
+                                compact
+                              />
+                            </div>
+                          </div>
+                        ) : m.reply_to_id != null ? (
+                          <div className="channel-reply-quote">
                             <span className="dim-text mono">
-                              ↳ #{m.reply_to.seq} · {m.reply_to.device_name}
-                            </span>
-                            <span
-                              className="dim-text tabular"
-                              title={formatShortDate(m.reply_to.created_at)}
-                            >
-                              {formatCompactTime(m.reply_to.created_at)}
+                              ↳ reply to message #{m.reply_to_id}
                             </span>
                           </div>
-                          <div className="channel-reply-quote-body">{m.reply_to.message}</div>
-                        </div>
-                      ) : m.reply_to_id != null ? (
-                        <div className="channel-reply-quote">
-                          <span className="dim-text mono">↳ reply to message #{m.reply_to_id}</span>
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
+                        ) : null}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 

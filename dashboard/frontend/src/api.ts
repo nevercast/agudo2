@@ -213,6 +213,7 @@ export const api = {
     topic: string;
     message: string;
     reply_to_id?: number;
+    metadata?: Record<string, unknown>;
   }): Promise<{ ok: boolean; message: BoardMessagesResponse['messages'][number] }> {
     return requestJson('/api/v1/board/messages', {
       method: 'POST',
