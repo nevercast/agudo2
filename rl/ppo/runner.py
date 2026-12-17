@@ -16,6 +16,7 @@ from typing import Any
 import torch
 
 from rl.config import PPOConfig, TrainConfig, save_config
+from rl.config_audit import format_config_audit_banner, summarize_config_audit
 from rl.curriculum.dataset import load_snapshot_bank
 from rl.curriculum.sfl import SFLCurriculumManager
 from rl.curriculum.value_model import load_replay_value_model
@@ -118,15 +119,16 @@ def _resolve_curriculum_for_group(
     orange_team_size: int | None = None,
     bank_path: str | None,
     kickoff_weight_override: float | None = None,
+    procedural_weight_override: float | None = None,
     preloaded_snapshots: list[ArenaSnapshot] | None = None,
 ) -> tuple[list[float], list[ArenaSnapshot], dict[str, Any]]:
     """Validate and resolve per-group setter weights + optional mined snapshot bank."""
     orange_ts = int(team_size if orange_team_size is None else orange_team_size)
     cc = cfg.curriculum
     has_snaps = bool(preloaded_snapshots) or bool(bank_path)
-    if kickoff_weight_override is not None:
-        wk = float(kickoff_weight_override)
-        wp = float(cc.procedural_weight)
+    if kickoff_weight_override is not None or procedural_weight_override is not None:
+        wk = float(kickoff_weight_override) if kickoff_weight_override is not None else float(cc.kickoff_weight)
+        wp = float(procedural_weight_override) if procedural_weight_override is not None else float(cc.procedural_weight)
         ws = max(0.0, 1.0 - wk - wp) if has_snaps else 0.0
         raw_weights = [wk, wp, ws]
     else:
@@ -674,6 +676,15 @@ class AsyncPPORunner:
             raise ValueError(
                 f"curriculum.group_kickoff_weights length ({len(group_ko)}) != num_groups ({self.num_groups})"
             )
+        group_proc = (
+            list(cfg.curriculum.group_procedural_weights)
+            if cfg.curriculum.group_procedural_weights is not None
+            else [None] * self.num_groups
+        )
+        if len(group_proc) != self.num_groups:
+            raise ValueError(
+                f"curriculum.group_procedural_weights length ({len(group_proc)}) != num_groups ({self.num_groups})"
+            )
 
         self.sfl_manager: SFLCurriculumManager | None = None
         bucket_lists: list[list[str]] | None = None
@@ -738,6 +749,7 @@ class AsyncPPORunner:
                 orange_team_size=self.group_orange_team_sizes[g],
                 bank_path=None if preloaded_per_group[g] is not None else group_banks[g],
                 kickoff_weight_override=group_ko[g],
+                procedural_weight_override=group_proc[g],
                 preloaded_snapshots=preloaded_per_group[g],
             )
             for g in range(self.num_groups)
@@ -1247,6 +1259,12 @@ class AsyncPPORunner:
         self._ckpt_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._pending_ckpt_future: concurrent.futures.Future[BundleMeta] | None = None
         self.telemetry = TelemetryClient(cfg.run_name)
+        self.config_audit: dict[str, Any] = summarize_config_audit(cfg)
+        self._audit_logged = False
+        (self.output_dir / "config_audit.json").write_text(
+            json.dumps(self.config_audit, indent=2, default=str),
+            encoding="utf-8",
+        )
 
         # Phase 3 / Gen-2: Policy Zoo + Matchmaking PFSP Per-Arena Opponent Router (+ optional external bots)
         self.zoo: PolicyZoo | None = None
@@ -1944,6 +1962,12 @@ class AsyncPPORunner:
         pending_future: concurrent.futures.Future[dict[str, float]] | None = None
         pending_iter_info: tuple[int, int, dict[str, float]] | None = None
         pending_sfl_metrics: dict[str, float] = {}
+        pending_audit_metrics: dict[str, float] = (
+            dict(self.config_audit.get("audit_metrics", {}))
+            if not self._audit_logged
+            else {}
+        )
+        print(format_config_audit_banner(self.config_audit), flush=True)
         prior_wall_s = self._load_prior_wall_s()
         start_wall = time.perf_counter()
         last_finalize_wall = start_wall
@@ -2156,7 +2180,7 @@ class AsyncPPORunner:
                 low_sps_streak = 0
 
         def _finalize_pending() -> None:
-            nonlocal pending_future, pending_iter_info, last_finalize_wall, pending_sfl_metrics
+            nonlocal pending_future, pending_iter_info, last_finalize_wall, pending_sfl_metrics, pending_audit_metrics
             if pending_future is None or pending_iter_info is None:
                 return
             learn_metrics = pending_future.result()
@@ -2176,9 +2200,13 @@ class AsyncPPORunner:
                 **col_metrics,
                 **learn_metrics,
                 **pending_sfl_metrics,
+                **pending_audit_metrics,
             }
             if pending_sfl_metrics:
                 pending_sfl_metrics = {}
+            if pending_audit_metrics:
+                pending_audit_metrics = {}
+                self._audit_logged = True
             history.append(row)
             self._record_metrics(row)
 
@@ -2320,9 +2348,13 @@ class AsyncPPORunner:
                         **col_metrics,
                         **learn_metrics,
                         **pending_sfl_metrics,
+                        **pending_audit_metrics,
                     }
                     if pending_sfl_metrics:
                         pending_sfl_metrics = {}
+                    if pending_audit_metrics:
+                        pending_audit_metrics = {}
+                        self._audit_logged = True
                     history.append(row)
                     self._record_metrics(row)
                     if self.cfg.log_interval_iters > 0 and (

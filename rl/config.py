@@ -58,6 +58,8 @@ class ModelConfig:
     activation: str = "silu"
     use_bf16: bool = True
     equivariant_x_mirror: bool = False    # Opt-in exact x>=0 left-right equivariance inside EntityTx
+    smooth_x_mirror_seam: bool = False    # Opt-in smooth x=0 mirror seam interpolation inside EntityTx
+    x_mirror_seam_uu: float = 50.0        # Half-width (uu) for smooth x=0 mirror seam blend
     critic_type: str = "scalar"           # scalar | hl_gauss
     critic_hl_bins: int = 51
     critic_hl_vmin: float = -1.0
@@ -175,6 +177,7 @@ class CurriculumConfig:
     group_snapshot_banks: list[str | None] | None = None  # Optional per-group snapshot bank paths
     group_snapshot_buckets: list[list[str]] | None = None  # Optional multi-bucket banks per group (SFL + balanced static pool)
     group_kickoff_weights: list[float] | None = None      # Optional per-group kickoff weights
+    group_procedural_weights: list[float] | None = None   # Optional per-group procedural weights
     kickoff_weight: float = 1.0           # Permanent kickoff floor (>= 0.20) when mixed curriculum is active
     procedural_weight: float = 0.0
     snapshot_weight: float = 0.0
@@ -361,6 +364,19 @@ class TrainConfig:
     curriculum: CurriculumConfig = field(default_factory=CurriculumConfig)
     league: LeagueConfig = field(default_factory=LeagueConfig)
     exit: ExItConfig = field(default_factory=ExItConfig)
+
+    def __post_init__(self) -> None:
+        if self.curriculum.group_procedural_weights is not None:
+            expected_groups = (
+                len(self.sim.group_team_sizes)
+                if self.sim.group_team_sizes is not None
+                else int(self.sim.num_groups)
+            )
+            if len(self.curriculum.group_procedural_weights) != expected_groups:
+                raise ValueError(
+                    f"curriculum.group_procedural_weights length "
+                    f"({len(self.curriculum.group_procedural_weights)}) != num_groups ({expected_groups})"
+                )
 
 
 @dataclass
