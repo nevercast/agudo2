@@ -32,7 +32,24 @@ DEFAULT_DEMOS_DIR = Path.home() / "Documents" / "My Games" / "Rocket League" / "
 VALID_LAUNCHERS = ("Steam", "Epic", "Custom", "NoLaunch")
 VALID_MODES = ("Soccar", "Soccer", "Hoops", "Dropshot", "Snowday", "Rumble", "Heatseeker", "Gridiron", "Knockout")
 VALID_MATCH_LENGTHS = ("FiveMinutes", "TenMinutes", "TwentyMinutes", "Unlimited")
-VALID_MAX_SCORES = ("Unlimited", "OneGoal", "ThreeGoals", "FiveGoals", "SevenGoals", "TenGoals")
+VALID_MAX_SCORES = (
+    "Unlimited",
+    "OneGoal",
+    "ThreeGoals",
+    "FiveGoals",
+    "SevenGoals",
+    "TenGoals",
+    "TwentyGoals",
+    "ThirtyGoals",
+    "FortyGoals",
+    "FiftyGoals",
+    "SixtyGoals",
+    "SeventyGoals",
+    "EightyGoals",
+    "NinetyGoals",
+    "HundredGoals",
+    "OneHundredFiftyOneGoals",
+)
 PSYONIX_SKILLS = {
     "beginner": "Beginner",
     "rookie": "Rookie",
