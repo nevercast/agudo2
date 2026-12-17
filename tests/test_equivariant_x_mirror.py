@@ -18,7 +18,11 @@ from rl.models import (
     compute_x_mirror_mask,
     greedy_factored_controls,
 )
-from rl.models.entity_tx import NUM_DYNAMIC_TOKENS, PAD_FEATURE_DIM
+from rl.models.entity_tx import (
+    NUM_DYNAMIC_TOKENS,
+    PAD_FEATURE_DIM,
+    compute_x_mirror_seam_weights,
+)
 from rl.zoo.bundle import load_checkpoint_bundle, save_checkpoint_bundle
 from rl.zoo.router import _model_arch_sig
 from sim_core import (
@@ -242,3 +246,281 @@ def test_bundle_roundtrip_legacy_compat_and_router_arch_sig(tmp_path: Path) -> N
             atol=0.0,
             rtol=0.0,
         )
+
+
+def test_smooth_seam_zero_ood_inputs_and_bundle_roundtrip(tmp_path: Path) -> None:
+    """smooth_x_mirror_seam never feeds OOD x < -seam_norm into trunks and preserves state_dict keys."""
+    torch.manual_seed(17)
+    cfg_eq = ModelConfig(
+        d_model=64,
+        n_heads=4,
+        n_layers=1,
+        ffn_dim=128,
+        action_space="factored8",
+        equivariant_x_mirror=True,
+        smooth_x_mirror_seam=False,
+    )
+    cfg_sm = ModelConfig(
+        d_model=64,
+        n_heads=4,
+        n_layers=1,
+        ffn_dim=128,
+        action_space="factored8",
+        equivariant_x_mirror=True,
+        smooth_x_mirror_seam=True,
+        x_mirror_seam_uu=50.0,
+    )
+    m_eq = ActorCriticEntityTx(cfg_eq).eval()
+    m_sm = ActorCriticEntityTx(cfg_sm).eval()
+    assert set(m_sm.state_dict().keys()) == set(m_eq.state_dict().keys())
+    m_sm.load_state_dict(m_eq.state_dict())
+
+    seam_norm = 50.0 / 4096.0
+    observed_min_ego_x: list[float] = []
+
+    def _capture_min_x(_mod: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:
+        # Reverse linear projection is not needed; check entities right before in_proj by hooking trunk
+        observed_min_ego_x.append(float(args[0][:, 0, 0].min().item()))
+
+    # Verify canonical ego.x >= -seam_norm on both eager sparse and static torch.compile paths
+    h_act = m_sm.actor_trunk.in_proj.register_forward_pre_hook(_capture_min_x)
+    h_cri = m_sm.critic_trunk.in_proj.register_forward_pre_hook(_capture_min_x)
+    # Wait: in_proj receives projected/input entities (`[B, 8, 26]`): dim 0 of slot 0 is raw canonical ego.x!
+    ent = torch.randn((12, ENTITY_COUNT, ENTITY_DIM), dtype=torch.float32)
+    ent[:, 0, 0] = torch.tensor(
+        [-2000.0, -400.0, -51.0, -49.0, -10.0, 0.0, 10.0, 49.0, 51.0, 400.0, 1500.0, -0.5]
+    ) / 4096.0
+    mask = torch.ones((12, ENTITY_COUNT), dtype=torch.uint8)
+    amask = torch.ones((12, NUM_ACTIONS), dtype=torch.uint8)
+
+    try:
+        with torch.no_grad():
+            _ = m_sm.actor_logits(ent, mask, amask)
+            _ = m_sm.critic_values(ent, mask)
+            fn_act = torch.compile(m_sm.actor_logits, backend="eager", fullgraph=True)
+            fn_cri = torch.compile(m_sm.critic_values, backend="eager", fullgraph=True)
+            _ = fn_act(ent, mask, amask)
+            _ = fn_cri(ent, mask)
+    finally:
+        h_act.remove()
+        h_cri.remove()
+
+    assert len(observed_min_ego_x) >= 4
+    assert min(observed_min_ego_x) >= -seam_norm - 1e-6
+
+    # Check smooth_x_mirror_seam persists in checkpoint bundle and matches eager output bit-exact
+    sm_dir = tmp_path / "sm_bundle"
+    save_checkpoint_bundle(sm_dir, m_sm, step=200, iteration=2, run_name="test-sm")
+    loaded_sm, meta_sm, _ = load_checkpoint_bundle(sm_dir, device="cpu")
+    assert loaded_sm.cfg.smooth_x_mirror_seam is True
+    assert loaded_sm.cfg.x_mirror_seam_uu == pytest.approx(50.0)
+    assert meta_sm.model_config["smooth_x_mirror_seam"] is True
+    with torch.no_grad():
+        torch.testing.assert_close(
+            m_sm.actor_logits(ent, mask, amask),
+            loaded_sm.actor_logits(ent, mask, amask),
+            atol=0.0,
+            rtol=0.0,
+        )
+
+
+@pytest.mark.parametrize("action_space", ["factored8", "discrete90"])
+def test_smooth_seam_continuity_equivariance_compile_and_backward(action_space: str) -> None:
+    """Smooth seam removes ±50 uu jump, stays strictly X-equivariant, compiles fullgraph, and backprops cleanly."""
+    torch.manual_seed(23)
+    cfg_raw = ModelConfig(
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        ffn_dim=128,
+        action_space=action_space,
+        equivariant_x_mirror=True,
+        smooth_x_mirror_seam=False,
+    )
+    cfg_sm = ModelConfig(
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        ffn_dim=128,
+        action_space=action_space,
+        equivariant_x_mirror=True,
+        smooth_x_mirror_seam=True,
+        x_mirror_seam_uu=50.0,
+    )
+    m_raw = ActorCriticEntityTx(cfg_raw).eval()
+    m_sm = ActorCriticEntityTx(cfg_sm).eval()
+    m_sm.load_state_dict(m_raw.state_dict())
+
+    # 1) Sweep ego.x in [-100..+100] uu with ball.x = -400 uu (forces jump in raw at +50 uu)
+    xs_uu = torch.linspace(-100.0, 100.0, 201)
+    base = torch.randn((1, ENTITY_COUNT, ENTITY_DIM), dtype=torch.float32)
+    ent_sweep = base.repeat(201, 1, 1)
+    ent_sweep[:, 0, 0] = xs_uu / 4096.0
+    ent_sweep[:, 1, 0] = -400.0 / 4096.0
+    emask_sweep = torch.ones((201, ENTITY_COUNT), dtype=torch.uint8)
+    amask_sweep = torch.ones((201, NUM_ACTIONS), dtype=torch.uint8)
+    if action_space == "discrete90":
+        perm_90 = build_action90_x_mirror_perm()
+        legal_half = torch.arange(NUM_ACTIONS) < 60
+        sym_legal = legal_half & legal_half.index_select(0, perm_90)
+        amask_sweep[:, ~sym_legal] = 0
+
+    with torch.no_grad():
+        lg_raw = m_raw.actor_logits(ent_sweep, emask_sweep, amask_sweep)
+        lg_sm = m_sm.actor_logits(ent_sweep, emask_sweep, amask_sweep)
+        vs_raw, vh_raw = m_raw.critic_values(ent_sweep, emask_sweep)
+        vs_sm, vh_sm = m_sm.critic_values(ent_sweep, emask_sweep)
+
+    # Raw has sharp discontinuity at +50 uu; smoothed eliminates it (>10x smaller max 1-uu step)
+    raw_lg_jump = float((lg_raw[1:] - lg_raw[:-1]).abs().max().item())
+    sm_lg_jump = float((lg_sm[1:] - lg_sm[:-1]).abs().max().item())
+    raw_vs_jump = float((vs_raw[1:] - vs_raw[:-1]).abs().max().item())
+    sm_vs_jump = float((vs_sm[1:] - vs_sm[:-1]).abs().max().item())
+    assert sm_lg_jump < raw_lg_jump * 0.1, f"Expected >10x smoother actor seam: raw={raw_lg_jump}, sm={sm_lg_jump}"
+    assert sm_vs_jump < raw_vs_jump * 0.1, f"Expected >10x smoother critic seam: raw={raw_vs_jump}, sm={sm_vs_jump}"
+
+    # Outside |ego.x| >= 50 uu, smooth_x_mirror_seam matches raw canonical orientation bit-exact
+    outside = xs_uu.abs() >= 50.0
+    torch.testing.assert_close(lg_sm[outside], lg_raw[outside], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(vs_sm[outside], vs_raw[outside], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(vh_sm[outside], vh_raw[outside], atol=0.0, rtol=0.0)
+
+    # 2) Exact X-equivariance across real RocketSim 2v2 snapshots + centerline states (full & compact)
+    ent_orig, mask_orig, ent_mir, mask_mir, amask = _collect_real_snapshot_pair(2, seed=303)
+    # Also construct centerline states at -60, -49, -10, 0, +10, +49, +60 uu and their exact mirrors
+    center_xs = torch.tensor([-60.0, -49.0, -10.0, 0.0, 10.0, 49.0, 60.0]) / 4096.0
+    c_orig = ent_orig[:1].repeat(len(center_xs), 1, 1)
+    c_orig[:, 0, 0] = center_xs
+    c_orig[:, 1, 0] = -300.0 / 4096.0
+    dyn_sign = build_dyn_x_mirror_sign(ENTITY_DIM)
+    pad_sign = build_pad_x_mirror_sign(PAD_FEATURE_DIM)
+    c_mir = c_orig.clone()
+    c_mir[:, :NUM_DYNAMIC_TOKENS, :] *= dyn_sign
+    c_mir[:, NUM_DYNAMIC_TOKENS:, :PAD_FEATURE_DIM] *= pad_sign
+
+    test_orig = torch.cat([ent_orig, c_orig], dim=0)
+    test_mir = torch.cat([ent_mir, c_mir], dim=0)
+    test_mask_orig = torch.cat([mask_orig, mask_orig[:1].repeat(len(center_xs), 1)], dim=0)
+    test_mask_mir = torch.cat([mask_mir, mask_mir[:1].repeat(len(center_xs), 1)], dim=0)
+    test_amask = torch.cat([amask, amask[:1].repeat(len(center_xs), 1)], dim=0)
+
+    perm = (
+        torch.tensor(FACTORED8_X_MIRROR_PERM, dtype=torch.long)
+        if action_space == "factored8"
+        else build_action90_x_mirror_perm()
+    )
+    test_amask_mir = test_amask if action_space == "factored8" else test_amask.index_select(-1, perm)
+
+    fn_actor_compiled = torch.compile(m_sm.actor_logits, backend="eager", fullgraph=True)
+    fn_critic_compiled = torch.compile(m_sm.critic_values, backend="eager", fullgraph=True)
+
+    with torch.no_grad():
+        lg_o = m_sm.actor_logits(test_orig, test_mask_orig, test_amask)
+        lg_m = m_sm.actor_logits(test_mir, test_mask_mir, test_amask_mir)
+        vs_o, vh_o = m_sm.critic_values(test_orig, test_mask_orig)
+        vs_m, vh_m = m_sm.critic_values(test_mir, test_mask_mir)
+
+        # Compact path matches full path
+        lg_c = m_sm.actor_logits(
+            test_orig[:, :NUM_DYNAMIC_TOKENS, :],
+            test_mask_orig[:, :NUM_DYNAMIC_TOKENS],
+            test_amask,
+            pads=test_orig[:, NUM_DYNAMIC_TOKENS:, :PAD_FEATURE_DIM],
+        )
+        vs_c, vh_c = m_sm.critic_values(
+            test_orig[:, :NUM_DYNAMIC_TOKENS, :],
+            test_mask_orig[:, :NUM_DYNAMIC_TOKENS],
+            pads=test_orig[:, NUM_DYNAMIC_TOKENS:, :PAD_FEATURE_DIM],
+        )
+        # Fullgraph compiled static path matches eager sparse path
+        lg_comp = fn_actor_compiled(test_orig, test_mask_orig, test_amask)
+        vs_comp, vh_comp = fn_critic_compiled(test_orig, test_mask_orig)
+
+    assert float((lg_o - lg_c).abs().max().item()) < 1e-6
+    assert float((vs_o - vs_c).abs().max().item()) < 1e-6
+    assert float((vh_o - vh_c).abs().max().item()) < 1e-6
+    assert float((lg_o - lg_comp).abs().max().item()) < 1e-5
+    assert float((vs_o - vs_comp).abs().max().item()) < 1e-5
+    assert float((vh_o - vh_comp).abs().max().item()) < 1e-5
+
+    assert float((lg_m - lg_o.index_select(-1, perm)).abs().max().item()) < 1e-4
+    assert float((vs_m - vs_o).abs().max().item()) < 1e-4
+    assert float((vh_m - vh_o).abs().max().item()) < 1e-4
+
+    # 3) Verify seam weights boundary & symmetry properties + finite gradients through both eager & compiled
+    w_s, p_flip, in_seam = compute_x_mirror_seam_weights(c_orig, seam_norm=50.0 / 4096.0)
+    assert p_flip.tolist() == [True, True, True, False, False, False, False]
+    assert in_seam.tolist() == [False, True, True, True, True, True, False]
+    assert w_s[3].item() == pytest.approx(0.5, abs=1e-6)
+    assert w_s[0].item() == pytest.approx(1.0, abs=1e-6)
+    assert w_s[-1].item() == pytest.approx(0.0, abs=1e-6)
+
+    m_sm.train()
+    lg_g = m_sm.actor_logits(test_orig, test_mask_orig, test_amask)
+    vs_g, vh_g = m_sm.critic_values(test_orig, test_mask_orig)
+    (lg_g.clamp_min(-100.0).pow(2).mean() + vs_g.pow(2).mean() + vh_g.pow(2).mean()).backward()
+    grads = [p.grad for p in m_sm.parameters() if p.grad is not None]
+    assert len(grads) > 0 and all(torch.isfinite(g).all() for g in grads)
+
+
+def test_smooth_seam_aux_and_hl_gauss_consistency() -> None:
+    """Smooth seam works identically across PPG aux, spatial aux, and HL-Gauss multi-head critic."""
+    torch.manual_seed(31)
+    cfg = ModelConfig(
+        d_model=64,
+        n_heads=4,
+        n_layers=1,
+        ffn_dim=128,
+        action_space="factored8",
+        equivariant_x_mirror=True,
+        smooth_x_mirror_seam=True,
+        x_mirror_seam_uu=50.0,
+        critic_type="hl_gauss",
+        aux_critic_enabled=True,
+        ppg_aux_enabled=True,
+        actor_spatial_aux_enabled=True,
+    )
+    model = ActorCriticEntityTx(cfg).eval()
+    ent = torch.randn((6, ENTITY_COUNT, ENTITY_DIM), dtype=torch.float32)
+    ent[:, 0, 0] = torch.tensor([-80.0, -25.0, 0.0, 25.0, 80.0, -10.0]) / 4096.0
+    emask = torch.ones((6, ENTITY_COUNT), dtype=torch.uint8)
+    amask = torch.ones((6, NUM_ACTIONS), dtype=torch.uint8)
+
+    dyn_sign = build_dyn_x_mirror_sign(ENTITY_DIM)
+    pad_sign = build_pad_x_mirror_sign(PAD_FEATURE_DIM)
+    ent_mir = ent.clone()
+    ent_mir[:, :NUM_DYNAMIC_TOKENS, :] *= dyn_sign
+    ent_mir[:, NUM_DYNAMIC_TOKENS:, :PAD_FEATURE_DIM] *= pad_sign
+    perm = torch.tensor(FACTORED8_X_MIRROR_PERM, dtype=torch.long)
+
+    with torch.no_grad():
+        lg = model.actor_logits(ent, emask, amask)
+        lg_ppg, aux_v_lg, aux_v = model.actor_logits_and_aux_value(ent, emask, amask)
+        lg_sp, sp_pred = model.actor_logits_and_spatial_aux(ent, emask, amask, trunk_grad_scale=0.5)
+        torch.testing.assert_close(lg, lg_ppg, atol=1e-6, rtol=0.0)
+        torch.testing.assert_close(lg, lg_sp, atol=1e-6, rtol=0.0)
+
+        vs, vh = model.critic_values(ent, emask)
+        c_lg, vs2, vh2 = model.critic_logits_and_values(ent, emask)
+        vs3, vh3, vsh, vl = model.critic_values_multi(ent, emask)
+        assert c_lg is not None
+        torch.testing.assert_close(vs, vs2, atol=1e-6, rtol=0.0)
+        torch.testing.assert_close(vh, vh2, atol=1e-6, rtol=0.0)
+        torch.testing.assert_close(vs, vs3, atol=1e-6, rtol=0.0)
+        torch.testing.assert_close(vh, vh3, atol=1e-6, rtol=0.0)
+
+        # Equivariance / invariance on mirrored batch
+        lg_m, aux_v_lg_m, aux_v_m = model.actor_logits_and_aux_value(ent_mir, emask, amask)
+        _, sp_pred_m = model.actor_logits_and_spatial_aux(ent_mir, emask, amask)
+        c_lg_m, vs_m, vh_m = model.critic_logits_and_values(ent_mir, emask)
+        _, _, vsh_m, vl_m = model.critic_values_multi(ent_mir, emask)
+        assert c_lg_m is not None
+        torch.testing.assert_close(lg_m, lg.index_select(-1, perm), atol=1e-4, rtol=0.0)
+        torch.testing.assert_close(aux_v_lg_m, aux_v_lg, atol=1e-4, rtol=0.0)
+        torch.testing.assert_close(aux_v_m, aux_v, atol=1e-4, rtol=0.0)
+        torch.testing.assert_close(sp_pred_m, sp_pred, atol=1e-4, rtol=0.0)
+        torch.testing.assert_close(c_lg_m, c_lg, atol=1e-4, rtol=0.0)
+        torch.testing.assert_close(vs_m, vs, atol=1e-4, rtol=0.0)
+        torch.testing.assert_close(vh_m, vh, atol=1e-4, rtol=0.0)
+        torch.testing.assert_close(vsh_m, vsh, atol=1e-4, rtol=0.0)
+        torch.testing.assert_close(vl_m, vl, atol=1e-4, rtol=0.0)

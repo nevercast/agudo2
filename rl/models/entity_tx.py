@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Callable
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -18,6 +20,8 @@ from rl.models.heads import (
     MaskedCategoricalHead,
     SpatialPhysicsAuxHead,
     TwoHeadCritic,
+    _logits29_to_padded8x5,
+    _padded8x5_to_probs29,
 )
 from rl.models.micro_attn import micro_scaled_dot_product_attention
 
@@ -110,6 +114,73 @@ def compute_x_mirror_mask(entities: torch.Tensor) -> torch.Tensor:
     ego_x = entities[:, 0, 0]
     ball_x = entities[:, 1, 0]
     return torch.where(ego_x.abs() < X_MIRROR_CENTERLINE_NORM, ball_x < 0.0, ego_x < 0.0)
+
+
+def compute_x_mirror_seam_weights(
+    entities: torch.Tensor,
+    seam_norm: float = X_MIRROR_CENTERLINE_NORM,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute C^1 cubic-smoothstep seam weights for `|ego.x| < seam_norm`.
+
+    Inside `|ego.x| < seam_norm`:
+      u = clamp(0.5 * (1.0 - ego.x / seam_norm), 0.0, 1.0)
+      w = u * u * (3.0 - 2.0 * u)  # 0 at +seam_norm, 0.5 at 0, 1 at -seam_norm
+    Returns `(w [B] fp32, primary_flip [B] bool, in_seam [B] bool)` where `primary_flip` is
+    `ego.x < 0.0` (canonical x >= 0 outside the strip) and `w` is the weight of the X-mirrored
+    orientation.
+    """
+    ego_x = entities[:, 0, 0].float()
+    if seam_norm <= 0.0:
+        primary_flip = ego_x < 0.0
+        return primary_flip.to(dtype=torch.float32), primary_flip, torch.zeros_like(primary_flip)
+    inv_seam = 1.0 / float(seam_norm)
+    u = torch.clamp(0.5 * (1.0 - ego_x * inv_seam), 0.0, 1.0)
+    w = u * u * (3.0 - 2.0 * u)
+    primary_flip = ego_x < 0.0
+    in_seam = ego_x.abs() < float(seam_norm)
+    return w, primary_flip, in_seam
+
+
+def _is_static_capture_or_compile(tensor: torch.Tensor) -> bool:
+    compiler_mod = getattr(torch, "compiler", None)
+    if compiler_mod is not None and compiler_mod.is_compiling():
+        return True
+    if tensor.is_cuda and torch.cuda.is_current_stream_capturing():
+        return True
+    return False
+
+
+def _blend_log_prob_logits(
+    z_pri: torch.Tensor,
+    z_sec: torch.Tensor,
+    w_sec: torch.Tensor,
+) -> torch.Tensor:
+    """Blend two logit tensors `[..., C]` in probability space while preserving log-sum-exp scale.
+
+    Computes `log((1 - w) * softmax(z_pri) + w * softmax(z_sec)) + (1 - w) * lse_pri + w * lse_sec`
+    in FP32 so softmax probabilities equal the exact `(1 - w, w)` mixture while raw logits stay
+    C^1-continuous at `w -> 0` and `w -> 1` with zero NaN gradients.
+    """
+    z0 = z_pri.float()
+    z1 = z_sec.float()
+    w = w_sec.float()
+    while w.ndim < z0.ndim:
+        w = w.unsqueeze(-1)
+    lse0 = torch.logsumexp(z0, dim=-1, keepdim=True)
+    lse1 = torch.logsumexp(z1, dim=-1, keepdim=True)
+    lp0 = z0 - lse0
+    lp1 = z1 - lse1
+    m = torch.maximum(lp0, lp1)
+    mix_p = (1.0 - w) * torch.exp(lp0 - m) + w * torch.exp(lp1 - m)
+    return m + torch.log(mix_p.clamp_min(1e-37)) + (1.0 - w) * lse0 + w * lse1
+
+
+def _blend_scalar(pri: torch.Tensor, sec: torch.Tensor, w_sec: torch.Tensor) -> torch.Tensor:
+    """Blend two X-mirror-invariant tensors in FP32 with weight `w_sec` on `sec`."""
+    w = w_sec.float()
+    while w.ndim < pri.ndim:
+        w = w.unsqueeze(-1)
+    return (1.0 - w) * pri.float() + w * sec.float()
 
 
 class RMSNorm(nn.Module):
@@ -262,6 +333,8 @@ class EntityTxTrunk(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.equivariant_x_mirror = bool(getattr(cfg, "equivariant_x_mirror", False))
+        self.smooth_x_mirror_seam = bool(getattr(cfg, "smooth_x_mirror_seam", False))
+        self.x_mirror_seam_norm = max(0.0, float(getattr(cfg, "x_mirror_seam_uu", 50.0))) / 4096.0
         self.in_proj = nn.Linear(cfg.entity_dim, cfg.d_model)
         self.type_emb = nn.Embedding(5, cfg.d_model)
         self.register_buffer(
@@ -311,6 +384,7 @@ class EntityTxTrunk(nn.Module):
         pads: torch.Tensor | None = None,
         *,
         collect_ffn_activations: bool = False,
+        flip_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         # entities: [B, 42, D] full obs OR compact dyn [B, 8, D] when `pads` ([B, 34, 11]) is supplied.
         if entities.shape[-1] > self.cfg.entity_dim:
@@ -326,11 +400,18 @@ class EntityTxTrunk(nn.Module):
             else entity_mask
         ).bool()
 
-        flip_mask: torch.Tensor | None = None
+        eff_flip_mask: torch.Tensor | None = None
         if self.equivariant_x_mirror:
-            flip_mask = compute_x_mirror_mask(dyn_entities)
+            if flip_mask is not None:
+                eff_flip_mask = flip_mask
+            elif self.smooth_x_mirror_seam and self.x_mirror_seam_norm > 0.0:
+                eff_flip_mask = dyn_entities[:, 0, 0] < 0.0
+            else:
+                eff_flip_mask = compute_x_mirror_mask(dyn_entities)
             dyn_sign = self._dyn_mirror_sign.to(dtype=dyn_entities.dtype)
-            dyn_entities = torch.where(flip_mask[:, None, None], dyn_entities * dyn_sign, dyn_entities)
+            dyn_entities = torch.where(
+                eff_flip_mask[:, None, None], dyn_entities * dyn_sign, dyn_entities
+            )
 
         x = self.in_proj(dyn_entities)
         x = x + self.type_emb(self.dyn_type_ids).to(x.dtype).unsqueeze(0)
@@ -342,16 +423,16 @@ class EntityTxTrunk(nn.Module):
         pad_dim = self.pad_cross_attn.pad_kv.in_features
         if pads is not None:
             pad_x = (pads[..., :pad_dim] if pads.shape[-1] > pad_dim else pads).to(x.dtype)
-            if flip_mask is not None:
+            if eff_flip_mask is not None:
                 pad_sign = self._pad_mirror_sign.to(dtype=pad_x.dtype)
-                pad_x = torch.where(flip_mask[:, None, None], pad_x * pad_sign, pad_x)
+                pad_x = torch.where(eff_flip_mask[:, None, None], pad_x * pad_sign, pad_x)
             x = self.pad_cross_attn(x, pad_x, pad_bias=None)
             x = x * dyn_valid.unsqueeze(-1).to(x.dtype)
         elif entities.shape[1] > NUM_DYNAMIC_TOKENS:
             pad_x = entities[:, NUM_DYNAMIC_TOKENS:, :pad_dim].to(x.dtype)
-            if flip_mask is not None:
+            if eff_flip_mask is not None:
                 pad_sign = self._pad_mirror_sign.to(dtype=pad_x.dtype)
-                pad_x = torch.where(flip_mask[:, None, None], pad_x * pad_sign, pad_x)
+                pad_x = torch.where(eff_flip_mask[:, None, None], pad_x * pad_sign, pad_x)
             x = self.pad_cross_attn(x, pad_x, pad_bias=None)
             x = x * dyn_valid.unsqueeze(-1).to(x.dtype)
 
@@ -385,6 +466,13 @@ class ActorCriticEntityTx(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.equivariant_x_mirror = bool(getattr(cfg, "equivariant_x_mirror", False))
+        self.smooth_x_mirror_seam = bool(getattr(cfg, "smooth_x_mirror_seam", False))
+        self.x_mirror_seam_norm = max(0.0, float(getattr(cfg, "x_mirror_seam_uu", 50.0))) / 4096.0
+        self._use_smooth_seam = bool(
+            self.equivariant_x_mirror
+            and self.smooth_x_mirror_seam
+            and self.x_mirror_seam_norm > 0.0
+        )
         self.actor_trunk = EntityTxTrunk(cfg)
         self.is_factored = cfg.action_space == "factored8"
         if self.is_factored:
@@ -461,6 +549,224 @@ class ActorCriticEntityTx(nn.Module):
             )
         return logits
 
+    def _logits_from_oriented_features(
+        self,
+        features: torch.Tensor,
+        entities: torch.Tensor,
+        action_mask: torch.Tensor,
+        flip_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.is_factored:
+            logits = self.actor_head(features, entities, action_mask)
+        else:
+            amask_in = torch.where(
+                flip_mask.unsqueeze(-1),
+                action_mask.index_select(-1, self._action_mirror_perm),
+                action_mask,
+            )
+            logits = self.actor_head(features, amask_in)
+        return torch.where(
+            flip_mask.unsqueeze(-1),
+            logits.index_select(-1, self._action_mirror_perm),
+            logits,
+        )
+
+    def _blend_actor_logits(
+        self,
+        logits_pri: torch.Tensor,
+        logits_sec: torch.Tensor,
+        w_sec: torch.Tensor,
+    ) -> torch.Tensor:
+        with torch.amp.autocast(device_type=logits_pri.device.type, enabled=False):
+            if self.is_factored:
+                z_mix_8x5 = _blend_log_prob_logits(
+                    _logits29_to_padded8x5(logits_pri),
+                    _logits29_to_padded8x5(logits_sec),
+                    w_sec,
+                )
+                z_mix = _padded8x5_to_probs29(z_mix_8x5)
+            else:
+                z_mix = _blend_log_prob_logits(logits_pri, logits_sec, w_sec)
+            return torch.where(logits_pri <= -1e8, logits_pri.float(), z_mix)
+
+    @staticmethod
+    def _scale_trunk_grad(features: torch.Tensor, trunk_grad_scale: float) -> torch.Tensor:
+        s = float(trunk_grad_scale)
+        if s <= 0.0:
+            return features.detach()
+        if s >= 1.0:
+            return features
+        return s * features + (1.0 - s) * features.detach()
+
+    def _seam_routing(
+        self, entities: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        w_mir, primary_flip, in_seam = compute_x_mirror_seam_weights(
+            entities, self.x_mirror_seam_norm
+        )
+        w_sec = torch.where(primary_flip, 1.0 - w_mir, w_mir)
+        return primary_flip, in_seam, w_sec
+
+    def _actor_smoothed_forward(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        pads: torch.Tensor | None = None,
+        *,
+        with_aux_value: bool = False,
+        with_spatial_aux: bool = False,
+        trunk_grad_scale: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        primary_flip, in_seam, w_sec = self._seam_routing(entities)
+
+        if _is_static_capture_or_compile(entities):
+            bsz = entities.shape[0]
+            flip_sec = torch.where(in_seam, ~primary_flip, primary_flip)
+            ent_2b = torch.cat([entities, entities], dim=0)
+            emask_2b = torch.cat([entity_mask, entity_mask], dim=0)
+            pads_2b = torch.cat([pads, pads], dim=0) if pads is not None else None
+            amask_2b = torch.cat([action_mask, action_mask], dim=0)
+            flip_2b = torch.cat([primary_flip, flip_sec], dim=0)
+
+            feat_2b = self.actor_trunk(ent_2b, emask_2b, pads=pads_2b, flip_mask=flip_2b)
+            logits_2b = self._logits_from_oriented_features(feat_2b, ent_2b, amask_2b, flip_2b)
+            logits_pri, logits_sec = logits_2b[:bsz], logits_2b[bsz:]
+            logits = torch.where(
+                in_seam.unsqueeze(-1),
+                self._blend_actor_logits(logits_pri, logits_sec, w_sec),
+                logits_pri,
+            )
+
+            aux_l: torch.Tensor | None = None
+            aux_v: torch.Tensor | None = None
+            if with_aux_value:
+                assert self.actor_aux_value_head is not None
+                aux_l_2b, aux_v_2b = self.actor_aux_value_head.forward_logits_and_value(feat_2b)
+                al_pri, al_sec = aux_l_2b[:bsz], aux_l_2b[bsz:]
+                av_pri, av_sec = aux_v_2b[:bsz], aux_v_2b[bsz:]
+                with torch.amp.autocast(device_type=entities.device.type, enabled=False):
+                    al_mix = _blend_log_prob_logits(al_pri, al_sec, w_sec)
+                    av_mix = _blend_scalar(av_pri, av_sec, w_sec)
+                aux_l = torch.where(in_seam.unsqueeze(-1), al_mix, al_pri)
+                aux_v = torch.where(in_seam, av_mix, av_pri)
+
+            spatial_pred: torch.Tensor | None = None
+            if with_spatial_aux:
+                assert self.actor_aux_spatial_head is not None
+                feat_in_2b = self._scale_trunk_grad(feat_2b, trunk_grad_scale)
+                sp_2b = self.actor_aux_spatial_head(feat_in_2b)
+                sp_pri, sp_sec = sp_2b[:bsz], sp_2b[bsz:]
+                with torch.amp.autocast(device_type=entities.device.type, enabled=False):
+                    sp_mix = _blend_scalar(sp_pri, sp_sec, w_sec)
+                spatial_pred = torch.where(in_seam.unsqueeze(-1), sp_mix, sp_pri)
+
+            return logits, aux_l, aux_v, spatial_pred
+
+        # Eager sparse path: only compute secondary orientation on rows inside |ego.x| < seam_norm.
+        feat_pri = self.actor_trunk(entities, entity_mask, pads=pads, flip_mask=primary_flip)
+        logits = self._logits_from_oriented_features(feat_pri, entities, action_mask, primary_flip)
+
+        aux_l = None
+        aux_v = None
+        if with_aux_value:
+            assert self.actor_aux_value_head is not None
+            aux_l, aux_v = self.actor_aux_value_head.forward_logits_and_value(feat_pri)
+
+        spatial_pred = None
+        if with_spatial_aux:
+            assert self.actor_aux_spatial_head is not None
+            spatial_pred = self.actor_aux_spatial_head(
+                self._scale_trunk_grad(feat_pri, trunk_grad_scale)
+            )
+
+        if bool(in_seam.any().item()):
+            idx = in_seam.nonzero(as_tuple=False).squeeze(-1)
+            ent_s = entities.index_select(0, idx)
+            emask_s = entity_mask.index_select(0, idx)
+            amask_s = action_mask.index_select(0, idx)
+            pads_s = pads.index_select(0, idx) if pads is not None else None
+            flip_s = ~primary_flip.index_select(0, idx)
+            w_s = w_sec.index_select(0, idx)
+
+            feat_s = self.actor_trunk(ent_s, emask_s, pads=pads_s, flip_mask=flip_s)
+            logits_s = self._logits_from_oriented_features(feat_s, ent_s, amask_s, flip_s)
+            logits = logits.index_copy(
+                0, idx, self._blend_actor_logits(logits.index_select(0, idx), logits_s, w_s)
+            )
+
+            if with_aux_value:
+                assert self.actor_aux_value_head is not None
+                assert aux_l is not None and aux_v is not None
+                al_s, av_s = self.actor_aux_value_head.forward_logits_and_value(feat_s)
+                with torch.amp.autocast(device_type=entities.device.type, enabled=False):
+                    al_blend = _blend_log_prob_logits(aux_l.index_select(0, idx), al_s, w_s)
+                    av_blend = _blend_scalar(aux_v.index_select(0, idx), av_s, w_s)
+                aux_l = aux_l.index_copy(0, idx, al_blend)
+                aux_v = aux_v.index_copy(0, idx, av_blend)
+
+            if with_spatial_aux:
+                assert self.actor_aux_spatial_head is not None
+                assert spatial_pred is not None
+                sp_s = self.actor_aux_spatial_head(
+                    self._scale_trunk_grad(feat_s, trunk_grad_scale)
+                )
+                with torch.amp.autocast(device_type=entities.device.type, enabled=False):
+                    sp_blend = _blend_scalar(spatial_pred.index_select(0, idx), sp_s, w_s)
+                spatial_pred = spatial_pred.index_copy(0, idx, sp_blend)
+
+        return logits, aux_l, aux_v, spatial_pred
+
+    def _critic_smoothed_eval(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        pads: torch.Tensor | None,
+        head_fn: Callable[[torch.Tensor], tuple[torch.Tensor, ...]],
+        is_log_prob_flags: tuple[bool, ...],
+    ) -> tuple[torch.Tensor, ...]:
+        primary_flip, in_seam, w_sec = self._seam_routing(entities)
+
+        def _blend_one(pri: torch.Tensor, sec: torch.Tensor, w: torch.Tensor, is_lp: bool) -> torch.Tensor:
+            return _blend_log_prob_logits(pri, sec, w) if is_lp else _blend_scalar(pri, sec, w)
+
+        if _is_static_capture_or_compile(entities):
+            bsz = entities.shape[0]
+            flip_sec = torch.where(in_seam, ~primary_flip, primary_flip)
+            ent_2b = torch.cat([entities, entities], dim=0)
+            emask_2b = torch.cat([entity_mask, entity_mask], dim=0)
+            pads_2b = torch.cat([pads, pads], dim=0) if pads is not None else None
+            flip_2b = torch.cat([primary_flip, flip_sec], dim=0)
+            feat_2b = self.critic_trunk(ent_2b, emask_2b, pads=pads_2b, flip_mask=flip_2b)
+            outs_2b = head_fn(feat_2b)
+            out_list: list[torch.Tensor] = []
+            with torch.amp.autocast(device_type=entities.device.type, enabled=False):
+                for out_t, is_lp in zip(outs_2b, is_log_prob_flags, strict=True):
+                    pri, sec = out_t[:bsz], out_t[bsz:]
+                    mixed = _blend_one(pri, sec, w_sec, is_lp)
+                    mask = in_seam.unsqueeze(-1) if pri.ndim > 1 else in_seam
+                    out_list.append(torch.where(mask, mixed, pri))
+            return tuple(out_list)
+
+        feat_pri = self.critic_trunk(entities, entity_mask, pads=pads, flip_mask=primary_flip)
+        outs_pri = list(head_fn(feat_pri))
+        if bool(in_seam.any().item()):
+            idx = in_seam.nonzero(as_tuple=False).squeeze(-1)
+            ent_s = entities.index_select(0, idx)
+            emask_s = entity_mask.index_select(0, idx)
+            pads_s = pads.index_select(0, idx) if pads is not None else None
+            flip_s = ~primary_flip.index_select(0, idx)
+            w_s = w_sec.index_select(0, idx)
+            feat_sec = self.critic_trunk(ent_s, emask_s, pads=pads_s, flip_mask=flip_s)
+            outs_sec = head_fn(feat_sec)
+            with torch.amp.autocast(device_type=entities.device.type, enabled=False):
+                for i, (out_p, out_s, is_lp) in enumerate(
+                    zip(outs_pri, outs_sec, is_log_prob_flags, strict=True)
+                ):
+                    blended = _blend_one(out_p.index_select(0, idx), out_s, w_s, is_lp)
+                    outs_pri[i] = out_p.index_copy(0, idx, blended)
+        return tuple(outs_pri)
+
     def actor_logits(
         self,
         entities: torch.Tensor,
@@ -468,6 +774,11 @@ class ActorCriticEntityTx(nn.Module):
         action_mask: torch.Tensor,
         pads: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self._use_smooth_seam:
+            logits, _, _, _ = self._actor_smoothed_forward(
+                entities, entity_mask, action_mask, pads=pads
+            )
+            return logits
         features = self.actor_trunk(entities, entity_mask, pads=pads)
         return self._logits_from_features(features, entities, action_mask)
 
@@ -481,6 +792,12 @@ class ActorCriticEntityTx(nn.Module):
         """Single actor_trunk pass returning `(logits, aux_v_logits, aux_v)` for Dual-Network PPG."""
         if self.actor_aux_value_head is None:
             raise RuntimeError("actor_logits_and_aux_value requires ModelConfig.ppg_aux_enabled=True")
+        if self._use_smooth_seam:
+            logits, aux_v_logits, aux_v, _ = self._actor_smoothed_forward(
+                entities, entity_mask, action_mask, pads=pads, with_aux_value=True
+            )
+            assert aux_v_logits is not None and aux_v is not None
+            return logits, aux_v_logits, aux_v
         features = self.actor_trunk(entities, entity_mask, pads=pads)
         logits = self._logits_from_features(features, entities, action_mask)
         aux_v_logits, aux_v = self.actor_aux_value_head.forward_logits_and_value(features)
@@ -500,15 +817,20 @@ class ActorCriticEntityTx(nn.Module):
             raise RuntimeError(
                 "actor_logits_and_spatial_aux requires ModelConfig.actor_spatial_aux_enabled=True"
             )
+        if self._use_smooth_seam:
+            logits, _, _, spatial_pred = self._actor_smoothed_forward(
+                entities,
+                entity_mask,
+                action_mask,
+                pads=pads,
+                with_spatial_aux=True,
+                trunk_grad_scale=trunk_grad_scale,
+            )
+            assert spatial_pred is not None
+            return logits, spatial_pred
         features = self.actor_trunk(entities, entity_mask, pads=pads)
         logits = self._logits_from_features(features, entities, action_mask)
-        s = float(trunk_grad_scale)
-        if s <= 0.0:
-            feat_in = features.detach()
-        elif s >= 1.0:
-            feat_in = features
-        else:
-            feat_in = s * features + (1.0 - s) * features.detach()
+        feat_in = self._scale_trunk_grad(features, trunk_grad_scale)
         return logits, self.actor_aux_spatial_head(feat_in)
 
     def critic_values(
@@ -517,6 +839,11 @@ class ActorCriticEntityTx(nn.Module):
         entity_mask: torch.Tensor,
         pads: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._use_smooth_seam:
+            vs, vh = self._critic_smoothed_eval(
+                entities, entity_mask, pads, self.critic_head, (False, False)
+            )
+            return vs, vh
         features = self.critic_trunk(entities, entity_mask, pads=pads)
         return self.critic_head(features)
 
@@ -527,8 +854,17 @@ class ActorCriticEntityTx(nn.Module):
         pads: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute `(v_sparse, v_shape, v_short, v_long)` in a single critic_trunk pass."""
-        features = self.critic_trunk(entities, entity_mask, pads=pads)
         assert isinstance(self.critic_head, HLGaussTwoHeadCritic)
+        if self._use_smooth_seam:
+            vs, vh, vsh, vl = self._critic_smoothed_eval(
+                entities,
+                entity_mask,
+                pads,
+                self.critic_head.forward_all_values,
+                (False, False, False, False),
+            )
+            return vs, vh, vsh, vl
+        features = self.critic_trunk(entities, entity_mask, pads=pads)
         return self.critic_head.forward_all_values(features)
 
     def critic_logits_and_values(
@@ -537,6 +873,20 @@ class ActorCriticEntityTx(nn.Module):
         entity_mask: torch.Tensor,
         pads: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        if self._use_smooth_seam:
+            if isinstance(self.critic_head, HLGaussTwoHeadCritic):
+                lg, vs, vh = self._critic_smoothed_eval(
+                    entities,
+                    entity_mask,
+                    pads,
+                    self.critic_head.forward_logits_and_values,
+                    (True, False, False),
+                )
+                return lg, vs, vh
+            vs, vh = self._critic_smoothed_eval(
+                entities, entity_mask, pads, self.critic_head, (False, False)
+            )
+            return None, vs, vh
         features = self.critic_trunk(entities, entity_mask, pads=pads)
         if isinstance(self.critic_head, HLGaussTwoHeadCritic):
             return self.critic_head.forward_logits_and_values(features)
