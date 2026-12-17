@@ -604,6 +604,35 @@ def run_stage2_full_validation(
     return out
 
 
+def build_stage1_specs(
+    *,
+    stage1a_pairs: int = 4,
+    stage1a_seconds: float = 180.0,
+    stage1b_pairs: int = 3,
+    stage1b_seconds: float = 300.0,
+    include_3v3: bool = False,
+    stage1b_3v3_pairs: int = 3,
+    stage1b_3v3_seconds: float = 180.0,
+) -> tuple[tuple[EvalStageSpec, ...], tuple[EvalStageSpec, ...]]:
+    """Construct Stage-1A (1v1) and Stage-1B (2v2 + optional 3v3) CMA-ES matchup specs."""
+    s1a = (
+        EvalStageSpec("1v1_galactus", "galactus", team_size=1, seed_pairs=int(stage1a_pairs), regulation_seconds=float(stage1a_seconds), base_seed=911000),
+        EvalStageSpec("1v1_chronos", "chronos", team_size=1, seed_pairs=int(stage1a_pairs), regulation_seconds=float(stage1a_seconds), base_seed=912000),
+    )
+    s1b_list: list[EvalStageSpec] = [
+        EvalStageSpec("2v2_galactus", "galactus", team_size=2, seed_pairs=int(stage1b_pairs), regulation_seconds=float(stage1b_seconds), base_seed=921000),
+        EvalStageSpec("2v2_chronos", "chronos", team_size=2, seed_pairs=int(stage1b_pairs), regulation_seconds=float(stage1b_seconds), base_seed=922000),
+    ]
+    if include_3v3:
+        s1b_list.extend(
+            [
+                EvalStageSpec("3v3_galactus", "galactus", team_size=3, seed_pairs=int(stage1b_3v3_pairs), regulation_seconds=float(stage1b_3v3_seconds), base_seed=931000),
+                EvalStageSpec("3v3_chronos", "chronos", team_size=3, seed_pairs=int(stage1b_3v3_pairs), regulation_seconds=float(stage1b_3v3_seconds), base_seed=932000),
+            ]
+        )
+    return s1a, tuple(s1b_list)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="CMA-ES Manifold Merge Search (Ripple-excluded).")
     parser.add_argument("--repo-root", default=".")
@@ -629,6 +658,13 @@ def main() -> None:
     parser.add_argument("--stage1b-pairs", type=int, default=3)
     parser.add_argument("--stage1a-seconds", type=float, default=180.0)
     parser.add_argument("--stage1b-seconds", type=float, default=300.0)
+    parser.add_argument(
+        "--include-3v3",
+        action="store_true",
+        help="Also score 3v3_galactus and 3v3_chronos inside Stage-1B fitness",
+    )
+    parser.add_argument("--stage1b-3v3-pairs", type=int, default=3)
+    parser.add_argument("--stage1b-3v3-seconds", type=float, default=180.0)
     parser.add_argument("--include-tier2-leaves", action="store_true")
     args = parser.parse_args()
 
@@ -696,13 +732,14 @@ def main() -> None:
             dare_drop_rates=np.full(catalog.num_tasks, float(args.init_dare_p), dtype=np.float64),
             trim_keep_frac=float(args.init_trim_keep),
         )
-    stage1a_specs = (
-        EvalStageSpec("1v1_galactus", "galactus", team_size=1, seed_pairs=args.stage1a_pairs, regulation_seconds=float(args.stage1a_seconds), base_seed=911000),
-        EvalStageSpec("1v1_chronos", "chronos", team_size=1, seed_pairs=args.stage1a_pairs, regulation_seconds=float(args.stage1a_seconds), base_seed=912000),
-    )
-    stage1b_specs = (
-        EvalStageSpec("2v2_galactus", "galactus", team_size=2, seed_pairs=args.stage1b_pairs, regulation_seconds=float(args.stage1b_seconds), base_seed=921000),
-        EvalStageSpec("2v2_chronos", "chronos", team_size=2, seed_pairs=args.stage1b_pairs, regulation_seconds=float(args.stage1b_seconds), base_seed=922000),
+    stage1a_specs, stage1b_specs = build_stage1_specs(
+        stage1a_pairs=args.stage1a_pairs,
+        stage1a_seconds=float(args.stage1a_seconds),
+        stage1b_pairs=args.stage1b_pairs,
+        stage1b_seconds=float(args.stage1b_seconds),
+        include_3v3=bool(args.include_3v3),
+        stage1b_3v3_pairs=args.stage1b_3v3_pairs,
+        stage1b_3v3_seconds=float(args.stage1b_3v3_seconds),
     )
 
     worker_cfg: dict[str, Any] = {

@@ -531,3 +531,24 @@ def test_build_bundle_task_catalog_and_ripple_guard(tmp_path: Path) -> None:
     assert vec.shape == (cat.total_dim,)
 
 
+def test_build_stage1_specs_with_3v3() -> None:
+    from interp.merge_search.run_search import build_stage1_specs
+
+    s1a, s1b_no3 = build_stage1_specs(stage1a_pairs=3, stage1b_pairs=2, include_3v3=False)
+    assert [s.key for s in s1a] == ["1v1_galactus", "1v1_chronos"]
+    assert [s.key for s in s1b_no3] == ["2v2_galactus", "2v2_chronos"]
+
+    _, s1b_with3 = build_stage1_specs(
+        stage1a_pairs=3, stage1b_pairs=2, include_3v3=True, stage1b_3v3_pairs=2, stage1b_3v3_seconds=180.0
+    )
+    assert [s.key for s in s1b_with3] == [
+        "2v2_galactus",
+        "2v2_chronos",
+        "3v3_galactus",
+        "3v3_chronos",
+    ]
+    assert s1b_with3[2].team_size == 3
+    assert s1b_with3[2].seed_pairs == 2
+
+
+
