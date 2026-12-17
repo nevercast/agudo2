@@ -19,7 +19,12 @@ from rl.models import (
 )
 from rl.models.diagnostics import ffn_dormant_neuron_fraction, recycle_dormant_ffn_neurons
 from rl.models.entity_tx import NUM_DYNAMIC_TOKENS, PAD_FEATURE_DIM, compute_x_mirror_mask
-from rl.models.heads import HLGaussTwoHeadCritic, NEG_INF_MASK_VALUE, _logits29_to_padded8x5
+from rl.models.heads import (
+    HLGaussTwoHeadCritic,
+    NEG_INF_MASK_VALUE,
+    _logits29_to_padded8x5,
+    extract_spatial_physics_targets,
+)
 from rl.ppo.buffer import RolloutSlot
 from rl.ppo.gae import (
     TERMINAL_NORMAL,
@@ -300,6 +305,47 @@ class PPOLearner:
                 [
                     {"params": list(self.actor_params), "lr": float(cfg.actor_lr)},
                     {"params": ppg_head_params, "lr": self._ppg_aux_head_lr},
+                ],
+                eps=cfg.adam_eps,
+                weight_decay=cfg.weight_decay,
+            )
+
+        # Safe Eased-On Actor Spatial Physics Aux Phase (Stage 3.3; 100% inert when False)
+        self._spatial_aux_enabled = bool(getattr(cfg, "spatial_aux_enabled", False))
+        self._spatial_aux_n_pi = max(1, int(getattr(cfg, "spatial_aux_n_pi", 8)))
+        self._spatial_aux_e_aux = max(1, int(getattr(cfg, "spatial_aux_e_aux", 2)))
+        self._spatial_aux_samples_per_iter = max(
+            1, int(getattr(cfg, "spatial_aux_samples_per_iter", 1024))
+        )
+        self._spatial_aux_minibatch_size = max(
+            1, int(getattr(cfg, "spatial_aux_minibatch_size", 2048))
+        )
+        self._spatial_aux_head_warmup_steps = max(
+            0, int(getattr(cfg, "spatial_aux_head_warmup_steps", 200_000_000))
+        )
+        self._spatial_aux_ramp_steps = max(
+            0, int(getattr(cfg, "spatial_aux_ramp_steps", 600_000_000))
+        )
+        self._spatial_aux_coef = float(getattr(cfg, "spatial_aux_coef", 0.08))
+        self._spatial_aux_beta_clone = float(getattr(cfg, "spatial_aux_beta_clone", 1.5))
+        self._spatial_aux_head_lr = float(getattr(cfg, "spatial_aux_head_lr", 3.0e-4))
+        self._spatial_aux_max_grad_norm = float(getattr(cfg, "spatial_aux_max_grad_norm", 0.5))
+        self._spatial_aux_buffer: list[dict[str, torch.Tensor | None]] = []
+        self._spatial_aux_phases_completed = 0
+        self.spatial_aux_optimizer: torch.optim.Optimizer | None = None
+        if self._spatial_aux_enabled:
+            if self.model.actor_aux_spatial_head is None:
+                raise ValueError(
+                    "PPOConfig.spatial_aux_enabled=True requires ModelConfig.actor_spatial_aux_enabled=True "
+                    "(model.actor_aux_spatial_head is None)"
+                )
+            s_head_params = list(self.model.actor_aux_spatial_head.parameters())
+            self._spatial_aux_all_params = list(self.actor_params) + s_head_params
+            self._spatial_aux_head_params = s_head_params
+            self.spatial_aux_optimizer = torch.optim.AdamW(
+                [
+                    {"params": list(self.actor_params), "lr": float(cfg.actor_lr)},
+                    {"params": s_head_params, "lr": self._spatial_aux_head_lr},
                 ],
                 eps=cfg.adam_eps,
                 weight_decay=cfg.weight_decay,
@@ -1838,6 +1884,20 @@ class PPOLearner:
             ),
         )
 
+    def spatial_aux_trunk_scale_at(self, timesteps: int) -> float:
+        """Return eased trunk-gradient scale in [0.0, 1.0] after head-only warmup."""
+        if not self._spatial_aux_enabled:
+            return 0.0
+        rel_steps = max(0, int(timesteps) - self.warmup_origin_step)
+        elapsed = max(0, rel_steps - int(self.cfg.critic_warmup_steps))
+        warmup = self._spatial_aux_head_warmup_steps
+        if elapsed < warmup:
+            return 0.0
+        ramp = self._spatial_aux_ramp_steps
+        if ramp <= 0:
+            return 1.0
+        return min(1.0, max(0.0, (elapsed - warmup) / float(ramp)))
+
     def _resolve_kickstart_teachers_for_mode(self, mode_str: str) -> list[tuple[str, float]] | None:
         if mode_str in self.kickstart_mode_weights:
             return self.kickstart_mode_weights[mode_str]
@@ -3336,16 +3396,37 @@ class PPOLearner:
         # Optional Dual-Network PPG Auxiliary Phase (Cobbe et al., ICML 2021):
         # Strictly outside Policy-Phase CUDA graphs; critic_trunk/critic_head untouched (E_V=1).
         if self._ppg_aux_enabled and not actor_frozen:
-            self._ppg_record_rollout_sample(
-                train_entities=train_entities,
-                train_pads=train_pads,
-                train_emask=train_emask,
-                train_amask=train_amask,
-                flat_tgt_sparse=flat_tgt_sparse,
+            self._ppg_buffer.append(
+                self._subsample_actor_aux_batch(
+                    train_entities=train_entities,
+                    train_pads=train_pads,
+                    train_emask=train_emask,
+                    train_amask=train_amask,
+                    max_samples=self._ppg_samples_per_iter,
+                    flat_tgt_sparse=flat_tgt_sparse,
+                )
             )
             if len(self._ppg_buffer) >= self._ppg_n_pi:
                 ppg_metrics = self._run_ppg_aux_phase(cur_actor_lr=cur_actor_lr)
                 metrics.update(ppg_metrics)
+
+        # Optional Safe Eased-On Actor Spatial Physics Auxiliary Phase (Stage 3.3):
+        if self._spatial_aux_enabled and not actor_frozen:
+            self._spatial_aux_buffer.append(
+                self._subsample_actor_aux_batch(
+                    train_entities=train_entities,
+                    train_pads=train_pads,
+                    train_emask=train_emask,
+                    train_amask=train_amask,
+                    max_samples=self._spatial_aux_samples_per_iter,
+                )
+            )
+            if len(self._spatial_aux_buffer) >= self._spatial_aux_n_pi:
+                s_aux_metrics = self._run_spatial_aux_phase(
+                    cur_actor_lr=cur_actor_lr,
+                    timesteps=timesteps,
+                )
+                metrics.update(s_aux_metrics)
 
         return metrics
 
@@ -3359,16 +3440,39 @@ class PPOLearner:
         train_amask: torch.Tensor,
         flat_tgt_sparse: torch.Tensor,
     ) -> None:
+        """Append subsampled PPG batch into CPU buffer via shared helper."""
+        self._ppg_buffer.append(
+            self._subsample_actor_aux_batch(
+                train_entities=train_entities,
+                train_pads=train_pads,
+                train_emask=train_emask,
+                train_amask=train_amask,
+                max_samples=self._ppg_samples_per_iter,
+                flat_tgt_sparse=flat_tgt_sparse,
+            )
+        )
+
+    @staticmethod
+    @torch.no_grad()
+    def _subsample_actor_aux_batch(
+        *,
+        train_entities: torch.Tensor,
+        train_pads: torch.Tensor | None,
+        train_emask: torch.Tensor,
+        train_amask: torch.Tensor,
+        max_samples: int,
+        flat_tgt_sparse: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor | None]:
         """Uniformly subsample transitions into CPU RAM buffer (0 MB extra GPU VRAM)."""
         n_total = int(train_entities.shape[0])
-        k = min(self._ppg_samples_per_iter, n_total)
+        k = min(int(max_samples), n_total)
         if k < n_total:
             idx = torch.randperm(n_total, device=train_entities.device)[:k]
             ent = train_entities.index_select(0, idx)
             pads = train_pads.index_select(0, idx) if train_pads is not None else None
             emask = train_emask.index_select(0, idx)
             amask = train_amask.index_select(0, idx)
-            ret_s = flat_tgt_sparse.index_select(0, idx)
+            ret_s = flat_tgt_sparse.index_select(0, idx) if flat_tgt_sparse is not None else None
         else:
             ent = train_entities
             pads = train_pads
@@ -3376,15 +3480,58 @@ class PPOLearner:
             amask = train_amask
             ret_s = flat_tgt_sparse
 
-        self._ppg_buffer.append(
-            {
-                "entities": ent.detach().cpu().contiguous(),
-                "pads": pads.detach().cpu().contiguous() if pads is not None else None,
-                "emask": emask.detach().cpu().contiguous(),
-                "amask": amask.detach().cpu().contiguous(),
-                "ret_s": ret_s.detach().float().cpu().contiguous(),
-            }
-        )
+        return {
+            "entities": ent.detach().cpu().contiguous(),
+            "pads": pads.detach().cpu().contiguous() if pads is not None else None,
+            "emask": emask.detach().cpu().contiguous(),
+            "amask": amask.detach().cpu().contiguous(),
+            "ret_s": ret_s.detach().float().cpu().contiguous() if ret_s is not None else None,
+        }
+
+    @torch.no_grad()
+    def _cache_actor_aux_log_probs(
+        self,
+        *,
+        all_ent: torch.Tensor,
+        all_pads: torch.Tensor | None,
+        all_emask: torch.Tensor,
+        all_amask: torch.Tensor,
+        mb_size: int,
+    ) -> torch.Tensor:
+        """Cache pre-aux masked log-probabilities log pi_old(.|s) strictly in FP32 on CPU."""
+        n_buf = int(all_ent.shape[0])
+        num_actions = int(all_amask.shape[-1])
+        all_log_p_old = torch.empty((n_buf, num_actions), dtype=torch.float32)
+        self.model.eval()
+        for start in range(0, n_buf, mb_size):
+            end = min(start + mb_size, n_buf)
+            mb_ent = all_ent[start:end].to(self.device, non_blocking=True)
+            mb_pads = all_pads[start:end].to(self.device, non_blocking=True) if all_pads is not None else None
+            mb_emask = all_emask[start:end].to(self.device, non_blocking=True)
+            mb_amask = all_amask[start:end].to(self.device, non_blocking=True)
+            with self._autocast():
+                logits_old = self.model.actor_logits(mb_ent, mb_emask, mb_amask, pads=mb_pads)
+            legal_old = mb_amask > 0
+            logits_old_f = logits_old.float().masked_fill(~legal_old, -1e9)
+            log_p_old = F.log_softmax(logits_old_f, dim=-1).clamp_min(-100.0)
+            all_log_p_old[start:end].copy_(log_p_old.cpu())
+        return all_log_p_old
+
+    @staticmethod
+    def _masked_forward_clone_kl(
+        logits_new: torch.Tensor,
+        mb_amask: torch.Tensor,
+        mb_log_p_old: torch.Tensor,
+        alive: torch.Tensor,
+        alive_denom: torch.Tensor,
+    ) -> torch.Tensor:
+        """FP32 action_mask + actor_alive_mask masked forward KL(pi_old || pi_theta)."""
+        legal_f = mb_amask > 0
+        logits_new_f = logits_new.float().masked_fill(~legal_f, -1e9)
+        log_p_new = F.log_softmax(logits_new_f, dim=-1).clamp_min(-100.0)
+        p_old = torch.where(legal_f, mb_log_p_old.exp(), torch.zeros_like(mb_log_p_old))
+        kl_per = (p_old * (mb_log_p_old - log_p_new)).sum(dim=-1).clamp_min(0.0)
+        return (kl_per * alive).sum() / alive_denom
 
     def _run_ppg_aux_phase(self, *, cur_actor_lr: float) -> dict[str, float]:
         """Run Cobbe et al. (ICML 2021) Dual-Network PPG Auxiliary Phase on actor_trunk + actor_aux_value_head.
@@ -3413,25 +3560,15 @@ class PPOLearner:
         self.ppg_aux_optimizer.param_groups[0]["lr"] = float(cur_actor_lr)
         self.ppg_aux_optimizer.param_groups[1]["lr"] = float(self._ppg_aux_head_lr)
 
-        # 1) Cache pre-aux masked log-probabilities log pi_old(.|s) strictly in FP32 on CPU
-        num_actions = int(all_amask.shape[-1])
-        all_log_p_old = torch.empty((n_buf, num_actions), dtype=torch.float32)
-        self.model.eval()
-        with torch.no_grad():
-            for start in range(0, n_buf, mb_size):
-                end = min(start + mb_size, n_buf)
-                mb_ent = all_ent[start:end].to(self.device, non_blocking=True)
-                mb_pads = all_pads[start:end].to(self.device, non_blocking=True) if all_pads is not None else None
-                mb_emask = all_emask[start:end].to(self.device, non_blocking=True)
-                mb_amask = all_amask[start:end].to(self.device, non_blocking=True)
-                with self._autocast():
-                    logits_old = self.model.actor_logits(mb_ent, mb_emask, mb_amask, pads=mb_pads)
-                legal_old = mb_amask > 0
-                logits_old_f = logits_old.float().masked_fill(~legal_old, -1e9)
-                log_p_old = F.log_softmax(logits_old_f, dim=-1).clamp_min(-100.0)
-                all_log_p_old[start:end].copy_(log_p_old.cpu())
+        all_log_p_old = self._cache_actor_aux_log_probs(
+            all_ent=all_ent,
+            all_pads=all_pads,
+            all_emask=all_emask,
+            all_amask=all_amask,
+            mb_size=mb_size,
+        )
 
-        # 2) Auxiliary-phase epochs over CPU buffer streamed to GPU
+        # Auxiliary-phase epochs over CPU buffer streamed to GPU
         self.model.train()
         aux_head = self.model.actor_aux_value_head
         beta_clone = self._ppg_beta_clone
@@ -3463,21 +3600,13 @@ class PPOLearner:
                     alive = actor_alive_mask(mb_ent).float()
                     alive_denom = alive.sum().clamp_min(1.0)
 
-                    # FP32 HL-Gauss CE loss (alive-masked)
                     tgt_probs = aux_head.target_probs(mb_ret_s)
                     log_q = F.log_softmax(aux_v_logits.float(), dim=-1)
                     v_ce_per = -(tgt_probs * log_q).sum(dim=-1)
                     aux_v_loss = (v_ce_per * alive).sum() / alive_denom
-
-                    # FP32 action_mask + actor_alive_mask masked forward KL(pi_old || pi_theta)
-                    # Strictly finite (-1e9 / clamp_min(-100)) so bf16 -inf never leaks NaN in backward!
-                    legal_f = mb_amask > 0
-                    logits_new_f = logits_new.float().masked_fill(~legal_f, -1e9)
-                    log_p_new = F.log_softmax(logits_new_f, dim=-1).clamp_min(-100.0)
-                    p_old = torch.where(legal_f, mb_log_p_old.exp(), torch.zeros_like(mb_log_p_old))
-                    kl_per = (p_old * (mb_log_p_old - log_p_new)).sum(dim=-1).clamp_min(0.0)
-                    clone_kl = (kl_per * alive).sum() / alive_denom
-
+                    clone_kl = self._masked_forward_clone_kl(
+                        logits_new, mb_amask, mb_log_p_old, alive, alive_denom
+                    )
                     loss = aux_v_loss + beta_clone * clone_kl
 
                 # CRITICAL: set_to_none=False preserves p.grad tensor addresses captured by Policy-Phase CUDA graphs!
@@ -3493,10 +3622,8 @@ class PPOLearner:
                 sum_clone_kl += float(clone_kl.detach().item())
                 n_steps += 1
 
-        # Zero grads in-place (set_to_none=False) so Policy-Phase CUDA graph starts clean with intact pointers
         self.ppg_aux_optimizer.zero_grad(set_to_none=False)
 
-        # 3) Post-phase explained variance on alive buffered states (sample up to 8192 for speed)
         ev_n = min(8192, n_buf)
         with torch.no_grad():
             ev_ent = all_ent[:ev_n].to(self.device, non_blocking=True)
@@ -3525,4 +3652,141 @@ class PPOLearner:
             "ppg/aux_ev": aux_ev,
             "ppg/phase_ms": phase_ms,
             "ppg/phases_completed": float(self._ppg_phases_completed),
+        }
+
+    def _run_spatial_aux_phase(
+        self, *, cur_actor_lr: float, timesteps: int
+    ) -> dict[str, float]:
+        """Run Safe Eased-On Actor Spatial Physics Auxiliary Phase (Stage 3.3).
+
+        Two-stage easing protects `actor_trunk.pool_norm` from gradient shock:
+          1) Head warmup (`elapsed < spatial_aux_head_warmup_steps`): `trunk_grad_scale = 0.0`
+             via `features.detach()` AND zero LR on actor params — only `actor_aux_spatial_head` updates.
+          2) Ramp (`0.0 -> 1.0` over `spatial_aux_ramp_steps`): gently flows `coef * loss_spatial`
+             into `actor_trunk` guarded by `beta_clone * KL(pi_old || pi_theta)`.
+        """
+        assert self.spatial_aux_optimizer is not None
+        assert self.model.actor_aux_spatial_head is not None
+        t_aux0 = time.perf_counter()
+
+        buf = self._spatial_aux_buffer
+        self._spatial_aux_buffer = []
+        has_pads = buf[0]["pads"] is not None
+        all_ent = torch.cat([b["entities"] for b in buf], dim=0)  # type: ignore[arg-type]
+        all_pads = torch.cat([b["pads"] for b in buf], dim=0) if has_pads else None  # type: ignore[arg-type]
+        all_emask = torch.cat([b["emask"] for b in buf], dim=0)  # type: ignore[arg-type]
+        all_amask = torch.cat([b["amask"] for b in buf], dim=0)  # type: ignore[arg-type]
+        n_buf = int(all_ent.shape[0])
+        mb_size = min(self._spatial_aux_minibatch_size, n_buf)
+
+        trunk_scale = self.spatial_aux_trunk_scale_at(timesteps)
+        actor_lr_eff = 0.0 if trunk_scale <= 0.0 else float(cur_actor_lr)
+        self.spatial_aux_optimizer.param_groups[0]["lr"] = actor_lr_eff
+        self.spatial_aux_optimizer.param_groups[1]["lr"] = float(self._spatial_aux_head_lr)
+
+        all_log_p_old = self._cache_actor_aux_log_probs(
+            all_ent=all_ent,
+            all_pads=all_pads,
+            all_emask=all_emask,
+            all_amask=all_amask,
+            mb_size=mb_size,
+        )
+
+        self.model.train()
+        coef = self._spatial_aux_coef
+        beta_clone = self._spatial_aux_beta_clone
+        sum_mse = 0.0
+        sum_kl = 0.0
+        n_steps = 0
+
+        for _ in range(self._spatial_aux_e_aux):
+            perm = torch.randperm(n_buf)
+            for start in range(0, n_buf, mb_size):
+                idx = perm[start : start + mb_size]
+                mb_ent = all_ent.index_select(0, idx).to(self.device, non_blocking=True)
+                mb_pads = (
+                    all_pads.index_select(0, idx).to(self.device, non_blocking=True)
+                    if all_pads is not None
+                    else None
+                )
+                mb_emask = all_emask.index_select(0, idx).to(self.device, non_blocking=True)
+                mb_amask = all_amask.index_select(0, idx).to(self.device, non_blocking=True)
+                mb_log_p_old = all_log_p_old.index_select(0, idx).to(self.device, non_blocking=True)
+
+                with self._autocast():
+                    logits_new, pred_phys = self.model.actor_logits_and_spatial_aux(
+                        mb_ent,
+                        mb_emask,
+                        mb_amask,
+                        pads=mb_pads,
+                        trunk_grad_scale=trunk_scale,
+                    )
+
+                with torch.amp.autocast(device_type=self.device.type, enabled=False):
+                    alive = actor_alive_mask(mb_ent).float()
+                    alive_denom = alive.sum().clamp_min(1.0)
+                    tgt_phys = extract_spatial_physics_targets(mb_ent)
+                    mse_per = (pred_phys.float() - tgt_phys).square().mean(dim=-1)
+                    spatial_mse = (mse_per * alive).sum() / alive_denom
+                    if trunk_scale > 0.0:
+                        clone_kl = self._masked_forward_clone_kl(
+                            logits_new, mb_amask, mb_log_p_old, alive, alive_denom
+                        )
+                        loss = (coef * spatial_mse) + (beta_clone * clone_kl)
+                    else:
+                        clone_kl = torch.zeros((), dtype=torch.float32, device=self.device)
+                        loss = spatial_mse
+
+                # CRITICAL: set_to_none=False preserves p.grad tensor addresses captured by Policy-Phase CUDA graphs!
+                self.spatial_aux_optimizer.zero_grad(set_to_none=False)
+                loss.backward()
+                if self._spatial_aux_max_grad_norm > 0.0:
+                    clip_params = (
+                        self._spatial_aux_head_params
+                        if trunk_scale <= 0.0
+                        else self._spatial_aux_all_params
+                    )
+                    torch.nn.utils.clip_grad_norm_(
+                        clip_params, self._spatial_aux_max_grad_norm
+                    )
+                self.spatial_aux_optimizer.step()
+
+                sum_mse += float(spatial_mse.detach().item())
+                sum_kl += float(clone_kl.detach().item())
+                n_steps += 1
+
+        self.spatial_aux_optimizer.zero_grad(set_to_none=False)
+
+        ev_n = min(4096, n_buf)
+        with torch.no_grad():
+            ev_ent = all_ent[:ev_n].to(self.device, non_blocking=True)
+            ev_pads = all_pads[:ev_n].to(self.device, non_blocking=True) if all_pads is not None else None
+            ev_emask = all_emask[:ev_n].to(self.device, non_blocking=True)
+            ev_amask = all_amask[:ev_n].to(self.device, non_blocking=True)
+            with self._autocast():
+                _, ev_pred = self.model.actor_logits_and_spatial_aux(
+                    ev_ent, ev_emask, ev_amask, pads=ev_pads, trunk_grad_scale=0.0
+                )
+            ev_alive = actor_alive_mask(ev_ent) > 0.5
+            if int(ev_alive.sum().item()) > 1:
+                ev_tgt = extract_spatial_physics_targets(ev_ent)
+                spatial_r2 = float(
+                    _explained_variance_t(
+                        ev_pred[ev_alive].float().reshape(-1),
+                        ev_tgt[ev_alive].float().reshape(-1),
+                    ).item()
+                )
+            else:
+                spatial_r2 = 0.0
+
+        self._spatial_aux_phases_completed += 1
+        phase_ms = (time.perf_counter() - t_aux0) * 1000.0
+        denom = max(1, n_steps)
+        return {
+            "spatial_aux/mse": sum_mse / denom,
+            "spatial_aux/clone_kl": sum_kl / denom,
+            "spatial_aux/r2": spatial_r2,
+            "spatial_aux/trunk_scale": float(trunk_scale),
+            "spatial_aux/phase_ms": phase_ms,
+            "spatial_aux/phases_completed": float(self._spatial_aux_phases_completed),
         }

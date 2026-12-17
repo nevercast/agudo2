@@ -799,3 +799,84 @@ class HLGaussAuxValueHead(nn.Module):
             cdf = 0.5 * (1.0 + torch.erf(z))
             probs = (cdf[..., 1:] - cdf[..., :-1]).clamp_min(0.0)
             return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+
+
+SPATIAL_PHYS_DIM: int = 6
+_INV_DIAG_10240: float = 1.0 / 10240.0
+_INV_BALL_VY_SCALE: float = 1.0 / 2.6087  # 6000 / 2300
+
+
+def extract_spatial_physics_targets(entities: torch.Tensor) -> torch.Tensor:
+    """Compute canonical `[B, 6]` FP32 spatial physics targets directly from `obs_v2` entities.
+
+    Feature mapping (`sim_core/src/obs_entity.cpp`, Ego canonical frame):
+      0: `ball_height_z`         = ball_pos.z / 2044
+      1: `ball_dist_to_own_goal` = ||ball_pos - (0, -5120, 0)|| / 10240
+      2: `opp_dist_to_ball`      = min alive opp dist to ball / 10240 (fallback 0.5)
+      3: `ego_dist_to_ball`      = entities[:, 1, 22]
+      4: `ball_vel_toward_own_y` = clamp(-ball_vel.y / 6000, -1, 1)
+      5: `ball_speed`            = entities[:, 1, 21]
+    """
+    with torch.amp.autocast(device_type=entities.device.type, enabled=False):
+        ent = entities.float()
+        ball = ent[:, 1, :]
+        bx_uu = ball[:, 0] * 4096.0
+        by_uu = ball[:, 1] * 5120.0
+        bz_uu = ball[:, 2] * 2044.0
+
+        ball_h = ball[:, 2]
+        ball_d_own = torch.sqrt(
+            bx_uu.square() + (by_uu + 5120.0).square() + bz_uu.square() + 1e-6
+        ) * _INV_DIAG_10240
+
+        # Slots 4..6 are opponents (exact zero when absent; dim 21 == isDemoed).
+        opps = ent[:, 4:7, :]
+        opp_present = opps.abs().sum(dim=-1) > 1e-6
+        opp_alive = opp_present & (opps[:, :, 21] < 0.5)
+        ox_uu = opps[:, :, 0] * 4096.0
+        oy_uu = opps[:, :, 1] * 5120.0
+        oz_uu = opps[:, :, 2] * 2044.0
+        opp_d = torch.sqrt(
+            (ox_uu - bx_uu.unsqueeze(1)).square()
+            + (oy_uu - by_uu.unsqueeze(1)).square()
+            + (oz_uu - bz_uu.unsqueeze(1)).square()
+            + 1e-6
+        ) * _INV_DIAG_10240
+        opp_d_masked = torch.where(opp_alive, opp_d, torch.full_like(opp_d, 10.0))
+        min_opp_d, _ = opp_d_masked.min(dim=1)
+        has_alive_opp = opp_alive.any(dim=1)
+        opp_d_ball = torch.where(has_alive_opp, min_opp_d, torch.full_like(min_opp_d, 0.5))
+
+        ego_d_ball = ball[:, 22]
+        vel_to_own = (-ball[:, 7] * _INV_BALL_VY_SCALE).clamp(-1.0, 1.0)
+        ball_spd = ball[:, 21]
+        return torch.stack(
+            (ball_h, ball_d_own, opp_d_ball, ego_d_ball, vel_to_own, ball_spd),
+            dim=-1,
+        )
+
+
+class SpatialPhysicsAuxHead(nn.Module):
+    """Lightweight FP32 auxiliary spatial physics head on `actor_trunk` pool features.
+
+    Used strictly during training (with two-stage detach warmup + linear easing) so
+    `actor_trunk.pool_norm` preserves macro spatial geometry without policy shock.
+    Never called at inference time.
+    """
+
+    def __init__(self, d_model: int, hidden_dim: int = 128) -> None:
+        super().__init__()
+        h = max(32, int(hidden_dim))
+        self.net = nn.Sequential(
+            nn.Linear(d_model, h),
+            nn.SiLU(),
+            nn.Linear(h, SPATIAL_PHYS_DIM),
+        )
+        nn.init.orthogonal_(self.net[0].weight, gain=math.sqrt(2.0))
+        nn.init.zeros_(self.net[0].bias)
+        nn.init.orthogonal_(self.net[2].weight, gain=0.01)
+        nn.init.zeros_(self.net[2].bias)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast(device_type=features.device.type, enabled=False):
+            return self.net(features.float()).float()

@@ -65,6 +65,8 @@ class ModelConfig:
     critic_hl_sigma_ratio: float = 0.75
     aux_critic_enabled: bool = False      # Opt-in KataGo aux critic heads + Multi-Gamma HL-Gauss (critic-only, inert by default)
     ppg_aux_enabled: bool = False         # Opt-in Cobbe et al. (ICML 2021) Dual-Network PPG FP32 HL-Gauss head on actor_trunk
+    actor_spatial_aux_enabled: bool = False  # Opt-in eased-on FP32 spatial physics probe head on actor_trunk
+    actor_spatial_aux_hidden_dim: int = 128
 
 
 @dataclass
@@ -153,6 +155,18 @@ class PPOConfig:
     ppg_aux_minibatch_size: int = 4096    # Minibatch size streamed to GPU during Auxiliary Phase
     ppg_aux_head_lr: float = 3.0e-4       # Learning rate for actor_aux_value_head (matches critic_lr)
     ppg_aux_max_grad_norm: float = 0.5    # Gradient clipping norm during Auxiliary Phase
+    # Safe Eased-On Actor Spatial Physics Aux Phase (Stage 3.3; 100% inert when False)
+    spatial_aux_enabled: bool = False
+    spatial_aux_n_pi: int = 8
+    spatial_aux_e_aux: int = 2
+    spatial_aux_samples_per_iter: int = 1024
+    spatial_aux_minibatch_size: int = 2048
+    spatial_aux_head_warmup_steps: int = 200_000_000
+    spatial_aux_ramp_steps: int = 600_000_000
+    spatial_aux_coef: float = 0.08
+    spatial_aux_beta_clone: float = 1.5
+    spatial_aux_head_lr: float = 3.0e-4
+    spatial_aux_max_grad_norm: float = 0.5
 
 
 @dataclass

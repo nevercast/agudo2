@@ -169,6 +169,53 @@ def _remote_size(s3, bucket: str, key: str) -> int | None:
         raise
 
 
+def _collect_config_assets(cfg_path: Path) -> list[str]:
+    """Collect relative asset paths referenced by a training YAML config."""
+    import yaml
+
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    out: list[str] = []
+
+    def _add_bundle(spec: str | None) -> None:
+        if not spec:
+            return
+        rel = str(spec).split("@", 1)[0].strip().lstrip("./")
+        if rel:
+            out.append(f"{rel}/meta.json")
+            out.append(f"{rel}/weights.pt")
+
+    ppo = raw.get("ppo") or {}
+    _add_bundle(ppo.get("init_from_bundle"))
+    _add_bundle(ppo.get("init_actor_from_bundle"))
+    _add_bundle(ppo.get("init_hl_critic_path"))
+    _add_bundle(ppo.get("kl_prior_bundle"))
+    _add_bundle(raw.get("periodic_eval_h2h_bundle"))
+    for teachers in (ppo.get("kickstart_teachers") or {}).values():
+        for entry in teachers or []:
+            _add_bundle(entry.get("bundle") if isinstance(entry, dict) else str(entry))
+
+    league = raw.get("league") or {}
+    for key in ("seed_bundles", "historical_bundles", "exploiter_bundles"):
+        for b in league.get(key) or []:
+            _add_bundle(b)
+
+    cur = raw.get("curriculum") or {}
+    if cur.get("snapshot_bank_path"):
+        out.append(str(cur["snapshot_bank_path"]))
+    for b in cur.get("group_snapshot_banks") or []:
+        if b:
+            out.append(str(b))
+    for grp in cur.get("group_snapshot_buckets") or []:
+        for b in grp or []:
+            if b:
+                out.append(str(b))
+    if cur.get("phi_replay_pbrs_path"):
+        out.append(str(cur["phi_replay_pbrs_path"]))
+    if raw.get("periodic_eval_ledger_dir"):
+        out.append(f"{str(raw['periodic_eval_ledger_dir']).rstrip('/')}/ledger.sqlite")
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Mirror canonical agudo2 assets between local disk and Cloudflare R2 / S3")
     ap.add_argument("action", choices=["pull", "push", "status"])
@@ -177,6 +224,7 @@ def main() -> None:
     ap.add_argument("--endpoint", default=None, help="S3 endpoint URL (default: R2_ENDPOINT)")
     ap.add_argument("--include-replays", action="store_true", help="Also sync subgames_*.bin / bucket_*.bin banks")
     ap.add_argument("--include-legacy-f8", action="store_true", help="Also sync legacy Gen-4 factored8 Zoo seeds")
+    ap.add_argument("--config", default=None, help="Optional training YAML; pulls/pushes all bundles and drills it references")
     ap.add_argument("--legacy-runpod", action="store_true", help="Force legacy RunPod S3 credentials/endpoint")
     ap.add_argument("--workers", type=int, default=4, help="Parallel transfer threads")
     ap.add_argument("--force", action="store_true", help="Re-transfer even if file sizes match")
@@ -191,6 +239,10 @@ def main() -> None:
         files.extend(REPLAY_BANKS)
     if args.include_legacy_f8:
         files.extend(LEGACY_FACTORED8_SEEDS)
+    if args.config:
+        files.extend(_collect_config_assets(Path(args.config)))
+    # Preserve order while deduplicating
+    files = list(dict.fromkeys(files))
 
     def _handle_one(rel: str) -> tuple[str, int]:
         local_path = REPO_ROOT / rel

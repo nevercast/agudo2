@@ -16,6 +16,7 @@ from rl.models.heads import (
     HLGaussAuxValueHead,
     HLGaussTwoHeadCritic,
     MaskedCategoricalHead,
+    SpatialPhysicsAuxHead,
     TwoHeadCritic,
 )
 from rl.models.micro_attn import micro_scaled_dot_product_attention
@@ -413,6 +414,15 @@ class ActorCriticEntityTx(nn.Module):
         else:
             self.actor_aux_value_head = None
 
+        self.actor_spatial_aux_enabled = bool(getattr(cfg, "actor_spatial_aux_enabled", False))
+        if self.actor_spatial_aux_enabled:
+            self.actor_aux_spatial_head: SpatialPhysicsAuxHead | None = SpatialPhysicsAuxHead(
+                cfg.d_model,
+                hidden_dim=int(getattr(cfg, "actor_spatial_aux_hidden_dim", 128)),
+            )
+        else:
+            self.actor_aux_spatial_head = None
+
         self.critic_trunk = EntityTxTrunk(cfg)
         self.critic_type = str(getattr(cfg, "critic_type", "scalar") or "scalar").strip().lower()
         aux_critic = bool(getattr(cfg, "aux_critic_enabled", False))
@@ -432,14 +442,12 @@ class ActorCriticEntityTx(nn.Module):
         else:
             raise ValueError(f"Unsupported ModelConfig.critic_type: {self.critic_type!r}")
 
-    def actor_logits(
+    def _logits_from_features(
         self,
+        features: torch.Tensor,
         entities: torch.Tensor,
-        entity_mask: torch.Tensor,
         action_mask: torch.Tensor,
-        pads: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        features = self.actor_trunk(entities, entity_mask, pads=pads)
         if self.is_factored:
             logits = self.actor_head(features, entities, action_mask)
         else:
@@ -453,6 +461,16 @@ class ActorCriticEntityTx(nn.Module):
             )
         return logits
 
+    def actor_logits(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        pads: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        features = self.actor_trunk(entities, entity_mask, pads=pads)
+        return self._logits_from_features(features, entities, action_mask)
+
     def actor_logits_and_aux_value(
         self,
         entities: torch.Tensor,
@@ -464,19 +482,34 @@ class ActorCriticEntityTx(nn.Module):
         if self.actor_aux_value_head is None:
             raise RuntimeError("actor_logits_and_aux_value requires ModelConfig.ppg_aux_enabled=True")
         features = self.actor_trunk(entities, entity_mask, pads=pads)
-        if self.is_factored:
-            logits = self.actor_head(features, entities, action_mask)
-        else:
-            logits = self.actor_head(features, action_mask)
-        if self.equivariant_x_mirror:
-            flip = compute_x_mirror_mask(entities)
-            logits = torch.where(
-                flip.unsqueeze(-1),
-                logits.index_select(-1, self._action_mirror_perm),
-                logits,
-            )
+        logits = self._logits_from_features(features, entities, action_mask)
         aux_v_logits, aux_v = self.actor_aux_value_head.forward_logits_and_value(features)
         return logits, aux_v_logits, aux_v
+
+    def actor_logits_and_spatial_aux(
+        self,
+        entities: torch.Tensor,
+        entity_mask: torch.Tensor,
+        action_mask: torch.Tensor,
+        pads: torch.Tensor | None = None,
+        *,
+        trunk_grad_scale: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single actor_trunk pass returning `(logits, spatial_pred)` with eased trunk grad scaling."""
+        if self.actor_aux_spatial_head is None:
+            raise RuntimeError(
+                "actor_logits_and_spatial_aux requires ModelConfig.actor_spatial_aux_enabled=True"
+            )
+        features = self.actor_trunk(entities, entity_mask, pads=pads)
+        logits = self._logits_from_features(features, entities, action_mask)
+        s = float(trunk_grad_scale)
+        if s <= 0.0:
+            feat_in = features.detach()
+        elif s >= 1.0:
+            feat_in = features
+        else:
+            feat_in = s * features + (1.0 - s) * features.detach()
+        return logits, self.actor_aux_spatial_head(feat_in)
 
     def critic_values(
         self,

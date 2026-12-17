@@ -969,6 +969,8 @@ class AsyncPPORunner:
         else:
             if bool(getattr(cfg.ppo, "ppg_aux_enabled", False)):
                 cfg.model.ppg_aux_enabled = True
+            if bool(getattr(cfg.ppo, "spatial_aux_enabled", False)):
+                cfg.model.actor_spatial_aux_enabled = True
             model = ActorCriticEntityTx(cfg.model)
             init_train_state: dict[str, Any] | None = None
             if cfg.ppo.init_from_bundle:
@@ -988,7 +990,12 @@ class AsyncPPORunner:
                     and (k not in src_sd or src_sd[k].shape != dst_sd[k].shape)
                     for k in dst_sd
                 )
-                if critic_head_mismatch or ppg_head_mismatch:
+                spatial_head_mismatch = any(
+                    k.startswith("actor_aux_spatial_head.")
+                    and (k not in src_sd or src_sd[k].shape != dst_sd[k].shape)
+                    for k in dst_sd
+                )
+                if critic_head_mismatch or ppg_head_mismatch or spatial_head_mismatch:
                     model.actor_trunk.load_state_dict(src_model.actor_trunk.state_dict())
                     model.actor_head.load_state_dict(src_model.actor_head.state_dict())
                     model.critic_trunk.load_state_dict(src_model.critic_trunk.state_dict())
@@ -1002,6 +1009,13 @@ class AsyncPPORunner:
                     if model.actor_aux_value_head is not None and src_model.actor_aux_value_head is not None:
                         model.actor_aux_value_head.load_state_dict(
                             src_model.actor_aux_value_head.state_dict()
+                        )
+                    if (
+                        model.actor_aux_spatial_head is not None
+                        and src_model.actor_aux_spatial_head is not None
+                    ):
+                        model.actor_aux_spatial_head.load_state_dict(
+                            src_model.actor_aux_spatial_head.state_dict()
                         )
                     # Check if mismatch is strictly additive (e.g. new Exp 2.2 aux critic heads or Exp 2.4a PPG head)
                     # so we can preserve warm critic_trunk + primary head Adam moments!
