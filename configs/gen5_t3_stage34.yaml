@@ -1,11 +1,11 @@
-# Gen-5 Tier-3 Stage 3.4: Balanced Mode Share + Per-Group Procedural Fix + V2 Drills + X-Mirror Seam + 8% PFSP Exploiters
+# Gen-5 Tier-3 Stage 3.4: Balanced Mode Share + Per-Group Procedural Fix + V2 Drills + 8% PFSP Exploiters
 # Clones Stage 3.3 while fixing:
 #   1) Init from Stage 3.4 overnight Pareto winner `cand_rank3_g6_i0` (89.58% held-out Ripple, 100%/61.7%/66.7% vs cand_rank2)
 #   2) Balanced mode player share via group_num_arenas: [352, 192, 112, 16, 16, 16] (704 arenas; ~30% 1v1 / ~33% 2v2 / ~29% 3v3 / ~8% uneven)
 #   3) Per-group procedural weights [0.0, 0.0, 0.0, 0.0, 0.3, 0.3] restoring 1v1/2v2/3v3 snapshots to 55%/60%/65% & 1v2 to 30% v2 blunder drills
 #   4) Upgraded drill_critic_surprise_{1v1,2v2,3v3,1v2}_v2.bin + drill_passing_{2v2,3v3}.bin
-#   5) Opt-in smooth_x_mirror_seam: true (50.0 uu)
-#   6) Re-enabled 8% Tier-3/Tier-2 PFSP exploiters (`min_exploiter_fraction: 0.08`, `exploiter_temperature: 0.20`)
+#   5) Re-enabled 8% Tier-3/Tier-2 PFSP exploiters (`min_exploiter_fraction: 0.08`, `exploiter_temperature: 0.20`)
+#   (Note: `smooth_x_mirror_seam` kept `false` for training; static CUDA-graph `2*bsz` forward+backward cuts learner SPS from ~150k to 95.7k)
 run_name: gen5-t3-stage34
 output_dir: /workspace/runs/t3_stage34
 experiment_group: gen5-tier3
@@ -14,7 +14,6 @@ tags:
 - tier3
 - stage34
 - spatial_aux_eased
-- x_mirror_seam
 - critic_surprise_v2
 - passing_drills
 - group_procedural_fix
@@ -108,7 +107,7 @@ model:
   activation: silu
   use_bf16: true
   equivariant_x_mirror: true
-  smooth_x_mirror_seam: true
+  smooth_x_mirror_seam: false
   x_mirror_seam_uu: 50.0
   critic_type: hl_gauss
   critic_hl_bins: 51
