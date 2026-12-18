@@ -1,22 +1,24 @@
 # agudo2 Backlog & Dead-End Registry
 
-## Active / Next-Up (`$0.00/hr` Post-Stage-3.3 -> Consolidation & Stage 3.4 Prep)
-1. **Direct Multi-Mode CMA-ES Merge (`Stage 3.3` + `Stage 3.2`) Under RocketSim Fitness:**
-   - Merge `s33_2p0b` (`2v2` `2525.1` / `3v3` `2299.6` `Ripple`, `0` slowR) & `s33_1p0b` (`83.3%` `3v3` / `61.7%` `2v2` vs `s32_r2`, `93.8%` `3v3 Chronos`) with `cand_rank2_g6_i6` / `cand_rank1_g0_i11` driven by live `1v1 + 2v2 + 3v3` RocketSim fitness (not standalone 16-sim `KL_exit`, which overfit in OOS split-half checks). *(Canonical `ledger.sqlite` reconciled at `seq=77`, `4,587,520 B`.)*
-2. **Wire Triple-Mirrored `6x500ms` Passing & `v2` Blunder Drills into Stage 3.4 Curriculum:**
-   - Ares CUDA `6x500ms` `drill_passing_{2v2,3v3}.bin` (`20`/`46` events) and `drill_critic_surprise_*_v2.bin` are triple-mirrored locally (`data/kaggle_replays_v2/`) and ready for Stage 3.4 training.
-3. **Smooth `compute_x_mirror_mask` `±50 uu` Centerline Seam (`rl/models/entity_tx.py:32`):**
-   - `X_MIRROR_CENTERLINE_NORM = 50.0 / 4096.0` creates a sharp policy/logit jump as `ego.x` crosses `±50 uu` (observed in `interp/viz_3d/`). Fix before Stage 3.4 RL continuation.
+## Active / Next-Up (`$0.00/hr` Post-Stage-3.4 CMA-ES -> RL Launch & Tooling)
+1. **Rate Stage 3.4 Finalists in `ledger.sqlite` & Lock `configs/gen5_t3_stage34_draft.yaml`:**
+   - Rate `cand_rank3_g6_i0` (`89.58%` held-out `Ripple`, `100%/61.7%/66.7%` vs `cand_rank2`, `59.4%` `1v1 Galactus`), `cand_rank1_g6_i8` (`31.2%/34.4%` `2v2/3v3 Galactus`), and `gs_s33_2p0b_orth_a1p5` (`75.0%` `1v1 Galactus`) in canonical `ledger.sqlite` (`seq=77`); finalize Stage 3.4 RL config (`cand_rank3_g6_i0` init + `C^1` smooth X-mirror `a2a0694` + `group_procedural_weights` `bebd433` + `6x500ms` passing & `v2` drills).
+2. **`mercy_gd` + Exposure-Rate Screening Scoping (Eval & League):**
+   - Scope `mercy_gd` early-termination rules and opponent exposure-rate screening across Gauntlet/CMA-ES/league evaluators to accelerate validation without distorting true open-play signal.
+3. **Clean `/100` `ReplayValueNet` / Next-Touch Prediction (NTP) Prep & `RocketGPU` Rollout Parity:**
+   - Prepare clean normalized `/100` `ReplayValueNet`/NTP targets and maintain `RocketGPU` GPU-native rollout parity work (`C^1` smooth `±50 uu` X-mirror centerline seam already resolved in `a2a0694`).
 
 ---
 
-## Theoretical / Tier-3 Backlog (Remaining / Untested)
-1. **Close Remaining `1v1` vs `2v2` Trade-Off & Push `actor_trunk.pool_norm` Spatial `R^2` Above `0.375` (Stage 3.4 RL):**
-   - Stage 3.3 lifted `actor_trunk.pool_norm` `ball_dist_to_own_goal R^2` (`0.131 -> 0.375`, aux head `0.891`) and eliminated `3v3` slow rollers (`0`), yet `s33_2p0b` still dropped `1v1` H2H (`85.0% -> 38.3%`) and `2v2 GalactusV2` stayed `<= 18.8%`. Test higher `spatial_aux_coef` (`> 0.08`) or stronger `1v1`/`2v2` replay+passing balance on Stage 3.4.
+## Theoretical / Tier-3 & Deferred Backlog
+1. **Longer-Horizon Automated Outer-Loop Meta-Search (Deferred Post Recipe Lock-In):**
+   - Automate outer-loop curriculum/hyperparameter/merge meta-search only **after** Stage 3.4+ training recipe and value/NTP foundations lock in.
 2. **Macro-Option Search (`VQ-BeT` + Two-Stage RocketSim Lookahead + NGP Critic):**
    - Retrieve `32` `32`-tick `VQ-BeT` options -> prune to `8` via `critic_trunk` -> `128`-tick NGP rollout. (`adventure-gpt/catsim-better-inputs` applies only to live RLBot v5 lookahead inference, not headless `sim_core v3`.)
 3. **AlphaFive Portfolio & Deep `$0/hr` Mech Interp:**
-   - Multi-trunk specialist portfolio (`t3_s1_1p5b`, `t3_s1_2p0b`, `run3_rank1_g4_i4`, `run1_rank2_g5_i10`, `run4_pareto_g6_i2`, `soup_18b_19b_20b`); `blocks.0..2` head/slot causal ablation via `interp/viz_3d/` & `interp/`.
+   - Multi-trunk specialist portfolio (`cand_rank3_g6_i0`, `cand_rank1_g6_i8`, `gs_s33_2p0b_orth_a1p5`, `s33_2p0b`, `s32_r1`, `t3_s1_2p0b`); `blocks.0..2` head/slot causal ablation via `interp/viz_3d/` & `interp/`.
+4. **Google Colab H100 Training/Eval (Explicitly Shelved / Deferred):**
+   - Shelved due to engineering overhead vs fast self-hosted `ares-2060` + high-IPC `agudo2-gpu` Vast pods.
 
 ---
 

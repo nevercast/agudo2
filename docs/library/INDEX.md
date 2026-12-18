@@ -10,8 +10,8 @@
 - **Daily Journals (`docs/devlog/YYYY-MM-DD.md`):** Chronological historical records (`gen5-devlog` skill) — never treat as current frontier state.
 
 ## Core Codebase (`rl/`, `sim_core/`, `interp/`, `dashboard/`)
-- `rl/models/`: `entity_tx.py` (`EntityTx-v2`, `d_model=256, n_heads=4, n_layers=3, ffn_dim=768`, `compute_x_mirror_mask`), `heads.py`, `micro_attn.py`, `diagnostics.py`.
-- `rl/ppo/`: `runner.py`, `learner.py`, `gae.py`, `buffer.py`, `exit_buffer.py`, `exit_phase.py`.
+- `rl/models/`: `entity_tx.py` (`EntityTx-v2`, `d_model=256, n_heads=4, n_layers=3, ffn_dim=768`, `C^1` smooth equivariant X-mirror), `heads.py`, `micro_attn.py`, `diagnostics.py`.
+- `rl/ppo/`: `runner.py`, `learner.py`, `gae.py`, `buffer.py`, `exit_buffer.py`, `exit_phase.py` (+ `rl/config.py`, `rl/config_audit.py`).
 - `rl/zoo/`: `pool.py`, `router.py`, `bundle.py`, `exploiter.py`, `external_runner.py`.
 - `rl/eval/`: `runner.py`, `ledger.py`, `fast_batch.py` (`ko0`/`ko1` Nexto isolation), `behavioral_metrics.py` (Ballchasing core/boost/pos/movement), `bots.py`, `ripple.py`, `actor_state.py`, `domain.py`, `periodic_hook.py`.
 - `rl/curriculum/`: `sfl.py`, `dataset.py`, `extractor.py`, `miner.py`, `value_model.py`, `critic_surprise.py` (`v1`/`v2`), `passing_miner.py`.
@@ -22,10 +22,10 @@
 - `interp/viz_3d/`: WebGL Three.js 3D `EntityTx-v2` visualizer (`export_trace.py`, `record_match.py`, `serve.py`, `app.js`, `index.html`, `style.css`, `sample_trace.json`, `match_replay.npz`).
 - `dashboard/`: FastAPI + MCP (`backend/app.py`, `routes_mcp.py`, `routes_ingest.py`, `routes_ui.py`, `event_bus.py`, `auth.py`, `service.py`, `db.py`, `channel_skill.md` `/SKILL.md`) + mobile React UI (`frontend/src/` incl. `ChannelView.tsx`, `BoardRichText.tsx`).
 - `tools/`: `gpu_mcp/` (cloud GPU lifecycle & `.gitignore`-aware workspace sync) and `board_bridge/` (`SSE /api/v1/board/stream` Antigravity sidecar).
-- `tests/`: 61 `test_*.py` suites (`test_wayfinder.py`, `test_passing_miner.py`, `test_critic_surprise_miner.py`, `test_behavioral_metrics.py`, `test_kickstart_teachers.py`, `test_board_bridge.py`, `test_manifold_merge_search.py`, `test_rlbot_v5_runner.py`, `test_devlog_extractor.py`, etc.).
+- `tests/`: 62 `test_*.py` suites (`test_config_audit_and_curriculum.py`, `test_equivariant_x_mirror.py`, `test_wayfinder.py`, `test_passing_miner.py`, `test_critic_surprise_miner.py`, `test_behavioral_metrics.py`, `test_kickstart_teachers.py`, `test_board_bridge.py`, `test_manifold_merge_search.py`, `test_rlbot_v5_runner.py`, `test_devlog_extractor.py`, etc.).
 
 ## Key Scripts (`scripts/`)
-- Training & Infra: `train.py`, `run_tier2_arm.py`, `run_tier2_exploiter_arm.py`, `build_sim_core.py`, `sync_volume_s3.py`, `s3_mirror_daemon.py`, `extract_devlog_context.py`.
+- Training & Infra: `train.py`, `audit_config.py`, `run_tier2_arm.py`, `run_tier2_exploiter_arm.py`, `build_sim_core.py`, `sync_volume_s3.py`, `s3_mirror_daemon.py`, `extract_devlog_context.py`.
 - Evaluation & Interp: `eval_gauntlet_8anchor.py`, `eval_multimode_external_gauntlet.py`, `h2h_eval.py`, `eval_uneven_handicap.py`, `eval_discord_role.py`, `eval_worker.py`, `play_match.py`, `run_rlbot_v5_match.py`, `run_wayfinder_probe.py`.
 - Data & Mining: `ingest_kaggle_replays.py`, `mine_curriculum.py`, `mine_tactical_buckets.py`, `mine_behavioral_ssl_buckets.py`, `mine_critic_surprise_drills.py`, `mine_passing_drills.py`, `build_sfl_drill_buckets.py`, `fix_snapshot_angvel.py`.
 
@@ -34,10 +34,11 @@
 - `17.3B` Contrast Burn-In: `configs/gen5_t2_contrast_burnin_300m.yaml`.
 - `17.3B -> 20.0B` Sprint: `configs/gen5_t2_sprint_17b3_to_20b.yaml` (milestones `700M` / `1.7B` / `2.7B`).
 - Tier-3 Stage 3.0/3.1 Kickstart: `configs/gen5_t3_kickstart_smoke_50m.yaml`, `configs/gen5_t3_kickstart_stage1.yaml` (`2.0B` steps, 4 modes).
-- Tier-3 Stage 3.3 Spatial Aux: `configs/gen5_t3_stage33.yaml` (`2.0B` steps from `cand_rank2_g6_i6`, `SpatialPhysicsAuxHead` + `kickstart_end=0.02`).
+- Tier-3 Stage 3.3 Spatial Aux & 3.4 Draft: `configs/gen5_t3_stage33.yaml` (`2.0B` steps), `configs/gen5_t3_stage34_draft.yaml`.
 
 ## Canonical Ledgers, Checkpoints & Artifacts
 - Primary `1v1` Elo Ledger: `runs/gauntlet_8anchor_5b_ledger/ledger.sqlite` (`4,587,520 B`, `9,210` games, latest `seq=77`, `t000077`, reconciled w/ `runs/t3_stage33/periodic_ledger/`).
+- Tier-3 Stage 3.4 CMA-ES & GS: `runs/t3_cmaes_stage34/` (`gs_contrast_eval.json`, `search_summary.json`, `stage34_validation.json`, `bundles/cand_rank{1_g6_i8,2_g0_i9,3_g6_i0}`, `gs_bundles/`).
 - Tier-3 Stage 3.3 Spatial Aux: `runs/t3_stage33/` (`periodic_evals/eval_step_00{05..20}00000000.json`, `eval_s33_multimode_2v2_3v3.json`, `eval_s33_ripple_2v2_3v3.json`, `metrics.jsonl`).
 - Tier-3 Stage 3.1/3.2: `runs/t3_kickstart_stage1/` (`milestone_000500..002000`, `stage31_prescreen/`, `eval_*`) and `runs/t3_cmaes_stage32/` (`cand_rank{1_g0_i11,2_g6_i6,3_g6_i9}`, `eval_*`).
 - Legacy 6-Anchor Ledger: `runs/gauntlet_6anchor_ledger/ledger.sqlite` (8 tournaments).
