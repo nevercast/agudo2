@@ -1,12 +1,12 @@
 # agudo2 Backlog & Dead-End Registry
 
-## Active / Next-Up (`$0.00/hr` Post-Stage-3.4 CMA-ES -> RL Launch & Tooling)
-1. **Rate Stage 3.4 Finalists in `ledger.sqlite` & Lock `configs/gen5_t3_stage34_draft.yaml`:**
-   - Rate `cand_rank3_g6_i0` (`89.58%` held-out `Ripple`, `100%/61.7%/66.7%` vs `cand_rank2`, `59.4%` `1v1 Galactus`), `cand_rank1_g6_i8` (`31.2%/34.4%` `2v2/3v3 Galactus`), and `gs_s33_2p0b_orth_a1p5` (`75.0%` `1v1 Galactus`) in canonical `ledger.sqlite` (`seq=77`); finalize Stage 3.4 RL config (`cand_rank3_g6_i0` init + `C^1` smooth X-mirror `a2a0694` + `group_procedural_weights` `bebd433` + `6x500ms` passing & `v2` drills).
-2. **`mercy_gd` + Exposure-Rate Screening Scoping (Eval & League):**
-   - Scope `mercy_gd` early-termination rules and opponent exposure-rate screening across Gauntlet/CMA-ES/league evaluators to accelerate validation without distorting true open-play signal.
+## Active / Next-Up (`$0.00/hr` Post-Stage-3.4 `2.0B` RL -> Consolidation & Tooling)
+1. **Promote `seq=80` Periodic Ledger & Consolidate Stage 3.4 Specialists via CMA-ES / Diagnostics:**
+   - Reconcile `runs/t3_stage34/periodic_ledger/ledger.sqlite` (`seq=80`, `4,726,784 B`) into canonical `runs/gauntlet_8anchor_5b_ledger/ledger.sqlite` (`seq=78`, `4,632,576 B`), inspect why `s34_1p5b/2p0b` gained `83–88%` H2H + `100%` `Chronos` while losing `1v1` `Ripple` (`15.6%`) / `Galactus` (`0%`) vs `s34_500m` (`40.6%` `Galactus`), and consolidate `{s34_500m, s34_1p0b, s34_1p5b, s34_2p0b, cand_rank1_g0_i11}` + Stage 3.4 `CMA-ES` Pareto finalists.
+2. **Optimize `smooth_x_mirror_seam` Compute Footprint (`9308a51`) & `mercy_gd` + Exposure-Rate Scoping:**
+   - `smooth_x_mirror_seam=true` cost `~2x` learner FLOPs (`95.7k` SPS watchdog trip) and was disabled for Stage 3.4 (`9308a51`); optimize single-pass blending if needed for training/RocketGPU, alongside `mercy_gd` + exposure-rate screening scoping.
 3. **Clean `/100` `ReplayValueNet` / Next-Touch Prediction (NTP) Prep & `RocketGPU` Rollout Parity:**
-   - Prepare clean normalized `/100` `ReplayValueNet`/NTP targets and maintain `RocketGPU` GPU-native rollout parity work (`C^1` smooth `±50 uu` X-mirror centerline seam already resolved in `a2a0694`).
+   - Prepare clean normalized `/100` `ReplayValueNet`/NTP targets and maintain `RocketGPU` GPU-native rollout parity work (`C^1` smooth seam verified in `a2a0694`, TorchScript-free eval bots in `025cfa0`).
 
 ---
 

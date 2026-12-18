@@ -13,7 +13,7 @@
 - `rl/models/`: `entity_tx.py` (`EntityTx-v2`, `d_model=256, n_heads=4, n_layers=3, ffn_dim=768`, `C^1` smooth equivariant X-mirror), `heads.py`, `micro_attn.py`, `diagnostics.py`.
 - `rl/ppo/`: `runner.py`, `learner.py`, `gae.py`, `buffer.py`, `exit_buffer.py`, `exit_phase.py` (+ `rl/config.py`, `rl/config_audit.py`).
 - `rl/zoo/`: `pool.py`, `router.py`, `bundle.py`, `exploiter.py`, `external_runner.py`.
-- `rl/eval/`: `runner.py`, `ledger.py`, `fast_batch.py` (`ko0`/`ko1` Nexto isolation), `behavioral_metrics.py` (Ballchasing core/boost/pos/movement), `bots.py`, `ripple.py`, `actor_state.py`, `domain.py`, `periodic_hook.py`.
+- `rl/eval/`: `runner.py`, `ledger.py`, `fast_batch.py` (`ko0`/`ko1` Nexto isolation), `behavioral_metrics.py` (Ballchasing core/boost/pos/movement), `bots.py` (PyTorch `2.16+` pure-zip JIT fallback `025cfa0`), `ripple.py`, `actor_state.py`, `domain.py`, `periodic_hook.py`.
 - `rl/curriculum/`: `sfl.py`, `dataset.py`, `extractor.py`, `miner.py`, `value_model.py`, `critic_surprise.py` (`v1`/`v2`), `passing_miner.py`.
 - `rl/distill/`: `dagger_runner.py`, `kl_polish.py`, `losses.py`, `teachers.py`, `search_frontend.py`, `search_labeler.py`, `convert_to_zoo.py`, `fast_obs.py`.
 - `sim_core/`: C++ RocketSim bindings (`src/*.cpp`, `CMakeLists.txt`, `_sim_core.cp312-win_amd64.pyd`) and Rust `v3/` (`_sim_core_v3.pyd`).
@@ -34,10 +34,11 @@
 - `17.3B` Contrast Burn-In: `configs/gen5_t2_contrast_burnin_300m.yaml`.
 - `17.3B -> 20.0B` Sprint: `configs/gen5_t2_sprint_17b3_to_20b.yaml` (milestones `700M` / `1.7B` / `2.7B`).
 - Tier-3 Stage 3.0/3.1 Kickstart: `configs/gen5_t3_kickstart_smoke_50m.yaml`, `configs/gen5_t3_kickstart_stage1.yaml` (`2.0B` steps, 4 modes).
-- Tier-3 Stage 3.3 Spatial Aux & 3.4 Draft: `configs/gen5_t3_stage33.yaml` (`2.0B` steps), `configs/gen5_t3_stage34_draft.yaml`.
+- Tier-3 Stage 3.3 Spatial Aux & 3.4: `configs/gen5_t3_stage33.yaml` (`2.0B`), `configs/gen5_t3_stage34_draft.yaml`, `configs/gen5_t3_stage34.yaml` (`2.0B` from `cand_rank3_g6_i0`, `8%` PFSP exploiters, `smooth_x_mirror_seam=false`).
 
 ## Canonical Ledgers, Checkpoints & Artifacts
-- Primary `1v1` Elo Ledger: `runs/gauntlet_8anchor_5b_ledger/ledger.sqlite` (`4,587,520 B`, `9,210` games, latest `seq=77`, `t000077`, reconciled w/ `runs/t3_stage33/periodic_ledger/`).
+- Primary `1v1` Elo Ledger: `runs/gauntlet_8anchor_5b_ledger/ledger.sqlite` (`4,632,576 B`, `9,288` games, `seq=78` w/ `s34_500m`); Stage 3.4 `2.0B` periodic ledger at `runs/t3_stage34/periodic_ledger/ledger.sqlite` (`4,726,784 B`, `9,444` games, `seq=80`).
+- Tier-3 Stage 3.4 RL Run: `runs/t3_stage34/` (`31` files locally, `71` objs / `720.6 MB` R2: `periodic_evals/eval_step_00{05..20}00000000.json`, `eval_multimode_milestones.json`, `metrics.jsonl`, `config_audit.json`).
 - Tier-3 Stage 3.4 CMA-ES & GS: `runs/t3_cmaes_stage34/` (`gs_contrast_eval.json`, `search_summary.json`, `stage34_validation.json`, `bundles/cand_rank{1_g6_i8,2_g0_i9,3_g6_i0}`, `gs_bundles/`).
 - Tier-3 Stage 3.3 Spatial Aux: `runs/t3_stage33/` (`periodic_evals/eval_step_00{05..20}00000000.json`, `eval_s33_multimode_2v2_3v3.json`, `eval_s33_ripple_2v2_3v3.json`, `metrics.jsonl`).
 - Tier-3 Stage 3.1/3.2: `runs/t3_kickstart_stage1/` (`milestone_000500..002000`, `stage31_prescreen/`, `eval_*`) and `runs/t3_cmaes_stage32/` (`cand_rank{1_g0_i11,2_g6_i6,3_g6_i9}`, `eval_*`).
