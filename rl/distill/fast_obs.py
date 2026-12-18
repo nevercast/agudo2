@@ -362,10 +362,11 @@ _CHRONOS_OBS_FUSED_SCRIPT: Any = None
 
 
 def get_chronos_obs_fused_fn() -> Any:
-    """Return TorchScript-compiled fused Chronos obs builder (pure C++, zero torch.fx)."""
+    """Return TorchScript-compiled fused Chronos obs builder (or eager fallback on PyTorch >=2.16)."""
     global _CHRONOS_OBS_FUSED_SCRIPT
     if _CHRONOS_OBS_FUSED_SCRIPT is None:
-        _CHRONOS_OBS_FUSED_SCRIPT = torch.jit.script(_chronos_obs_fused_impl)
+        script_fn = getattr(torch.jit, "script", None)
+        _CHRONOS_OBS_FUSED_SCRIPT = script_fn(_chronos_obs_fused_impl) if callable(script_fn) else _chronos_obs_fused_impl
     return _CHRONOS_OBS_FUSED_SCRIPT
 
 

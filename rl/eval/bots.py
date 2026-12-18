@@ -1,9 +1,12 @@
 """Gauntlet policy adapters: EntityTx checkpoints, scripted cheese bots, Nexto, and London/Redd."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 from pathlib import Path
+import pickle
 from typing import Any, Protocol
+import zipfile
 
 import numpy as np
 import torch
@@ -75,6 +78,91 @@ _ACT_FWD_BOOST = 18
 _ACT_FWD_RIGHT = 20
 _ACT_FWD_RIGHT_HB = 21
 _ACT_FWD_RIGHT_BOOST = 22
+
+
+def _extract_jit_state_dict_from_zip(path: Path) -> dict[str, torch.Tensor]:
+    """Extract a state_dict directly from a TorchScript zip archive without torch.jit.load."""
+
+    with zipfile.ZipFile(path, "r") as zf:
+        pkl_names = [name for name in zf.namelist() if name.endswith("/data.pkl") or name == "data.pkl"]
+        if not pkl_names:
+            raise RuntimeError(f"TorchScript archive {path} does not contain data.pkl")
+        pkl_name = pkl_names[0]
+        root_dir = pkl_name[: -len("data.pkl")]
+        dummy_classes: dict[tuple[str, str], type] = {}
+
+        class _JitStub:
+            def __setstate__(self, state: Any) -> None:
+                self._jit_state = state
+
+        class _JitUnpickler(pickle.Unpickler):
+            def find_class(self, module: str, name: str) -> Any:
+                if module == "torch._utils" and hasattr(torch._utils, name):
+                    return getattr(torch._utils, name)
+                if module == "torch" and hasattr(torch, name):
+                    return getattr(torch, name)
+                if module == "collections" and name == "OrderedDict":
+                    return OrderedDict
+                key = (module, name)
+                cls = dummy_classes.get(key)
+                if cls is None:
+                    cls = type(name, (_JitStub,), {"__module__": module})
+                    dummy_classes[key] = cls
+                return cls
+
+            def persistent_load(self, saved_id: Any) -> Any:
+                if not isinstance(saved_id, tuple) or len(saved_id) < 3 or saved_id[0] != "storage":
+                    raise pickle.UnpicklingError(f"Unsupported persistent_load id in {path}: {saved_id!r}")
+                storage_type, key = saved_id[1], saved_id[2]
+                dtype = getattr(storage_type, "dtype", None)
+                if dtype is None:
+                    dtype = storage_type().dtype
+                raw = zf.read(f"{root_dir}data/{key}")
+                if len(raw) == 0:
+                    return torch.empty(0, dtype=dtype)._typed_storage()
+                return torch.frombuffer(bytearray(raw), dtype=dtype).clone()._typed_storage()
+
+        with zf.open(pkl_name, "r") as fp:
+            root_obj = _JitUnpickler(fp).load()
+
+    out: dict[str, torch.Tensor] = {}
+
+    def _walk(node: Any, prefix: str) -> None:
+        if isinstance(node, torch.Tensor):
+            if prefix:
+                out[prefix] = node.detach().clone()
+            return
+        if hasattr(node, "_jit_state"):
+            _walk(node._jit_state, prefix)
+            return
+        if isinstance(node, dict):
+            for key, val in node.items():
+                if key in ("training", "_is_full_backward_hook"):
+                    continue
+                next_prefix = f"{prefix}.{key}" if prefix else str(key)
+                _walk(val, next_prefix)
+
+    _walk(root_obj, "")
+    return out
+
+
+def _load_jit_state_dict(path: Path) -> dict[str, torch.Tensor]:
+    """Load a TorchScript archive's state_dict, falling back to zip parsing on PyTorch >=2.16."""
+    jit_load = getattr(torch.jit, "load", None)
+    if callable(jit_load):
+        return {k: v.detach().clone() for k, v in jit_load(str(path), map_location="cpu").state_dict().items()}
+    return _extract_jit_state_dict_from_zip(path)
+
+
+def _load_jit_module(path: Path, device: str | torch.device) -> Any:
+    """Load an executable TorchScript module, raising a clear error if torch.jit.load is absent."""
+    jit_load = getattr(torch.jit, "load", None)
+    if callable(jit_load):
+        return jit_load(str(path), map_location=device)
+    raise RuntimeError(
+        f"torch.jit.load is unavailable in PyTorch {torch.__version__}; "
+        f"cannot load traced TorchScript bot {path} (install torch<2.15 or convert weights)."
+    )
 
 
 def _make_action_table_90() -> np.ndarray:
@@ -511,8 +599,8 @@ class LondonBot:
         self.device = torch.device(device)
         self.temperature = max(0.0, float(temperature))
         root = Path(rlbot_dir)
-        sh_jit = torch.jit.load(str(root / "shared_head.lt"), map_location="cpu")
-        pol_jit = torch.jit.load(str(root / "policy.lt"), map_location="cpu")
+        sh_sd = _load_jit_state_dict(root / "shared_head.lt")
+        pol_sd = _load_jit_state_dict(root / "policy.lt")
 
         self.shared_head = nn.Sequential(
             nn.Linear(109, 2048),
@@ -531,8 +619,8 @@ class LondonBot:
             nn.GELU(),
             nn.Linear(1024, 90),
         )
-        self.shared_head.load_state_dict(sh_jit.state_dict())
-        self.policy.load_state_dict(pol_jit.state_dict())
+        self.shared_head.load_state_dict(sh_sd)
+        self.policy.load_state_dict(pol_sd)
         self.shared_head.to(self.device).eval()
         self.policy.to(self.device).eval()
 
@@ -728,8 +816,8 @@ class ChronosBot:
         if not pol_path.is_file():
             pol_path = root / "POLICY.lt"
 
-        sh_jit = torch.jit.load(str(sh_path), map_location="cpu")
-        pol_jit = torch.jit.load(str(pol_path), map_location="cpu")
+        sh_sd = _load_jit_state_dict(sh_path)
+        pol_sd = _load_jit_state_dict(pol_path)
 
         self.shared_head = nn.Sequential(
             nn.Linear(225, 960),
@@ -754,8 +842,8 @@ class ChronosBot:
             nn.ReLU(),
             nn.Linear(640, 90),
         )
-        self.shared_head.load_state_dict(sh_jit.state_dict())
-        self.policy.load_state_dict(pol_jit.state_dict())
+        self.shared_head.load_state_dict(sh_sd)
+        self.policy.load_state_dict(pol_sd)
         self.shared_head.to(self.device).eval()
         self.policy.to(self.device).eval()
 
@@ -1010,8 +1098,8 @@ class GalactusBot:
         if not pol_path.is_file():
             pol_path = root / "policy.lt"
 
-        sh_jit = torch.jit.load(str(sh_path), map_location="cpu")
-        pol_jit = torch.jit.load(str(pol_path), map_location="cpu")
+        sh_sd = _load_jit_state_dict(sh_path)
+        pol_sd = _load_jit_state_dict(pol_path)
 
         self.shared_head = nn.Sequential(
             nn.Linear(258, 1024),
@@ -1036,8 +1124,8 @@ class GalactusBot:
             nn.LeakyReLU(),
             nn.Linear(1024, 90),
         )
-        self.shared_head.load_state_dict(sh_jit.state_dict())
-        self.policy.load_state_dict(pol_jit.state_dict())
+        self.shared_head.load_state_dict(sh_sd)
+        self.policy.load_state_dict(pol_sd)
         self.shared_head.to(self.device).eval()
         self.policy.to(self.device).eval()
 
@@ -1360,7 +1448,7 @@ class NextoBot:
         self.native_action_delay = 0 if self.hardcoded_kickoffs else 7
         self.is_factored = bool(self.hardcoded_kickoffs)
         self.device = torch.device("cpu")
-        self.actor = torch.jit.load(str(model_path), map_location=self.device)
+        self.actor = _load_jit_module(Path(model_path), self.device)
         self.actor.eval()
         self._prev_action = np.zeros(8, dtype=np.float32)
         self._last_nn_ctrl = np.zeros(8, dtype=np.float32)
@@ -1630,7 +1718,7 @@ class NectoBot:
         del device
         self.temperature = max(0.0, float(temperature))
         self.device = torch.device("cpu")
-        self.actor = torch.jit.load(str(model_path), map_location=self.device)
+        self.actor = _load_jit_module(Path(model_path), self.device)
         self.actor.eval()
         self._prev_action = np.zeros(8, dtype=np.float32)
         self._pad_map: list[int] | None = None
@@ -2034,8 +2122,8 @@ class TensorBot:
     ) -> None:
         self.device = torch.device(device)
         root = Path(model_dir)
-        self.blue_model = torch.jit.load(str(root / "blueTorchModel.pt"), map_location=self.device)
-        self.orange_model = torch.jit.load(str(root / "orangeTorchModel.pt"), map_location=self.device)
+        self.blue_model = _load_jit_module(root / "blueTorchModel.pt", self.device)
+        self.orange_model = _load_jit_module(root / "orangeTorchModel.pt", self.device)
         self.blue_model.eval()
         self.orange_model.eval()
         self._kickoff_touched = False

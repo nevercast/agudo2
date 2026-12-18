@@ -237,3 +237,83 @@ def test_galactus_and_chronos_distill_teacher_multimode_parity():
         f"Airborne speedflip projection mismatch: matched {airborne_matched}/{airborne_checked}"
     )
 
+
+def test_jit_zip_state_dict_fallback_matches_torch_jit_load(monkeypatch) -> None:
+    """Verify pure-zip TorchScript state_dict fallback matches torch.jit.load and fails clearly on traced bots."""
+    from pathlib import Path
+    import pytest
+    from rl.eval.bots import (
+        ChronosBot,
+        GalactusBot,
+        LondonBot,
+        _extract_jit_state_dict_from_zip,
+        _load_jit_module,
+        _load_jit_state_dict,
+    )
+
+    lt_paths = [
+        Path("third_party_bots/galactus/SHARED_HEAD.lt"),
+        Path("third_party_bots/galactus/POLICY.lt"),
+        Path("third_party_bots/chronos/shared_head.lt"),
+        Path("third_party_bots/chronos/policy.lt"),
+        Path("third_party_bots/redd/shared_head.lt"),
+        Path("third_party_bots/redd/policy.lt"),
+    ]
+    for path in lt_paths:
+        assert path.exists(), f"Missing bot weight archive: {path}"
+        ref_sd = torch.jit.load(str(path), map_location="cpu").state_dict()
+        zip_sd = _extract_jit_state_dict_from_zip(path)
+        assert set(zip_sd.keys()) == set(ref_sd.keys()), f"Key mismatch on {path}"
+        for k, ref_tensor in ref_sd.items():
+            assert torch.equal(zip_sd[k], ref_tensor), f"Tensor mismatch for {path}:{k}"
+
+    monkeypatch.setattr(torch.jit, "load", None, raising=False)
+    for path in lt_paths[:2]:
+        fallback_sd = _load_jit_state_dict(path)
+        assert len(fallback_sd) > 0
+    GalactusBot(Path("third_party_bots/galactus"), device="cpu")
+    ChronosBot(Path("third_party_bots/chronos"), device="cpu")
+    LondonBot(Path("third_party_bots/redd"), device="cpu")
+    with pytest.raises(RuntimeError, match="torch.jit.load is unavailable"):
+        _load_jit_module(lt_paths[0], "cpu")
+
+
+def test_chronos_obs_fused_eager_fallback(monkeypatch) -> None:
+    """Verify get_chronos_obs_fused_fn falls back cleanly when torch.jit.script is absent."""
+    from rl.distill import fast_obs
+
+    torch.manual_seed(0)
+    ball = torch.randn(2, 9)
+    cars_sel = torch.randn(3, 6, 32)
+    cars_sel[:, 0, 0] = torch.tensor([0.0, 1.0, 0.0])
+    pads_can = torch.randn(2, 34, 2)
+    arena_idxs = torch.tensor([0, 1, 1], dtype=torch.long)
+    slot_valid = torch.tensor(
+        [
+            [1, 0, 0, 1, 0, 0],
+            [1, 1, 0, 1, 1, 0],
+            [1, 1, 1, 1, 1, 1],
+        ],
+        dtype=torch.float32,
+    )
+    cmn_to_canon = torch.arange(34, dtype=torch.long)
+    pad_perm_4 = torch.arange(34, dtype=torch.long).unsqueeze(0).repeat(4, 1)
+    pa_mx_sign = torch.tensor([[1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0]], dtype=torch.float32)
+
+    fast_obs._CHRONOS_OBS_FUSED_SCRIPT = None
+    jit_fn = fast_obs.get_chronos_obs_fused_fn()
+    obs_jit, mx_jit = jit_fn(ball, cars_sel, pads_can, arena_idxs, slot_valid, cmn_to_canon, pad_perm_4, pa_mx_sign)
+
+    monkeypatch.setattr(torch.jit, "script", None, raising=False)
+    fast_obs._CHRONOS_OBS_FUSED_SCRIPT = None
+    try:
+        eager_fn = fast_obs.get_chronos_obs_fused_fn()
+        assert eager_fn is fast_obs._chronos_obs_fused_impl
+        obs_eager, mx_eager = eager_fn(
+            ball, cars_sel, pads_can, arena_idxs, slot_valid, cmn_to_canon, pad_perm_4, pa_mx_sign
+        )
+        assert torch.allclose(obs_eager, obs_jit, atol=1e-6)
+        assert torch.equal(mx_eager, mx_jit)
+    finally:
+        fast_obs._CHRONOS_OBS_FUSED_SCRIPT = None
+
