@@ -38,6 +38,7 @@
 
 ## Canonical Ledgers, Checkpoints & Artifacts
 - Primary `1v1` Elo Ledger: `runs/gauntlet_8anchor_5b_ledger/ledger.sqlite` (`4,632,576 B`, `9,288` games, `seq=78` w/ `s34_500m`); Stage 3.4 `2.0B` periodic ledger at `runs/t3_stage34/periodic_ledger/ledger.sqlite` (`4,726,784 B`, `9,444` games, `seq=80`).
+- Tier-3 Stage 3.5 CMA-ES & GS: `runs/t3_cmaes_stage35/` (`gs_contrast_eval.json`, `search_summary.json`, `stage35_validation.json`, `bundles_top3.tar.gz`, `bundles/cand_rank{1_g1_i6,2_g4_i1,3_g7_i3}`, `gs_bundles/`).
 - Tier-3 Stage 3.4 RL Run: `runs/t3_stage34/` (`31` files locally, `71` objs / `720.6 MB` R2: `periodic_evals/eval_step_00{05..20}00000000.json`, `eval_multimode_milestones.json`, `metrics.jsonl`, `config_audit.json`).
 - Tier-3 Stage 3.4 CMA-ES & GS: `runs/t3_cmaes_stage34/` (`gs_contrast_eval.json`, `search_summary.json`, `stage34_validation.json`, `bundles/cand_rank{1_g6_i8,2_g0_i9,3_g6_i0}`, `gs_bundles/`).
 - Tier-3 Stage 3.3 Spatial Aux: `runs/t3_stage33/` (`periodic_evals/eval_step_00{05..20}00000000.json`, `eval_s33_multimode_2v2_3v3.json`, `eval_s33_ripple_2v2_3v3.json`, `metrics.jsonl`).

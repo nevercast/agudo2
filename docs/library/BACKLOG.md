@@ -1,8 +1,8 @@
 # agudo2 Backlog & Dead-End Registry
 
-## Active / Next-Up (`$0.00/hr` Post-Stage-3.4 `2.0B` RL -> Consolidation & Tooling)
-1. **Promote `seq=80` Periodic Ledger & Consolidate Stage 3.4 Specialists via CMA-ES / Diagnostics:**
-   - Reconcile `runs/t3_stage34/periodic_ledger/ledger.sqlite` (`seq=80`, `4,726,784 B`) into canonical `runs/gauntlet_8anchor_5b_ledger/ledger.sqlite` (`seq=78`, `4,632,576 B`), inspect why `s34_1p5b/2p0b` gained `83–88%` H2H + `100%` `Chronos` while losing `1v1` `Ripple` (`15.6%`) / `Galactus` (`0%`) vs `s34_500m` (`40.6%` `Galactus`), and consolidate `{s34_500m, s34_1p0b, s34_1p5b, s34_2p0b, cand_rank1_g0_i11}` + Stage 3.4 `CMA-ES` Pareto finalists.
+## Active / Next-Up (`$0.00/hr` Post-Stage-3.5 `ares-2060` Consolidation -> Ledger & Next Stage)
+1. **Promote `seq=80` Periodic Ledger, Rate Stage 3.5 Winners & Scope Stage 3.6 / Next RL:**
+   - Reconcile `runs/t3_stage34/periodic_ledger/ledger.sqlite` (`seq=80`, `4,726,784 B`) into canonical `runs/gauntlet_8anchor_5b_ledger/ledger.sqlite` (`seq=78`, `4,632,576 B`), run canonical `1v1` `ledger.sqlite` ratings for Stage 3.5 finalists (`cand_rank2_g4_i1`, `gs_gs_gal_orth_a1p5`, `cand_rank3_g7_i3`, `cand_rank1_g1_i6`), and select the next RL warmstart + teacher zoo.
 2. **Optimize `smooth_x_mirror_seam` Compute Footprint (`9308a51`) & `mercy_gd` + Exposure-Rate Scoping:**
    - `smooth_x_mirror_seam=true` cost `~2x` learner FLOPs (`95.7k` SPS watchdog trip) and was disabled for Stage 3.4 (`9308a51`); optimize single-pass blending if needed for training/RocketGPU, alongside `mercy_gd` + exposure-rate screening scoping.
 3. **Clean `/100` `ReplayValueNet` / Next-Touch Prediction (NTP) Prep & `RocketGPU` Rollout Parity:**
@@ -16,7 +16,7 @@
 2. **Macro-Option Search (`VQ-BeT` + Two-Stage RocketSim Lookahead + NGP Critic):**
    - Retrieve `32` `32`-tick `VQ-BeT` options -> prune to `8` via `critic_trunk` -> `128`-tick NGP rollout. (`adventure-gpt/catsim-better-inputs` applies only to live RLBot v5 lookahead inference, not headless `sim_core v3`.)
 3. **AlphaFive Portfolio & Deep `$0/hr` Mech Interp:**
-   - Multi-trunk specialist portfolio (`cand_rank3_g6_i0`, `cand_rank1_g6_i8`, `gs_s33_2p0b_orth_a1p5`, `s33_2p0b`, `s32_r1`, `t3_s1_2p0b`); `blocks.0..2` head/slot causal ablation via `interp/viz_3d/` & `interp/`.
+   - Multi-trunk specialist portfolio (`cand_rank2_g4_i1`, `gs_gs_gal_orth_a1p5`, `cand_rank3_g7_i3`, `cand_rank3_g6_i0`, `s32_r1`, `s33_2p0b`, `t3_s1_2p0b`); `blocks.0..2` head/slot causal ablation via `interp/viz_3d/` & `interp/`.
 4. **Google Colab H100 Training/Eval (Explicitly Shelved / Deferred):**
    - Shelved due to engineering overhead vs fast self-hosted `ares-2060` + high-IPC `agudo2-gpu` Vast pods.
 
@@ -25,8 +25,8 @@
 ## Rejected / Do-Not-Repeat Dead-Ends (Empirically Disproven)
 - **`GalactusBot.build_obs_258(..., shuffle_slots=True)` (`32a9930`):**
   - Introduced `0.766` kickoff logit drift vs deterministic `fast_obs` slot-0 ordering; keep `shuffle_slots=False` across all evaluators.
-- **`block_dare_ties` vs `block_linear_soup` (`run2_dare_5g_summary.json` vs `run1_linear_5g_summary.json`):**
-  - DARE-TIES topped out at **`-0.0306`** fitness (`16` gens) vs `block_linear_soup`'s **`+0.1786`** (`14` gens).
+- **`5-group` Tier-2 `block_dare_ties` vs `block_linear_soup` (`run2_dare_5g_summary.json` vs `run1_linear_5g_summary.json`):**
+  - Earlier `5-group` Tier-2 DARE-TIES topped out at **`-0.0306`** fitness (`16` gens) vs `block_linear_soup`'s **`+0.1786`** (`14` gens); note `10block` (`dim=56`, `p=0.05`, `trim=0.9`) did converge later in Stage 3.5 (`+0.3738`).
 - **`bf16` Autocast on Third-Party `opp_bot` (`interp/merge_search/evaluator.py`):**
   - Caused `GalactusBot`/`ChronosBot` trajectory drift vs canonical `FP32` `BatchedEvalContext`; keep external bots strictly in `FP32`.
 - **`MaxFilterBlurSampleCount=0` & `?noreplay` During RLBot Capture (`4783f73`):**
